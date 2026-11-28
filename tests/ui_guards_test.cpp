@@ -1561,6 +1561,29 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(ahMainWindow.contains(QStringLiteral("m_recovery.markSaved(projectManager()->buildProjectJson(m_flowScenes))"))
              && ahMainWindow.count(QStringLiteral("m_recovery.markSaved(m_projectManager->buildProjectJson")) == 1,
              "构造期建立恢复基线必须走懒创建入口，避免全新启动空指针崩溃");
+    // AG4：路径与导入导出边界
+    const auto agSrc = [](const char *path) {
+        QFile f(QStringLiteral(SRC_DIR "/") + QString::fromLatin1(path));
+        f.open(QIODevice::ReadOnly | QIODevice::Text);
+        const QString s = QString::fromUtf8(f.readAll());
+        f.close();
+        return s;
+    };
+    QVERIFY2(agSrc("src/InspectionResultDialog.cpp").contains(QStringLiteral("csvField(item->text())"))
+             && agSrc("src/ResultTablePanel.cpp").contains(QStringLiteral("return csvField(s);")),
+             "两处结果 CSV 导出必须复用含公式注入防护的统一转义");
+    QVERIFY2(agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("mvs->localImageFiles()")),
+             "MVS 多图清单必须逐项纳入项目外路径审查");
+    QVERIFY2(ahHead("include/ProjectPaths.h").contains(QStringLiteral("isInsideSchemeByCanonical"))
+             && agSrc("src/WriteFileNode.cpp").contains(QStringLiteral("isInsideSchemeByCanonical("))
+             && agSrc("src/ProjectPackager.cpp").contains(QStringLiteral("isInsideSchemeByCanonical(")),
+             "写文件与打包复制必须按解析 junction 后的真实落点校验");
+    QVERIFY2(agSrc("src/ScriptNode.cpp").contains(QStringLiteral("kMaxScriptOutputBytes"))
+             && agSrc("src/ScriptSecurityPolicy.cpp").contains(QStringLiteral("kMaxDrainedOutputBytes")),
+             "脚本 stdout/stderr 父子两侧都必须有保留上限");
+    QVERIFY2(agSrc("src/ProjectManager.cpp").contains(QStringLiteral("kMaxRawProjectBytes"))
+             && agSrc("src/ProjectManager.cpp").contains(QStringLiteral("file.size() > kMaxRawProjectBytes")),
+             "方案文件必须在 readAll 之前限制原始大小");
     QVERIFY2(feSrc.contains(QStringLiteral("Q_UNUSED(deferred);"))
              && feSrc.contains(QStringLiteral("Q_UNUSED(drained);")),
              "轮首不得以旧基线继续记账，即使排空仍未完成也须重取当前计数");

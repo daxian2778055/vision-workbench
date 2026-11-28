@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QTextStream>
 #include "ExportWriteCheck.h"
+#include "CsvEscape.h"   // AG4：统一 CSV 转义含公式注入防护
 
 InspectionResultDialog::InspectionResultDialog(QWidget *parent)
     : QDialog(parent)
@@ -126,11 +127,8 @@ void InspectionResultDialog::onExport()
         for (int col = 0; col < m_resultTable->columnCount(); ++col) {
             if (col > 0) out << QStringLiteral(",");
             auto *item = m_resultTable->item(row, col);
-            if (item) {
-                QString text = item->text();
-                text.replace(QStringLiteral("\""), QStringLiteral("\"\""));
-                out << QStringLiteral("\"") << text << QStringLiteral("\"");
-            }
+            if (item)
+                out << csvField(item->text());   // AG4：引号 + 公式注入统一转义
         }
         out << QStringLiteral("\n");
     }

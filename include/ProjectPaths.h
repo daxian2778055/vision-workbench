@@ -32,6 +32,10 @@ QString schemeBaseDir(const QString &schemeFilePath);
 
 PathScope classifySchemePath(const QString &raw, const QString &schemeFilePath);
 
+/// AG4c：按真实落点（解析 junction/reparse point 后）判断目标是否仍在方案目录内。
+/// 字符串 cleanPath 判定防不住方案内的目录联接，写盘前必须再走这里。
+bool isInsideSchemeByCanonical(const QString &candidateAbs, const QString &schemeFilePath);
+
 /// 执行时取真路径：空→空；绝对→cleanPath 原样（存量方案行为不变）；相对→方案目录锚定。
 QString resolveSchemePath(const QString &raw, const QString &schemeFilePath);
 

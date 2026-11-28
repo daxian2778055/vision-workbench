@@ -97,6 +97,11 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
                                                       : QLatin1Char('.') + fi.suffix();
             target = assetsDir + QStringLiteral("/%1_%2%3").arg(base).arg(suffix++).arg(ext);
         }
+        // AG4c：assets 目标也必须按真实落点校验——assetsDir 内的 junction 会把复制写到方案外。
+        if (!ProjectPaths::isInsideSchemeByCanonical(target, schemeFilePath)) {
+            r.error = QStringLiteral("复制目标经目录联接指向方案目录之外，已拒绝：%1").arg(target);
+            return;
+        }
         if (!QFile::copy(fi.absoluteFilePath(), target)) {
             r.error = QStringLiteral("复制失败：%1 → %2").arg(fi.absoluteFilePath(), target);
             QStringList notRemoved;

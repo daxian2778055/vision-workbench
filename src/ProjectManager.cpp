@@ -213,6 +213,13 @@ bool ProjectManager::loadProject(const QString &filePath, QList<FlowScene *> &sc
         return false;   // U-214：先于任何状态触碰——快照/只读旗/附注原值未动，无需回滚
     }
 
+    // AG4e：readAll 之前先限原始包大小——SchemePackage 的 64MiB 解压上限发生在数据
+    // 已进内存之后，打开超大 .vfp 仍会先吃掉内存/卡死界面。
+    constexpr qint64 kMaxRawProjectBytes = 64LL * 1024 * 1024;
+    if (file.size() > kMaxRawProjectBytes) {
+        VFP_DEBUG << "方案加载失败：文件超过 64MiB 上限" << filePath << file.size();
+        return false;
+    }
     const QByteArray raw = file.readAll();
     file.close();
 

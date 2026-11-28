@@ -739,6 +739,9 @@ QByteArray buildEnvironmentBlock(const QProcessEnvironment &env)
     return block;
 }
 
+/// AG4d：父子进程间的输出缓冲上限；超限后继续 ReadFile 排空，只丢弃超额字节。
+constexpr qint64 kMaxDrainedOutputBytes = 8 * 1024 * 1024;
+
 /// 非阻塞排空管道中已到达的数据
 void drainPipe(HANDLE pipe, QByteArray &sink)
 {
@@ -756,7 +759,10 @@ void drainPipe(HANDLE pipe, QByteArray &sink)
         if (!ReadFile(pipe, buf, want, &read, nullptr) || read == 0) {
             return;
         }
-        sink.append(buf, static_cast<int>(read));
+        const qint64 room = kMaxDrainedOutputBytes - sink.size();
+        if (room > 0)
+            sink.append(buf, static_cast<int>(qMin<qint64>(room, read)));
+        // room <= 0 时仍保留上面的 ReadFile 循环：必须把管道排空，否则子进程会写满阻塞
     }
 }
 

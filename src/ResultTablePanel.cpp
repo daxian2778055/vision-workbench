@@ -1,5 +1,6 @@
 #include "ResultTablePanel.h"
 #include "ExportWriteCheck.h"
+#include "CsvEscape.h"   // AG4：统一 CSV 转义含公式注入防护
 
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -805,11 +806,8 @@ bool ResultTablePanel::exportCsv(const QString &path, QString *errorOut) const
         return false;
     }
 
-    auto esc = [](const QString &s) {
-        QString t = s;
-        t.replace(QLatin1Char('"'), QStringLiteral("\"\""));
-        return QStringLiteral("\"%1\"").arg(t);
-    };
+    // AG4：统一走 CsvEscape，公式起始字符（= + - @ 等）前置单引号，防止 Excel/WPS 当成公式执行
+    auto esc = [](const QString &s) { return csvField(s); };
 
     QTextStream out(&file);
     // 显式设 UTF-8：只写 BOM 时，Qt5 / 非 UTF-8 locale 下 QTextStream 会按 locale

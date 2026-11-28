@@ -26,6 +26,21 @@
 #include <QCheckBox>
 #include <QMessageBox>
 
+namespace {
+
+// AG4d：脚本 stdout/stderr 主程序侧保留上限——子进程内存限制管不到父进程缓冲区，
+// 高输出脚本必须持续排空并丢弃超额部分，否则主程序内存会被撑爆。
+constexpr qint64 kMaxScriptOutputBytes = 8 * 1024 * 1024;
+
+void appendCappedOutput(QByteArray &dst, const QByteArray &chunk)
+{
+    const qint64 room = kMaxScriptOutputBytes - dst.size();
+    if (room > 0)
+        dst.append(chunk.left(static_cast<int>(qMin<qint64>(room, chunk.size()))));
+}
+
+} // namespace
+
 ScriptNode::ScriptNode(QObject *parent)
     : HalconNode(parent)
 {
@@ -266,6 +281,13 @@ QString ScriptNode::executePythonScript(const QString &script, const QStringList
     }
 
     QProcess process;
+    // AG4d：边产出边排空并按上限保留，避免 Qt 内部缓冲无限增长
+    QByteArray cappedOut;
+    QByteArray cappedErr;
+    QObject::connect(&process, &QProcess::readyReadStandardOutput,
+                     [&]() { appendCappedOutput(cappedOut, process.readAllStandardOutput()); });
+    QObject::connect(&process, &QProcess::readyReadStandardError,
+                     [&]() { appendCappedOutput(cappedErr, process.readAllStandardError()); });
     QStringList processArgs;
     processArgs << policy.interpreterFlags(QStringLiteral("Python"));
     processArgs << tmpFile.fileName();
@@ -300,8 +322,8 @@ QString ScriptNode::executePythonScript(const QString &script, const QStringList
         m_lastRunFailed = true;
     }
 
-    QString stdOut = QString::fromLocal8Bit(process.readAllStandardOutput());
-    QString stdErr = QString::fromLocal8Bit(process.readAllStandardError());
+    QString stdOut = QString::fromLocal8Bit(cappedOut);
+    QString stdErr = QString::fromLocal8Bit(cappedErr);
 
     if (!stdErr.isEmpty()) {
         return QStringLiteral("STDERR: %1\nSTDOUT: %2").arg(stdErr.trimmed(), stdOut.trimmed());
@@ -368,6 +390,13 @@ QString ScriptNode::executeLuaScript(const QString &script, const QStringList &a
     }
 
     QProcess process;
+    // AG4d：边产出边排空并按上限保留，避免 Qt 内部缓冲无限增长
+    QByteArray cappedOut;
+    QByteArray cappedErr;
+    QObject::connect(&process, &QProcess::readyReadStandardOutput,
+                     [&]() { appendCappedOutput(cappedOut, process.readAllStandardOutput()); });
+    QObject::connect(&process, &QProcess::readyReadStandardError,
+                     [&]() { appendCappedOutput(cappedErr, process.readAllStandardError()); });
     QStringList processArgs;
     processArgs << tmpFile.fileName();
     processArgs << args;
@@ -397,8 +426,8 @@ QString ScriptNode::executeLuaScript(const QString &script, const QStringList &a
         m_lastRunFailed = true;
     }
 
-    QString stdOut = QString::fromLocal8Bit(process.readAllStandardOutput());
-    QString stdErr = QString::fromLocal8Bit(process.readAllStandardError());
+    QString stdOut = QString::fromLocal8Bit(cappedOut);
+    QString stdErr = QString::fromLocal8Bit(cappedErr);
 
     if (!stdErr.isEmpty()) {
         return QStringLiteral("STDERR: %1\nSTDOUT: %2").arg(stdErr.trimmed(), stdOut.trimmed());

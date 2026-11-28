@@ -62,6 +62,23 @@ QString schemeBaseDir(const QString &schemeFilePath)
     return QFileInfo(dir).absoluteFilePath();
 }
 
+bool isInsideSchemeByCanonical(const QString &candidateAbs, const QString &schemeFilePath)
+{
+    QFileInfo fi(candidateAbs);
+    // 目标文件可能尚未存在：用父目录的真实路径 + 文件名拼出最终落点。
+    QString finalPath = fi.canonicalFilePath();
+    if (finalPath.isEmpty()) {
+        const QString parent = QFileInfo(fi.absolutePath()).canonicalFilePath();
+        if (parent.isEmpty())
+            return false;
+        finalPath = QDir(parent).filePath(fi.fileName());
+    }
+    const QString schemeDir = QFileInfo(schemeBaseDir(schemeFilePath)).canonicalFilePath();
+    if (schemeDir.isEmpty())
+        return false;
+    return sameOrInsideDir(finalPath, schemeDir);
+}
+
 PathScope classifySchemePath(const QString &raw, const QString &schemeFilePath)
 {
     const QString v = raw.trimmed();
@@ -179,6 +196,15 @@ PathReview reviewScenes(const QList<FlowScene *> &scenes, const QString &schemeF
                 if (!raw.isEmpty())
                     tallyHit(review, hn->name(), kLegacyFilePathKey, raw,
                              classifySchemePath(raw, schemeFilePath));
+                // AG4b：多图清单是独立的持久化路径集合，执行时会逐张读取；
+                // filePath 为空时也必须逐项审查，否则项目外图像可绕过路径确认进入流程。
+                for (const QString &img : mvs->localImageFiles()) {
+                    const QString one = img.trimmed();
+                    if (one.isEmpty())
+                        continue;
+                    tallyHit(review, hn->name(), QStringLiteral("localImageFiles"), one,
+                             classifySchemePath(one, schemeFilePath));
+                }
                 // P10：MVS 的 getParam("filePath") 与 getFilePath() 同源，
                 // 不计入 covered 会让下面的遗传键补查把同一路径算第二遍
                 covered.append(QString(kLegacyFilePathKey));

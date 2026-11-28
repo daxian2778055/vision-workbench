@@ -54,6 +54,16 @@ void WriteFileNode::run(bool /*autoSwitch*/)
             return;
         }
 
+        // AG4c：cleanPath 字符串判定挡不住方案目录内的 junction/reparse point；
+        // 写盘前按真实落点再判一次，防止覆盖方案外、当前用户可写的文件。
+        if (!ProjectPaths::isInsideSchemeByCanonical(
+                path, ProjectPaths::currentSchemeFilePath())) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("写入文件：目标经目录联接指向方案目录之外，已拒绝写入：%1").arg(path);
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            return;
+        }
         if (!cv::imwrite(path.toLocal8Bit().constData(), src)) {
             m_outputImage.Clear();
             return;
