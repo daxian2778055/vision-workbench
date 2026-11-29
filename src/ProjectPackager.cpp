@@ -106,19 +106,10 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
             return;
         }
         if (!QFile::copy(fi.absoluteFilePath(), target)) {
-            // AG5d：普通复制失败同样必须传到外层，否则 r.ok=true 会虚报打包成功。
+            // AG5g：只置失败原因；回滚与残留检查统一在外层做一次，避免两处分支重复删除
+            // 并把已被删掉的文件误报成残留。
             pathRejected = true;
             r.error = QStringLiteral("复制失败：%1 → %2").arg(fi.absoluteFilePath(), target);
-            QStringList notRemoved;
-            for (const QString &gone : createdTargets) {
-                if (!QFile::remove(gone))
-                    notRemoved << gone;
-            }
-            if (!notRemoved.isEmpty()) {
-                r.error += QStringLiteral("；另有 %1 个已复制的文件未能删除，请手动清理：%2")
-                               .arg(notRemoved.size())
-                               .arg(notRemoved.join(QStringLiteral(", ")));
-            }
             return;
         }
         createdTargets << target;
