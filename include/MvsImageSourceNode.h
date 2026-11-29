@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <QMutex>
 #include <QRecursiveMutex>
+#include <QPointer>   // AH7a：面板控件用 QPointer 防悬垂
 #include <atomic>   // m_closing（P2-3 残留：关闭闸）
 
 class QComboBox;
@@ -158,6 +159,9 @@ private:
     unsigned int m_payloadSize = 10 * 1024 * 1024;
     /// 取图缓冲复用（r19 P2）：避免每帧 10MB 清零 + 分配；只在容量不足时扩容
     std::vector<unsigned char> m_frameBuffer;
+    /// AH7i：两个 executor 并发跑同一节点时保护缓冲扩容，避免 vector 并发 resize 堆破坏。
+    /// 用递归锁是因为取图失败自动重连会递归调用 grabImage()。
+    QRecursiveMutex m_frameBufferMutex;
     bool m_isDetectingCameras;
     /// 连续取图失败次数（用于自动重连判断）
     int m_consecutiveGrabFailures = 0;
@@ -183,7 +187,8 @@ private:
     mutable QRecursiveMutex m_mutex;
 
     // 像素格式控件指针（仅UI线程访问）
-    QComboBox *m_pixelFormatCombo = nullptr;
+    /// AH7a：面板 QWidget WA_DeleteOnClose 销毁后该指针会悬垂；QPointer 自动置空。
+    QPointer<QComboBox> m_pixelFormatCombo;
 
     // 刷新像素格式下拉列表（基于当前绑定的全局相机）
     void refreshPixelFormatCombo();

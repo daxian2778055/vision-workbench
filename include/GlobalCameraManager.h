@@ -104,6 +104,15 @@ public:
     // 获取相机句柄
     void* getCameraHandle(const QString &cameraName);
 
+    /// AH7e：缓存句柄是否仍是该全局相机的当前句柄。closeCamera 会先把
+    /// m_cameraHandles[name] 置空再在 sdkMutex 内拆句柄；取图线程在每次 SDK 调用前
+    /// 复核这一位，就不会在 cameraChanged 队列事件送达前继续用已被销毁的旧句柄。
+    bool isHandleCurrent(const QString &cameraName, void *handle) const;
+
+    /// AH7f：仅当 consumerId 是该相机唯一消费者时原子强拆（检查与拆句柄同一临界区），
+    /// 避免 TOCTOU 让后来登记的节点握着旧句柄被拆。
+    bool closeIfSoleConsumer(const QString &cameraName, const QString &consumerInstanceId);
+
     /// 相机数字 IO：设置某条 IO 线的方向（mode: 0=输入, 1=输出）。需相机已打开。
     /// 走 MVS GenICam 特性 LineSelector / LineMode，返回是否成功。
     bool setCameraLineMode(const QString &cameraName, int lineIndex, int mode);

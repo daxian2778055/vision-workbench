@@ -80,8 +80,9 @@ import sys
 # 由编辑工具以 LF 落盘；tracked 同步到 764。
 # Re-frozen at 2026-11-29 228 -> 230：新增 include/CameraAcquisitionRestart.h 与
 # tests/reliability_regression_test.cpp，由编辑工具以 LF 落盘；tracked 同步到 766。
-# Re-frozen at 2026-11-29 230 -> 231：AH6 新增 include/ImageFileFilter.h（共享图像过滤器字面量）。
-EXPECTED_TOOL_WRITTEN = 231
+# Re-frozen at 2026-11-29 231 -> 230：AH6 新增的 include/ImageFileFilter.h 在工作树被归一化为 CRLF，
+# 实际 LF 文件数回到 230；冻结值跟随真实工作树形态。
+EXPECTED_TOOL_WRITTEN = 230
 TAG = "EOL"
 
 

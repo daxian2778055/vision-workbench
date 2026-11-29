@@ -549,6 +549,14 @@ void* GlobalCameraManager::getCameraHandle(const QString &cameraName)
     return nullptr;
 }
 
+bool GlobalCameraManager::isHandleCurrent(const QString &cameraName, void *handle) const
+{
+    if (cameraName.isEmpty() || !handle)
+        return false;
+    QMutexLocker locker(&m_mutex);
+    return m_cameraHandles.value(cameraName, nullptr) == handle;
+}
+
 bool GlobalCameraManager::setCameraLineMode(const QString &cameraName, int lineIndex, int mode)
 {
     void *hCamera = nullptr;
@@ -949,6 +957,21 @@ bool GlobalCameraManager::isCameraUsed(const QString &cameraName) const
 {
     QMutexLocker lck(&m_cameraConsumerMutex);
     return m_cameraConsumers.contains(cameraName) && !m_cameraConsumers[cameraName].isEmpty();
+}
+
+bool GlobalCameraManager::closeIfSoleConsumer(const QString &cameraName,
+                                              const QString &consumerInstanceId)
+{
+    // AH7f：把"确认唯一消费者"和"强拆句柄"放进同一临界区。
+    // 原实现在 MVS 节点里先 consumersForCamera 取快照、判断完再 closeCamera(force)，
+    // 中间另一个节点 markCameraUsed 就能拿到旧句柄后被拆掉 -> UAF。
+    QMutexLocker lck(&m_cameraConsumerMutex);
+    const auto it = m_cameraConsumers.constFind(cameraName);
+    if (it == m_cameraConsumers.constEnd() || it.value().size() != 1
+        || !it.value().contains(consumerInstanceId)) {
+        return false;
+    }
+    return closeCamera(cameraName, /*force*/ true);
 }
 
 bool GlobalCameraManager::markCameraUsed(const QString &cameraName, const QString &consumerInstanceId)

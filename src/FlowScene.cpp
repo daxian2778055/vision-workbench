@@ -14,6 +14,9 @@
 #include "CommentGraphicsItem.h"
 #include "NodeGroupItem.h"
 #include "AppLog.h"
+#include "MvsImageSourceNode.h"    // AH7g：相机后台任务未排空时延后析构
+#include "CameraTaskLedger.h"
+#include <QTimer>
 #include <QMimeData>
 #include <QDrag>
 #include <QPainter>
@@ -325,11 +328,16 @@ void FlowScene::removeNode(NodeBase *node)
     // 摘除成员集并判定是否走墓碑：有存活快照（执行线程正持有裸指针）时只摘除、延迟析构（S1）
     NodeGraphicsItem *item = nullptr;
     bool deferred = false;
+    bool cameraTasksBusy = false;
     {
         QMutexLocker locker(&m_graphMutex);
         item = m_nodeItems.value(node, nullptr);
         m_nodeItems.remove(node);
-        deferred = (m_liveSnapshotCount > 0);
+        // AH7g：相机后台任务（枚举/开关/应用参数/取图）持有本节点裸指针，
+        // closeCamera 的排空等待有 3s 超时，超时后仍可能有任务在途；此时不能 delete 节点。
+        cameraTasksBusy =
+            qobject_cast<MvsImageSourceNode *>(node) && CameraTaskLedger::inFlight() > 0;
+        deferred = (m_liveSnapshotCount > 0) || cameraTasksBusy;
         if (deferred) {
             m_retiredNodes.append(node);
         }
@@ -342,6 +350,9 @@ void FlowScene::removeNode(NodeBase *node)
     emit nodeRemoved(node);
     if (!deferred) {
         delete node;
+    } else if (cameraTasksBusy) {
+        // 相机任务结束没有信号可等，轮询重试；在飞数为零后 flushRetired 才真正 delete。
+        QTimer::singleShot(200, this, &FlowScene::flushRetired);
     }
     --m_undoBatch;
 }
@@ -652,13 +663,21 @@ void FlowScene::releaseGraphSnapshot()
 
 void FlowScene::flushRetired()
 {
-    QList<NodeBase *> nodes;
-    QList<MyProject::Connection *> conns;
     {
         QMutexLocker locker(&m_graphMutex);
         if (m_liveSnapshotCount > 0) {
             return;   // 仍有存活快照：本轮不析构，等最后一次释放再 flush
         }
+        // AH7g：相机后台任务可能在 closeCamera 3s 超时后仍在途，墓碑继续留着。
+        if (CameraTaskLedger::inFlight() > 0) {
+            QTimer::singleShot(200, this, &FlowScene::flushRetired);
+            return;
+        }
+    }
+    QList<NodeBase *> nodes;
+    QList<MyProject::Connection *> conns;
+    {
+        QMutexLocker locker(&m_graphMutex);
         nodes.swap(m_retiredNodes);
         conns.swap(m_retiredConnections);
     }

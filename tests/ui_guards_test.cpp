@@ -1570,6 +1570,9 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         return s;
     };
     // AH6：MVS 图像源文件夹/多选语义
+    QVERIFY2(agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("所选文件夹内没有可读取的图像"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("图像路径不存在或不是文件/文件夹")),
+             "空目录/不存在路径须选中当下给可见原因，手输无效路径当场拒绝");
     QVERIFY2(agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("pickFilesButton"))
              && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("getOpenFileNames"))
              && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("&QLineEdit::editingFinished")),
@@ -1581,6 +1584,25 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "框选的多图清单必须纳入打包并写回");
     QVERIFY2(agSrc("src/ProjectManager.cpp").contains(QStringLiteral("prevAnchor")),
              "加载/另存为必须先按目标方案提交相对路径锚点");
+    // AH7：MVS 闪退风险（悬垂控件、AB-BA 死锁、句柄 UAF、数据竞争、墓碑析构）
+    QVERIFY2(ahHead("include/MvsImageSourceNode.h").contains(QStringLiteral("QPointer<QComboBox> m_pixelFormatCombo"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("&QObject::destroyed")),
+             "面板像素格式下拉必须 QPointer 化，面板销毁时同步置空");
+    QVERIFY2(agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("AH7b"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("appliedPixelFormatOut")),
+             "句柄锁内不得再取 m_mutex（消除 AB-BA 死锁）");
+    QVERIFY2(ahHead("include/GlobalCameraManager.h").contains(QStringLiteral("isHandleCurrent"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("handleCurrent")),
+             "取图调用前须复核缓存句柄仍是当前句柄，防止拆句柄后 UAF");
+    QVERIFY2(ahHead("include/GlobalCameraManager.h").contains(QStringLiteral("closeIfSoleConsumer"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("closeIfSoleConsumer")),
+             "唯一消费者判定与强拆必须原子，消除 TOCTOU UAF");
+    QVERIFY2(agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("AH7c"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("AH7d")),
+             "run() 与自动重连回调须在锁内快照 QString，避免跨线程数据竞争");
+    QVERIFY2(agSrc("src/FlowScene.cpp").contains(QStringLiteral("cameraTasksBusy"))
+             && agSrc("src/FlowScene.cpp").contains(QStringLiteral("CameraTaskLedger::inFlight")),
+             "相机后台任务未排空时 MVS 节点须走墓碑延迟析构");
     // AG5e/f：CSV 公式起始字符与回滚删除可见性
     QVERIFY2(ahHead("include/CsvEscape.h").contains(QStringLiteral("cp == '\\n'"))
              && ahHead("include/CsvEscape.h").contains(QStringLiteral("0xFF1D")),

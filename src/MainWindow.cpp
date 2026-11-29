@@ -1238,26 +1238,29 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
                         ui->statusBar->showMessage(tr("当前权限不允许发起运行"), 5000);
                         return;
                     }
-                    const int count = m_localImageNode->localImageFiles().size();
+                    QPointer<MvsImageSourceNode> runNode = m_localImageNode;
+                    const int count = runNode ? runNode->localImageFiles().size() : 0;
                     if (count > 200
                         && QMessageBox::question(this, tr("运行全部"),
                                                  tr("当前共 %1 张图，逐张运行可能耗时较长，继续？")
                                                      .arg(count))
                                != QMessageBox::Yes)
                         return;
+                    // AH7j：processEvents 可能让别的节点 thumbnailUpdated 改写 m_localImageNode，
+                    // 用上面固定的局部 QPointer 跑完整轮，节点被删自动置空而非悬垂。
                     bool allOk = true;
                     for (int i = 0; i < count; ++i) {
-                        if (!m_localImageNode)
+                        if (!runNode)
                             break;
-                        m_localImageNode->setLocalImageIndex(i);
+                        runNode->setLocalImageIndex(i);
                         // 逐张显式跑全部：每张都只读当前张，不能再让自动前进跳号
-                        m_localImageNode->setAdvanceThisRound(false);
-                        allOk = m_localImageNode->execute() && allOk;
+                        runNode->setAdvanceThisRound(false);
+                        allOk = runNode->execute() && allOk;
                         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
                     }
-                    if (m_localImageNode && m_imageView)
-                        m_imageDisplay->displayNodeOutput(m_localImageNode);
-                    refreshLocalImagePanel(m_localImageNode);
+                    if (runNode && m_imageView)
+                        m_imageDisplay->displayNodeOutput(runNode);
+                    refreshLocalImagePanel(runNode);
                     logMessage(allOk ? tr("本地图全部运行完成（%1 张）").arg(count)
                                      : tr("本地图运行结束，存在失败帧（%1 张）").arg(count));
                 });

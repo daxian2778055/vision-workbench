@@ -437,14 +437,18 @@ void MvsImageSourceNode::run(bool autoSwitch)
         // 执行图像采集逻辑
         VFP_DEBUG << "开始执行MVS图像源节点";
         // P10 补齐：run(false) 用于缩略图点选/运行选中，本轮不自动前进
+        SourceType sourceType;
+        bool hasCamera;
         {
+            // AH7c：sourceType/cameraName 由 GUI 线程 setParam 写（214 行持锁），
+            // 这里必须同一临界区快照，否则隐式共享 QString 的并发读/写是 UB。
             QMutexLocker locker(&m_mutex);
             m_allowAutoAdvance = autoSwitch;
+            sourceType = m_sourceType;
+            hasCamera = !m_cameraName.isEmpty() || !m_globalCameraName.isEmpty();
         }
-        
-        if (m_sourceType == CAMERA) {
-            bool hasCamera = !m_cameraName.isEmpty() || !m_globalCameraName.isEmpty();
-            
+
+        if (sourceType == CAMERA) {
             if (!hasCamera) {
                 VFP_DEBUG << "未选择相机源，跳过执行";
                 return;
@@ -461,7 +465,7 @@ void MvsImageSourceNode::run(bool autoSwitch)
             
             // 执行图像采集
             process();
-        } else if (m_sourceType == LOCAL_FILE) {
+        } else if (sourceType == LOCAL_FILE) {
             process();
         }
     } catch (const std::exception &e) {
@@ -532,11 +536,28 @@ bool MvsImageSourceNode::grabImage()
 {
     VFP_DEBUG << "MvsImageSourceNode::grabImage - 开始真实取图";
 
-    if (!m_hCamera) {
-        VFP_DEBUG << "取图失败: 相机句柄为空";
+    // AH7e：cameraChanged 是 QueuedConnection，GCM 强制拆句柄后本节点可能还缓存着旧
+    // 指针；每次 SDK 调用前复核"还是不是全局相机的当前句柄"，堵住队列事件送达前的 UAF 窗口。
+    QString guardCameraName;
+    void *guardHandle = nullptr;
+    {
+        QMutexLocker locker(&m_mutex);
+        guardCameraName = m_globalCameraName;
+        guardHandle = m_hCamera;
+    }
+    const auto handleCurrent = [this, &guardCameraName, guardHandle]() -> bool {
+        if (guardCameraName.isEmpty())
+            return true;   // 本地相机由本节点独占，不经 GCM
+        return GlobalCameraManager::instance()->isHandleCurrent(guardCameraName, guardHandle);
+    };
+
+    if (!guardHandle || !handleCurrent()) {
+        VFP_DEBUG << "取图失败: 相机句柄为空或已被拆除";
         return false;
     }
 
+    // AH7i：缓冲扩容到 SDK 写入完成必须整体串行，否则并发 resize 会让 imgBuf 悬垂。
+    QMutexLocker bufferLocker(&m_frameBufferMutex);
     try {
         // 使用 MVS SDK 获取一帧图像
         MV_FRAME_OUT_INFO_EX frameInfo;
@@ -563,8 +584,11 @@ bool MvsImageSourceNode::grabImage()
         {
             // 同一句柄的 SDK 调用必须串行（r19 P1-4）：两个节点共用一个全局相机时，
             // 并发调 MVS SDK 是 UB。取图/软触发都进这把按句柄的锁。
-            QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));
+            // AH7b：统一锁序 m_mutex → sdk（与 readCameraParams 一致），避免 AB-BA 死锁。
             QMutexLocker locker(&m_mutex);
+            QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));
+            if (!handleCurrent())
+                return false;
             if (m_triggerMode == SOFTWARE_TRIGGER) {
                 MV_CC_SetCommandValue(m_hCamera, "TriggerSoftware");
             }
@@ -580,6 +604,8 @@ bool MvsImageSourceNode::grabImage()
         int nRet = MV_OK;
         {
             QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));   // r19 P1-4
+            if (!handleCurrent())
+                return false;
             nRet = MV_CC_GetOneFrameTimeout(m_hCamera, imgBuf, nDataSize, &frameInfo, 1000);
         }
         if (nRet != MV_OK && hardwareWait) {
@@ -594,6 +620,8 @@ bool MvsImageSourceNode::grabImage()
                 }
                 {
                     QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));
+                    if (!handleCurrent())
+                        return false;
                     nRet = MV_CC_GetOneFrameTimeout(m_hCamera, imgBuf, nDataSize, &frameInfo, 200);
                 }
             }
@@ -760,25 +788,39 @@ bool MvsImageSourceNode::loadImageFromFile()
 
 void MvsImageSourceNode::updateImageFiles()
 {
-    if (m_isDirectory && !m_filePath.isEmpty()) {
-        /// 179 行：相对目录形态执行锚定方案目录（目录内拾取本就换相对形态存参）
-        const QString resolved = ProjectPaths::resolveExecutionPath(m_filePath);
-        QFileInfo info(resolved);
-        if (info.isFile()) {
-            // P10 补齐：单文件形态（原实现把单文件也当目录，entryList 得空表）
-            m_imageFiles = QStringList{resolved};
-        } else if (info.isDir()) {
-            QDir dir(resolved);
-            // P10 补齐：补 *.jpeg（与 ImageReadNode 的过滤口径一致）
-            m_imageFiles = dir.entryList({"*.bmp", "*.jpg", "*.jpeg", "*.png", "*.tif", "*.tiff"},
-                                         QDir::Files, QDir::Name);
-            for (int i = 0; i < m_imageFiles.size(); i++)
-                m_imageFiles[i] = dir.absoluteFilePath(m_imageFiles[i]);
-        } else {
-            m_imageFiles.clear();
-        }
-        if (!m_imageFiles.isEmpty())
-            m_currentImageIndex = qBound(0, m_currentImageIndex, m_imageFiles.size() - 1);
+    // AH6k：路径无效/空目录要即时可见，不能等执行到 loadImageFromFile 才报错。
+    // 选完当下 moduleStatus=false + lastError 说清原因，操作员不必跑一轮才知道选错。
+    const auto reportPathProblem = [this](const QString &why) {
+        m_executionSuccess = false;
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_params[QStringLiteral("lastError")] = why;
+        VFP_DEBUG << "MVS 本地路径不可用:" << why;
+    };
+
+    if (!m_isDirectory || m_filePath.isEmpty())
+        return;
+    /// 179 行：相对目录形态执行锚定方案目录（目录内拾取本就换相对形态存参）
+    const QString resolved = ProjectPaths::resolveExecutionPath(m_filePath);
+    const QFileInfo info(resolved);
+    if (info.isFile()) {
+        // P10 补齐：单文件形态（原实现把单文件也当目录，entryList 得空表）
+        m_imageFiles = QStringList{resolved};
+    } else if (info.isDir()) {
+        QDir dir(resolved);
+        // P10 补齐：补 *.jpeg（与 ImageReadNode 的过滤口径一致）
+        m_imageFiles = dir.entryList({"*.bmp", "*.jpg", "*.jpeg", "*.png", "*.tif", "*.tiff"},
+                                     QDir::Files, QDir::Name);
+        for (int i = 0; i < m_imageFiles.size(); i++)
+            m_imageFiles[i] = dir.absoluteFilePath(m_imageFiles[i]);
+        if (m_imageFiles.isEmpty())
+            reportPathProblem(QStringLiteral("所选文件夹内没有可读取的图像：") + m_filePath);
+    } else {
+        m_imageFiles.clear();
+        reportPathProblem(QStringLiteral("本地图像路径不存在或不是图片/文件夹：") + m_filePath);
+    }
+    if (!m_imageFiles.isEmpty()) {
+        m_currentImageIndex = qBound(0, m_currentImageIndex, m_imageFiles.size() - 1);
+        m_params.remove(QStringLiteral("lastError"));
     }
 }
 
@@ -1049,11 +1091,22 @@ void MvsImageSourceNode::applyCameraParamsInThread()
     VFP_DEBUG << "applyCameraParamsInThread - 开始";
 
     void* hCamera = nullptr;
-    QString pixelFormat;
+    QString pixelFormat, globalName;
+    double exposure = 0.0, gain = 0.0, frameRate = 0.0;
+    QString appliedPixelFormatOut;   // AH7b：像素格式读回值延到句柄锁外写回
+    bool skipPixelFormat = false;
+    bool wroteExposure = false, wroteGain = false, wroteFps = false, wrotePf = false;
     {
+        // AH7b：所有 m_mutex 保护的量在拿句柄锁**之前**一次性快照。
+        // 原实现持 sdk 锁后又在 1096/1106/1116/1145/1153 取 m_mutex，
+        // 与 readCameraParams（m_mutex → sdk）构成 AB-BA 死锁。统一锁序：m_mutex → sdk。
         QMutexLocker locker(&m_mutex);
         hCamera = m_hCamera;
         pixelFormat = m_pixelFormat;
+        globalName = m_globalCameraName;
+        exposure = m_exposureTime;
+        gain = m_gain;
+        frameRate = m_frameRate;
     }
 
     if (!hCamera) {
@@ -1062,47 +1115,30 @@ void MvsImageSourceNode::applyCameraParamsInThread()
         return;
     }
     // M 复核：整段参数写入（含 Stop/StartGrabbing 与像素格式读回）必须与同句柄
-    // 取图串行；句柄锁改为递归锁，内部 readPixelFormatValue 再加锁也不会自锁。
+    // 取图串行。句柄锁内不再取 m_mutex，写回延到锁外，消除锁序反转。
+    {
     QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(hCamera));
 
     // 先检查当前 Flow 是否处于连续模式或正在运行
-    bool skipPixelFormat = false;
     if (auto ctx = ownerContext() ? ownerContext() : FlowExecutor::currentContext()) {
         FlowMode mode = ctx->flowMode();
         ExecutionState state = ctx->state();
         skipPixelFormat = (mode == FlowMode::Continuous) || (state == ExecutionState::Running);
     }
 
-    bool wroteExposure = false, wroteGain = false, wroteFps = false, wrotePf = false;
-
     // 曝光
     {
-        double val;
-        {
-            QMutexLocker locker(&m_mutex);
-            val = m_exposureTime;
-        }
-        wroteExposure = (MV_CC_SetFloatValue(hCamera, "ExposureTime", static_cast<float>(val)) == MV_OK);
+        wroteExposure = (MV_CC_SetFloatValue(hCamera, "ExposureTime", static_cast<float>(exposure)) == MV_OK);
     }
 
     // 增益
     {
-        double val;
-        {
-            QMutexLocker locker(&m_mutex);
-            val = m_gain;
-        }
-        wroteGain = (MV_CC_SetFloatValue(hCamera, "Gain", static_cast<float>(val)) == MV_OK);
+        wroteGain = (MV_CC_SetFloatValue(hCamera, "Gain", static_cast<float>(gain)) == MV_OK);
     }
 
     // 帧率
     {
-        double val;
-        {
-            QMutexLocker locker(&m_mutex);
-            val = m_frameRate;
-        }
-        int fpsRet = MV_CC_SetFloatValue(hCamera, "AcquisitionFrameRate", static_cast<float>(val));
+        int fpsRet = MV_CC_SetFloatValue(hCamera, "AcquisitionFrameRate", static_cast<float>(frameRate));
         wroteFps = (fpsRet == MV_OK);
         if (!wroteFps) {
             VFP_DEBUG << "\u8BBE\u7F6E\u5E27\u7387\u5931\u8D25\uFF08\u90E8\u5206\u76F8\u673A\u4E0D\u652F\u6301\uFF09\uFF0C\u9519\u8BEF\u7801:" << fpsRet;
@@ -1127,30 +1163,30 @@ void MvsImageSourceNode::applyCameraParamsInThread()
                     appliedPixelFormat = pixelFormat;
                 }
 
-                {
-                    QMutexLocker locker(&m_mutex);
-                    m_pixelFormat = appliedPixelFormat;
-                    m_outputPixelFormat = appliedPixelFormat;
-                }
-
-                // 更新全局相机缓存：只改 pixelFormat（P5：原实现用默认 CameraParams 整体覆盖，
-                // 会把曝光/增益/帧率/触发源全部冲成默认值）
-                {
-                    QMutexLocker locker(&m_mutex);
-                    QString globalName = m_globalCameraName;
-                    if (!globalName.isEmpty()) {
-                        GlobalCameraManager::instance()->updateCameraPixelFormatCache(
-                            globalName, appliedPixelFormat);
-                    }
-                }
-
-                emit paramChanged("pixelFormat", appliedPixelFormat);
+                // AH7b：m_mutex 写回延到句柄锁外；锁内先用局部值完成设备读回判定。
+                appliedPixelFormatOut = appliedPixelFormat;
             } else {
                 VFP_DEBUG << "设置像素格式到设备失败，错误码:" << pfRet;
             }
         } else {
             VFP_DEBUG << "未知的像素格式名称:" << pixelFormat;
         }
+    }
+    } // AH7b：sdk 锁在此释放，下面再做 m_mutex 写回，锁序恒为 m_mutex → sdk
+
+    if (!appliedPixelFormatOut.isEmpty()) {
+        {
+            QMutexLocker locker(&m_mutex);
+            m_pixelFormat = appliedPixelFormatOut;
+            m_outputPixelFormat = appliedPixelFormatOut;
+        }
+        // 更新全局相机缓存：只改 pixelFormat（P5：原实现用默认 CameraParams 整体覆盖，
+        // 会把曝光/增益/帧率/触发源全部冲成默认值）
+        if (!globalName.isEmpty()) {
+            GlobalCameraManager::instance()->updateCameraPixelFormatCache(
+                globalName, appliedPixelFormatOut);
+        }
+        emit paramChanged("pixelFormat", appliedPixelFormatOut);
     }
 
     QStringList failed;
@@ -1531,6 +1567,9 @@ bool MvsImageSourceNode::isCameraOpen()
 
 QWidget *MvsImageSourceNode::createParamPanel()
 {
+    // AH7h：面板与节点生命周期可交错（节点先删、面板 WA_DeleteOnClose 后删），
+    // 所有捕获 this 的槽以 QPointer 守卫，节点先行析构时直接退让。
+    QPointer<MvsImageSourceNode> selfGuard(this);
     QWidget *panel = new QWidget();
     QVBoxLayout *layout = new QVBoxLayout(panel);
 
@@ -1565,7 +1604,8 @@ QWidget *MvsImageSourceNode::createParamPanel()
     // cameraChanged 是 manager 的信号（全局相机名/设备绑定变化）；本节点还有自己的
     // cameraStatusChanged（connect/disconnect 结果）。两者都刷标签。
     QObject::connect(GlobalCameraManager::instance(), &GlobalCameraManager::cameraStatusChanged,
-                     panel, [this, refreshCameraStateLabel](const QString &name, bool) {
+                     panel, [this, selfGuard, refreshCameraStateLabel](const QString &name, bool) {
+        if (!selfGuard) return;
         if (name == m_globalCameraName) refreshCameraStateLabel();
     });
     QObject::connect(this, &MvsImageSourceNode::cameraStatusChanged, panel,
@@ -1684,6 +1724,11 @@ QWidget *MvsImageSourceNode::createParamPanel()
     QComboBox *pixelFormatCombo = new QComboBox();
     pixelFormatCombo->setObjectName("pixelFormatCombo");
     m_pixelFormatCombo = pixelFormatCombo;
+    // AH7a：面板销毁时 QPointer 自动置空；再接 destroyed 兜底（同步清引用，避免
+    // 其它 MVS 节点的 refreshAllMvsPixelFormats 在销毁间隙解引用悬垂控件）。
+    connect(pixelFormatCombo, &QObject::destroyed, this, [this]() {
+        m_pixelFormatCombo.clear();
+    });
     refreshPixelFormatCombo(); // 根据当前绑定的全局相机填充
     pixelFormatCombo->setCurrentText(getParam("pixelFormat").toString());
     layout->addWidget(pixelFormatLabel);
@@ -1730,6 +1775,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 应用成功 → 清除脏标记 + 绿色提示 3 秒后隐藏
     connect(this, &MvsImageSourceNode::paramsApplied, panel, [=]() {
+        if (!selfGuard) return;
         clearDirty();
         applyStatusLabel->setStyleSheet("color: #4CAF50; font-weight: bold;");
         applyStatusLabel->setText(QStringLiteral("\u2714 \u53C2\u6570\u5E94\u7528\u6210\u529F"));
@@ -1762,6 +1808,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 应用按钮 → 收集参数并写入
     connect(applyParamsButton, &QPushButton::clicked, panel, [=]() {
+        if (!selfGuard) return;
         {
             QMutexLocker locker(&m_mutex);
             m_exposureTime = exposureEdit->text().toDouble();
@@ -1774,6 +1821,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 全局相机选择变更
     connect(globalCameraCombo, &QComboBox::currentTextChanged, panel, [=](const QString &text) {
+        if (!selfGuard) return;
         QString camName = (text == QStringLiteral("\u65E0")) ? QString() : text;
         setGlobalCameraName(camName);
         refreshPixelFormatCombo();
@@ -1781,12 +1829,14 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 全局相机刷新
     connect(refreshGlobalCamerasButton, &QPushButton::clicked, panel, [=]() {
+        if (!selfGuard) return;
         QString oldCamera = getGlobalCameraName();
         refillGlobalCombo(globalCameraCombo, oldCamera);
     });
 
     // 打开 MVS 相机配置对话框
     connect(openGlobalCfgBtn, &QPushButton::clicked, panel, [=]() {
+        if (!selfGuard) return;
         GlobalCameraDialog dialog;
         if (dialog.exec() == QDialog::Accepted) {
             refillGlobalCombo(globalCameraCombo, getGlobalCameraName());
@@ -1795,6 +1845,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 打开 MVS 相机配置对话框（参数面板内的按钮）
     connect(openCfgButton, &QPushButton::clicked, panel, [=]() {
+        if (!selfGuard) return;
         GlobalCameraDialog dialog;
         if (dialog.exec() == QDialog::Accepted) {
             refillGlobalCombo(globalCameraCombo, getGlobalCameraName());
@@ -1803,6 +1854,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 类型切换
     connect(typeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+        if (!selfGuard) return;
         setParam("sourceType", index);
         cameraCombo->setVisible(index == CAMERA);
         cameraLabel->setVisible(index == CAMERA);
@@ -1816,6 +1868,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 本地相机选择
     connect(cameraCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+        if (!selfGuard) return;
         QString cam = cameraCombo->itemData(index).toString();
         if (!cam.isEmpty()) {
             setSelectedCamera(cam);
@@ -1825,11 +1878,12 @@ QWidget *MvsImageSourceNode::createParamPanel()
     // 刷新相机检测（P5：旧实现起了后台任务却丢弃结果，3 秒后只把按钮文字改回去，
     // 列表根本不更新。用户主动点刷新，同步枚举 + 立即回填，短暂忙碌是可接受的）
     connect(detectButton, &QPushButton::clicked, panel, [=]() {
+        if (!selfGuard) return;
         detectButton->setEnabled(false);
         detectButton->setText(QStringLiteral("\u6B63\u5728\u68C0\u6D4B\u2026"));
-        QPointer<MvsImageSourceNode> selfGuard(this);
+        QPointer<MvsImageSourceNode> selfGuardAtClick(this);   // 点击时再取一次，覆盖排队窗口
         QTimer::singleShot(0, panel, [=]() {
-            if (!selfGuard) return;
+            if (!selfGuard || !selfGuardAtClick) return;
             refillCameraCombo(m_cameraName);   // 真正重新枚举并回填下拉
             detectButton->setEnabled(true);
             detectButton->setText(QStringLiteral("\u5237\u65B0\u76F8\u673A\u5217\u8868"));
@@ -1839,21 +1893,32 @@ QWidget *MvsImageSourceNode::createParamPanel()
     // AH6f：手输路径（单文件/文件夹/相对路径）必须真的写入节点，原实现无任何绑定，
     // 输入框是死的——用户回车后参数与图清单都不变。
     connect(fileEdit, &QLineEdit::editingFinished, panel, [=]() {
+        if (!selfGuard) return;
         const QString typed = fileEdit->text().trimmed();
         if (typed == getFilePath())
             return;
+        if (!typed.isEmpty()) {
+            // AH6l：手输路径必须真实存在（先按方案锚解析再判），否则当场提醒且不提交，
+            // 避免"参数看着填了、执行才判红"。
+            const QFileInfo info(ProjectPaths::resolveExecutionPath(typed));
+            if (!info.isFile() && !info.isDir()) {
+                QMessageBox::warning(panel, QStringLiteral("路径无效"),
+                                     QStringLiteral("图像路径不存在或不是文件/文件夹：%1").arg(typed));
+                fileEdit->setText(getFilePath());
+                return;
+            }
+        }
         QString stored = typed;
-        if (!typed.isEmpty() && QFileInfo::exists(
-                ProjectPaths::resolveExecutionPath(typed))) {
+        if (!typed.isEmpty())
             stored = ProjectPaths::makeSchemeRelativeIfInside(
                 ProjectPaths::currentSchemeFilePath(), typed);
-        }
         fileEdit->setText(stored);
         setFilePath(stored);
     });
 
     // 选文件夹（逐张读取）
     connect(browseButton, &QPushButton::clicked, panel, [=]() {
+        if (!selfGuard) return;
         QString path = QFileDialog::getExistingDirectory(panel,
             QStringLiteral("\u9009\u62E9\u56FE\u50CF\u6587\u4EF6\u5939"));
         if (!path.isEmpty()) {
@@ -1866,6 +1931,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // AH6g：框选多张图像（不必是文件夹本身），与主窗口"添加图片"同一契约
     connect(pickFilesButton, &QPushButton::clicked, panel, [=]() {
+        if (!selfGuard) return;
         const QString startDir = QFileInfo(
             ProjectPaths::resolveExecutionPath(getFilePath())).absolutePath();
         const QStringList files = QFileDialog::getOpenFileNames(
@@ -1896,9 +1962,9 @@ QWidget *MvsImageSourceNode::createParamPanel()
     // 初始检测相机
     // U-20 补强（2026-11-10）：context=panel 只保护面板，节点可能先被 removeNode 销毁；
     // 本文件后台任务早已用 QPointer 保护节点，此处漏了守卫。
-    QPointer<MvsImageSourceNode> selfGuard(this);
+    QPointer<MvsImageSourceNode> selfGuardForInit(this);
     QTimer::singleShot(500, panel, [=]() {
-        if (!selfGuard) return;
+        if (!selfGuard || !selfGuardForInit) return;
         QStringList cameras = getAvailableCameras();
         if (!cameras.isEmpty()) {
             refillCameraCombo(m_cameraName);
@@ -1957,25 +2023,27 @@ bool MvsImageSourceNode::tryAutoReconnect()
     m_lastReconnectMs = now;
     VFP_DEBUG << "相机取图失败，尝试自动重连 (第" << m_consecutiveGrabFailures << "次)...";
 
+    // AH7d：该回调在取图工作线程，m_globalCameraName 由 GUI 线程持锁写，
+    // 必须先快照再使用，否则隐式共享 QString 并发读/写是 UB（还可能拿错相机名）。
+    QString cam, consumerId;
+    {
+        QMutexLocker locker(&m_mutex);
+        cam = m_globalCameraName;
+        consumerId = m_cameraConsumerId;
+    }
+
     // 仅在未使用全局相机时自动重连本地相机
-    if (!m_globalCameraName.isEmpty()) {
+    if (!cam.isEmpty()) {
         // 全局相机：请求 GlobalCameraManager 重新打开
         GlobalCameraManager *gcm = GlobalCameraManager::instance();
-        const QString cam = m_globalCameraName;
         if (gcm->isCameraOpen(cam)) {
-            // P2-4（2026-10-25 复核）：只有"我是唯一消费者"时才允许拆重开。别的节点也在用
-            // 这台全局相机时，拆句柄等于在它的取图调用里 UAF——宁可这次不重连，等它自己恢复。
-            const QStringList consumers = gcm->consumersForCamera(cam);
-            // 必须确认"唯一的那个消费者就是我"（2026-10-25 复核 P2-4 残留）：只按数量判，
-            // 在登记缺失/竞态下可能把别人的句柄 force 拆掉（我自己的登记恰好没写进去时数量也是 1）。
-            const bool soleConsumerIsMe =
-                (consumers.size() == 1 && consumers.first() == m_cameraConsumerId);
-            if (!soleConsumerIsMe) {
+            // AH7f：唯一消费者判定与强拆必须原子，否则判定后另一节点登记拿到旧句柄
+            // 就会被这里拆掉（UAF）。GCM 在消费者锁内完成"检查+关闭"。
+            if (!gcm->closeIfSoleConsumer(cam, consumerId)) {
                 VFP_DEBUG << "全局相机不是本节点独占，跳过自动重连（不拆共享句柄）:"
-                          << cam << consumers << "me:" << m_cameraConsumerId;
+                          << cam << "me:" << consumerId;
                 return false;
             }
-            gcm->closeCamera(cam, /*force*/ true);   // 我是唯一消费者：强制拆（默认会被消费者闸拒）
             QThread::msleep(300);
         }
         gcm->openCamera(cam);
