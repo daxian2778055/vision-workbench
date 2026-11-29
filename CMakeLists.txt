@@ -1300,6 +1300,12 @@ if(MSVC)
         SRC_DIR="${VFP_UI_GUARD_SRC_DIR}")
     vfp_add_qtest(NAME UiGuardsTest TARGET ui_guards_test)
     vfp_configure_gui_test(UiGuardsTest)
+
+    add_executable(reliability_regression_test tests/reliability_regression_test.cpp)
+    target_link_libraries(reliability_regression_test PRIVATE vfp_core Qt6::Test Qt6::Widgets Qt6::Network)
+    target_compile_definitions(reliability_regression_test PRIVATE SRC_DIR="${VFP_UI_GUARD_SRC_DIR}")
+    vfp_add_qtest(NAME ReliabilityRegressionTest TARGET reliability_regression_test)
+    vfp_configure_gui_test(ReliabilityRegressionTest)
 endif()
 
 # 测量簇静默绿灯守卫（2026-10-25 复核 P2-4）：内层 HALCON 异常不得再判绿

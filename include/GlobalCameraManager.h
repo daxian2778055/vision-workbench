@@ -63,7 +63,8 @@ public:
     bool removeCameraDevice(const QString &cameraName);
 
     // 设置相机参数
-    bool setCameraParams(const QString &cameraName, const CameraParams &params);
+    bool setCameraParams(const QString &cameraName, const CameraParams &params,
+                         unsigned int pixelFormatValue = 0);
     
     // 设置相机参数（重载方法）
     bool setCameraParams(const QString &cameraName, double exposureTime, double gain, double frameRate, const QString &pixelFormat);
@@ -180,6 +181,8 @@ private:
     mutable QMutex m_mutex;
 
     void initializeDefaultCameras();
+    bool applyCameraParams(const QString &cameraName, const CameraParams &params,
+                           bool applyTrigger, unsigned int pixelFormatValue);
 };
 
 #endif // GLOBALCAMERAMANAGER_H

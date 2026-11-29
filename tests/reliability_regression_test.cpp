@@ -1,0 +1,1421 @@
+#include <QtTest>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QFile>
+#include <QSpinBox>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QTableWidget>
+#include <QMessageBox>
+#include <QTimer>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QUdpSocket>
+#include <thread>
+#include <atomic>
+#include <limits>
+#include <stdexcept>
+#include "AppDatabase.h"
+#include "CommunicationManager.h"
+#include "DataObject.h"
+#include "FlowExecutor.h"
+#include "FlowExecutorToken.h"
+#include "FlowScene.h"
+#include "GlobalCameraManager.h"
+#include "HalconNode.h"
+#include "ReceiveDataNode.h"
+#include "SessionManager.h"
+#include "SendEvent.h"
+#include "CameraAcquisitionRestart.h"
+#include "CommunicationNodeBase.h"
+#include "CommEventEditDialogs.h"
+#include "CommunicationManagerDialog.h"
+
+namespace {
+struct DeviceCleanup {
+    CommunicationManager *cm;
+    QString device;
+    ~DeviceCleanup() { cm->closeDevice(device); cm->removeDevice(device, true); }
+};
+
+class RoundCounterNode final : public HalconNode {
+public:
+    explicit RoundCounterNode(int offset = 0) : m_offset(offset) {}
+    int failOn = 0;
+    void init() override { addOutputPort(QStringLiteral("数据"), PortDataType::Number); }
+    bool process() override { return processDataOutputs(); }
+    void run(bool = true) override {
+        ++m_count;
+        m_params[QStringLiteral("moduleStatus")] = m_count != failOn;
+        m_params[QStringLiteral("result")] = m_offset + m_count;
+        if (m_count == failOn) return;
+        auto data = QSharedPointer<DataObject>::create();
+        data->setData(QVariant(m_offset + m_count));
+        setOutputData(0, data);
+    }
+private:
+    int m_count = 0;
+    int m_offset;
+};
+
+RoundCounterNode *addCounter(FlowScene &scene, int moduleId, int offset = 0)
+{
+    auto *node = new RoundCounterNode(offset);
+    node->setModuleId(moduleId);
+    node->setName(QStringLiteral("计数"));
+    node->init();
+    scene.adoptNode(node, QPointF(moduleId * 100, 0));
+    return node;
+}
+
+class SendProbeNode final : public CommunicationNodeBase {
+public:
+    bool openConnection() override { return true; }
+    void closeConnection() override {}
+    bool isConnected() const override { return true; }
+    bool failWrites = false;
+    bool throwWrites = false;
+    int writes = 0;
+protected:
+    void onSendRequested(const QByteArray &) override {
+        ++writes;
+        if (throwWrites) throw std::runtime_error("simulated write exception");
+        if (failWrites) noteSendWriteFailure(QStringLiteral("simulated write failure"));
+    }
+};
+
+void installRoundReporting(FlowExecutor *ex, CommunicationManager *cm)
+{
+    ex->setRoundReportHandler([cm](const FlowRoundSnapshot &snapshot,
+                                   const std::shared_ptr<FlowRunContext> &flow) {
+        return cm->postEnabledSendEvents(snapshot.payload, snapshot.flowName, flow);
+    });
+}
+}
+
+class ReliabilityRegressionTest : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase() {
+        QVERIFY(m_tempDir.isValid());
+        QVERIFY(AppDatabase::instance()->initialize(m_tempDir.filePath(QStringLiteral("results.db"))));
+        SessionManager::instance()->setWritesBlocked(false);
+    }
+    void cleanupTestCase() { AppDatabase::instance()->initialize(QString()); }
+    void queuedRoundsKeepTheirOwnValues();
+    void concurrentFlowsKeepTheirOwnVariables();
+    void failedRoundDoesNotReportUnexecutedNodes();
+    void abortedRoundIsNotPassed();
+    void receiveFreshnessAndConsumption();
+    void receiveConfigurationRoundTrip();
+    void closedCameraDoesNotCommitRequestedParams();
+    void cameraRestartFailures_data();
+    void cameraRestartFailures();
+    void reportingAndSdkWiringGuards();
+    void automaticReportFailureAffectsSameRound_data();
+    void automaticReportFailureAffectsSameRound();
+    void automaticReportsKeepFlowBindings();
+    void abortedRoundDoesNotInvokeReporter();
+    void reportHandlerRejectionIsNg();
+    void sendQueueHasBoundedCapacity();
+    void sendQueueByteBudgetIsReleasedOnDestruction();
+    void sendQueueGlobalLimit();
+    void sendQueueConcurrentProducers();
+    void sendReservationKeepsContextAndCountsPending();
+    void nullSendKeyDoesNotFallBackToOtherFlow();
+    void sendExceptionsReleasePending();
+    void sendBindingRoundTripAndEditor();
+    void invalidBytePackDoesNotAllocateOrSend();
+    void bytePackNumericTypes_data();
+    void bytePackNumericTypes();
+    void bytePackIntegerRanges_data();
+    void bytePackIntegerRanges();
+    void bytePackEditorRejectsInvalidLayoutNumbers_data();
+    void bytePackEditorRejectsInvalidLayoutNumbers();
+    void bytePackEditorAllowsAutomaticWidth();
+    void bytePackEditorValidatesPacketExtent_data();
+    void bytePackEditorValidatesPacketExtent();
+    void bytePackEditorValidatesFixedRanges_data();
+    void bytePackEditorValidatesFixedRanges();
+    void bytePackLayoutSurvivesEditorAndReload_data();
+    void bytePackLayoutSurvivesEditorAndReload();
+    void bytePackNewFieldsOfferAllTypes();
+    void bytePackEditorCanBindNewFieldAndChangeLayout();
+    void bytePackDynamicValues_data();
+    void bytePackDynamicValues();
+    void automaticByteReportsUseRoundValuesAndRejectBadSources();
+private:
+    QTemporaryDir m_tempDir;
+};
+
+void ReliabilityRegressionTest::queuedRoundsKeepTheirOwnValues()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString device = QStringLiteral("ROUND_SNAPSHOT_TEST");
+    auto *cm = CommunicationManager::instance();
+    QVERIFY(cm->addDevice(device, QStringLiteral("TCP"), QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("Client")},
+        {QStringLiteral("serverIp"), QStringLiteral("127.0.0.1")},
+        {QStringLiteral("port"), server.serverPort()}}));
+    DeviceCleanup cleanup{cm, device};
+    QVERIFY(cm->openDevice(device));
+    QTRY_VERIFY(server.hasPendingConnections());
+    auto *peer = server.nextPendingConnection();
+    QVERIFY(peer);
+    QTRY_VERIFY(cm->deviceInfo(device).isConnected);
+    QByteArray bytes;
+    connect(peer, &QTcpSocket::readyRead, this, [peer, &bytes] { bytes += peer->readAll(); });
+    auto *event = new TextDirectSendEvent(QStringLiteral("ROUND_SNAPSHOT_SEND"), device, cm);
+    event->setTemplate(QStringLiteral("{7.result}"));
+    event->setSuffix(QStringLiteral("\n"));
+    QVERIFY(cm->addSendEvent(event));
+    FlowScene scene;
+    auto *node = addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("fast"));
+    ex->setFlowMode(FlowMode::Continuous);
+    QList<FlowRoundSnapshot> received;
+    connect(ex, &FlowExecutor::roundFinished, this,
+            [&received, cm](const FlowRoundSnapshot &s) {
+        received.append(s);
+        if (!s.aborted) cm->fireEnabledSendEvents(s.payload);
+    }, Qt::QueuedConnection);
+    connect(ex, &FlowExecutor::roundFinished, ex, [ex](const FlowRoundSnapshot &s) {
+        if (s.sequence == 4) ex->stopExecution();
+    }, Qt::DirectConnection);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(15000)); // 故意不处理 UI 事件，四轮都完成后才消费队列
+    QVERIFY(received.isEmpty());
+    node->setParam(QStringLiteral("result"), 999);
+    QTRY_COMPARE(received.size(), 4);
+    QTRY_COMPARE(bytes, QByteArray("1\n2\n3\n4\n"));
+    for (int i = 0; i < received.size(); ++i) {
+        const auto &s = received[i];
+        QCOMPARE(s.sequence, quint64(i + 1));
+        QCOMPARE(s.flowName, QStringLiteral("fast"));
+        QVERIFY(s.passed && !s.aborted && s.finishedAt.isValid());
+        QCOMPARE(s.payload.value(QStringLiteral("7.result")).toInt(), i + 1);
+        QVERIFY(s.payload.contains(QStringLiteral("7.elapsedMs")));
+    }
+    ex->resetRuntimeStats();
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(15000));
+    QTRY_COMPARE(received.size(), 5);
+    QCOMPARE(received.last().sequence, quint64(5));
+    QTRY_COMPARE(bytes, QByteArray("1\n2\n3\n4\n5\n"));
+}
+
+void ReliabilityRegressionTest::concurrentFlowsKeepTheirOwnVariables()
+{
+    FlowScene a, b;
+    addCounter(a, 7, 100);
+    addCounter(b, 7, 200); // 两流程可有相同模块号
+    auto ta = FlowExecutorToken::create(new FlowExecutor());
+    auto tb = FlowExecutorToken::create(new FlowExecutor());
+    QList<FlowRoundSnapshot> received;
+    auto prepare = [this, &received](FlowExecutor *ex, FlowScene *scene, const QString &name) {
+        ex->setFlowScene(scene);
+        ex->setFlowName(name);
+        ex->setFlowMode(FlowMode::Continuous);
+        connect(ex, &FlowExecutor::roundFinished, this,
+                [&received](const FlowRoundSnapshot &s) { received.append(s); }, Qt::QueuedConnection);
+        connect(ex, &FlowExecutor::roundFinished, ex, [ex](const FlowRoundSnapshot &s) {
+            if (s.sequence == 3) ex->stopExecution();
+        }, Qt::DirectConnection);
+    };
+    prepare(ta->executor(), &a, QStringLiteral("A"));
+    prepare(tb->executor(), &b, QStringLiteral("B"));
+    QCOMPARE(ta->executor()->startExecution(), FlowExecutor::StartOutcome::Started);
+    QCOMPARE(tb->executor()->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ta->executor()->wait(15000));
+    QVERIFY(tb->executor()->wait(15000));
+    QTRY_COMPARE(received.size(), 6);
+    for (const auto &s : received) {
+        const int offset = s.flowName == QStringLiteral("A") ? 100 : 200;
+        QCOMPARE(s.payload.value(QStringLiteral("7.result")).toInt(), offset + int(s.sequence));
+    }
+}
+
+void ReliabilityRegressionTest::failedRoundDoesNotReportUnexecutedNodes()
+{
+    FlowScene scene;
+    auto *first = addCounter(scene, 7);
+    auto *second = addCounter(scene, 8);
+    second->addInputPort(QStringLiteral("触发"), PortDataType::Any);
+    QVERIFY(scene.createConnection(first->outputPorts().first(), second->inputPorts().first(), true));
+    first->failOn = 2;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowMode(FlowMode::Continuous);
+    QSignalSpy spy(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(15000));
+    QTRY_COMPARE(spy.size(), 2);
+    const auto good = qvariant_cast<FlowRoundSnapshot>(spy[0][0]);
+    const auto bad = qvariant_cast<FlowRoundSnapshot>(spy[1][0]);
+    QVERIFY(good.passed);
+    QVERIFY(good.payload.contains(QStringLiteral("8.result")));
+    QVERIFY(!bad.passed && !bad.aborted);
+    QVERIFY(!bad.payload.contains(QStringLiteral("7.result")));
+    QVERIFY(!bad.payload.contains(QStringLiteral("8.result")));
+}
+
+void ReliabilityRegressionTest::abortedRoundIsNotPassed()
+{
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    connect(ex, &FlowExecutor::nodeExecutionStarted, ex,
+            [ex](NodeBase *) { ex->stopExecution(); }, Qt::DirectConnection);
+    QSignalSpy spy(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(15000));
+    QTRY_COMPARE(spy.size(), 1);
+    const auto s = qvariant_cast<FlowRoundSnapshot>(spy[0][0]);
+    QVERIFY(s.aborted && !s.passed);
+}
+
+void ReliabilityRegressionTest::receiveFreshnessAndConsumption()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString device = QStringLiteral("FRESHNESS_TEST");
+    auto *cm = CommunicationManager::instance();
+    QVERIFY(cm->addDevice(device, QStringLiteral("TCP"), QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("Client")},
+        {QStringLiteral("serverIp"), QStringLiteral("127.0.0.1")},
+        {QStringLiteral("port"), server.serverPort()}}));
+    DeviceCleanup cleanup{cm, device};
+    QVERIFY(cm->openDevice(device));
+    QTRY_VERIFY(server.hasPendingConnections());
+    auto *peer = server.nextPendingConnection();
+    QVERIFY(peer);
+    QTRY_VERIFY(cm->deviceInfo(device).isConnected);
+    ReceiveDataNode node;
+    node.init();
+    node.setParam(QStringLiteral("deviceName"), device);
+    QVERIFY(!node.execute());
+    QVERIFY(!node.getOutputData(0));
+    peer->write("value=42");
+    peer->flush();
+    QTRY_COMPARE(node.getParam(QStringLiteral("lastData")).toString(), QStringLiteral("value=42"));
+    QVERIFY(node.execute());
+    QVERIFY(node.execute()); // 默认允许有效期内复用
+    node.setParam(QStringLiteral("requireNewData"), true);
+    QVERIFY(!node.execute());
+    QVERIFY(!node.getOutputData(0));
+    peer->write("value=43");
+    peer->flush();
+    QTRY_COMPARE(node.getParam(QStringLiteral("lastData")).toString(), QStringLiteral("value=43"));
+    QVERIFY(node.execute());
+    node.setParam(QStringLiteral("requireNewData"), false);
+    node.setParam(QStringLiteral("maxDataAgeMs"), 1);
+    QTest::qWait(20);
+    QVERIFY(!node.execute());
+    QVERIFY(!node.getOutputData(0));
+    QVERIFY(node.getParam(QStringLiteral("lastDataNote")).toString().contains(QStringLiteral("过期")));
+    node.setParam(QStringLiteral("maxDataAgeMs"), 0);
+    QVERIFY(node.execute()); // 显式不限时仍受连接/新数据门控
+    node.setParam(QStringLiteral("filterPattern"), QStringLiteral("value="));
+    QVERIFY(!node.execute()); // 更改过滤规则必须收到新数据
+    peer->write("value=44");
+    peer->flush();
+    QTRY_COMPARE(node.getParam(QStringLiteral("lastData")).toString(), QStringLiteral("44"));
+    QVERIFY(node.execute());
+    QCOMPARE(node.getOutputData(0)->getData().toString(), QStringLiteral("44"));
+    const QJsonObject saved = node.toJson();
+    ReceiveDataNode restored;
+    restored.init();
+    restored.fromJson(saved);
+    QVERIFY(!restored.execute()); // 方案中的 lastData 不得冒充本次连接的新报文
+    QVERIFY(cm->closeDevice(device));
+    QVERIFY(!node.execute());
+    QVERIFY(!node.getOutputData(0));
+    QVERIFY(!node.getParam(QStringLiteral("moduleStatus")).toBool());
+    node.run(); // 直接调试入口同样清输出
+    QVERIFY(!node.getOutputData(0));
+    QVERIFY(cm->openDevice(device));
+    QTRY_VERIFY(server.hasPendingConnections());
+    auto *reconnected = server.nextPendingConnection();
+    QVERIFY(reconnected);
+    QTRY_VERIFY(cm->deviceInfo(device).isConnected);
+    QVERIFY(!node.execute()); // 重连不能让旧缓存复活
+    reconnected->write("value=45");
+    reconnected->flush();
+    QTRY_COMPARE(node.getParam(QStringLiteral("lastData")).toString(), QStringLiteral("45"));
+    QVERIFY(node.execute());
+}
+
+void ReliabilityRegressionTest::receiveConfigurationRoundTrip()
+{
+    ReceiveDataNode node;
+    node.init();
+    QCOMPARE(node.getParam(QStringLiteral("maxDataAgeMs")).toInt(), 5000);
+    QVERIFY(!node.getParam(QStringLiteral("requireNewData")).toBool());
+    std::unique_ptr<QWidget> panel(node.createParamPanel());
+    auto *age = panel->findChild<QSpinBox *>(QStringLiteral("maxDataAgeMs"));
+    auto *fresh = panel->findChild<QCheckBox *>(QStringLiteral("requireNewData"));
+    QVERIFY(age && fresh);
+    age->setValue(777);
+    fresh->setChecked(true);
+    QCOMPARE(node.getParam(QStringLiteral("maxDataAgeMs")).toInt(), 777);
+    QVERIFY(node.getParam(QStringLiteral("requireNewData")).toBool());
+    ReceiveDataNode copy;
+    copy.init();
+    copy.fromJson(node.toJson());
+    QCOMPARE(copy.getParam(QStringLiteral("maxDataAgeMs")).toInt(), 777);
+    QVERIFY(copy.getParam(QStringLiteral("requireNewData")).toBool());
+    node.setParam(QStringLiteral("maxDataAgeMs"), 1000);
+    node.setParam(QStringLiteral("requireNewData"), false);
+    node.updateParamPanel(panel.get());
+    QCOMPARE(age->value(), 1000);
+    QVERIFY(!fresh->isChecked());
+    node.setParam(QStringLiteral("maxDataAgeMs"), -1);
+    QCOMPARE(node.getParam(QStringLiteral("maxDataAgeMs")).toInt(), 0);
+    node.setParam(QStringLiteral("maxDataAgeMs"), 86400001);
+    QCOMPARE(node.getParam(QStringLiteral("maxDataAgeMs")).toInt(), 86400000);
+    node.setParam(QStringLiteral("maxDataAgeMs"), QStringLiteral("invalid"));
+    QCOMPARE(node.getParam(QStringLiteral("maxDataAgeMs")).toInt(), 5000);
+}
+
+void ReliabilityRegressionTest::closedCameraDoesNotCommitRequestedParams()
+{
+    auto *cm = GlobalCameraManager::instance();
+    const QString camera = QStringLiteral("Camera1");
+    const CameraParams before = cm->getCamera(camera).params;
+    CameraParams requested = before;
+    requested.exposureTime += 100;
+    requested.gain += 1;
+    QVERIFY(!cm->setCameraParams(camera, requested));
+    QVERIFY(!cm->setCameraParams(camera, 123, 2, 15, QStringLiteral("Mono8")));
+    const auto after = cm->getCamera(camera).params;
+    QCOMPARE(after.exposureTime, before.exposureTime);
+    QCOMPARE(after.gain, before.gain);
+    QCOMPARE(after.frameRate, before.frameRate);
+    QCOMPARE(after.pixelFormat, before.pixelFormat);
+}
+
+void ReliabilityRegressionTest::reportingAndSdkWiringGuards()
+{
+    QFile main(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY(main.open(QIODevice::ReadOnly));
+    const auto mainSource = main.readAll();
+    QVERIFY(mainSource.contains("setRoundReportHandler("));
+    QVERIFY(mainSource.contains("postEnabledSendEvents(snapshot.payload, snapshot.flowName, flow)"));
+    QVERIFY(mainSource.contains("renameSendEventFlow(oldName, name)"));
+    QVERIFY(!mainSource.contains("m_sendEventFirePending"));
+    QFile executor(QStringLiteral(SRC_DIR "/src/FlowExecutor.cpp"));
+    QVERIFY(executor.open(QIODevice::ReadOnly));
+    const auto executorSource = executor.readAll();
+    const auto reportAt = executorSource.indexOf("accepted = reportHandler(snapshot, m_runContext)");
+    const auto drainAt = executorSource.indexOf("const bool sendDrained =");
+    QVERIFY(reportAt > 0 && reportAt < drainAt);
+    QFile camera(QStringLiteral(SRC_DIR "/src/GlobalCameraManager.cpp"));
+    QVERIFY(camera.open(QIODevice::ReadOnly));
+    const auto cameraSource = camera.readAll();
+    // 无真机环境的接线守卫，物理设备参数支持性仍须现场验证。
+    QVERIFY(cameraSource.contains("if (stopRet != MV_OK)"));
+    QVERIFY(cameraSource.contains("CameraAcquisitionRestart::apply("));
+    QVERIFY(cameraSource.contains("return stopRet == MV_OK"));
+    QVERIFY(cameraSource.contains("return setRet == MV_OK"));
+    QVERIFY(cameraSource.contains("return startRet == MV_OK"));
+    QVERIFY(cameraSource.contains("return applyCameraParams(cameraName, params, false, 0)"));
+}
+
+void ReliabilityRegressionTest::cameraRestartFailures_data()
+{
+    QTest::addColumn<bool>("stopOk");
+    QTest::addColumn<bool>("changeOk");
+    QTest::addColumn<bool>("startOk");
+    for (int bits = 0; bits < 8; ++bits)
+        QTest::newRow(qPrintable(QString::number(bits))) << bool(bits & 1) << bool(bits & 2) << bool(bits & 4);
+}
+
+void ReliabilityRegressionTest::cameraRestartFailures()
+{
+    QFETCH(bool, stopOk);
+    QFETCH(bool, changeOk);
+    QFETCH(bool, startOk);
+    QString calls;
+    const bool result = CameraAcquisitionRestart::apply(
+        [&] { calls += QLatin1Char('S'); return stopOk; },
+        [&] { calls += QLatin1Char('C'); return changeOk; },
+        [&] { calls += QLatin1Char('R'); return startOk; });
+    QCOMPARE(result, stopOk && changeOk && startOk);
+    QCOMPARE(calls, stopOk ? QStringLiteral("SCR") : QStringLiteral("S"));
+}
+
+void ReliabilityRegressionTest::automaticReportFailureAffectsSameRound_data()
+{
+    QTest::addColumn<bool>("asyncFailure");
+    QTest::newRow("missing-device") << false;
+    QTest::newRow("async-invalid-udp-target") << true;
+}
+
+void ReliabilityRegressionTest::automaticReportFailureAffectsSameRound()
+{
+    QFETCH(bool, asyncFailure);
+    auto *cm = CommunicationManager::instance();
+    const QString device = QStringLiteral("AUTO_REPORT_UDP");
+    const QString flowName = asyncFailure ? QStringLiteral("AUTO_ASYNC") : QStringLiteral("AUTO_IMMEDIATE");
+    QUdpSocket sink;
+    QVERIFY(sink.bind(QHostAddress::LocalHost, 0));
+    QVERIFY(cm->addDevice(device, QStringLiteral("UDP"), QJsonObject{
+        {QStringLiteral("localPort"), 0}, {QStringLiteral("bindAddress"), QStringLiteral("127.0.0.1")},
+        {QStringLiteral("remoteIp"), QStringLiteral("127.0.0.1")},
+        {QStringLiteral("remotePort"), asyncFailure ? 99999 : int(sink.localPort())}}));
+    DeviceCleanup cleanup{cm, device};
+    QVERIFY(cm->openDevice(device));
+    auto *event = new TextDirectSendEvent(QStringLiteral("AUTO_REPORT_EVENT"), device, cm);
+    event->setFlowName(flowName);
+    event->setTemplate(QStringLiteral("{flow.name}:{round.sequence}:{7.result}:{round.algorithmPassed}"));
+    QVERIFY(cm->addSendEvent(event));
+    if (!asyncFailure) event->setDeviceName(QStringLiteral("NO_SUCH_DEVICE"));
+    FlowScene scene;
+    auto *node = addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowName(flowName);
+    ex->setFlowScene(&scene);
+    installRoundReporting(ex, cm);
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    const int globalBefore = CommunicationNodeBase::sendWriteFailureCount();
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(!ex->isRunning(), 5000);
+    QVERIFY(ex->wait(1000));
+    QTRY_COMPARE(rounds.size(), 1);
+    auto failed = qvariant_cast<FlowRoundSnapshot>(rounds[0][0]);
+    QVERIFY(!failed.passed && !failed.aborted);
+    QVERIFY(failed.payload.value(QStringLiteral("round.algorithmPassed")).toBool());
+    auto ctx = node->ownerContext();
+    QVERIFY(ctx);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(ctx.get()), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(), globalBefore);
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(ctx.get()), 0);
+    QCOMPARE(ex->runtimeStats().failedRounds, quint64(1));
+
+    // 修复设备后下一轮恢复 OK，不得重复消费上一轮失败，也不能全局串桶。
+    event->setDeviceName(device);
+    cm->deviceNode(device)->setParam(QStringLiteral("remotePort"), int(sink.localPort()));
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(!ex->isRunning(), 5000);
+    QVERIFY(ex->wait(1000));
+    QTRY_COMPARE(rounds.size(), 2);
+    QVERIFY(qvariant_cast<FlowRoundSnapshot>(rounds[1][0]).passed);
+    QCOMPARE(ex->runtimeStats().failedRounds, quint64(1));
+    QTRY_VERIFY(sink.hasPendingDatagrams());
+    QByteArray bytes(int(sink.pendingDatagramSize()), '\0');
+    QCOMPARE(sink.readDatagram(bytes.data(), bytes.size()), qint64(bytes.size()));
+    QCOMPARE(bytes, flowName.toUtf8() + QByteArray(":2:2:true\n"));
+    int goodRows = 0, badRows = 0;
+    for (const auto &row : AppDatabase::instance()->queryResults(
+             QDateTime::currentDateTime().addSecs(-60), QDateTime::currentDateTime().addSecs(5), 100, flowName)) {
+        if (row.nodeName == kRoundSummaryNodeName) {
+            if (row.passed) ++goodRows; else ++badRows;
+        }
+    }
+    QCOMPARE(goodRows, 1);
+    QCOMPARE(badRows, 1);
+    CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+}
+
+void ReliabilityRegressionTest::automaticReportsKeepFlowBindings()
+{
+    auto *cm = CommunicationManager::instance();
+    QUdpSocket sink;
+    QVERIFY(sink.bind(QHostAddress::LocalHost, 0));
+    const QString device = QStringLiteral("BOUND_REPORT_UDP");
+    QVERIFY(cm->addDevice(device, QStringLiteral("UDP"), QJsonObject{
+        {QStringLiteral("localPort"), 0}, {QStringLiteral("bindAddress"), QStringLiteral("127.0.0.1")},
+        {QStringLiteral("remoteIp"), QStringLiteral("127.0.0.1")}, {QStringLiteral("remotePort"), int(sink.localPort())}}));
+    DeviceCleanup cleanup{cm, device};
+    QVERIFY(cm->openDevice(device));
+    auto addEvent = [&](const QString &id, const QString &binding, const QString &prefix) {
+        auto *event = new TextDirectSendEvent(id, device, cm);
+        event->setFlowName(binding);
+        event->setTemplate(prefix + QStringLiteral(":{flow.name}:{round.sequence}:{7.result}"));
+        return cm->addSendEvent(event);
+    };
+    QVERIFY(addEvent(QStringLiteral("BOUND_A"), QStringLiteral("A"), QStringLiteral("onlyA")));
+    QVERIFY(addEvent(QStringLiteral("BOUND_B"), QStringLiteral("B"), QStringLiteral("onlyB")));
+    QVERIFY(addEvent(QStringLiteral("BOUND_ALL"), QString(), QStringLiteral("all")));
+    FlowScene a, b;
+    addCounter(a, 7, 100);
+    addCounter(b, 7, 200);
+    auto ta = FlowExecutorToken::create(new FlowExecutor());
+    auto tb = FlowExecutorToken::create(new FlowExecutor());
+    auto setup = [cm](FlowExecutor *ex, FlowScene *scene, const QString &name) {
+        ex->setFlowScene(scene);
+        ex->setFlowName(name);
+        ex->setFlowMode(FlowMode::Continuous);
+        installRoundReporting(ex, cm);
+        QObject::connect(ex, &FlowExecutor::roundFinished, ex, [ex](const FlowRoundSnapshot &s) {
+            if (s.sequence == 3) ex->stopExecution();
+        }, Qt::DirectConnection);
+    };
+    setup(ta->executor(), &a, QStringLiteral("A"));
+    setup(tb->executor(), &b, QStringLiteral("B"));
+    ta->executor()->startExecution();
+    tb->executor()->startExecution();
+    QTRY_VERIFY_WITH_TIMEOUT(!ta->executor()->isRunning() && !tb->executor()->isRunning(), 10000);
+    QVERIFY(ta->executor()->wait(1000));
+    QVERIFY(tb->executor()->wait(1000));
+    QStringList packets;
+    auto collect = [&] {
+        while (sink.hasPendingDatagrams()) {
+            QByteArray bytes(int(sink.pendingDatagramSize()), '\0');
+            sink.readDatagram(bytes.data(), bytes.size());
+            packets.append(QString::fromUtf8(bytes));
+        }
+        return packets.size();
+    };
+    QTRY_COMPARE(collect(), 12);
+    for (int round = 1; round <= 3; ++round) {
+        QCOMPARE(packets.count(QStringLiteral("onlyA:A:%1:%2\n").arg(round).arg(100 + round)), 1);
+        QCOMPARE(packets.count(QStringLiteral("onlyB:B:%1:%2\n").arg(round).arg(200 + round)), 1);
+        QCOMPARE(packets.count(QStringLiteral("all:A:%1:%2\n").arg(round).arg(100 + round)), 1);
+        QCOMPARE(packets.count(QStringLiteral("all:B:%1:%2\n").arg(round).arg(200 + round)), 1);
+    }
+    QCOMPARE(ta->executor()->runtimeStats().failedRounds, quint64(0));
+    QCOMPARE(tb->executor()->runtimeStats().failedRounds, quint64(0));
+}
+
+void ReliabilityRegressionTest::abortedRoundDoesNotInvokeReporter()
+{
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    std::atomic<int> reports{0};
+    ex->setRoundReportHandler([&](const FlowRoundSnapshot &, const std::shared_ptr<FlowRunContext> &) {
+        ++reports;
+        return true;
+    });
+    connect(ex, &FlowExecutor::nodeExecutionStarted, ex, [ex](NodeBase *) { ex->stopExecution(); }, Qt::DirectConnection);
+    ex->startExecution();
+    QVERIFY(ex->wait(5000));
+    QCOMPARE(reports.load(), 0);
+}
+
+void ReliabilityRegressionTest::reportHandlerRejectionIsNg()
+{
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setRoundReportHandler([](const FlowRoundSnapshot &, const std::shared_ptr<FlowRunContext> &) { return false; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    ex->startExecution();
+    QVERIFY(ex->wait(5000));
+    QTRY_COMPARE(rounds.size(), 1);
+    QVERIFY(!qvariant_cast<FlowRoundSnapshot>(rounds[0][0]).passed);
+    QCOMPARE(ex->runtimeStats().failedRounds, quint64(1));
+}
+
+void ReliabilityRegressionTest::sendQueueHasBoundedCapacity()
+{
+    auto a = std::make_shared<FlowRunContext>();
+    auto b = std::make_shared<FlowRunContext>();
+    SendProbeNode node;
+    for (int i = 0; i < CommunicationNodeBase::kMaxPendingSendsPerFlow; ++i)
+        QVERIFY(node.requestSend("x", a));
+    QVERIFY(!node.requestSend("overflow", a));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(a.get()), 1);
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(a.get()), CommunicationNodeBase::kMaxPendingSendsPerFlow);
+    QVERIFY(node.requestSend("other flow", b));
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(a.get()), 0);
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(b.get()), 0);
+    QCOMPARE(node.writes, CommunicationNodeBase::kMaxPendingSendsPerFlow + 1);
+    QVERIFY(node.requestSend("capacity recovered", a));
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(a.get()), 0);
+    CommunicationNodeBase::resetSendWriteFailureCount(a.get());
+}
+
+void ReliabilityRegressionTest::sendQueueByteBudgetIsReleasedOnDestruction()
+{
+    auto ctx = std::make_shared<FlowRunContext>();
+    const QByteArray payload(CommunicationNodeBase::kMaxSendBytes, 'x');
+    const int capacity = int(CommunicationNodeBase::kMaxPendingSendBytes / payload.size());
+    for (int pass = 0; pass < 2; ++pass) {
+        SendProbeNode node;
+        for (int i = 0; i < capacity; ++i) QVERIFY(node.requestSend(payload, ctx));
+        QVERIFY(!node.requestSend("byte overflow", ctx));
+        QCOMPARE(CommunicationNodeBase::pendingSendCount(ctx.get()), capacity);
+        // 不执行 queued slots；析构必须回收整笔字节预算与上下文，丢弃计失败。
+    }
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(ctx.get()), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(ctx.get()), 2 * (capacity + 1));
+    SendProbeNode node;
+    QVERIFY(!node.requestSend(QByteArray(CommunicationNodeBase::kMaxSendBytes + 1, 'x'), ctx));
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(ctx.get()), 0);
+    CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+}
+
+void ReliabilityRegressionTest::sendQueueGlobalLimit()
+{
+    SendProbeNode node;
+    QList<std::shared_ptr<FlowRunContext>> contexts;
+    const int flows = CommunicationNodeBase::kMaxPendingSends / CommunicationNodeBase::kMaxPendingSendsPerFlow;
+    for (int i = 0; i <= flows; ++i) contexts.append(std::make_shared<FlowRunContext>());
+    for (int i = 0; i < CommunicationNodeBase::kMaxPendingSends; ++i)
+        QVERIFY(node.requestSend("x", contexts[i / CommunicationNodeBase::kMaxPendingSendsPerFlow]));
+    QVERIFY(!node.requestSend("global overflow", contexts.last()));
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(contexts.last().get()), 0);
+    QTRY_COMPARE(node.writes, CommunicationNodeBase::kMaxPendingSends);
+    for (auto ctx : contexts) {
+        QCOMPARE(CommunicationNodeBase::pendingSendCount(ctx.get()), 0);
+        CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+    }
+}
+
+void ReliabilityRegressionTest::sendQueueConcurrentProducers()
+{
+    SendProbeNode node;
+    auto ctx = std::make_shared<FlowRunContext>();
+    std::atomic<int> accepted{0};
+    auto produce = [&] {
+        for (int i = 0; i < CommunicationNodeBase::kMaxPendingSendsPerFlow; ++i)
+            if (node.requestSend("x", ctx)) ++accepted;
+    };
+    std::thread a(produce), b(produce), c(produce), d(produce);
+    a.join(); b.join(); c.join(); d.join();
+    QCOMPARE(accepted.load(), CommunicationNodeBase::kMaxPendingSendsPerFlow);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(ctx.get()), 3 * CommunicationNodeBase::kMaxPendingSendsPerFlow);
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(ctx.get()), 0);
+    QCOMPARE(node.writes, accepted.load());
+    CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+}
+
+void ReliabilityRegressionTest::sendReservationKeepsContextAndCountsPending()
+{
+    auto ctx = std::make_shared<FlowRunContext>();
+    std::weak_ptr<FlowRunContext> weak = ctx;
+    const void *key = ctx.get();
+    auto guard = CommunicationNodeBase::reserveSend(ctx);
+    QVERIFY(guard);
+    ctx.reset();
+    QVERIFY(!weak.expired());
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 1);
+    QVERIFY(!CommunicationNodeBase::waitSendDrain(key, 0));
+    guard->complete();
+    guard.reset();
+    QVERIFY(weak.expired());
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 0);
+    // 回调被取消：释放 pending 的同时计一次失败，不能误记本轮成功。
+    ctx = std::make_shared<FlowRunContext>();
+    key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    guard = CommunicationNodeBase::reserveSend(ctx);
+    guard.reset();
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 1);
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
+void ReliabilityRegressionTest::nullSendKeyDoesNotFallBackToOtherFlow()
+{
+    auto other = std::make_shared<FlowRunContext>();
+    SendProbeNode node;
+    node.failWrites = true;
+    const int before = CommunicationNodeBase::sendWriteFailureCount();
+    QVERIFY(node.requestSend("no flow", {}));
+    node.setSendFlowContext(other);
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(), before + 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(other.get()), 0);
+}
+
+void ReliabilityRegressionTest::sendExceptionsReleasePending()
+{
+    auto ctx = std::make_shared<FlowRunContext>();
+    SendProbeNode node;
+    node.throwWrites = true;
+    QVERIFY(node.requestSend("throw", ctx));
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(ctx.get()), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(ctx.get()), 1);
+    CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+}
+
+void ReliabilityRegressionTest::sendBindingRoundTripAndEditor()
+{
+    auto *cm = CommunicationManager::instance();
+    auto *event = new TextDirectSendEvent(QStringLiteral("BINDING_EDIT"), QStringLiteral("UNUSED"), cm);
+    event->setFlowName(QStringLiteral("not yet registered"));
+    QVERIFY(cm->addSendEvent(event));
+    TextDirectSendEvent copy{QString(), QString()};
+    copy.fromJson(event->toJson());
+    QCOMPARE(copy.flowName(), event->flowName());
+    auto legacy = event->toJson();
+    legacy.remove(QStringLiteral("flowName"));
+    copy.fromJson(legacy);
+    QVERIFY(copy.flowName().isEmpty());
+    {
+        SendEventEditDialog dialog(event);
+        auto *combo = dialog.findChild<QComboBox *>(QStringLiteral("sendEventFlow"));
+        QVERIFY(combo);
+        QCOMPARE(combo->currentData().toString(), event->flowName());
+        QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+        QCOMPARE(event->flowName(), QStringLiteral("not yet registered"));
+    }
+    cm->renameSendEventFlow(QStringLiteral("not yet registered"), QStringLiteral("renamed"));
+    QCOMPARE(event->flowName(), QStringLiteral("renamed"));
+    CommunicationManagerDialog managerDialog;
+    auto *table = managerDialog.findChild<QTableWidget *>(QStringLiteral("sendEventTable"));
+    QVERIFY(table);
+    QCOMPARE(table->columnCount(), 5);
+    bool displayed = false;
+    for (int row = 0; row < table->rowCount(); ++row) {
+        if (table->item(row, 0)->text() == event->eventId()) {
+            QCOMPARE(table->item(row, 4)->text(), QStringLiteral("renamed"));
+            displayed = true;
+        }
+    }
+    QVERIFY(displayed);
+    QVERIFY(cm->removeSendEvent(event->eventId()));
+}
+
+void ReliabilityRegressionTest::invalidBytePackDoesNotAllocateOrSend()
+{
+    BytePackSendEvent event(QStringLiteral("invalid pack"), QStringLiteral("unused"));
+    BytePackField field;
+    field.absoluteOffset = true;
+    field.offset = (std::numeric_limits<int>::max)();
+    field.length = 2;
+    event.addField(field);
+    QVERIFY(event.packData(42).isEmpty());
+    auto ctx = std::make_shared<FlowRunContext>();
+    QVERIFY(!event.send(42, ctx));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(ctx.get()), 1);
+    event.clearFields();
+    field.offset = 0;
+    field.length = (std::numeric_limits<int>::max)();
+    event.addField(field);
+    QVERIFY(event.packData(42).isEmpty());
+    event.clearFields();
+    field.offset = 0;
+    field.length = 2;
+    field.dataType = QStringLiteral("unsupported");
+    event.addField(field);
+    QVERIFY(event.packData(42).isEmpty());
+    CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+}
+
+void ReliabilityRegressionTest::bytePackNumericTypes_data()
+{
+    QTest::addColumn<QString>("type");
+    QTest::addColumn<QVariant>("value");
+    QTest::addColumn<int>("width");
+    QTest::addColumn<QByteArray>("expected");
+    QTest::newRow("float32") << QStringLiteral("float") << QVariant(42.5) << 4 << QByteArray::fromHex("00002a42");
+    QTest::newRow("float32-natural") << QStringLiteral("float") << QVariant(42.5) << 0 << QByteArray::fromHex("00002a42");
+    QTest::newRow("uint32-natural") << QStringLiteral("uint32") << QVariant(quint32(0xf1234567)) << 0 << QByteArray::fromHex("674523f1");
+    QTest::newRow("uint32") << QStringLiteral("uint32") << QVariant(quint32(0xf1234567)) << 4 << QByteArray::fromHex("674523f1");
+    QTest::newRow("uint16") << QStringLiteral("uint16") << QVariant(65535u) << 2 << QByteArray::fromHex("ffff");
+    QTest::newRow("int16") << QStringLiteral("int16") << QVariant(-2) << 2 << QByteArray::fromHex("feff");
+    QTest::newRow("int32") << QStringLiteral("int32") << QVariant(-2) << 4 << QByteArray::fromHex("feffffff");
+}
+
+void ReliabilityRegressionTest::bytePackNumericTypes()
+{
+    QFETCH(QString, type);
+    QFETCH(QVariant, value);
+    QFETCH(int, width);
+    QFETCH(QByteArray, expected);
+    BytePackSendEvent event(QStringLiteral("numeric pack"), QStringLiteral("unused"));
+    BytePackField field;
+    field.dataType = type;
+    field.length = width;
+    field.fixedValue = value;
+    event.addField(field);
+    QCOMPARE(event.packData({}), expected);
+    SendEventEditDialog dialog(&event);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    QCOMPARE(event.packData({}), expected); // UI 编辑不能把 uint32 大值截成 0
+    BytePackSendEvent copy(QStringLiteral("copy"), QStringLiteral("unused"));
+    copy.fromJson(event.toJson());
+    QCOMPARE(copy.packData({}), expected);
+}
+
+void ReliabilityRegressionTest::bytePackIntegerRanges_data()
+{
+    QTest::addColumn<QString>("type");
+    QTest::addColumn<QVariant>("value");
+    QTest::addColumn<QByteArray>("expected");
+    const auto add = [](const char *name, const char *type, const QVariant &value, const char *hex) {
+        QTest::newRow(name) << QString::fromLatin1(type) << value << QByteArray::fromHex(hex);
+    };
+    add("byte-min", "byte", 0, "00");
+    add("byte-max", "byte", 255, "ff");
+    add("byte-negative", "byte", -1, "");
+    add("byte-overflow", "byte", 256, "");
+    add("int16-min", "int16", -32768, "0080");
+    add("int16-max", "int16", 32767, "ff7f");
+    add("int16-underflow", "int16", -32769, "");
+    add("int16-overflow", "int16", 32768, "");
+    add("uint16-min", "uint16", 0, "0000");
+    add("uint16-max", "uint16", 65535, "ffff");
+    add("uint16-negative", "uint16", -1, "");
+    add("uint16-overflow", "uint16", 65536, "");
+    add("int32-min", "int32", QVariant::fromValue(qint64(-2147483647) - 1), "00000080");
+    add("int32-max", "int32", 2147483647, "ffffff7f");
+    add("int32-underflow", "int32", QVariant::fromValue(qint64(-2147483647) - 2), "");
+    add("int32-overflow", "int32", QVariant::fromValue(qint64(2147483648)), "");
+    add("uint32-min", "uint32", 0, "00000000");
+    add("uint32-max", "uint32", QVariant::fromValue(quint64(4294967295)), "ffffffff");
+    add("uint32-negative", "uint32", -1, "");
+    add("uint32-overflow", "uint32", QVariant::fromValue(quint64(4294967296)), "");
+    add("uint16-string-max", "uint16", QStringLiteral("65535"), "ffff");
+    add("uint16-string-overflow", "uint16", QStringLiteral("65536"), "");
+    add("uint16-string-negative", "uint16", QStringLiteral("-1"), "");
+    add("int16-double-overflow", "int16", 32768.0, "");
+    add("uint16-double-negative", "uint16", -0.1, "");
+    add("int16-uint64-wrap", "int16", QVariant::fromValue((std::numeric_limits<quint64>::max)()), "");
+    add("uint32-uint64-wrap", "uint32", QVariant::fromValue((std::numeric_limits<quint64>::max)()), "");
+    add("int16-infinity", "int16", std::numeric_limits<double>::infinity(), "");
+    add("uint16-nan", "uint16", std::numeric_limits<double>::quiet_NaN(), "");
+}
+
+void ReliabilityRegressionTest::bytePackIntegerRanges()
+{
+    QFETCH(QString, type);
+    QFETCH(QVariant, value);
+    QFETCH(QByteArray, expected);
+    // 相同边界同时覆盖固定值、轮末变量和历史标量；出错不能发送已编码的包头。
+    for (int sourceMode = 0; sourceMode < 3; ++sourceMode) {
+        BytePackSendEvent event(QStringLiteral("integer range"), QStringLiteral("unused"));
+        BytePackField header;
+        header.dataType = QStringLiteral("byte");
+        header.length = 0;
+        header.fixedValue = 165;
+        event.addField(header);
+        BytePackField field;
+        field.dataType = type;
+        field.length = 0;
+        QVariant source = value;
+        if (sourceMode == 0) field.fixedValue = value;
+        if (sourceMode == 1) {
+            field.sourceKey = QStringLiteral("7.result");
+            source = QVariantMap{{field.sourceKey, value}};
+        }
+        event.addField(field);
+        const QByteArray packet = expected.isEmpty() ? QByteArray() : QByteArray::fromHex("a5") + expected;
+        QCOMPARE(event.packData(source), packet);
+        if (expected.isEmpty()) {
+            auto ctx = std::make_shared<FlowRunContext>();
+            QSignalSpy completed(&event, &SendEvent::sendCompleted);
+            QVERIFY(!event.send(source, ctx));
+            QCOMPARE(completed.size(), 1);
+            QVERIFY(!completed[0][1].toBool());
+            QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(ctx.get()), 1);
+            CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+        }
+    }
+}
+
+void ReliabilityRegressionTest::bytePackEditorRejectsInvalidLayoutNumbers_data()
+{
+    QTest::addColumn<int>("column");
+    QTest::addColumn<QString>("text");
+    const QStringList invalid{QString(), QStringLiteral("abc"), QStringLiteral("-1"),
+        QStringLiteral("1.5"), QStringLiteral("0x10"), QStringLiteral("2147483648"),
+        QString::number(CommunicationNodeBase::kMaxSendBytes + 1)};
+    for (int column = 0; column < 2; ++column) {
+        for (int i = 0; i < invalid.size(); ++i)
+            QTest::newRow(qPrintable(QStringLiteral("column-%1-case-%2").arg(column).arg(i)))
+                << column << invalid[i];
+    }
+}
+
+void ReliabilityRegressionTest::bytePackEditorRejectsInvalidLayoutNumbers()
+{
+    QFETCH(int, column);
+    QFETCH(QString, text);
+    BytePackSendEvent event(QStringLiteral("invalid layout edit"), QStringLiteral("unused"));
+    BytePackField field;
+    field.absoluteOffset = true;
+    field.offset = 2;
+    field.fixedValue = 42;
+    event.addField(field);
+    field.offset = 6;
+    event.addField(field);
+    const QJsonObject original = event.toJson();
+    SendEventEditDialog dialog(&event);
+    auto *table = dialog.findChild<QTableWidget *>(QStringLiteral("bytePackFields"));
+    QVERIFY(table);
+    table->item(0, 0)->setText(QStringLiteral("4")); // 第一行有效编辑也不能被部分提交
+    table->item(1, column)->setText(text);
+    int warnings = 0;
+    QTimer closeWarning;
+    connect(&closeWarning, &QTimer::timeout, &dialog, [&] {
+        for (auto *widget : QApplication::topLevelWidgets()) {
+            if (auto *box = qobject_cast<QMessageBox *>(widget)) {
+                ++warnings;
+                box->accept();
+            }
+        }
+    });
+    closeWarning.start(1);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    QCOMPARE(warnings, 1);
+    QVERIFY(dialog.result() != QDialog::Accepted);
+    QCOMPARE(event.toJson(), original);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAddField", Qt::DirectConnection));
+    QCOMPARE(warnings, 2);
+    QCOMPARE(table->rowCount(), 2);
+    QCOMPARE(event.toJson(), original);
+}
+
+void ReliabilityRegressionTest::bytePackEditorAllowsAutomaticWidth()
+{
+    BytePackSendEvent event(QStringLiteral("automatic width edit"), QStringLiteral("unused"));
+    BytePackField field;
+    field.absoluteOffset = true;
+    field.fixedValue = 42;
+    event.addField(field);
+    SendEventEditDialog dialog(&event);
+    auto *table = dialog.findChild<QTableWidget *>(QStringLiteral("bytePackFields"));
+    QVERIFY(table);
+    table->item(0, 0)->setText(QStringLiteral(" 0 "));
+    table->item(0, 1)->setText(QStringLiteral("0"));
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAddField", Qt::DirectConnection));
+    QCOMPARE(table->item(1, 0)->text(), QStringLiteral("2"));
+    table->item(1, 3)->setText(QStringLiteral("17"));
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    QCOMPARE(dialog.result(), int(QDialog::Accepted));
+    QCOMPARE(event.fields()[0].length, 0);
+    QCOMPARE(event.packData({}), QByteArray::fromHex("2a001100"));
+}
+
+void ReliabilityRegressionTest::bytePackEditorValidatesPacketExtent_data()
+{
+    QTest::addColumn<QJsonArray>("layout");
+    QTest::addColumn<bool>("valid");
+    QTest::addColumn<int>("size");
+    const int limit = int(CommunicationNodeBase::kMaxSendBytes);
+    const auto field = [](int offset, int length, const char *type, bool absolute) {
+        return QJsonObject{{QStringLiteral("offset"), offset}, {QStringLiteral("length"), length},
+            {QStringLiteral("dataType"), QString::fromLatin1(type)}, {QStringLiteral("absoluteOffset"), absolute}};
+    };
+    QTest::newRow("absolute-at-limit") << QJsonArray{field(limit, 1, "byte", true)} << false << 0;
+    QTest::newRow("absolute-crosses-limit") << QJsonArray{field(limit - 1, 2, "uint16", true)} << false << 0;
+    QTest::newRow("absolute-auto-crosses-limit") << QJsonArray{field(limit - 1, 0, "int16", true)} << false << 0;
+    QTest::newRow("absolute-auto-exact-limit") << QJsonArray{field(limit - 2, 0, "int16", true)} << true << limit;
+    QTest::newRow("absolute-byte-exact-limit") << QJsonArray{field(limit - 1, 0, "byte", true)} << true << limit;
+    QTest::newRow("sequential-crosses-limit")
+        << QJsonArray{field(0, limit, "byte", false), field(0, 1, "byte", false)} << false << 0;
+    QTest::newRow("sequential-auto-crosses-limit")
+        << QJsonArray{field(0, limit - 1, "byte", false), field(0, 0, "int16", false)} << false << 0;
+    QTest::newRow("sequential-auto-exact-limit")
+        << QJsonArray{field(0, limit - 2, "byte", false), field(0, 0, "int16", false)} << true << limit;
+    QTest::newRow("mixed-high-water-crosses-limit")
+        << QJsonArray{field(limit - 4, 0, "int16", true), field(0, 1, "byte", true), field(0, 0, "uint32", false)}
+        << false << 0;
+    QTest::newRow("mixed-high-water-exact-limit")
+        << QJsonArray{field(limit - 4, 0, "int16", true), field(0, 1, "byte", true), field(0, 0, "int16", false)}
+        << true << limit;
+    QTest::newRow("overlapping-absolute-not-summed")
+        << QJsonArray{field(limit - 4, 4, "uint32", true), field(limit - 4, 2, "uint16", true)} << true << limit;
+    QTest::newRow("sequential-ignores-offset") << QJsonArray{field(limit, 1, "byte", false)} << true << 1;
+    QTest::newRow("one-byte-left-for-default-new-field")
+        << QJsonArray{field(0, limit - 1, "byte", true)} << true << (limit - 1);
+    QTest::newRow("default-new-field-exact-limit")
+        << QJsonArray{field(0, limit - 2, "byte", true)} << true << (limit - 2);
+}
+
+void ReliabilityRegressionTest::bytePackEditorValidatesPacketExtent()
+{
+    QFETCH(QJsonArray, layout);
+    QFETCH(bool, valid);
+    QFETCH(int, size);
+    BytePackSendEvent event(QStringLiteral("packet extent edit"), QStringLiteral("unused"));
+    for (int i = 0; i < layout.size(); ++i) {
+        BytePackField field;
+        field.fixedValue = 42;
+        event.addField(field);
+    }
+    const QJsonObject original = event.toJson();
+    SendEventEditDialog dialog(&event);
+    auto *table = dialog.findChild<QTableWidget *>(QStringLiteral("bytePackFields"));
+    QVERIFY(table);
+    QJsonArray runtimeFields;
+    for (int row = 0; row < layout.size(); ++row) {
+        auto field = layout[row].toObject();
+        field[QStringLiteral("fixedValue")] = 42;
+        runtimeFields.append(field);
+        table->item(row, 0)->setText(QString::number(field[QStringLiteral("offset")].toInt()));
+        table->item(row, 1)->setText(QString::number(field[QStringLiteral("length")].toInt()));
+        auto *type = qobject_cast<QComboBox *>(table->cellWidget(row, 2));
+        auto *mode = qobject_cast<QComboBox *>(table->cellWidget(row, 5));
+        QVERIFY(type);
+        QVERIFY(mode);
+        type->setCurrentText(field[QStringLiteral("dataType")].toString());
+        mode->setCurrentIndex(mode->findData(field[QStringLiteral("absoluteOffset")].toBool()));
+    }
+    BytePackSendEvent runtime(QStringLiteral("runtime extent"), QStringLiteral("unused"));
+    runtime.fromJson(QJsonObject{{QStringLiteral("fields"), runtimeFields}});
+    const auto runtimePacket = runtime.packData({});
+    QCOMPARE(!runtimePacket.isEmpty(), valid);
+    if (valid) QCOMPARE(runtimePacket.size(), size);
+    int warnings = 0;
+    QTimer closeWarning;
+    connect(&closeWarning, &QTimer::timeout, &dialog, [&] {
+        for (auto *widget : QApplication::topLevelWidgets()) {
+            if (auto *box = qobject_cast<QMessageBox *>(widget)) { ++warnings; box->accept(); }
+        }
+    });
+    closeWarning.start(1);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    QCOMPARE(warnings, valid ? 0 : 1);
+    QCOMPARE(dialog.result() == QDialog::Accepted, valid);
+    if (valid) {
+        QCOMPARE(event.packData({}).size(), size);
+        QCOMPARE(event.packData({}), runtimePacket);
+        BytePackSendEvent copy(QStringLiteral("copy"), QStringLiteral("unused"));
+        copy.fromJson(event.toJson());
+        QCOMPARE(copy.packData({}), event.packData({}));
+    } else {
+        QCOMPARE(event.toJson(), original);
+    }
+    const int warningsBefore = warnings;
+    const int rowsBefore = table->rowCount();
+    const bool canAdd = valid && size <= CommunicationNodeBase::kMaxSendBytes - 2;
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAddField", Qt::DirectConnection));
+    QCOMPARE(warnings, warningsBefore + (canAdd ? 0 : 1));
+    QCOMPARE(table->rowCount(), rowsBefore + (canAdd ? 1 : 0));
+    if (canAdd) QCOMPARE(table->item(rowsBefore, 0)->text(), QString::number(size));
+    if (!valid) QCOMPARE(event.toJson(), original);
+}
+
+void ReliabilityRegressionTest::bytePackEditorValidatesFixedRanges_data()
+{
+    bytePackIntegerRanges_data();
+    QTest::newRow("float-valid") << QStringLiteral("float") << QVariant(QStringLiteral("42.5")) << QByteArray::fromHex("00002a42");
+    QTest::newRow("float-overflow") << QStringLiteral("float") << QVariant(1e50) << QByteArray();
+    QTest::newRow("float-infinite") << QStringLiteral("float") << QVariant(std::numeric_limits<double>::infinity()) << QByteArray();
+    QTest::newRow("float-nan") << QStringLiteral("float") << QVariant(std::numeric_limits<double>::quiet_NaN()) << QByteArray();
+}
+
+void ReliabilityRegressionTest::bytePackEditorValidatesFixedRanges()
+{
+    QFETCH(QString, type);
+    QFETCH(QVariant, value);
+    QFETCH(QByteArray, expected);
+    BytePackSendEvent event(QStringLiteral("fixed range edit"), QStringLiteral("unused"));
+    BytePackField header;
+    header.dataType = QStringLiteral("byte");
+    header.length = 0;
+    header.fixedValue = 165;
+    event.addField(header);
+    BytePackField field;
+    field.fixedValue = 42;
+    event.addField(field);
+    const QJsonObject original = event.toJson();
+    SendEventEditDialog dialog(&event);
+    auto *table = dialog.findChild<QTableWidget *>(QStringLiteral("bytePackFields"));
+    QVERIFY(table);
+    table->item(0, 3)->setText(QStringLiteral("17")); // 后一行失败时不能提交前一行
+    auto *combo = qobject_cast<QComboBox *>(table->cellWidget(1, 2));
+    QVERIFY(combo);
+    combo->setCurrentText(type);
+    table->item(1, 1)->setText(QStringLiteral("0"));
+    table->item(1, 3)->setText(value.toString());
+    int warnings = 0;
+    QTimer closeWarning;
+    connect(&closeWarning, &QTimer::timeout, &dialog, [&] {
+        for (auto *widget : QApplication::topLevelWidgets()) {
+            if (auto *box = qobject_cast<QMessageBox *>(widget)) { ++warnings; box->accept(); }
+        }
+    });
+    closeWarning.start(1);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    const bool valid = !expected.isEmpty();
+    QCOMPARE(warnings, valid ? 0 : 1);
+    QCOMPARE(dialog.result() == QDialog::Accepted, valid);
+    if (valid) {
+        const QByteArray packet = QByteArray::fromHex("11") + expected;
+        QCOMPARE(event.packData({}), packet);
+        BytePackSendEvent copy(QStringLiteral("copy"), QStringLiteral("unused"));
+        copy.fromJson(event.toJson());
+        QCOMPARE(copy.packData({}), packet);
+    } else {
+        QCOMPARE(event.toJson(), original);
+    }
+}
+
+void ReliabilityRegressionTest::bytePackLayoutSurvivesEditorAndReload_data()
+{
+    QTest::addColumn<bool>("absolute");
+    QTest::newRow("absolute-with-gaps") << true;
+    QTest::newRow("legacy-sequential") << false;
+}
+
+void ReliabilityRegressionTest::bytePackLayoutSurvivesEditorAndReload()
+{
+    QFETCH(bool, absolute);
+    BytePackSendEvent event(QStringLiteral("layout"), QStringLiteral("unused"));
+    BytePackField first;
+    first.offset = 2;
+    first.absoluteOffset = absolute;
+    first.fixedValue = 0x1234;
+    BytePackField second = first;
+    second.offset = 6;
+    second.fixedValue = 0x5678;
+    event.addField(first);
+    event.addField(second);
+    const QByteArray expected = QByteArray::fromHex(absolute ? "0000341200007856" : "34127856");
+    QCOMPARE(event.packData({}), expected);
+    auto checkReload = [&expected](const BytePackSendEvent &original) {
+        BytePackSendEvent copy(QStringLiteral("copy"), QStringLiteral("unused"));
+        copy.fromJson(QJsonDocument::fromJson(QJsonDocument(original.toJson()).toJson()).object());
+        return copy.packData({}) == expected;
+    };
+    QVERIFY(checkReload(event));
+    SendEventEditDialog dialog(&event);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    QCOMPARE(event.fields()[0].absoluteOffset, absolute);
+    QCOMPARE(event.fields()[1].absoluteOffset, absolute);
+    QCOMPARE(event.packData({}), expected);
+    QVERIFY(checkReload(event));
+
+    // 旧方案没有定位标志：有 offset 仍按绝对定位，没有 offset 则继续顺序追加。
+    auto legacy = event.toJson();
+    auto fields = legacy[QStringLiteral("fields")].toArray();
+    for (qsizetype i = 0; i < fields.size(); ++i) {
+        auto field = fields[i].toObject();
+        field.remove(QStringLiteral("absoluteOffset"));
+        if (!absolute) field.remove(QStringLiteral("offset"));
+        fields[i] = field;
+    }
+    legacy[QStringLiteral("fields")] = fields;
+    BytePackSendEvent copy(QStringLiteral("legacy"), QStringLiteral("unused"));
+    copy.fromJson(legacy);
+    QCOMPARE(copy.packData({}), expected);
+}
+
+void ReliabilityRegressionTest::bytePackNewFieldsOfferAllTypes()
+{
+    BytePackSendEvent event(QStringLiteral("new types"), QStringLiteral("unused"));
+    SendEventEditDialog dialog(&event);
+    auto *table = dialog.findChild<QTableWidget *>();
+    QVERIFY(table);
+    const QStringList types{QStringLiteral("byte"), QStringLiteral("int16"), QStringLiteral("uint16"),
+                            QStringLiteral("int32"), QStringLiteral("uint32"), QStringLiteral("float")};
+    for (const auto &type : types) {
+        QVERIFY(QMetaObject::invokeMethod(&dialog, "onAddField", Qt::DirectConnection));
+        const int row = table->rowCount() - 1;
+        auto *combo = qobject_cast<QComboBox *>(table->cellWidget(row, 2));
+        QVERIFY(combo);
+        for (const auto &offered : types) QVERIFY2(combo->findText(offered) >= 0, qPrintable(offered));
+        combo->setCurrentText(type);
+        table->item(row, 0)->setText(QString::number(row * 4));
+        table->item(row, 1)->setText(type == QStringLiteral("byte") ? QStringLiteral("1")
+                                   : type.endsWith(QStringLiteral("16")) ? QStringLiteral("2") : QStringLiteral("4"));
+        table->item(row, 3)->setText(type == QStringLiteral("float") ? QStringLiteral("42.5") : QStringLiteral("42"));
+    }
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    QCOMPARE(event.fields().size(), types.size());
+    for (qsizetype i = 0; i < types.size(); ++i) {
+        QCOMPARE(event.fields()[i].dataType, types[i]);
+        QVERIFY(event.fields()[i].absoluteOffset);
+    }
+    const auto expected = QByteArray::fromHex("2a0000002a0000002a0000002a0000002a00000000002a42");
+    QCOMPARE(event.packData({}), expected);
+    SendEventEditDialog reopened(&event);
+    QVERIFY(QMetaObject::invokeMethod(&reopened, "onAccept", Qt::DirectConnection));
+    QCOMPARE(event.packData({}), expected);
+}
+
+void ReliabilityRegressionTest::bytePackEditorCanBindNewFieldAndChangeLayout()
+{
+    BytePackSendEvent event(QStringLiteral("new binding"), QStringLiteral("unused"));
+    {
+        SendEventEditDialog dialog(&event);
+        QVERIFY(QMetaObject::invokeMethod(&dialog, "onAddField", Qt::DirectConnection));
+        auto *table = dialog.findChild<QTableWidget *>(QStringLiteral("bytePackFields"));
+        QVERIFY(table);
+        table->item(0, 0)->setText(QStringLiteral("4"));
+        table->item(0, 4)->setText(QStringLiteral("7.result"));
+        auto *type = qobject_cast<QComboBox *>(table->cellWidget(0, 2));
+        QVERIFY(type);
+        type->setCurrentText(QStringLiteral("uint16"));
+        QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    }
+    QCOMPARE(event.fields()[0].sourceKey, QStringLiteral("7.result"));
+    QVERIFY(event.fields()[0].absoluteOffset);
+    QCOMPARE(event.packData(QVariantMap{{QStringLiteral("7.result"), 42}}), QByteArray::fromHex("000000002a00"));
+    {
+        SendEventEditDialog dialog(&event);
+        auto *table = dialog.findChild<QTableWidget *>(QStringLiteral("bytePackFields"));
+        QVERIFY(table);
+        table->item(0, 0)->setText(QStringLiteral("99"));
+        table->item(0, 4)->setText(QStringLiteral("global.count"));
+        auto *mode = qobject_cast<QComboBox *>(table->cellWidget(0, 5));
+        QVERIFY(mode);
+        mode->setCurrentIndex(mode->findData(false));
+        QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    }
+    QVERIFY(!event.fields()[0].absoluteOffset);
+    const QVariantMap values{{QStringLiteral("global.count"), 17}};
+    QCOMPARE(event.packData(values), QByteArray::fromHex("1100"));
+    BytePackSendEvent copy(QStringLiteral("copy"), QStringLiteral("unused"));
+    copy.fromJson(QJsonDocument::fromJson(QJsonDocument(event.toJson()).toJson()).object());
+    QCOMPARE(copy.packData(values), QByteArray::fromHex("1100"));
+}
+
+void ReliabilityRegressionTest::bytePackDynamicValues_data()
+{
+    QTest::addColumn<QString>("key");
+    QTest::addColumn<QVariant>("source");
+    QTest::addColumn<QVariant>("fixed");
+    QTest::addColumn<QByteArray>("expected");
+    QTest::newRow("legacy-scalar") << QString() << QVariant(42) << QVariant() << QByteArray::fromHex("2a00");
+    QTest::newRow("map-requires-key") << QString() << QVariant(QVariantMap{{QStringLiteral("7.result"), 42}})
+                                     << QVariant() << QByteArray();
+    QTest::newRow("named-module") << QStringLiteral("7.result") << QVariant(QVariantMap{{QStringLiteral("7.result"), 42}})
+                                  << QVariant() << QByteArray::fromHex("2a00");
+    QTest::newRow("zero-is-valid") << QStringLiteral("global.count") << QVariant(QVariantMap{{QStringLiteral("global.count"), 0}})
+                                   << QVariant() << QByteArray::fromHex("0000");
+    QTest::newRow("missing-key") << QStringLiteral("missing") << QVariant(QVariantMap{{QStringLiteral("7.result"), 42}})
+                                 << QVariant() << QByteArray();
+    QTest::newRow("bad-number") << QStringLiteral("7.result") << QVariant(QVariantMap{{QStringLiteral("7.result"), QStringLiteral("bad")}})
+                                << QVariant() << QByteArray();
+    QTest::newRow("null-value") << QStringLiteral("7.result") << QVariant(QVariantMap{{QStringLiteral("7.result"), QVariant()}})
+                                << QVariant() << QByteArray();
+    QTest::newRow("key-needs-map") << QStringLiteral("7.result") << QVariant(42) << QVariant() << QByteArray();
+    QTest::newRow("fixed-overrides-map") << QStringLiteral("missing") << QVariant(QVariantMap())
+                                        << QVariant(17) << QByteArray::fromHex("1100");
+    QTest::newRow("bad-scalar") << QString() << QVariant(QStringLiteral("bad")) << QVariant() << QByteArray();
+    QTest::newRow("null-scalar") << QString() << QVariant() << QVariant() << QByteArray();
+}
+
+void ReliabilityRegressionTest::bytePackDynamicValues()
+{
+    QFETCH(QString, key);
+    QFETCH(QVariant, source);
+    QFETCH(QVariant, fixed);
+    QFETCH(QByteArray, expected);
+    BytePackSendEvent event(QStringLiteral("dynamic"), QStringLiteral("unused"));
+    QJsonObject field{{QStringLiteral("offset"), 0}, {QStringLiteral("length"), 2},
+                       {QStringLiteral("dataType"), QStringLiteral("int16")}, {QStringLiteral("sourceKey"), key}};
+    if (fixed.isValid()) field[QStringLiteral("fixedValue")] = QJsonValue::fromVariant(fixed);
+    auto config = event.toJson();
+    config[QStringLiteral("fields")] = QJsonArray{field};
+    event.fromJson(config);
+    QCOMPARE(event.packData(source), expected);
+    SendEventEditDialog dialog(&event);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
+    QCOMPARE(event.toJson()[QStringLiteral("fields")].toArray()[0].toObject()[QStringLiteral("sourceKey")].toString(), key);
+    QCOMPARE(event.packData(source), expected);
+    BytePackSendEvent copy(QStringLiteral("copy"), QStringLiteral("unused"));
+    copy.fromJson(QJsonDocument::fromJson(QJsonDocument(event.toJson()).toJson()).object());
+    QCOMPARE(copy.packData(source), expected);
+}
+
+void ReliabilityRegressionTest::automaticByteReportsUseRoundValuesAndRejectBadSources()
+{
+    auto *cm = CommunicationManager::instance();
+    QUdpSocket sink;
+    QVERIFY(sink.bind(QHostAddress::LocalHost, 0));
+    const QString device = QStringLiteral("DYNAMIC_BYTE_UDP");
+    const QString flowName = QStringLiteral("DYNAMIC_BYTE_FLOW");
+    QVERIFY(cm->addDevice(device, QStringLiteral("UDP"), QJsonObject{
+        {QStringLiteral("localPort"), 0}, {QStringLiteral("bindAddress"), QStringLiteral("127.0.0.1")},
+        {QStringLiteral("remoteIp"), QStringLiteral("127.0.0.1")}, {QStringLiteral("remotePort"), int(sink.localPort())}}));
+    DeviceCleanup cleanup{cm, device};
+    QVERIFY(cm->openDevice(device));
+    auto *event = new BytePackSendEvent(QStringLiteral("DYNAMIC_BYTE_EVENT"), device, cm);
+    event->setFlowName(flowName);
+    auto config = event->toJson();
+    QJsonArray fields{
+        QJsonObject{{QStringLiteral("offset"), 0}, {QStringLiteral("length"), 1},
+                    {QStringLiteral("dataType"), QStringLiteral("byte")}, {QStringLiteral("fixedValue"), 165}},
+        QJsonObject{{QStringLiteral("offset"), 3}, {QStringLiteral("length"), 2},
+                    {QStringLiteral("dataType"), QStringLiteral("uint16")}, {QStringLiteral("sourceKey"), QStringLiteral("7.result")}},
+        QJsonObject{{QStringLiteral("offset"), 5}, {QStringLiteral("length"), 4},
+                    {QStringLiteral("dataType"), QStringLiteral("uint32")}, {QStringLiteral("sourceKey"), QStringLiteral("round.sequence")}}};
+    config[QStringLiteral("fields")] = fields;
+    event->fromJson(config);
+    SendEventEditDialog editor(event);
+    QVERIFY(QMetaObject::invokeMethod(&editor, "onAccept", Qt::DirectConnection));
+    event->fromJson(QJsonDocument::fromJson(QJsonDocument(event->toJson()).toJson()).object());
+    QVERIFY(cm->addSendEvent(event));
+    FlowScene scene;
+    auto *node = addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowName(flowName);
+    ex->setFlowScene(&scene);
+    installRoundReporting(ex, cm);
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QSignalSpy sent(cm, &CommunicationManager::dataSent);
+    const int globalBefore = CommunicationNodeBase::sendWriteFailureCount();
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(!ex->isRunning(), 5000);
+    QVERIFY(ex->wait(1000));
+    QTRY_COMPARE(rounds.size(), 1);
+    QVERIFY(qvariant_cast<FlowRoundSnapshot>(rounds[0][0]).passed);
+    QTRY_VERIFY(sink.hasPendingDatagrams());
+    QByteArray bytes(int(sink.pendingDatagramSize()), '\0');
+    QCOMPARE(sink.readDatagram(bytes.data(), bytes.size()), qint64(bytes.size()));
+    QCOMPARE(bytes, QByteArray::fromHex("a50000010001000000"));
+    QCOMPARE(sent.size(), 1);
+    const QStringList badKeys{QString(), QStringLiteral("missing"), QStringLiteral("flow.name")};
+    for (const QString &badKey : badKeys) {
+        auto badField = fields[1].toObject();
+        badField[QStringLiteral("sourceKey")] = badKey;
+        fields[1] = badField;
+        config[QStringLiteral("fields")] = fields;
+        event->fromJson(config);
+        QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+        QTRY_VERIFY_WITH_TIMEOUT(!ex->isRunning(), 5000);
+        QVERIFY(ex->wait(1000));
+        QTRY_COMPARE(rounds.size(), int(ex->runtimeStats().rounds));
+        QVERIFY(!qvariant_cast<FlowRoundSnapshot>(rounds.last()[0]).passed);
+        QCOMPARE(sent.size(), 1); // 错误包连入队都不允许，更不能把已编码的包头单独发出去
+        QVERIFY(!sink.hasPendingDatagrams());
+    }
+    auto ctx = node->ownerContext();
+    QVERIFY(ctx);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(ctx.get()), 3);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(), globalBefore);
+    auto goodField = fields[1].toObject();
+    goodField[QStringLiteral("sourceKey")] = QStringLiteral("7.result");
+    fields[1] = goodField;
+    config[QStringLiteral("fields")] = fields;
+    event->fromJson(config);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(!ex->isRunning(), 5000);
+    QVERIFY(ex->wait(1000));
+    QTRY_COMPARE(rounds.size(), 5);
+    QVERIFY(qvariant_cast<FlowRoundSnapshot>(rounds.last()[0]).passed);
+    QCOMPARE(ex->runtimeStats().failedRounds, quint64(3));
+    QTRY_VERIFY(sink.hasPendingDatagrams());
+    bytes.resize(int(sink.pendingDatagramSize()));
+    QCOMPARE(sink.readDatagram(bytes.data(), bytes.size()), qint64(bytes.size()));
+    QCOMPARE(bytes, QByteArray::fromHex("a50000050005000000"));
+    QCOMPARE(sent.size(), 2);
+    int goodRows = 0, badRows = 0;
+    for (const auto &row : AppDatabase::instance()->queryResults(
+             QDateTime::currentDateTime().addSecs(-60), QDateTime::currentDateTime().addSecs(5), 100, flowName)) {
+        if (row.nodeName == kRoundSummaryNodeName) {
+            if (row.passed) ++goodRows; else ++badRows;
+        }
+    }
+    QCOMPARE(goodRows, 2);
+    QCOMPARE(badRows, 3);
+    CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
+}
+
+QTEST_MAIN(ReliabilityRegressionTest)
+#include "reliability_regression_test.moc"

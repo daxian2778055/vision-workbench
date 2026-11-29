@@ -25,6 +25,31 @@ public:
     /// 等本轮入队的发送全部落地（有界）；返回 true=已排空
     static bool waitSendDrain(const void *flow, int timeoutMs);
     static void resetSendWriteFailureCount(const void *flow = nullptr);
+    static void recordSendFailure(const void *flow);
+
+    // 条数与字节预算在同一把锁下预留，超限不投递 queued signal。
+    static constexpr int kMaxPendingSendsPerFlow = 128;
+    static constexpr int kMaxPendingSends = 1024;
+    static constexpr qsizetype kMaxSendBytes = 1024 * 1024;
+    static constexpr qsizetype kMaxPendingSendBytes = 16 * 1024 * 1024;
+    static constexpr qint64 kMaxTransportBufferBytes = 4 * 1024 * 1024;
+
+    /// 自动上报任务也占一个 pending，防止 worker 在 GUI 尚未处理任务时误判已排空。
+    /// guard 随排队回调保活流程；回调完成或被取消时自动销账。
+    class SendReservation final {
+    public:
+        ~SendReservation();
+        void complete() { m_completed = true; }
+        SendReservation(const SendReservation &) = delete;
+        SendReservation &operator=(const SendReservation &) = delete;
+    private:
+        friend class CommunicationNodeBase;
+        explicit SendReservation(std::shared_ptr<FlowRunContext> flow) : m_flow(std::move(flow)) {}
+        std::shared_ptr<FlowRunContext> m_flow;
+        bool m_reserved = false;
+        bool m_completed = false;
+    };
+    static std::shared_ptr<SendReservation> reserveSend(const std::shared_ptr<FlowRunContext> &flow);
     enum CommType {
         SERIAL,
         TCP_CLIENT,
@@ -61,16 +86,21 @@ public:
 
     /// 发送外部数据（由 CommunicationManager::sendData 触发，队列投递到节点线程执行）
     /// AH1b：ctx 必须显式传入，避免"先 set 再 request"两步之间被另一流程覆盖。
-    void requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx)
+    bool requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx)
     {
         // AH1d：ctx 缺省时也要保活 ownerContext，不能用空指针去 retain 一个非空 key。
         const std::shared_ptr<FlowRunContext> effective = ctx ? ctx : ownerContext();
         const void *key = effective ? effective.get() : nullptr;
         // AH1c：排队期间持有上下文强引用，流程提前关闭也不会释放该对象；
         // 地址不会被新流程复用，待处理请求结算时再释放。
-        retainSendContext(key, effective);
-        bumpSendPending(key);
+        if (!tryBumpSendPending(key, data.size())) {
+            recordSendFailure(key);
+            emit communicationError(QStringLiteral("发送队列已满或报文超过容量限制，未入队"));
+            return false;
+        }
+        retainSendContext(key, effective, data.size());
         emit sendRequested(data, key);
+        return true;
     }
 
     /// 本节点是否支持「原始字节发送」。
@@ -101,11 +131,11 @@ private slots:
 protected:
 
     /// 写失败的统一收口：计数 + 报错（各节点的发送失败路径都走它）
-    static void bumpSendPending(const void *flow);
-    static void dropSendPending(const void *flow);
+    static bool tryBumpSendPending(const void *flow, qsizetype bytes = 0);
+    static void dropSendPending(const void *flow, qsizetype bytes = 0);
     /// AH1c：排队请求持有上下文强引用，完成时按引用计数释放
-    void retainSendContext(const void *flow, const std::shared_ptr<FlowRunContext> &ctx);
-    void releaseSendContext(const void *flow);
+    void retainSendContext(const void *flow, const std::shared_ptr<FlowRunContext> &ctx, qsizetype bytes);
+    void releaseSendContext(const void *flow, qsizetype bytes);
     /// 发送归属流程上下文的读取：优先用 sendData 传入的发起方上下文，
  /// 否则退回节点自身 ownerContext，都没有则落 nullptr 桶（非流程场景）。
  const void *sendFlowContext() const
@@ -120,9 +150,11 @@ protected:
  mutable QMutex m_sendContextMutex;
  /// AH1d：本节点仍持有的排队 key（析构时统一释放，防止接收方销毁导致槽不运行）
  QHash<const void *, int> m_heldSendKeys;
+ QHash<const void *, qsizetype> m_heldSendBytes;
  mutable QMutex m_heldKeysMutex;   ///< AH1e：多流程线程入队与节点线程结算并发读写同一张表
  std::shared_ptr<FlowRunContext> m_sendFlowContext;
  std::atomic<const void *> m_activeSendFlow{nullptr};
+ bool m_handlingSend = false;   // 节点线程私有：nullptr 也是合法的冻结 key
  void noteSendWriteFailure(const QString &why);
     CommType m_commType;
     bool m_connected = false;

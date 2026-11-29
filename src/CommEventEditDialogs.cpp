@@ -1,6 +1,8 @@
 #include "CommEventEditDialogs.h"
 #include "ReceiveEvent.h"
 #include "SendEvent.h"
+#include "GlobalTriggerManager.h"
+#include "CommunicationNodeBase.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -16,6 +18,52 @@
 #include <QDialogButtonBox>
 #include <QMessageBox>
 #include <QRegularExpression>
+
+namespace {
+bool readBytePackLayout(QTableWidget *table, int row, BytePackField &field)
+{
+    static const QRegularExpression decimal(QStringLiteral("^[0-9]+$"));
+    int numbers[2] = {};
+    for (int column = 0; column < 2; ++column) {
+        const auto *item = table->item(row, column);
+        const QString text = item ? item->text().trimmed() : QString();
+        bool ok = false;
+        numbers[column] = text.toInt(&ok, 10);
+        if (!ok || !decimal.match(text).hasMatch() || numbers[column] < 0
+            || numbers[column] > CommunicationNodeBase::kMaxSendBytes) {
+            table->setCurrentCell(row, column);
+            QMessageBox::warning(table, QStringLiteral("字段无效"),
+                QStringLiteral("第 %1 行%2必须是 0 到 %3 的十进制整数，长度 0 表示按类型自动确定。")
+                    .arg(row + 1).arg(column == 0 ? QStringLiteral("偏移") : QStringLiteral("长度"))
+                    .arg(CommunicationNodeBase::kMaxSendBytes));
+            return false;
+        }
+    }
+    field.offset = numbers[0];
+    field.length = numbers[1];
+    if (auto *type = qobject_cast<QComboBox *>(table->cellWidget(row, 2)))
+        field.dataType = type->currentText();
+    if (auto *mode = qobject_cast<QComboBox *>(table->cellWidget(row, 5)))
+        field.absoluteOffset = mode->currentData().toBool();
+    return true;
+}
+
+bool checkBytePackExtent(QTableWidget *table, int row, const BytePackField &field, qsizetype &packetSize)
+{
+    qsizetype position = 0;
+    qsizetype width = 0;
+    if (!BytePackSendEvent::resolveFieldLayout(field, packetSize, position, width)) {
+        if (row < table->rowCount()) table->setCurrentCell(row, 1);
+        QMessageBox::warning(table, QStringLiteral("字段布局无效"),
+            QStringLiteral("第 %1 行的定位与有效长度使报文超过 %2 字节，或字段类型/长度无效。\n"
+                           "长度 0 按类型取宽度；顺序追加按当前报文长度计算。")
+                .arg(row + 1).arg(CommunicationNodeBase::kMaxSendBytes));
+        return false;
+    }
+    packetSize = qMax(packetSize, position + width); // 覆盖前部字节不能缩短已有报文
+    return true;
+}
+}
 
 // ==================== ReceiveEventEditDialog ====================
 
@@ -247,6 +295,15 @@ SendEventEditDialog::SendEventEditDialog(SendEvent *event, QWidget *parent)
     m_enabledCheck = new QCheckBox(QStringLiteral("启用此事件（每轮结束自动上报）"), this);
     root->addWidget(m_enabledCheck);
 
+    auto *flowForm = new QFormLayout();
+    m_flowCombo = new QComboBox(this);
+    m_flowCombo->setObjectName(QStringLiteral("sendEventFlow"));
+    m_flowCombo->addItem(QStringLiteral("全部流程（兼容旧方案）"), QString());
+    for (const QString &name : GlobalTriggerManager::instance()->registeredFlowNames())
+        m_flowCombo->addItem(name, name);
+    flowForm->addRow(QStringLiteral("自动上报流程"), m_flowCombo);
+    root->addLayout(flowForm);
+
     auto *info = new QLabel(this);
     if (m_event) {
         info->setText(QStringLiteral("设备: %1    类型: %2")
@@ -270,18 +327,22 @@ SendEventEditDialog::SendEventEditDialog(SendEvent *event, QWidget *parent)
         form->addRow(QStringLiteral("后缀"), m_suffixEdit);
         auto *hint = new QLabel(QStringLiteral(
             "每轮结束时自动把本轮结果填入占位符后上报；写错的占位符会原样保留便于排查。\n"
-            "也可以用 {} 表示单个整体值（旧模板兼容）。"), gb);
+            "流程与轮次：{flow.name} / {round.sequence}；算法结果：{round.algorithmPassed}。\n"
+            "发送接口返回成功仅表示已入队，不代表本地写入完成或 PLC 已确认；{} 为旧单值模板。"), gb);
         hint->setWordWrap(true);
         hint->setStyleSheet("color: gray; font-size: 11px;");
         form->addRow(hint);
         root->addWidget(gb);
     } else {
-        auto *gb = new QGroupBox(QStringLiteral("字节组包字段（无固定值 = 取流程发送值）"), this);
+        resize(900, 460);
+        auto *gb = new QGroupBox(QStringLiteral("字节组包字段"), this);
         auto *v = new QVBoxLayout(gb);
         m_fieldsTable = new QTableWidget(gb);
-        m_fieldsTable->setColumnCount(4);
+        m_fieldsTable->setObjectName(QStringLiteral("bytePackFields"));
+        m_fieldsTable->setColumnCount(6);
         m_fieldsTable->setHorizontalHeaderLabels({ QStringLiteral("偏移"), QStringLiteral("长度"),
-                                                   QStringLiteral("类型"), QStringLiteral("固定值") });
+                                                   QStringLiteral("类型"), QStringLiteral("固定值"),
+                                                   QStringLiteral("变量键"), QStringLiteral("定位模式") });
         m_fieldsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         m_fieldsTable->verticalHeader()->setVisible(false);
         v->addWidget(m_fieldsTable);
@@ -295,6 +356,12 @@ SendEventEditDialog::SendEventEditDialog(SendEvent *event, QWidget *parent)
         btnRow->addWidget(delBtn);
         btnRow->addStretch();
         v->addLayout(btnRow);
+        auto *hint = new QLabel(QStringLiteral(
+            "固定值优先；留空时按变量键取本轮数值，如 7.result / global.count / round.sequence（不带花括号）。\n"
+            "未配置变量键仅支持旧的单值发送；轮末上报缺键或非数值时拒绝整包并判 NG。\n"
+            "绝对偏移按字节定位，顺序追加忽略偏移；未覆盖位置补零，长度 0 按类型自动确定。"), gb);
+        hint->setWordWrap(true);
+        v->addWidget(hint);
         root->addWidget(gb, 1);
     }
 
@@ -310,43 +377,60 @@ void SendEventEditDialog::loadFromEvent()
 {
     if (!m_event) return;
     m_enabledCheck->setChecked(m_event->enabled());
+    int flowIndex = m_flowCombo->findData(m_event->flowName());
+    if (flowIndex < 0) {
+        // 绑定暂未注册的流程须原样保留，不能打开编辑窗就变成全流程广播。
+        m_flowCombo->addItem(m_event->flowName() + QStringLiteral("（未注册）"), m_event->flowName());
+        flowIndex = m_flowCombo->count() - 1;
+    }
+    m_flowCombo->setCurrentIndex(flowIndex);
 
     if (auto *tev = qobject_cast<TextDirectSendEvent *>(m_event)) {
         m_templateEdit->setText(tev->templateText());
         m_suffixEdit->setText(tev->suffix());
     } else if (auto *bev = qobject_cast<BytePackSendEvent *>(m_event)) {
         m_fieldsTable->setRowCount(0);
-        for (const BytePackField &f : bev->fields()) {
-            const int row = m_fieldsTable->rowCount();
-            m_fieldsTable->insertRow(row);
-            m_fieldsTable->setItem(row, 0, new QTableWidgetItem(QString::number(f.offset)));
-            m_fieldsTable->setItem(row, 1, new QTableWidgetItem(QString::number(f.length)));
-            auto *typeCombo = new QComboBox(m_fieldsTable);
-            QStringList types{ QStringLiteral("byte"), QStringLiteral("int16"),
-                               QStringLiteral("uint16"), QStringLiteral("int32"),
-                               QStringLiteral("uint32"), QStringLiteral("float") };
-            if (!types.contains(f.dataType)) types << f.dataType;   // 未知类型原样保留
-            typeCombo->addItems(types);
-            typeCombo->setCurrentText(f.dataType);
-            m_fieldsTable->setCellWidget(row, 2, typeCombo);
-            m_fieldsTable->setItem(row, 3, new QTableWidgetItem(
-                f.fixedValue.isValid() ? f.fixedValue.toString() : QString()));
-        }
+        for (const BytePackField &f : bev->fields()) appendFieldRow(f);
     }
+}
+
+void SendEventEditDialog::appendFieldRow(const BytePackField &field)
+{
+    const int row = m_fieldsTable->rowCount();
+    m_fieldsTable->insertRow(row);
+    m_fieldsTable->setItem(row, 0, new QTableWidgetItem(QString::number(field.offset)));
+    m_fieldsTable->setItem(row, 1, new QTableWidgetItem(QString::number(field.length)));
+    auto *typeCombo = new QComboBox(m_fieldsTable);
+    QStringList types{QStringLiteral("byte"), QStringLiteral("int16"), QStringLiteral("uint16"),
+                      QStringLiteral("int32"), QStringLiteral("uint32"), QStringLiteral("float")};
+    if (!types.contains(field.dataType)) types << field.dataType; // 未知类型原样保留，不降级
+    typeCombo->addItems(types);
+    typeCombo->setCurrentText(field.dataType);
+    m_fieldsTable->setCellWidget(row, 2, typeCombo);
+    m_fieldsTable->setItem(row, 3, new QTableWidgetItem(
+        field.fixedValue.isValid() ? field.fixedValue.toString() : QString()));
+    m_fieldsTable->setItem(row, 4, new QTableWidgetItem(field.sourceKey));
+    auto *mode = new QComboBox(m_fieldsTable);
+    mode->addItem(QStringLiteral("绝对偏移"), true);
+    mode->addItem(QStringLiteral("顺序追加"), false);
+    mode->setCurrentIndex(mode->findData(field.absoluteOffset));
+    m_fieldsTable->setCellWidget(row, 5, mode);
 }
 
 void SendEventEditDialog::onAddField()
 {
     if (!m_fieldsTable) return;
-    const int row = m_fieldsTable->rowCount();
-    m_fieldsTable->insertRow(row);
-    m_fieldsTable->setItem(row, 0, new QTableWidgetItem(QStringLiteral("0")));
-    m_fieldsTable->setItem(row, 1, new QTableWidgetItem(QStringLiteral("2")));
-    auto *typeCombo = new QComboBox(m_fieldsTable);
-    typeCombo->addItems({ QStringLiteral("int16"), QStringLiteral("int32"),
-                          QStringLiteral("float") });
-    m_fieldsTable->setCellWidget(row, 2, typeCombo);
-    m_fieldsTable->setItem(row, 3, new QTableWidgetItem(QString()));
+    qsizetype end = 0;
+    for (int row = 0; row < m_fieldsTable->rowCount(); ++row) {
+        BytePackField field;
+        if (!readBytePackLayout(m_fieldsTable, row, field)
+            || !checkBytePackExtent(m_fieldsTable, row, field, end)) return;
+    }
+    BytePackField field;
+    field.absoluteOffset = true;
+    field.offset = int(end); // resolveFieldLayout 已保证 end 不超过报文上限
+    if (!checkBytePackExtent(m_fieldsTable, m_fieldsTable->rowCount(), field, end)) return;
+    appendFieldRow(field); // 新建与已加载字段共用类型/模式/变量编辑器
 }
 
 void SendEventEditDialog::onRemoveField()
@@ -365,24 +449,35 @@ void SendEventEditDialog::onAccept()
         tev->setTemplate(m_templateEdit->text());
         tev->setSuffix(m_suffixEdit->text());
     } else if (auto *bev = qobject_cast<BytePackSendEvent *>(m_event)) {
-        bev->clearFields();
+        QList<BytePackField> fields;
+        qsizetype packetSize = 0;
         for (int r = 0; r < m_fieldsTable->rowCount(); ++r) {
             BytePackField f;
-            if (auto *it = m_fieldsTable->item(r, 0)) f.offset = it->text().toInt();
-            if (auto *it = m_fieldsTable->item(r, 1)) f.length = qMax(1, it->text().toInt());
-            if (auto *c = qobject_cast<QComboBox *>(m_fieldsTable->cellWidget(r, 2)))
-                f.dataType = c->currentText();
+            if (!readBytePackLayout(m_fieldsTable, r, f)
+                || !checkBytePackExtent(m_fieldsTable, r, f, packetSize)) return;
+            if (auto *it = m_fieldsTable->item(r, 4)) f.sourceKey = it->text().trimmed();
             const QString fixedText =
                 m_fieldsTable->item(r, 3) ? m_fieldsTable->item(r, 3)->text().trimmed() : QString();
             if (!fixedText.isEmpty()) {
-                f.fixedValue = (f.dataType == QStringLiteral("float"))
-                                   ? QVariant(fixedText.toDouble())
-                                   : QVariant(fixedText.toInt());
+                QByteArray encoded;
+                if (!BytePackSendEvent::encodeFieldValue(f.dataType, fixedText, encoded)) {
+                    m_fieldsTable->setCurrentCell(r, 3);
+                    QMessageBox::warning(this, QStringLiteral("字段无效"),
+                        QStringLiteral("第 %1 行固定值不是 %2 类型的有效数值，或超出该类型的取值范围。")
+                            .arg(r + 1).arg(f.dataType));
+                    return; // 校验全部通过后才替换，不能在失败时留下半份字段配置
+                }
+                if (f.dataType == QStringLiteral("float")) f.fixedValue = fixedText.toDouble();
+                else if (f.dataType.startsWith(QStringLiteral("uint"))) f.fixedValue = fixedText.toUInt();
+                else f.fixedValue = fixedText.toInt();
             }
-            bev->addField(f);
+            fields.append(f);
         }
+        bev->clearFields();
+        for (const auto &field : fields) bev->addField(field);
     }
 
     m_event->setEnabled(m_enabledCheck->isChecked());
+    m_event->setFlowName(m_flowCombo->currentData().toString());
     accept();
 }

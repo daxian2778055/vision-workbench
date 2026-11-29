@@ -2157,7 +2157,7 @@ void ParamPanelBindingTest::testOperatorsWithoutParamSpecsAreExactlyThisRoster()
         QStringLiteral("HistogramEqualizeNode"), QStringLiteral("ImageInvertNode"),
         QStringLiteral("MvsImageSourceNode"),
         QStringLiteral("OpencvPixelStatsNode"), QStringLiteral("ProtocolParseNode"),
-        QStringLiteral("ReceiveDataNode"), QStringLiteral("RecordNode"),
+        QStringLiteral("RecordNode"),
         QStringLiteral("ScriptNode"), QStringLiteral("SendDataNode"),
         QStringLiteral("SortNode"), QStringLiteral("SubFlowNode"),
         QStringLiteral("WriteFileNode"),
@@ -2262,7 +2262,7 @@ void ParamPanelBindingTest::testOperatorsWithoutParamSpecsAreExactlyThisRoster()
                                        " (see MISSING line above)").arg(missing.size())));
 
     // 空转闸：名单本身与分母都得对得上，否则"没红"不等于"拦得住"
-    QVERIFY2(expected.size() == 21,   // P10：ImageReadNode 摘除，名单 -1
+    QVERIFY2(expected.size() == 20,   // ReceiveDataNode 已声明有效期与新数据参数，移出无声明名单
              qPrintable(QStringLiteral("名单字面量自己变成 %1 条 ⇒ 本闸的基准已失效").arg(expected.size())));
     QVERIFY2(registry > 60,
              qPrintable(QStringLiteral("注册表只枚举到 %1 个算子 ⇒ 分母已失效").arg(registry)));

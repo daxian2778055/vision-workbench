@@ -339,7 +339,12 @@ void SerialCommNode::onSendRequested(const QByteArray &data)
     }
     // write() also runs in the IO thread (r19 P1-12)
     qint64 written = -1;
-    auto doWrite = [port, data, &written]() {
+    bool bufferFull = false;
+    auto doWrite = [port, data, &written, &bufferFull]() {
+        if (data.size() > kMaxTransportBufferBytes - port->bytesToWrite()) {
+            bufferFull = true;
+            return;
+        }
         written = port->write(data);
         if (written == data.size())
             port->flush();
@@ -349,7 +354,8 @@ void SerialCommNode::onSendRequested(const QByteArray &data)
     else
         QMetaObject::invokeMethod(port, doWrite, Qt::BlockingQueuedConnection);
     if (written != data.size()) {
-        noteSendWriteFailure(QStringLiteral("serial send failed: %1").arg(port->errorString()));
+        noteSendWriteFailure(bufferFull ? QStringLiteral("串口发送缓冲已满，拒绝继续积压")
+                                       : QStringLiteral("serial send failed: %1").arg(port->errorString()));
         return;
     }
     setParamDirect(QStringLiteral("lastSent"), QString::fromLatin1(data));

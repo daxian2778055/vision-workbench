@@ -9,6 +9,7 @@
 #include "AppLog.h"
 #include "MvCameraControl.h"
 #include "PixelType.h"
+#include "CameraAcquisitionRestart.h"
 
 QMutex &GlobalCameraManager::sdkMutexFor(void *handle)
 {
@@ -170,17 +171,36 @@ bool GlobalCameraManager::writePixelFormatValue(void *hCamera, unsigned int enum
 {
     if (!hCamera || enumValue == 0) return false;
     // 调用方（相机管理面板「应用参数」）持同一把句柄锁，避免嵌套自锁
-    MV_CC_StopGrabbing(hCamera);
-    int nRet = MV_CC_SetEnumValue(hCamera, "PixelFormat", enumValue);
-    MV_CC_StartGrabbing(hCamera);
-    return nRet == MV_OK;
+    return CameraAcquisitionRestart::apply(
+        [hCamera] {
+            const int stopRet = MV_CC_StopGrabbing(hCamera);
+            if (stopRet != MV_OK) VFP_DEBUG << "修改像素格式前停止采集失败:" << stopRet;
+            return stopRet == MV_OK;
+        },
+        [hCamera, enumValue] {
+            const int setRet = MV_CC_SetEnumValue(hCamera, "PixelFormat", enumValue);
+            if (setRet != MV_OK) VFP_DEBUG << "设置像素格式失败:" << setRet;
+            return setRet == MV_OK;
+        },
+        [hCamera] {
+            const int startRet = MV_CC_StartGrabbing(hCamera);
+            if (startRet != MV_OK) VFP_DEBUG << "修改像素格式后恢复采集失败:" << startRet;
+            return startRet == MV_OK;
+        });
 }
 
 // ──────────────────────────────────────────────────────
 // 现有接口
 // ──────────────────────────────────────────────────────
 
-bool GlobalCameraManager::setCameraParams(const QString &cameraName, const CameraParams &params)
+bool GlobalCameraManager::setCameraParams(const QString &cameraName, const CameraParams &params,
+                                         unsigned int pixelFormatValue)
+{
+    return applyCameraParams(cameraName, params, true, pixelFormatValue);
+}
+
+bool GlobalCameraManager::applyCameraParams(const QString &cameraName, const CameraParams &params,
+                                           bool applyTrigger, unsigned int pixelFormatValue)
 {
     void* hCamera = nullptr;
     {
@@ -188,11 +208,15 @@ bool GlobalCameraManager::setCameraParams(const QString &cameraName, const Camer
         if (!m_cameras.contains(cameraName)) {
             return false;
         }
-        m_cameras[cameraName].params = params;
         hCamera = m_cameraHandles.value(cameraName, nullptr);
     }
     if (hCamera) {
         QMutexLocker sdkLock(&sdkMutexFor(hCamera));
+        {
+            QMutexLocker locker(&m_mutex);
+            if (m_cameraHandles.value(cameraName, nullptr) != hCamera)
+                return false; // 等待句柄锁期间相机可能已经关闭
+        }
         int nRet = 0;
         bool allOk = true;
         nRet = MV_CC_SetFloatValue(hCamera, "ExposureTime", static_cast<float>(params.exposureTime));
@@ -200,61 +224,76 @@ bool GlobalCameraManager::setCameraParams(const QString &cameraName, const Camer
         nRet = MV_CC_SetFloatValue(hCamera, "Gain", static_cast<float>(params.gain));
         if (nRet != MV_OK) { allOk = false; VFP_DEBUG << "设置增益到设备失败，错误码:" << nRet; }
         nRet = MV_CC_SetFloatValue(hCamera, "AcquisitionFrameRate", static_cast<float>(params.frameRate));
-        if (nRet != MV_OK) VFP_DEBUG << "设置帧率到设备失败（部分相机不支持）:" << nRet;
+        if (nRet != MV_OK) { allOk = false; VFP_DEBUG << "设置帧率到设备失败:" << nRet; }
 
         // P5：触发模式/触发源原先 UI 收集了但根本没写硬件；readCameraParams 会读它们，
         // 用户改下拉点应用却毫无效果。按字符串的枚举语义下发（与 MVS 节点同口径）。
-        const unsigned int modeVal = (params.triggerMode == QStringLiteral("On"))
-                                         ? MV_TRIGGER_MODE_ON : MV_TRIGGER_MODE_OFF;
-        nRet = MV_CC_SetEnumValue(hCamera, "TriggerMode", modeVal);
-        if (nRet != MV_OK) VFP_DEBUG << "设置触发模式失败（部分相机只读）:" << nRet;
-        if (params.triggerMode == QStringLiteral("On")) {
-            unsigned int srcVal = MV_TRIGGER_SOURCE_LINE0;
-            if (params.triggerSource == QStringLiteral("Software"))
-                srcVal = MV_TRIGGER_SOURCE_SOFTWARE;
-            else if (params.triggerSource == QStringLiteral("Line1"))
-                srcVal = MV_TRIGGER_SOURCE_LINE1;
-            else if (params.triggerSource == QStringLiteral("Line2"))
-                srcVal = MV_TRIGGER_SOURCE_LINE2;
-            else if (params.triggerSource == QStringLiteral("Line3"))
-                srcVal = MV_TRIGGER_SOURCE_LINE3;
-            nRet = MV_CC_SetEnumValue(hCamera, "TriggerSource", srcVal);
-            if (nRet != MV_OK) VFP_DEBUG << "设置触发源失败:" << nRet;
+        if (applyTrigger) {
+            const unsigned int modeVal = (params.triggerMode == QStringLiteral("On"))
+                                             ? MV_TRIGGER_MODE_ON : MV_TRIGGER_MODE_OFF;
+            nRet = MV_CC_SetEnumValue(hCamera, "TriggerMode", modeVal);
+            if (nRet != MV_OK) { allOk = false; VFP_DEBUG << "设置触发模式失败:" << nRet; }
+            if (params.triggerMode == QStringLiteral("On")) {
+                unsigned int srcVal = MV_TRIGGER_SOURCE_LINE0;
+                if (params.triggerSource == QStringLiteral("Software"))
+                    srcVal = MV_TRIGGER_SOURCE_SOFTWARE;
+                else if (params.triggerSource == QStringLiteral("Line1"))
+                    srcVal = MV_TRIGGER_SOURCE_LINE1;
+                else if (params.triggerSource == QStringLiteral("Line2"))
+                    srcVal = MV_TRIGGER_SOURCE_LINE2;
+                else if (params.triggerSource == QStringLiteral("Line3"))
+                    srcVal = MV_TRIGGER_SOURCE_LINE3;
+                nRet = MV_CC_SetEnumValue(hCamera, "TriggerSource", srcVal);
+                if (nRet != MV_OK) { allOk = false; VFP_DEBUG << "设置触发源失败:" << nRet; }
+            }
         }
-        VFP_DEBUG << "相机参数已写入物理设备:" << cameraName;
-        return allOk;   // P5：真实返回 SDK 结果，不再恒 true 骗"应用成功"
+        unsigned int format = pixelFormatValue != 0 ? pixelFormatValue : pixelFormatNameToEnum(params.pixelFormat);
+        if (format == 0) {
+            // 非内置格式由设备枚举解析，不能把 UI 支持的未知符号名静默忽略。
+            for (const auto &entry : getSupportedPixelFormats(hCamera)) {
+                if (entry.first == params.pixelFormat) { format = entry.second; break; }
+            }
+        }
+        // 不因格式值相同而跳过采集恢复检查：上次 StartGrabbing 可能失败。
+        if (format == 0 || !writePixelFormatValue(hCamera, format))
+            allOk = false;
+        // 只在整组应用成功后确认缓存；失败时不把期望值伪装为已生效值。
+        if (allOk) {
+            QMutexLocker locker(&m_mutex);
+            if (m_cameraHandles.value(cameraName, nullptr) != hCamera)
+                return false;
+            auto &confirmed = m_cameras[cameraName].params;
+            confirmed.exposureTime = params.exposureTime;
+            confirmed.gain = params.gain;
+            confirmed.frameRate = params.frameRate;
+            confirmed.pixelFormat = params.pixelFormat;
+            if (applyTrigger) {
+                confirmed.triggerMode = params.triggerMode;
+                if (params.triggerMode == QStringLiteral("On"))
+                    confirmed.triggerSource = params.triggerSource;
+            }
+        }
+        VFP_DEBUG << (allOk ? "相机参数应用成功:" : "相机参数未全部应用，请读取设备参数:") << cameraName;
+        return allOk;
     }
     return false;   // P5：相机未打开 ≠ 参数应用成功
 }
 
 bool GlobalCameraManager::setCameraParams(const QString &cameraName, double exposureTime, double gain, double frameRate, const QString &pixelFormat)
 {
-    void* hCamera = nullptr;
+    CameraParams params;
     {
         QMutexLocker locker(&m_mutex);
         if (!m_cameras.contains(cameraName)) {
             return false;
         }
-        m_cameras[cameraName].params.exposureTime = exposureTime;
-        m_cameras[cameraName].params.gain = gain;
-        m_cameras[cameraName].params.frameRate = frameRate;
-        m_cameras[cameraName].params.pixelFormat = pixelFormat;
-        hCamera = m_cameraHandles.value(cameraName, nullptr);
+        params = m_cameras.value(cameraName).params;
     }
-    if (hCamera) {
-        int nRet = 0;
-        nRet = MV_CC_SetFloatValue(hCamera, "ExposureTime", static_cast<float>(exposureTime));
-        if (nRet != MV_OK) VFP_DEBUG << "设置曝光时间到设备失败，错误码:" << nRet;
-        nRet = MV_CC_SetFloatValue(hCamera, "Gain", static_cast<float>(gain));
-        if (nRet != MV_OK) VFP_DEBUG << "设置增益到设备失败，错误码:" << nRet;
-        nRet = MV_CC_SetFloatValue(hCamera, "AcquisitionFrameRate", static_cast<float>(frameRate));
-        if (nRet != MV_OK) VFP_DEBUG << "设置帧率到设备失败（部分相机不支持）:" << nRet;
-
-        VFP_DEBUG << "相机参数已成功写入物理设备:" << cameraName;
-        return true;
-    }
-    VFP_DEBUG << "相机未打开，参数仅保存到内存:" << cameraName;
-    return false;
+    params.exposureTime = exposureTime;
+    params.gain = gain;
+    params.frameRate = frameRate;
+    params.pixelFormat = pixelFormat;
+    return applyCameraParams(cameraName, params, false, 0);
 }
 
 // ──────────────────────────────────────────────────────

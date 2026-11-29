@@ -2116,12 +2116,13 @@ void CommunicationManagerDialog::setupSendEventTab(QStackedWidget *stack)
 
     m_sendEventTable = new QTableWidget();
     m_sendEventTable->setObjectName(QStringLiteral("sendEventTable"));   // 供回归测试按名定位
-    m_sendEventTable->setColumnCount(4);
+    m_sendEventTable->setColumnCount(5);
     m_sendEventTable->setHorizontalHeaderLabels({
         QStringLiteral("\u4E8B\u4EF6ID"),
         QStringLiteral("\u7C7B\u578B"),
         QStringLiteral("\u8BBE\u5907"),
-        QStringLiteral("\u72B6\u6001")
+        QStringLiteral("\u72B6\u6001"),
+        QStringLiteral("自动上报流程")
     });
     m_sendEventTable->setSelectionMode(QAbstractItemView::SingleSelection);
     m_sendEventTable->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -2173,6 +2174,8 @@ void CommunicationManagerDialog::refreshSendEventTable()
             ev->enabled() ? QStringLiteral("\u542F\u7528") : QStringLiteral("\u7981\u7528"));
         statusItem->setForeground(ev->enabled() ? QColor(0, 128, 0) : Qt::gray);
         m_sendEventTable->setItem(row, 3, statusItem);
+        m_sendEventTable->setItem(row, 4, new QTableWidgetItem(
+            ev->flowName().isEmpty() ? QStringLiteral("全部流程") : ev->flowName()));
     }
     m_sendEventTable->resizeColumnsToContents();
 }

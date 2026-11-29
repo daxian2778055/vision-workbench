@@ -29,6 +29,7 @@
 #include "GlobalVariableManager.h"
 #include "GlobalTriggerManager.h"
 #include "CommunicationManager.h"
+#include "RoundVariableFeed.h"
 #include "FlowScene.h"
 
 using namespace MyProject;
@@ -42,6 +43,7 @@ FlowExecutor::FlowExecutor()
     , m_scene(nullptr)
     , m_runContext(std::make_shared<FlowRunContext>())
 {
+    qRegisterMetaType<FlowRoundSnapshot>();
     s_currentInstance = this;
     {
         // 「最近一个执行器」的上下文块：与 s_currentInstance 同样的置位点（构造即置）
@@ -767,6 +769,7 @@ void FlowExecutor::run()
             QMutexLocker cacheLock(&m_graphCacheMutex);
             // S1 Stage 1b：轮首安全点消费"删节点待清理"登记（GUI 侧只登记、不取本锁）
             applyPendingCachePurgesLocked();
+            m_roundModuleVars.clear();
             const bool needRebuild =
                 m_graphStructureDirty || m_cachedSortedNodes.isEmpty() || !cacheMatchesScene(nodes);
             if (needRebuild) {
@@ -922,6 +925,40 @@ void FlowExecutor::run()
         if (m_userStopRequested.load(std::memory_order_relaxed))
             m_roundAborted = true;   // 本轮被人为停止（不管有没有节点因此判失败）
         m_userStopRequested.store(false, std::memory_order_relaxed);
+        FlowRoundSnapshot snapshot;
+        snapshot.flowName = flowName();
+        snapshot.sequence = ++m_roundSequence;
+        snapshot.aborted = m_roundAborted;
+        snapshot.passed = !m_roundHadFailure && !m_roundAborted;
+        snapshot.finishedAt = QDateTime::currentDateTimeUtc();
+        QHash<int, QVariantMap> moduleVars;
+        {
+            QMutexLocker cacheLock(&m_graphCacheMutex);
+            moduleVars = m_roundModuleVars;
+        }
+        snapshot.payload = RoundVariableFeed::roundPayload(
+            GlobalVariableManager::instance()->variables(), moduleVars);
+        snapshot.payload.insert(QStringLiteral("flow.name"), snapshot.flowName);
+        snapshot.payload.insert(QStringLiteral("round.sequence"), QVariant::fromValue(snapshot.sequence));
+        // 此时尚未发送，报文只能声明算法结果，不能把本地写入或 PLC ACK 提前说成成功。
+        snapshot.payload.insert(QStringLiteral("round.algorithmPassed"), snapshot.passed);
+        RoundReportHandler reportHandler;
+        {
+            QMutexLocker reportLock(&m_reportHandlerMutex);
+            reportHandler = m_roundReportHandler;
+        }
+        if (!snapshot.aborted && reportHandler) {
+            bool accepted = false;
+            try {
+                accepted = reportHandler(snapshot, m_runContext);
+            } catch (...) {
+                // 应用层异常不能越过轮末收口或导致 worker 退出。
+            }
+            if (!accepted) {
+                m_roundHadFailure = true;
+                emit executionError(QStringLiteral("本轮自动上报未能入队，本轮判 NG"));
+            }
+        }
         // P1-11 报表：轮末追加一条「整轮汇总」记录（见 InspectionRecord.h 的 kRoundSummaryNodeName）。
         // 为什么在这里做：记录是"每节点一条"且无轮次标识，报表据此只能算节点执行通过率、算不出良率；
         // 本行让"良率/趋势"有可靠口径。此刻 m_roundHadFailure 还没被 recordRoundFinished 复位，取值有效。
@@ -975,11 +1012,14 @@ void FlowExecutor::run()
 
         // 轮次统计 + 周期性进程资源采样/日志
         const qint64 roundMs = roundTimer.elapsed();
+        snapshot.passed = !m_roundHadFailure && !m_roundAborted;
+        snapshot.finishedAt = QDateTime::currentDateTimeUtc();
         recordRoundFinished(roundMs);
         // AF1：该信号此前只声明未发射，性能面板的「流程总耗时」永远不更新。
         emit flowExecutionTime(roundMs);
         m_diagPhase.store(8, std::memory_order_relaxed);   // 诊断：轮末·统计后
 
+        emit roundFinished(snapshot);
         emit executionFinished();
         m_diagPhase.store(9, std::memory_order_relaxed);   // 诊断：轮末·信号后（接下来是节拍/回转）
 
@@ -1487,6 +1527,10 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
                     vars.insert(k, v);
                 }
             }
+            {
+                QMutexLocker cacheLock(&m_graphCacheMutex);
+                m_roundModuleVars.insert(node->moduleId(), success ? vars : QVariantMap());
+            }
             emit nodeOutputsUpdated(node, success, nodeElapsed, vars);
         }
 
@@ -1793,6 +1837,7 @@ void FlowExecutor::clearNodeCachesOnException(NodeBase *node)
         QMutexLocker cacheLock(&m_graphCacheMutex);
         m_nodeData[node].clear();
         m_nodeOutputVars[node->moduleId()].clear();
+        m_roundModuleVars.remove(node->moduleId());
         m_validOutputs.remove(node);
     }
     m_roundHadFailure = true;   // 本轮按失败收口（与 try 内失败分支同口径）

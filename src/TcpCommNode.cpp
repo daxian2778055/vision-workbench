@@ -237,6 +237,10 @@ void TcpCommNode::onSendRequested(const QByteArray &data)
         noteSendWriteFailure(QStringLiteral("TCP 发送失败: 套接字未处于已连接状态"));
         return;
     }
+    if (data.size() > kMaxTransportBufferBytes - m_socket->bytesToWrite()) {
+        noteSendWriteFailure(QStringLiteral("TCP 发送缓冲已满，拒绝继续积压"));
+        return;
+    }
     const qint64 written = m_socket->write(data);
     // 成败只看 write 是否吞下全部字节：flush() 返回 false 只说明"写缓冲已空"
     // （数据早已交给内核），把它当失败会导致每次成功发送都误报通信错误（历史缺陷）。

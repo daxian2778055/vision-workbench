@@ -8,6 +8,7 @@ class QLineEdit;
 class QTableWidget;
 class ReceiveEvent;
 class SendEvent;
+struct BytePackField;
 
 /// 接收事件编辑对话框：所有参数可直接修改（此前"编辑"只能启停，改参数必须删了重建）
 /// - 文本-协议解析：解析模式（分隔符/正则）+ 对应参数
@@ -40,7 +41,7 @@ private:
 
 /// 发送事件编辑对话框：
 /// - 文本-直接输出：模板（支持 {模块号.参数名} / {global.变量名} 占位符）+ 后缀
-/// - 字节组包：字段表格（偏移/长度/类型/固定值）可增删改
+/// - 字节组包：字段表格（偏移/长度/类型/固定值/变量键/定位模式）可增删改
 class SendEventEditDialog : public QDialog
 {
     Q_OBJECT
@@ -54,10 +55,11 @@ private slots:
 
 private:
     void loadFromEvent();
-    void loadFieldsTable();
+    void appendFieldRow(const BytePackField &field);
 
     SendEvent *m_event = nullptr;
     QCheckBox *m_enabledCheck = nullptr;
+    QComboBox *m_flowCombo = nullptr;
     // 文本-直接输出
     QLineEdit *m_templateEdit = nullptr;
     QLineEdit *m_suffixEdit = nullptr;

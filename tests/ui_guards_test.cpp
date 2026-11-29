@@ -1468,7 +1468,7 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     }();
     QVERIFY2(cbHead.contains(QStringLiteral("emit sendRequested(data, key)"))
              && cbSrc.contains(QStringLiteral("void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const void *flowKey)"))
-             && cbSrc.contains(QStringLiteral("dropSendPending(flowKey)"))
+             && cbSrc.contains(QStringLiteral("dropSendPending(flowKey, data.size())"))
              && cbSrc.contains(QStringLiteral("activeSendFlow()")),
              "异步发送的失败与 pending 必须记到入队时冻结的流程 key");
     const QString cmSrc2 = []() {
@@ -1489,13 +1489,13 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         return s;
     };
     QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(
-                 QStringLiteral("void requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx)"))
+                 QStringLiteral("bool requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx)"))
              && !ahHead("include/CommunicationNodeBase.h").contains(
                  QStringLiteral("const void *key = sendFlowContext();")),
              "异步发送不得从共享成员读取归属 key");
     // AH1c：排队请求必须持有上下文强引用，完成时释放
-    QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(QStringLiteral("retainSendContext(key, effective)"))
-             && cbSrc.contains(QStringLiteral("releaseSendContext(flowKey)"))
+    QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(QStringLiteral("retainSendContext(key, effective, data.size())"))
+             && cbSrc.contains(QStringLiteral("releaseSendContext(flowKey, data.size())"))
              && cbSrc.contains(QStringLiteral("s_liveSendContexts[flow] = ctx")),
              "排队期间必须保持流程上下文存活，防止关闭流程后旧指针悬空/地址复用");
     QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(
@@ -1507,7 +1507,7 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && cbSrc.contains(QStringLiteral("QMutexLocker heldLocker(&m_heldKeysMutex)")),
              "本地持有表由多流程线程与节点线程并发读写，必须加锁");
     QVERIFY2(cbSrc.contains(QStringLiteral("for (int i = 0; i < it.value(); ++i)"))
-             && cbSrc.contains(QStringLiteral("dropSendPending(it.key());")),
+             && cbSrc.contains(QStringLiteral("dropSendPending(it.key(), i == 0 ? heldBytes.value(it.key()) : 0)")),
              "接收节点销毁时须替未执行的排队请求销掉 pending，避免排空永久超时");
     QVERIFY2(cbSrc.indexOf(QStringLiteral("++m_heldSendKeys[flow];")) >= 0
              && cbSrc.indexOf(QStringLiteral("++m_heldSendKeys[flow];"))
@@ -1782,8 +1782,18 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "方案改绑已打开的相机时必须强制拆掉旧句柄，不能让新场景用旧设备采图");
     QVERIFY2(mvsSrc.count(QStringLiteral("sdkMutexFor(")) >= 9,
              "MVS 节点本地拆句柄/触发配置/参数应用/像素格式刷新也须纳入同一把句柄锁");
-    QVERIFY2(readSrc("src/GlobalCameraDialog.cpp").contains(QStringLiteral("sdkMutexFor(hCamera)")),
-             "面板写像素格式也必须持同一把句柄锁");
+    const QString gcamDialogSrc = readSrc("src/GlobalCameraDialog.cpp");
+    QVERIFY2(gcamDialogSrc.contains(QStringLiteral("manager->setCameraParams(cameraName, params, pfVal)"))
+             && !gcamDialogSrc.contains(QStringLiteral("writePixelFormatValue(")),
+             "面板参数与像素格式必须统一交给管理器，不能绕过锁与缓存确认");
+    const int applyParamsIdx = gcmSrc.indexOf(QStringLiteral("bool GlobalCameraManager::applyCameraParams("));
+    const int nextOverloadIdx = gcmSrc.indexOf(QStringLiteral("bool GlobalCameraManager::setCameraParams(const QString &cameraName, double"), applyParamsIdx);
+    QVERIFY(applyParamsIdx >= 0 && nextOverloadIdx > applyParamsIdx);
+    const QString applyParamsSrc = gcmSrc.mid(applyParamsIdx, nextOverloadIdx - applyParamsIdx);
+    const int sdkLockIdx = applyParamsSrc.indexOf(QStringLiteral("QMutexLocker sdkLock(&sdkMutexFor(hCamera));"));
+    const int pixelWriteIdx = applyParamsSrc.indexOf(QStringLiteral("writePixelFormatValue(hCamera, format)"));
+    QVERIFY2(sdkLockIdx >= 0 && pixelWriteIdx > sdkLockIdx,
+             "管理器必须持同一把句柄锁完成参数及像素格式写入");
     // ㊳ 数据库/落库域：待落库缓冲跨线程保护 + 同秒多轮按 id 定序
     const QString feHdrSrc = readSrc("include/FlowExecutor.h");
     QVERIFY2(feHdrSrc.contains(QStringLiteral("m_pendingResultsMutex"))

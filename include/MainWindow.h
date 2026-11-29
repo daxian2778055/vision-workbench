@@ -555,11 +555,6 @@ protected:
     QLabel *m_versionStatusLabel = nullptr;
     /// P2：状态栏左侧提示（等待添加模块 / 就绪）
     QLabel *m_statusHintLabel = nullptr;
-    /// 「每轮结束自动上报发送事件」的合并标志：连续模式下 executionFinished 高频发出，
-    /// 用它把同一 UI 事件循环周期内的多轮合并成一次上报（否则会淹没 UI 线程与设备）。
-    bool m_sendEventFirePending = false;
-    /// 每轮结束后自动上报已启用的发送事件（含 {global.x}/{模块号.参数名} 数据注入）
-    void fireSendEventsForRound();
 
     /// 同步执行/重算的忙碌反馈 + 防重入（executeUpTo/executeFrom/executeNode 同步占用 UI 线程）：
     /// 先亮等待光标 + 状态栏提示并强制刷新，让用户看到"正在执行"而不是"界面卡死"；

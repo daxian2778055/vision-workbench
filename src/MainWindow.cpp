@@ -2114,6 +2114,14 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     // 统一用 QPointer 守卫：各 lambda 首行判空，体内只经 exGuard 访问。
     QPointer<FlowExecutor> exGuard(ex);
 
+    // 管理器在 GUI 线程创建；worker 只投递封存快照，不读取事件或界面对象。
+    // 上报任务计入本轮 pending，必须在轮末统计/落库前完成本地写入结算。
+    auto *commManager = CommunicationManager::instance();
+    ex->setRoundReportHandler([commManager](const FlowRoundSnapshot &snapshot,
+                                            const std::shared_ptr<FlowRunContext> &flow) {
+        return commManager->postEnabledSendEvents(snapshot.payload, snapshot.flowName, flow);
+    });
+
     // I 复核：编辑锁必须按**执行器自身场景**更新，后台流程同样要锁/解。
     // 原三个终态槽只处理 m_executor，后台流程启动时不锁、pause→resume→stop 后残留锁。
     auto refreshEditLockForExecutor = [this, exGuard]() {
@@ -2278,8 +2286,8 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
         }
         // 供「变量引用」菜单构造引用列表（UI 线程缓存，不读执行线程内部状态）
         // U-18：判红轮的快照现在带"原因"字段，那是给人看的出口内容（结果面板／CSV／报告），
-        // 不是可引用变量。这张缓存喂「变量引用」菜单（buildVariableReferences）与发送事件
-        // payload（fireEnabledSendEvents）两个**对外报文面** ⇒ 维持原口径：失败轮插空表。
+        // 不是可引用变量。「变量引用」菜单维持原口径：失败轮插空表；
+        // 自动上报改用执行器轮末快照。
         // "要不要把原因做成可引用变量／进上报报文"属产品决策，本轮不顺手动。
         m_lastModuleVars.insert(node->moduleId(), ok ? vars : QVariantMap());
         // P2-4：缓存模块耗时，并刷新画布角标（选中该模块时立即更新）
@@ -5637,6 +5645,7 @@ void MainWindow::renameFlow(int index)
     const QString suffix = flowModeSuffix(static_cast<FlowMode>(scene->flowMode()));
     if (ui && ui->flowTabs && index < ui->flowTabs->count())
         ui->flowTabs->setTabText(index, name + suffix);
+    CommunicationManager::instance()->renameSendEventFlow(oldName, name);
     logMessage(QStringLiteral("流程已重命名：%1 → %2").arg(oldName, name));
 }
 
@@ -6828,7 +6837,6 @@ void MainWindow::onExecutionFinished()
     // onExecutionStarted 起一次，就变成"从开始执行起的绝对时间"而非单轮耗时。
     if (m_executor && m_executor->getState() == ExecutionState::Running)
         restartFlowTimeoutForCurrentRound();
-    fireSendEventsForRound();     // 每轮结束自动上报已启用的发送事件
     refreshAllMvsPixelFormats();
     updateEditLockForCurrentScene();
     // 正常跑完一轮只发 executionFinished、**不发** executionStopped（2026-10-29 r16 P2-13）：
@@ -6890,25 +6898,6 @@ void MainWindow::checkYieldTarget(FlowExecutor *executor)
         ui->statusBar->showMessage(QStringLiteral("%1：%2").arg(flowName, msg), 8000);
         db->addAlarm(flowName, QStringLiteral("Info"), msg);
     }
-}
-
-void MainWindow::fireSendEventsForRound()
-{
-    // 每轮结束 → 自动上报已启用的发送事件（未配置 / 被禁用 / 设备未连接都会静默跳过，
-    // 返回值即"真正发出的条数"，无需在这里判断）。连续模式下本函数会被高频调用，
-    // 故用一次性定时器把同一 UI 事件循环周期内的多轮合并为一次上报。
-    if (m_sendEventFirePending)
-        return;
-    m_sendEventFirePending = true;
-    QTimer::singleShot(0, this, [this]() {
-        m_sendEventFirePending = false;
-        // 每轮上报数据注入：{global.变量名} + {模块号.参数名}（与"变量引用"语法一致），
-        // 发送事件的文本模板据此把本轮结果格式化进报文（对标 VM 的每轮结果上报）
-        // 变量域两出口之一：上报 payload 在 RoundVariableFeed（{global.变量名} + {模块号.参数名}，
-        // 与"变量引用"语法一致——发送事件的文本模板据此把本轮结果格式化进报文）
-        CommunicationManager::instance()->fireEnabledSendEvents(RoundVariableFeed::roundPayload(
-            GlobalVariableManager::instance()->variables(), m_lastModuleVars));
-    });
 }
 
 void MainWindow::onExecutionError(const QString &error)

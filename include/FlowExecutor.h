@@ -13,6 +13,8 @@
 #include <QList>
 #include <QPair>   // m_subFlowIOs 的元素类型（不依赖其它头间接引入）
 #include <QElapsedTimer>
+#include <QDateTime>
+#include <QVariantMap>
 #include <atomic>
 #include <functional>
 #include <algorithm>
@@ -36,11 +38,30 @@ class Connection;
 
 using DataObjectPtr = QSharedPointer<DataObject>;
 
+/// 轮末值快照：跨线程投递后不再读取节点、UI 缓存或下一轮变量。
+struct FlowRoundSnapshot {
+    QString flowName;
+    quint64 sequence = 0;
+    bool passed = false;
+    bool aborted = false;
+    QDateTime finishedAt;
+    QVariantMap payload;
+};
+Q_DECLARE_METATYPE(FlowRoundSnapshot)
+
 class FlowExecutor : public QThread
 {
     Q_OBJECT
 
 public:
+
+    using RoundReportHandler = std::function<bool(const FlowRoundSnapshot &,
+                                                 const std::shared_ptr<FlowRunContext> &)>;
+    /// 安装应用层上报入口；在 worker 结算本轮之前调用，不依赖 UI 的 roundFinished 消费时机。
+    void setRoundReportHandler(RoundReportHandler handler) {
+        QMutexLocker locker(&m_reportHandlerMutex);
+        m_roundReportHandler = std::move(handler);
+    }
 
     /// 落库失败兜底（2026-10-30 r19 P1-1）：批次绝不静默丢——重试后仍失败就落 JSONL。
     /// 落盘路径与库同目录（inspection-spill.jsonl），现场可直接发回开发。
@@ -192,6 +213,7 @@ signals:
     void nodeExecutionStarted(NodeBase *node);
     void nodeExecuted(NodeBase *node, bool success);
     void executionFinished();
+    void roundFinished(const FlowRoundSnapshot &snapshot);
     void imageReady(NodeBase *node, const HalconCpp::HImage &image);
     /// 任意节点有图像输出时发出（供运行界面按节点名推送；imageReady 仍保持末端语义）
     void imageAvailable(NodeBase *node, const HalconCpp::HImage &image);
@@ -393,6 +415,11 @@ private:
     QSet<NodeBase *> m_activeNodes;                                /// 本轮执行激活集合（条件分支）
     /// 模块号 -> 输出变量表（供后级参数引用 {模块号.参数名}，跨轮保留最近值）
     QHash<int, QHash<QString, QVariant>> m_nodeOutputVars;
+    /// 只含本轮已执行的模块（与参数引用跨轮缓存分离）；受图缓存锁保护。
+    QHash<int, QVariantMap> m_roundModuleVars;
+    quint64 m_roundSequence = 0;   // worker 单写，不随统计清零而复用轮次号
+    QMutex m_reportHandlerMutex;
+    RoundReportHandler m_roundReportHandler;
     /// 循环体节点集合（由 LoopNode 统一调度，主遍历跳过，P3）
     QSet<NodeBase *> m_loopBodyNodes;
     // ---- FR15.10 运行期子流程（worker 线程私有，语义同 m_loopBodyNodes）----

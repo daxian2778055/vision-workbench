@@ -731,12 +731,16 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
         QMutexLocker locker(&m_mutex);
         node = m_devices.value(deviceName, nullptr);
     }
-    if (!node || !node->isConnected()) return false;
+    if (!node || !node->isConnected()) {
+        CommunicationNodeBase::recordSendFailure(flow.get());
+        return false;
+    }
 
     // Modbus/PLC 是寄存器语义（写寄存器），没有「裸字节发送」。历史行为是一路投递到基类
     // onSendRequested 的空实现 → 静默 no-op：上层以为回写成功、设备其实什么都没收到。
     // 这里提前失败并留痕，让调用方（如「发送数据」算子）能正确上报失败。
     if (!node->supportsRawSend()) {
+        CommunicationNodeBase::recordSendFailure(flow.get());
         qWarning() << QStringLiteral("CommunicationManager: 该设备不支持原始字节发送"
                                      "（Modbus/PLC 请使用写寄存器）：")
                    << deviceName;
@@ -745,7 +749,8 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
 
     // 通过信号队列投递到节点线程执行实际 write（跨线程安全）
     // AH1b：流程归属随请求显式传入，去掉"先 set、后 request"两步之间的覆盖窗口。
-    node->requestSend(data, flow);
+    if (!node->requestSend(data, flow))
+        return false;
     // 兼容旧逻辑：数据写入参数供节点/UI 读取
     node->setParam(QStringLiteral("sendData"), QString::fromLatin1(data));
     emit dataSent(deviceName, data);
@@ -825,17 +830,20 @@ SendEvent *CommunicationManager::sendEvent(const QString &id) const
     return m_sendEvents.value(id, nullptr);
 }
 
-bool CommunicationManager::fireSendEvent(const QString &id, const QVariant &data)
+bool CommunicationManager::fireSendEvent(const QString &id, const QVariant &data,
+                                          const std::shared_ptr<FlowRunContext> &flow)
 {
     // 注意：必须在锁外调用 send()——send 内部会回调 sendData，而 sendData 会重新进入
     // 本锁（非递归锁），持锁调用会自死锁。
     SendEvent *ev = sendEvent(id);
     if (!ev)
         return false;
-    return ev->send(data);
+    return ev->send(data, flow);
 }
 
-int CommunicationManager::fireEnabledSendEvents(const QVariant &data)
+int CommunicationManager::fireEnabledSendEvents(const QVariant &data,
+                                                const std::shared_ptr<FlowRunContext> &flow,
+                                                const QString &flowName)
 {
     // 「每轮结束自动上报」的落点。先取 ID 快照（sendEventIds 内部短暂持锁），
     // 再在锁外逐个调用 fireSendEvent——原因同 fireSendEvent 的注释：
@@ -843,11 +851,50 @@ int CommunicationManager::fireEnabledSendEvents(const QVariant &data)
     const QStringList ids = sendEventIds();
     int sent = 0;
     for (const QString &id : ids) {
-        if (fireSendEvent(id, data)) {
+        auto *event = sendEvent(id);
+        if (!event || !event->enabled()
+            || (!event->flowName().isEmpty() && event->flowName() != flowName))
+            continue;
+        if (fireSendEvent(id, data, flow)) {
             ++sent;
         }
     }
     return sent;
+}
+
+bool CommunicationManager::postEnabledSendEvents(const QVariant &data, const QString &flowName,
+                                                  const std::shared_ptr<FlowRunContext> &flow)
+{
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_sendEvents.isEmpty())
+            return true;
+    }
+    auto reservation = CommunicationNodeBase::reserveSend(flow);
+    if (!reservation)
+        return false;
+    // 不用 BlockingQueuedConnection：GUI 收尾可能正在 join worker。
+    // reservation 在入队前已计数，worker 的轮末排空不会越过尚未处理的上报任务。
+    return QMetaObject::invokeMethod(this, [this, data, flowName, flow, reservation] {
+        try {
+            fireEnabledSendEvents(data, flow, flowName);
+        } catch (...) {
+            CommunicationNodeBase::recordSendFailure(flow.get());
+            qWarning() << "Automatic round report failed" << flowName;
+        }
+        reservation->complete();
+    }, Qt::QueuedConnection);
+}
+
+void CommunicationManager::renameSendEventFlow(const QString &oldName, const QString &newName)
+{
+    if (oldName.isEmpty() || newName.isEmpty() || oldName == newName)
+        return;
+    const QStringList ids = sendEventIds();
+    for (const QString &id : ids) {
+        if (auto *event = sendEvent(id); event && event->flowName() == oldName)
+            event->setFlowName(newName);
+    }
 }
 
 bool CommunicationManager::addSendEvent(SendEvent *event)

@@ -434,23 +434,13 @@ void GlobalCameraDialog::onApplyParams()
     params.triggerMode = m_triggerModeComboBox->currentText();
     params.triggerSource = m_triggerSourceComboBox->currentText();
     
-    void *hCamera = manager->getCameraHandle(cameraName);
-
-    // 设置参数（含内存缓存更新）
-    // P5：像素格式/曝光/增益失败必须让用户知道，不再无条件报"应用成功"
-    bool pixelFormatOk = true;
-    if (hCamera) {
-        unsigned int pfVal = static_cast<unsigned int>(m_pixelFormatComboBox->currentData().toULongLong());
-        if (pfVal != 0) {
-            QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(hCamera));
-            pixelFormatOk = GlobalCameraManager::writePixelFormatValue(hCamera, pfVal);
-        }
-    }
-    const bool paramsOk = manager->setCameraParams(cameraName, params);
-    if (pixelFormatOk && paramsOk)
+    // 所有硬件写入及缓存确认走同一入口，任一步失败都不能报告整组成功。
+    const unsigned int pfVal = static_cast<unsigned int>(m_pixelFormatComboBox->currentData().toULongLong());
+    const bool paramsOk = manager->setCameraParams(cameraName, params, pfVal);
+    if (paramsOk)
         emit logMessage(QString("%1 参数应用成功").arg(cameraName));
     else
         QMessageBox::warning(this, QStringLiteral("警告"),
                              QStringLiteral("部分参数写入设备失败，请检查相机是否支持该设置。\n"
-                                            "内存缓存已更新，当前显示值可能与实际硬件不一致。"));
+                                            "未确认整组生效，设备可能已应用部分设置，请读取参数核对。"));
 }

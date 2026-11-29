@@ -8,6 +8,12 @@
 #include <QLabel>
 #include <QSignalBlocker>
 #include <QLineEdit>
+#include <QSpinBox>
+#include <QCheckBox>
+
+namespace {
+constexpr int kMaxDataAgeMs = 24 * 60 * 60 * 1000; // 最长一天；更长的保留期用 0（不限时）
+}
 
 ReceiveDataNode::ReceiveDataNode(QObject *parent)
     : HalconNode(parent)
@@ -25,69 +31,81 @@ void ReceiveDataNode::init()
     m_params[QStringLiteral("deviceName")] = QString();
     m_params[QStringLiteral("filterPattern")] = QString();
     m_params[QStringLiteral("lastData")] = QString();
+    registerParams({
+        makeIntParam(QStringLiteral("maxDataAgeMs"), 5000, 0, kMaxDataAgeMs,
+                     QStringLiteral("数据有效期"), QStringLiteral("ms")),
+        makeBoolParam(QStringLiteral("requireNewData"), false, QStringLiteral("每次执行要求新数据"))
+    });
 
     // 连接 CommunicationManager 的 dataReceived 信号
     if (auto *cm = CommunicationManager::instance()) {
         connect(cm, &CommunicationManager::dataReceived,
-                this, &ReceiveDataNode::onDataReceived);
+                this, &ReceiveDataNode::onDataReceived, Qt::UniqueConnection);
+        connect(cm, &CommunicationManager::deviceDisconnected, this, [this](const QString &device) {
+            QMutexLocker locker(&m_receiveMutex);
+            if (device == getParam(QStringLiteral("deviceName")).toString().trimmed())
+                invalidateReceivedDataLocked();
+        });
     }
 }
 
 bool ReceiveDataNode::process()
 {
-    // 接收数据算子：不处理图像，只传递缓存数据
-    run();
-    return true;
+    return processDataOutputs();
 }
 
 void ReceiveDataNode::run(bool /*autoSwitch*/)
 {
-    // run 时不做实际读取 — 数据已在 onDataReceived 中缓存
-    // 将缓存数据放到输出
-    // 连接状态（r19 P2）：接收节点原先只看缓存值，断线后下游仍在用旧数据。
-    // 每轮刷新 connected，配合 lastDataTs / lastDataAgeMs 判断数据是否可信。
-    {
-        const QString dev = m_params.value(QStringLiteral("deviceName")).toString().trimmed();
-        m_params[QStringLiteral("connected")] =
-            !dev.isEmpty() &&
-            CommunicationManager::instance()->deviceInfo(dev).isConnected;
-    }
+    clearAllOutputData(); // 直接 run() 调试同样不得保留旧输出
+    QMutexLocker locker(&m_receiveMutex);
+    const auto params = m_params.snapshot();
+    const QString dev = params.value(QStringLiteral("deviceName")).toString().trimmed();
+    const bool connected = !dev.isEmpty()
+        && CommunicationManager::instance()->deviceInfo(dev).isConnected;
+    const qint64 ageMs = m_receivedAt.isValid() ? m_receivedAt.elapsed() : -1;
+    const int maxAgeMs = params.value(QStringLiteral("maxDataAgeMs"), 5000).toInt();
+    m_params[QStringLiteral("connected")] = connected;
+    m_params[QStringLiteral("lastDataAgeMs")] = ageMs;
 
-    // 断线即不输出（r19 复核 P2）：原先只把 connected/age 挂在参数上，下游不看就继续用旧值。
-    // 只在"配了设备名"时判定——没配设备名的场景（离线回放/测试）保持原行为。
-    {
-        const QString dev0 = m_params.value(QStringLiteral("deviceName")).toString().trimmed();
-        if (!dev0.isEmpty() && !m_params.value(QStringLiteral("connected")).toBool()) {
-            m_params[QStringLiteral("lastDataNote")] =
-                QStringLiteral("设备未连接，本轮不输出（避免下游用过期数据）");
-            return;
-        }
-        // 连通了、或干脆不再配设备名，都把"未连接"提示清掉（r19 复核 P3）：
-        // 原实现只在 dev0 非空时清，改配置（清空设备名）会把旧提示留在界面上。
-        {
-            const bool linked = m_params.value(QStringLiteral("connected")).toBool();
-            if (dev0.isEmpty() || linked)
-                m_params[QStringLiteral("lastDataNote")] = QString();
-        }
-    }
+    QString note;
+    if (!connected)
+        note = QStringLiteral("设备未连接，本轮不输出");
+    else if (ageMs < 0 || m_receivedData.isEmpty())
+        note = QStringLiteral("尚未接收到有效数据");
+    else if (maxAgeMs > 0 && ageMs > maxAgeMs)
+        note = QStringLiteral("接收数据已过期（%1 ms > %2 ms）").arg(ageMs).arg(maxAgeMs);
+    else if (params.value(QStringLiteral("requireNewData"), false).toBool()
+             && m_receiveSequence == m_consumedSequence)
+        note = QStringLiteral("尚未收到新数据，本轮不重复消费");
+    m_params[QStringLiteral("lastDataNote")] = note;
+    m_params[QStringLiteral("moduleStatus")] = note.isEmpty();
+    if (!note.isEmpty())
+        return;
 
-    QString lastData = m_params.value(QStringLiteral("lastData")).toString();
-    if (!lastData.isEmpty()) {
-        // 数据新鲜度（r19 P2）：原来每轮无条件输出缓存值，下游分不清"刚收到"还是"十分钟前"。
-        const QString tsStr = m_params.value(QStringLiteral("lastDataTs")).toString();
-        const QDateTime ts = QDateTime::fromString(tsStr, Qt::ISODateWithMs);
-        const qint64 ageMs = ts.isValid() ? ts.msecsTo(QDateTime::currentDateTimeUtc()) : -1;
-        m_params[QStringLiteral("lastDataAgeMs")] = ageMs;
+    auto dataObj = QSharedPointer<DataObject>::create();
+    dataObj->setData(QVariant(m_receivedData));
+    setOutputData(0, dataObj);
+    m_consumedSequence = m_receiveSequence;
+}
 
-        auto dataObj = QSharedPointer<DataObject>::create();
-        dataObj->setData(QVariant(lastData));
-        setOutputData(0, dataObj);
-    }
+void ReceiveDataNode::invalidateReceivedDataLocked()
+{
+    m_receivedData.clear();
+    m_receivedAt.invalidate();
+    m_params[QStringLiteral("lastData")] = QString();
+    m_params[QStringLiteral("lastDataTs")] = QString();
+    m_params[QStringLiteral("lastDataAgeMs")] = -1;
 }
 
 void ReceiveDataNode::setParam(const QString &name, const QVariant &value)
 {
-    // 只写参数表（基类加锁 + 校验），不再维护无锁成员镜像
+    if (name == QStringLiteral("deviceName") || name == QStringLiteral("filterPattern")) {
+        QMutexLocker locker(&m_receiveMutex);
+        if (getParam(name) != value)
+            invalidateReceivedDataLocked();
+        HalconNode::setParam(name, value);
+        return;
+    }
     HalconNode::setParam(name, value);
 }
 
@@ -103,8 +121,10 @@ void ReceiveDataNode::onDataReceived(const QString &deviceName, const QByteArray
     // （如参数引用写回 setParam），原先直接读成员是无保护跨线程读；参数表自带锁。
     // 另外 filterPattern 被用于"判前缀 + 按长度剥离"两处，必须取自同一份快照，
     // 否则中途被改会出现"按新前缀判过、却按旧前缀长度剥离"的错位。
-    const QString boundDevice = getParam(QStringLiteral("deviceName")).toString();
-    const QString filterPattern = getParam(QStringLiteral("filterPattern")).toString();
+    QMutexLocker locker(&m_receiveMutex);
+    const auto params = m_params.snapshot();
+    const QString boundDevice = params.value(QStringLiteral("deviceName")).toString().trimmed();
+    const QString filterPattern = params.value(QStringLiteral("filterPattern")).toString();
 
     if (deviceName != boundDevice) return;
 
@@ -124,6 +144,10 @@ void ReceiveDataNode::onDataReceived(const QString &deviceName, const QByteArray
         outputData = text.mid(filterPattern.length()).trimmed();
     }
 
+    if (outputData.isEmpty()) return;
+    m_receivedData = outputData;
+    m_receivedAt.start();
+    ++m_receiveSequence;
     m_params[QStringLiteral("lastData")] = outputData;
     // 收数时间（r19 P2）：run() 据此算年龄，下游能判新鲜度
     m_params[QStringLiteral("lastDataTs")] =
@@ -148,6 +172,23 @@ QWidget *ReceiveDataNode::createParamPanel()
     filterEdit->setText(getParam(QStringLiteral("filterPattern")).toString());
     layout->addWidget(filterEdit);
 
+    layout->addWidget(new QLabel(QStringLiteral("数据有效期(ms，0 表示不限，最长 24 小时):")));
+    auto *ageSpin = new QSpinBox(panel);
+    ageSpin->setObjectName(QStringLiteral("maxDataAgeMs"));
+    ageSpin->setRange(0, kMaxDataAgeMs);
+    ageSpin->setValue(getParam(QStringLiteral("maxDataAgeMs")).toInt());
+    layout->addWidget(ageSpin);
+    connect(ageSpin, &QSpinBox::valueChanged, this, [this](int value) {
+        setParam(QStringLiteral("maxDataAgeMs"), value);
+    });
+    auto *requireNew = new QCheckBox(QStringLiteral("每次执行要求新数据"), panel);
+    requireNew->setObjectName(QStringLiteral("requireNewData"));
+    requireNew->setChecked(getParam(QStringLiteral("requireNewData")).toBool());
+    layout->addWidget(requireNew);
+    connect(requireNew, &QCheckBox::toggled, this, [this](bool value) {
+        setParam(QStringLiteral("requireNewData"), value);
+    });
+
     layout->addWidget(new QLabel(QStringLiteral("\u8BF4\u660E: \u63A5\u6536\u5230\u7ED1\u5B9A\u8BBE\u5907\u7684\u6570\u636E\u540E\uFF0C"
         "\u5728\u4E0B\u6B21\u6D41\u7A0B\u6267\u884C\u65F6\u5C06\u6570\u636E\u4F20\u9012\u5230\u8F93\u51FA\u7AEF\u53E3\u3002")));
     layout->addStretch();
@@ -166,6 +207,14 @@ QWidget *ReceiveDataNode::createParamPanel()
 void ReceiveDataNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
+    if (auto *spin = panel->findChild<QSpinBox *>(QStringLiteral("maxDataAgeMs"))) {
+        QSignalBlocker blocker(spin);
+        spin->setValue(getParam(QStringLiteral("maxDataAgeMs")).toInt());
+    }
+    if (auto *check = panel->findChild<QCheckBox *>(QStringLiteral("requireNewData"))) {
+        QSignalBlocker blocker(check);
+        check->setChecked(getParam(QStringLiteral("requireNewData")).toBool());
+    }
 
     auto *combo = panel->findChild<QComboBox *>(QStringLiteral("receiveDataDeviceCombo"));
     if (combo) {
@@ -203,6 +252,10 @@ QJsonObject ReceiveDataNode::toJson() const
 void ReceiveDataNode::fromJson(const QJsonObject &json)
 {
     HalconNode::fromJson(json);   // deviceName/filterPattern 由基类从 params 恢复（唯一来源）
+    {
+        QMutexLocker locker(&m_receiveMutex);
+        invalidateReceivedDataLocked(); // 保存的 lastData 不是本次连接的有效报文
+    }
     // 兼容更早方案：两个键曾只存在顶层（无 params 段）。旧实现均为**无默认值**的 toString()
     // → 键缺失/非字符串 ⇒ 空串（清掉绑定/前缀），故此处同样无条件重置（isString 保住"显式空串"语义）。
     if (!json.contains(QStringLiteral("params"))) {
