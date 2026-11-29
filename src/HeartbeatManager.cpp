@@ -5,14 +5,14 @@
 #include <QJsonArray>
 #include <QJsonObject>
 
+// AH9m：原裸指针 DCLP 无原子保护，工作线程与 GUI 首次并发进入会双重构造。
+// C++11 函数内静态指针的初始化由编译器保证线程安全，且常驻不析构。
 HeartbeatManager *HeartbeatManager::s_instance = nullptr;
 
 HeartbeatManager *HeartbeatManager::instance()
 {
-    if (!s_instance) {
-        s_instance = new HeartbeatManager();
-    }
-    return s_instance;
+    static HeartbeatManager *s_inst = new HeartbeatManager();
+    return s_inst;
 }
 
 HeartbeatManager::HeartbeatManager(QObject *parent)

@@ -1029,9 +1029,11 @@ void CommunicationManager::fromJson(const QJsonObject &json)
         oldNodes = m_devices.values();
         m_devices.clear();
         m_deviceInfos.clear();
-        for (auto &e : m_receiveEvents) { if (e) delete e.data(); }
+        // AH9n：原实现持锁同步 delete 事件对象，而路由侧可能仍持裸指针正在解析；
+        // 改为 deleteLater，对象在事件循环里回收，QPointer 届时自动置空。
+        for (auto &e : m_receiveEvents) { if (e) e->deleteLater(); }
         m_receiveEvents.clear();
-        for (auto &e : m_sendEvents) { if (e) delete e.data(); }
+        for (auto &e : m_sendEvents) { if (e) e->deleteLater(); }
         m_sendEvents.clear();
     }
     for (auto &n : oldNodes) {

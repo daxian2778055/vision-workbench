@@ -1655,6 +1655,12 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "串口 IO 操作须有界等待，不得阻塞 GUI 无限期");
     QVERIFY2(agSrc("src/main.cpp").contains(QStringLiteral("purgeFuture->waitForFinished")),
              "后台数据库 purge 须在退出前排空");
+    QVERIFY2(agSrc("src/main.cpp").contains(QStringLiteral("g_logShutdown"))
+             && agSrc("src/HeartbeatManager.cpp").contains(QStringLiteral("AH9m")),
+             "退出后日志处理器早退；心跳单例初始化线程安全");
+    QVERIFY2(agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9n"))
+             && agSrc("src/CommunicationManager.cpp").count(QStringLiteral("delete ev.data()")) == 2,
+             "方案载入时事件对象改延迟删除，避免裸指针竞态");
     // AG5e/f：CSV 公式起始字符与回滚删除可见性
     QVERIFY2(ahHead("include/CsvEscape.h").contains(QStringLiteral("cp == '\\n'"))
              && ahHead("include/CsvEscape.h").contains(QStringLiteral("0xFF1D")),

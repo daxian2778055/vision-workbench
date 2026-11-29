@@ -27,6 +27,7 @@
 #include <csignal>
 #include <cstring>
 #include <string>
+#include <atomic>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 #include <windows.h>
@@ -46,6 +47,8 @@ QMutex g_crashMutex;
 /// AH9i：信号处理器专用的**启动时预开**裸句柄。信号上下文禁止 Qt 文件/字符串/锁操作，
 /// 只能在预开句柄上做定长 WriteFile。
 HANDLE g_signalLogHandle = INVALID_HANDLE_VALUE;
+/// AH9l：事件循环退出后置位；此后任何 qWarning 不再触碰可能已析构的静态 QFile/QMutex。
+std::atomic<bool> g_logShutdown{false};
 
 namespace {
 
@@ -111,6 +114,9 @@ void crashLogHandler(QtMsgType type, const QMessageLogContext &ctx, const QStrin
     };
     int idx = qBound(0, static_cast<int>(type), 4);
 
+    // AH9l：QApplication 已拆后静态日志资源进入析构，消息处理器必须早退。
+    if (g_logShutdown.load(std::memory_order_acquire))
+        return;
     TryLocker locker(g_crashMutex);
     // 拿不到锁就别写同一个 static QFile（r19 P2 复核）：没有互斥保护的文件句柄
     // 多线程同时写会交错甚至崩，宁可只留 stderr。
@@ -591,6 +597,7 @@ int main(int argc, char *argv[])
             QTimer::singleShot(0, &w, &MainWindow::maybeShowWelcomeOnStartup);
 
         int result = a.exec();
+        g_logShutdown.store(true, std::memory_order_release);
         a.removeNativeEventFilter(&activateFilter);
 #ifndef QT_NO_DEBUG
         VFP_DEBUG << "Event loop exited with result:" << result;
