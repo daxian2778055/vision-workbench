@@ -160,8 +160,17 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
     }
     // AG5b：落点校验被拒时清理已复制文件、不改写参数，并向调用方返回失败
     if (pathRejected) {
-        for (const QString &gone : createdTargets)
-            QFile::remove(gone);
+        // AG5f：回滚删除失败必须可见——否则打包已报失败，现场却不知道还有残留文件。
+        QStringList notRemoved;
+        for (const QString &gone : createdTargets) {
+            if (!QFile::remove(gone))
+                notRemoved << gone;
+        }
+        if (!notRemoved.isEmpty()) {
+            r.error += QStringLiteral("；另有 %1 个已复制的文件未能删除，请手动清理：%2")
+                           .arg(notRemoved.size())
+                           .arg(notRemoved.join(QStringLiteral(", ")));
+        }
         r.copied.clear();
         r.ok = false;
         return r;

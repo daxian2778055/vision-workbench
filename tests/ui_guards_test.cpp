@@ -1569,6 +1569,12 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         f.close();
         return s;
     };
+    // AG5e/f：CSV 公式起始字符与回滚删除可见性
+    QVERIFY2(ahHead("include/CsvEscape.h").contains(QStringLiteral("cp == '\\n'"))
+             && ahHead("include/CsvEscape.h").contains(QStringLiteral("0xFF1D")),
+             "CSV 防护须含行馈与全角公式起始字符");
+    QVERIFY2(agSrc("src/ProjectPackager.cpp").count(QStringLiteral("notRemoved << gone;")) >= 2,
+             "两条回滚路径都须汇总删除失败目标并在错误中可见");
     QVERIFY2(agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("if (fi.exists())"))
              && agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("finalPath = resolveFinalPath(candidateAbs);")),
              "目标文件已存在时必须校验文件本身，不能只解析父目录");

@@ -11,11 +11,16 @@ inline QString csvField(const QString &s)
     QString v = s;
     if (!v.isEmpty()) {
         const QChar first = v.at(0);
-        if (first == QLatin1Char('=') || first == QLatin1Char('+')
-            || first == QLatin1Char('-') || first == QLatin1Char('@')
-            || first == QLatin1Char('\t') || first == QLatin1Char('\r')) {
+        // AG5e：补 \n（OWASP 明列的公式注入起始字符）与常见全角形态；
+        // 中文/全角标点在部分 locale 的 Excel/WPS 会被当公式起始，一并置成文本。
+        const ushort cp = first.unicode();
+        const bool formulaStart =
+            cp == '=' || cp == '+' || cp == '-' || cp == '@'
+            || cp == '\t' || cp == '\r' || cp == '\n'
+            || cp == 0xFF1D /* ＝ */ || cp == 0xFF0B /* ＋ */
+            || cp == 0xFF0D /* － */ || cp == 0xFF20 /* ＠ */;
+        if (formulaStart)
             v.prepend(QLatin1Char('\''));
-        }
     }
     if (v.contains(QLatin1Char('"')) || v.contains(QLatin1Char(','))
         || v.contains(QLatin1Char('\n')) || v.contains(QLatin1Char('\r'))) {
