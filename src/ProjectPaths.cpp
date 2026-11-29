@@ -68,11 +68,21 @@ bool isInsideSchemeByCanonical(const QString &candidateAbs, const QString &schem
     QFileInfo fi(candidateAbs);
     // AG5：canonicalFilePath 在 Windows 不解析 junction（PathSafety.h 已实证），
     // 必须走 GetFinalPathNameByHandleW 那套解析真实落点，解析失败一律拒绝。
-    const QString parentReal = resolveFinalPath(fi.absolutePath());
     const QString schemeReal = resolveFinalPath(schemeBaseDir(schemeFilePath));
-    if (parentReal.isEmpty() || schemeReal.isEmpty())
+    if (schemeReal.isEmpty())
         return false;
-    const QString finalPath = QDir(parentReal).filePath(fi.fileName());
+    // AG5c：目标文件已存在时校验文件本身——它自身可能是符号链接指向方案外，
+    // 只解析父目录会放行。仅在目标不存在时回退到"父目录真实路径 + 文件名"。
+    QString finalPath;
+    if (fi.exists())
+        finalPath = resolveFinalPath(candidateAbs);
+    else {
+        const QString parentReal = resolveFinalPath(fi.absolutePath());
+        if (!parentReal.isEmpty())
+            finalPath = QDir(parentReal).filePath(fi.fileName());
+    }
+    if (finalPath.isEmpty())
+        return false;
     return sameOrInsideDir(finalPath, schemeReal);
 }
 

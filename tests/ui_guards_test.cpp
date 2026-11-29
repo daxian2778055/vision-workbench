@@ -1569,6 +1569,12 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         f.close();
         return s;
     };
+    QVERIFY2(agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("if (fi.exists())"))
+             && agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("finalPath = resolveFinalPath(candidateAbs);")),
+             "目标文件已存在时必须校验文件本身，不能只解析父目录");
+    QVERIFY2(agSrc("src/ProjectPackager.cpp").contains(QStringLiteral("pathRejected = true;"))
+             && agSrc("src/ProjectPackager.cpp").count(QStringLiteral("pathRejected = true;")) >= 2,
+             "路径拒绝与普通复制失败都必须传播到外层返回失败");
     QVERIFY2(agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("resolveFinalPath(fi.absolutePath())"))
              && agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("resolveFinalPath(schemeBaseDir(schemeFilePath))")),
              "目录内判定必须用 resolveFinalPath，不能用不解析 junction 的 canonicalFilePath");

@@ -106,6 +106,8 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
             return;
         }
         if (!QFile::copy(fi.absoluteFilePath(), target)) {
+            // AG5d：普通复制失败同样必须传到外层，否则 r.ok=true 会虚报打包成功。
+            pathRejected = true;
             r.error = QStringLiteral("复制失败：%1 → %2").arg(fi.absoluteFilePath(), target);
             QStringList notRemoved;
             for (const QString &gone : createdTargets) {
