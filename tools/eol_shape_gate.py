@@ -78,7 +78,9 @@ import sys
 # tests/latest_frame_queue_test.cpp（纯数据面与其单测），tracked 同步到 763。
 # Re-frozen at 2026-11-28 227 -> 228：AG6 新增 docs/performance_baseline.md，
 # 由编辑工具以 LF 落盘；tracked 同步到 764。
-EXPECTED_TOOL_WRITTEN = 228
+# Re-frozen at 2026-11-29 228 -> 230：新增 include/CameraAcquisitionRestart.h 与
+# tests/reliability_regression_test.cpp，由编辑工具以 LF 落盘；tracked 同步到 766。
+EXPECTED_TOOL_WRITTEN = 230
 TAG = "EOL"
 
 
