@@ -1378,6 +1378,15 @@
       "package_dir": "dist/VisionFlowPlatform-rc-20261129",
       "recorded_at": "2026-11-29",
       "recorded_note": "修复全新启动恢复基线空指针崩溃后的可运行包；GUI 实测持续运行，离线自检 0 失败，DeepOCR 合成图识别通过，exe 内嵌 HEAD 版本 yes。"
+    },
+    {
+      "tag": "rc-20261129.1",
+      "commit": "778daba7e785f4fb340ac98ec22260c62faba58a",
+      "exe_md5": "f26e73e4b4e6d775b7a0ccc9f3d33718",
+      "exe_bytes": 13223936,
+      "package_dir": "dist/VisionFlowPlatform-rc-20261129.1",
+      "recorded_at": "2026-11-29",
+      "recorded_note": "含通信轮次报表与可靠性加固的新包；GUI 实测持续运行，离线自检 0 失败，DeepOCR 合成图识别通过，exe 内嵌 HEAD 版本 yes。"
     }
   ],
   "legacy_backfilled": [
