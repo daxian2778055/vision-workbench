@@ -1561,7 +1561,7 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(ahMainWindow.contains(QStringLiteral("m_recovery.markSaved(projectManager()->buildProjectJson(m_flowScenes))"))
              && ahMainWindow.count(QStringLiteral("m_recovery.markSaved(m_projectManager->buildProjectJson")) == 1,
              "构造期建立恢复基线必须走懒创建入口，避免全新启动空指针崩溃");
-    // AG4：路径与导入导出边界
+    // AG4/AG5：路径与导入导出边界
     const auto agSrc = [](const char *path) {
         QFile f(QStringLiteral(SRC_DIR "/") + QString::fromLatin1(path));
         f.open(QIODevice::ReadOnly | QIODevice::Text);
@@ -1569,6 +1569,12 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         f.close();
         return s;
     };
+    QVERIFY2(agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("resolveFinalPath(fi.absolutePath())"))
+             && agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("resolveFinalPath(schemeBaseDir(schemeFilePath))")),
+             "目录内判定必须用 resolveFinalPath，不能用不解析 junction 的 canonicalFilePath");
+    QVERIFY2(agSrc("src/ProjectPackager.cpp").contains(QStringLiteral("pathRejected = true;"))
+             && agSrc("src/ProjectPackager.cpp").contains(QStringLiteral("if (pathRejected) {")),
+             "打包落点被拒必须传回外层清理并返回失败，不能显示打包完成");
     QVERIFY2(agSrc("src/InspectionResultDialog.cpp").contains(QStringLiteral("csvField(item->text())"))
              && agSrc("src/ResultTablePanel.cpp").contains(QStringLiteral("return csvField(s);")),
              "两处结果 CSV 导出必须复用含公式注入防护的统一转义");

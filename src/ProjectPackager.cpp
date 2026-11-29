@@ -52,6 +52,7 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
     // 本轮已复制出来的目标（2026-10-29 r15 P2-13）：失败时删掉，否则残留文件会把
     // 下一轮成功的拷贝挤成 name_2.ext
     QStringList createdTargets;
+    bool pathRejected = false;
     const QString schemeRealForPack = resolveFinalPath(schemeDir);
     // T2：单参数处理收成一份，既走 ParamSpec::FilePath，也补扫无规格节点的 filePath。
     auto processParam = [&](NodeBase *node, const QString &paramName) {
@@ -99,7 +100,9 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
         }
         // AG4c：assets 目标也必须按真实落点校验——assetsDir 内的 junction 会把复制写到方案外。
         if (!ProjectPaths::isInsideSchemeByCanonical(target, schemeFilePath)) {
+            // AG5b：失败必须传回外层——只 return 出 lambda，外层仍会 r.ok=true 并显示打包完成。
             r.error = QStringLiteral("复制目标经目录联接指向方案目录之外，已拒绝：%1").arg(target);
+            pathRejected = true;
             return;
         }
         if (!QFile::copy(fi.absoluteFilePath(), target)) {
@@ -152,6 +155,14 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
         // MVS/Halcon 图像源本地文件模式无 ParamSpec，但 filePath 是真实依赖
         if (!filePathSpecSeen && node->getParam(QStringLiteral("filePath")).isValid())
             processParam(node, QStringLiteral("filePath"));
+    }
+    // AG5b：落点校验被拒时清理已复制文件、不改写参数，并向调用方返回失败
+    if (pathRejected) {
+        for (const QString &gone : createdTargets)
+            QFile::remove(gone);
+        r.copied.clear();
+        r.ok = false;
+        return r;
     }
     // 全部复制成功后统一改写（P2-13）：失败时不会留下半套路径
     for (const PendingRewrite &w : pending) {

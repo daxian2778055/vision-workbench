@@ -1,4 +1,5 @@
 #include "ProjectPaths.h"
+#include "PathSafety.h"   // AG5：解析 junction/reparse 的真实落点，canonicalFilePath 不解析 junction
 
 #include "HalconNode.h"
 #include "MvsImageSourceNode.h"
@@ -65,18 +66,14 @@ QString schemeBaseDir(const QString &schemeFilePath)
 bool isInsideSchemeByCanonical(const QString &candidateAbs, const QString &schemeFilePath)
 {
     QFileInfo fi(candidateAbs);
-    // 目标文件可能尚未存在：用父目录的真实路径 + 文件名拼出最终落点。
-    QString finalPath = fi.canonicalFilePath();
-    if (finalPath.isEmpty()) {
-        const QString parent = QFileInfo(fi.absolutePath()).canonicalFilePath();
-        if (parent.isEmpty())
-            return false;
-        finalPath = QDir(parent).filePath(fi.fileName());
-    }
-    const QString schemeDir = QFileInfo(schemeBaseDir(schemeFilePath)).canonicalFilePath();
-    if (schemeDir.isEmpty())
+    // AG5：canonicalFilePath 在 Windows 不解析 junction（PathSafety.h 已实证），
+    // 必须走 GetFinalPathNameByHandleW 那套解析真实落点，解析失败一律拒绝。
+    const QString parentReal = resolveFinalPath(fi.absolutePath());
+    const QString schemeReal = resolveFinalPath(schemeBaseDir(schemeFilePath));
+    if (parentReal.isEmpty() || schemeReal.isEmpty())
         return false;
-    return sameOrInsideDir(finalPath, schemeDir);
+    const QString finalPath = QDir(parentReal).filePath(fi.fileName());
+    return sameOrInsideDir(finalPath, schemeReal);
 }
 
 PathScope classifySchemePath(const QString &raw, const QString &schemeFilePath)
