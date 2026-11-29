@@ -16,7 +16,8 @@ namespace ProjectPaths {
 
 namespace {
 
-QString s_currentSchemeFilePath;   // 进程级方案基目录快照位，各访问器内互斥
+QString s_currentSchemeFilePath;   // 进程级方案基目录快照位
+QMutex g_schemePathMutex;          // AH8j：读写双方必须共用这一把锁
 
 /// 目录内判定：cleanPath 后大小写不敏感的「同一目录或前缀成子路径」测试。
 /// 头长度判断先行，杜绝前缀沾边（C:/plan !== C:/plan_other）与斜杠方向差。
@@ -119,15 +120,15 @@ QString resolveSchemePath(const QString &raw, const QString &schemeFilePath)
 
 void setCurrentSchemeFilePath(const QString &path)
 {
-    static QMutex s_mutex;
-    QMutexLocker locker(&s_mutex);
+    // AH8j：原实现两个访问器各持一把函数内静态 QMutex，读写从未真正互斥；
+    // QString 隐式共享并发 detach/realloc 是 UB。统一用文件级唯一锁。
+    QMutexLocker locker(&g_schemePathMutex);
     s_currentSchemeFilePath = path;
 }
 
 QString currentSchemeFilePath()
 {
-    static QMutex s_mutex;
-    QMutexLocker locker(&s_mutex);
+    QMutexLocker locker(&g_schemePathMutex);
     return s_currentSchemeFilePath;
 }
 

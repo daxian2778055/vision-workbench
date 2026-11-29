@@ -353,6 +353,9 @@ QSqlDatabase AppDatabase::threadDatabase() const
     //（数量有界，且这些线程目前不写库）。
     if (QThread *self = QThread::currentThread()) {
         QObject::connect(self, &QThread::finished, this, [name]() {
+            // AH8h：QSqlDatabase 注册表非线程安全；threadDatabase 全程持 s_connMutex，
+            // 这条 DirectConnection 清理必须同锁，否则与后台线程的 addDatabase 数据竞争。
+            QMutexLocker connLocker(&s_connMutex);
             if (QSqlDatabase::contains(name))
                 QSqlDatabase::removeDatabase(name);
         }, Qt::DirectConnection);

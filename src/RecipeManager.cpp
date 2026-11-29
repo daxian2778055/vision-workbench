@@ -16,8 +16,10 @@
 
 RecipeManager *RecipeManager::instance()
 {
-    static RecipeManager s_instance;
-    return &s_instance;
+    // AH8i：原函数内静态对象会在进程退出时析构，析构里 saveToStorage() 又要访问
+    // SessionManager 静态单例；跨 TU 析构顺序未定 = UAF。与其它管理器一致改为常驻分配。
+    static RecipeManager *s_instance = new RecipeManager();
+    return s_instance;
 }
 
 RecipeManager::RecipeManager(QObject *parent)

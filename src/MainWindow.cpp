@@ -1258,7 +1258,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
                         allOk = runNode->execute() && allOk;
                         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
                     }
-                    if (runNode && m_imageView)
+                    if (runNode && m_imageView && m_imageDisplay)
                         m_imageDisplay->displayNodeOutput(runNode);
                     refreshLocalImagePanel(runNode);
                     logMessage(allOk ? tr("本地图全部运行完成（%1 张）").arg(count)
@@ -2055,11 +2055,14 @@ MainWindow::~MainWindow()
     }
     m_flowExecutors.clear();
     m_executor = nullptr;   // 已随列表摘除，置空避免悬垂
+    bool teardownTimedOut = false;
     for (auto &token : allTokens) {
         // 先等后台收尾（r19 P1-15）：令牌析构不再同步等，紧接着 qDeleteAll(m_flowScenes)
         // 会让仍在跑的线程访问已释放的节点。等不到才放弃（留痕）。
-        if (token && !token->waitForFinish(15000))
+        if (token && !token->waitForFinish(15000)) {
             VFP_DEBUG << "FlowExecutor teardown timed out before scene deletion";
+            teardownTimedOut = true;   // AH8g：超时后绝不能删场景
+        }
         token.reset();      // 最后一个令牌释放 ⇒ 令牌执行收尾
     }
     // 先断开场景 → 本窗的全部信号：下面先 delete ui、再 qDeleteAll(m_flowScenes)，
@@ -2070,7 +2073,17 @@ MainWindow::~MainWindow()
             QObject::disconnect(scene, nullptr, this, nullptr);
     }
     delete ui;
-    qDeleteAll(m_flowScenes);
+    if (teardownTimedOut) {
+        // AH8g：仍有工作线程持节点裸指针，删除场景 = UAF。脱离父子链后放弃回收，
+        // 由进程退出统一收回，与 FlowExecutorToken 的"绝不硬杀"纪律一致。
+        for (FlowScene *scene : m_flowScenes) {
+            if (scene)
+                scene->setParent(nullptr);
+        }
+        VFP_DEBUG << "FlowExecutor 收尾超时，放弃删除流程场景以避免工作线程 UAF";
+    } else {
+        qDeleteAll(m_flowScenes);
+    }
     m_flowScenes.clear();
     delete m_imageView;
 }
@@ -3707,7 +3720,9 @@ bool MainWindow::runWithBusyFeedback(const QString &what, bool quiet,
         if (ui && ui->statusBar)
             ui->statusBar->showMessage(what);
         QApplication::setOverrideCursor(Qt::WaitCursor);
-        QApplication::processEvents();   // 先把提示/光标绘制出来，再进入同步执行
+        // AH8e：这里泵事件时若处理用户输入，fn() 捕获的裸 node 可能在 processEvents
+        // 与 fn() 之间被 removeNode 删除（UAF）。只刷新绘制、不接受用户输入。
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     }
     fn();
     if (!quiet) {

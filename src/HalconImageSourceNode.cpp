@@ -1089,17 +1089,25 @@ QWidget *HalconImageSourceNode::createParamPanel()
         VisionWorkbenchStyle::markInputDirty(frameRateEdit, false);
     };
     
+    // AH8a：三参数 connect 没有 context，sender（面板控件）销毁才断连；节点先删而面板
+    // 因 WA_DeleteOnClose 晚一回合销毁时，lambda 里的裸 this 就是 UAF。
+    // 守卫必须在这些 connect **之前**建立并按值捕获，才能覆盖全部 lambda。
+    QPointer<HalconImageSourceNode> panelSelfGuard(this);
+
     // 连接信号
-    connect(sourceTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int index) {
+    connect(sourceTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+        if (!panelSelfGuard) return;
         int type = sourceTypeCombo->currentData().toInt();
         setParam("sourceType", type);
     });
     
-    connect(filePathEdit, &QLineEdit::textChanged, [=](const QString &text) {
+    connect(filePathEdit, &QLineEdit::textChanged, panel, [=](const QString &text) {
+        if (!panelSelfGuard) return;
         setParam("filePath", text);
     });
     
-    connect(browseButton, &QPushButton::clicked, [=]() {
+    connect(browseButton, &QPushButton::clicked, panel, [=]() {
+        if (!panelSelfGuard) return;
         QFileDialog dialog(nullptr);
         dialog.setFileMode(QFileDialog::ExistingFile);
         dialog.setNameFilter("Image files (*.bmp *.jpg *.jpeg *.png *.tiff *.tif)");
@@ -1112,12 +1120,14 @@ QWidget *HalconImageSourceNode::createParamPanel()
         }
     });
     
-    connect(fileModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int index) {
+    connect(fileModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+        if (!panelSelfGuard) return;
         bool isDir = fileModeCombo->currentData().toBool();
         setParam("isDirectory", isDir);
     });
     
-    connect(cameraSelectCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int index) {
+    connect(cameraSelectCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+        if (!panelSelfGuard) return;
         QString cameraName = cameraSelectCombo->currentText();
         setSelectedCamera(cameraName);
     });
@@ -1188,7 +1198,8 @@ QWidget *HalconImageSourceNode::createParamPanel()
     // 连接刷新相机按钮
     connect(refreshCameraButton, &QPushButton::clicked, refreshCameras);
     
-    connect(triggerModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int index) {
+    connect(triggerModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+        if (!panelSelfGuard) return;
         int mode = triggerModeCombo->currentData().toInt();
         setParam("triggerMode", mode);
     });

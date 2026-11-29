@@ -44,6 +44,9 @@ bool GlobalTriggerManager::setStringTrigger(const QString &triggerChar, const QS
 {
     if (triggerChar.isEmpty() || flowName.isEmpty()) return false;
 
+    // AH8m：持锁 emit 会让新增的 UI 同步槽回锁同一把非递归 QMutex 自死锁。
+    QString addedId;
+    {
     QMutexLocker locker(&m_mutex);
 
     // 前缀歧义闸：匹配侧（onDataReceived）的语义是「全串等值或前缀命中、首个匹配赢」。
@@ -75,7 +78,9 @@ bool GlobalTriggerManager::setStringTrigger(const QString &triggerChar, const QS
 
     m_stringTriggers[triggerChar] = entry;
     m_allTriggers[entry.id] = entry;
-    emit triggerAdded(entry.id);
+    addedId = entry.id;
+    }
+    if (!addedId.isEmpty()) emit triggerAdded(addedId);
     return true;
 }
 
@@ -83,13 +88,15 @@ bool GlobalTriggerManager::removeStringTrigger(const QString &triggerChar)
 {
     if (triggerChar.isEmpty()) return false;
 
-    QMutexLocker locker(&m_mutex);
-
-    if (!m_stringTriggers.contains(triggerChar)) return false;
-    QString id = m_stringTriggers[triggerChar].id;
-    m_allTriggers.remove(id);
-    m_stringTriggers.remove(triggerChar);
-    emit triggerRemoved(id);
+    QString removedId;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (!m_stringTriggers.contains(triggerChar)) return false;
+        removedId = m_stringTriggers[triggerChar].id;
+        m_allTriggers.remove(removedId);
+        m_stringTriggers.remove(triggerChar);
+    }
+    emit triggerRemoved(removedId);   // AH8m：锁外 emit
     return true;
 }
 
@@ -105,6 +112,8 @@ bool GlobalTriggerManager::setEventTrigger(const QString &eventId, const QString
 {
     if (eventId.isEmpty() || flowName.isEmpty()) return false;
 
+    QString addedId;
+    {
     QMutexLocker locker(&m_mutex);
 
     TriggerEntry entry;
@@ -121,7 +130,9 @@ bool GlobalTriggerManager::setEventTrigger(const QString &eventId, const QString
 
     m_eventTriggers[eventId] = entry;
     m_allTriggers[entry.id] = entry;
-    emit triggerAdded(entry.id);
+    addedId = entry.id;
+    }
+    if (!addedId.isEmpty()) emit triggerAdded(addedId);   // AH8m：锁外 emit
     return true;
 }
 
@@ -129,13 +140,15 @@ bool GlobalTriggerManager::removeEventTrigger(const QString &eventId)
 {
     if (eventId.isEmpty()) return false;
 
-    QMutexLocker locker(&m_mutex);
-
-    if (!m_eventTriggers.contains(eventId)) return false;
-    QString id = m_eventTriggers[eventId].id;
-    m_allTriggers.remove(id);
-    m_eventTriggers.remove(eventId);
-    emit triggerRemoved(id);
+    QString removedId;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (!m_eventTriggers.contains(eventId)) return false;
+        removedId = m_eventTriggers[eventId].id;
+        m_allTriggers.remove(removedId);
+        m_eventTriggers.remove(eventId);
+    }
+    emit triggerRemoved(removedId);   // AH8m：锁外 emit
     return true;
 }
 

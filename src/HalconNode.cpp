@@ -993,8 +993,12 @@ QWidget *HalconNode::createParamPanel()
         // Add a default label
         QLabel *label = new QLabel("No additional parameters available for this node");
         
+        // AH8c：三参数 connect 无 context，守卫必须前置才能覆盖这条 lambda。
+        QPointer<HalconNode> selfGuard(this);
+
         // 连接输入图像选择信号
-        connect(inputImageCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int index) {
+        connect(inputImageCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+            if (!selfGuard) return;
             QVariant data = inputImageCombo->itemData(index);
             if (data.canConvert<QPair<NodeBase*, int>>()) {
                 QPair<NodeBase*, int> pair = data.value<QPair<NodeBase*, int>>();
@@ -1013,8 +1017,7 @@ QWidget *HalconNode::createParamPanel()
         
         // 延迟初始化输入图像下拉菜单，确保能获取到场景
         // 上下文对象=inputImageCombo：面板销毁时这条待定定时器必须一起取消（推进计划 §3.26 U-20）
-        QPointer<HalconNode> selfGuard(this);   // 节点可先于面板销毁（FlowScene::removeNode），U-20
-        QTimer::singleShot(100, inputImageCombo, [=]() {
+        QTimer::singleShot(100, inputImageCombo, [=]() {   // AH8c：selfGuard 已前置
             if (!selfGuard) {
                 return;              // 节点已亡：这次延迟初始化不再有意义
             }

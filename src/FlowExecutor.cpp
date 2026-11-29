@@ -489,15 +489,21 @@ FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked()
 
 void FlowExecutor::pauseExecution()
 {
-    QMutexLocker locker(&m_mutex);
-    if (m_runContext->state() == ExecutionState::Running) {
-        setRunState(ExecutionState::Paused);
-        // 唤醒正在可取消等待中的阻塞节点（延时等），使其停止计时并等待恢复（P5）
-        m_waitCondition.wakeAll();
-        // 注意：此处只表示"暂停请求已受理"（当前节点可能仍在跑），executionPaused 保持原有语义；
-        // "图已停稳"由 worker 在等待点发出的 executionParked 表达（改图判据用它，不能用本信号）。
-        emit executionPaused();
+    // AH8k：同 resume/step，GUI 槽可能同步回锁 m_mutex，emit 必须在锁外。
+    bool emitPaused = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_runContext->state() == ExecutionState::Running) {
+            setRunState(ExecutionState::Paused);
+            // 唤醒正在可取消等待中的阻塞节点（延时等），使其停止计时并等待恢复（P5）
+            m_waitCondition.wakeAll();
+            // 注意：此处只表示"暂停请求已受理"（当前节点可能仍在跑），executionPaused 保持原有语义；
+            // "图已停稳"由 worker 在等待点发出的 executionParked 表达（改图判据用它，不能用本信号）。
+            emitPaused = true;
+        }
     }
+    if (emitPaused)
+        emit executionPaused();
 }
 
 void FlowExecutor::parkWhilePausedLocked()
@@ -527,29 +533,43 @@ bool FlowExecutor::allowsGraphEditing() const
 
 void FlowExecutor::resumeExecution()
 {
-    QMutexLocker locker(&m_mutex);
-    if (m_runContext->state() == ExecutionState::Paused) {
-        m_stepMode = false;   // 显式"继续"= 退出单步模式，回到正常连续运行
-        setRunState(ExecutionState::Running);
-        m_waitCondition.wakeAll();
-        emit executionResumed();
+    // AH8k：executionResumed 的 GUI 槽会同步回锁 allowsGraphEditing()（同一把非递归
+    // QMutex），持锁 emit 必自死锁。状态变更保持在锁内，信号挪到锁外。
+    bool emitResumed = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_runContext->state() == ExecutionState::Paused) {
+            m_stepMode = false;   // 显式"继续"= 退出单步模式，回到正常连续运行
+            setRunState(ExecutionState::Running);
+            m_waitCondition.wakeAll();
+            emitResumed = true;
+        }
     }
+    if (emitResumed)
+        emit executionResumed();
 }
 
 void FlowExecutor::stepExecution()
 {
-    QMutexLocker locker(&m_mutex);
-    m_stepMode = true;
-    if (m_runContext->state() == ExecutionState::Paused) {
-        setRunState(ExecutionState::Running);
-        m_waitCondition.wakeAll();
-        emit executionResumed();
-    } else if (m_runContext->state() == ExecutionState::Idle || m_runContext->state() == ExecutionState::Stopped) {
-        // 未运行时：从首个节点开始步进
+    bool emitResumed = false;
+    bool startFresh = false;
+    {
+        QMutexLocker locker(&m_mutex);
         m_stepMode = true;
-        locker.unlock();
-        startExecution();
+        if (m_runContext->state() == ExecutionState::Paused) {
+            setRunState(ExecutionState::Running);
+            m_waitCondition.wakeAll();
+            emitResumed = true;
+        } else if (m_runContext->state() == ExecutionState::Idle || m_runContext->state() == ExecutionState::Stopped) {
+            // 未运行时：从首个节点开始步进
+            m_stepMode = true;
+            startFresh = true;
+        }
     }
+    if (emitResumed)
+        emit executionResumed();
+    if (startFresh)
+        startExecution();
 }
 
 void FlowExecutor::stopExecution()

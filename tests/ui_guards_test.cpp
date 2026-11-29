@@ -1603,6 +1603,38 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(agSrc("src/FlowScene.cpp").contains(QStringLiteral("cameraTasksBusy"))
              && agSrc("src/FlowScene.cpp").contains(QStringLiteral("CameraTaskLedger::inFlight")),
              "相机后台任务未排空时 MVS 节点须走墓碑延迟析构");
+    // AH8：框架级面板/信号槽生命周期
+    QVERIFY2(agSrc("src/HalconImageSourceNode.cpp").contains(QStringLiteral("AH8a"))
+             && agSrc("src/HalconImageSourceNode.cpp").contains(QStringLiteral("panel, [=](int index)")),
+             "无 context 的面板 connect 必须补 context 并前置节点守卫");
+    QVERIFY2(agSrc("src/ColorConversionNode.cpp").contains(QStringLiteral("AH8b"))
+             && agSrc("src/HalconNode.cpp").contains(QStringLiteral("AH8c")),
+             "颜色转换/Halcon 兜底面板的守卫须覆盖全部 connect");
+    QVERIFY2(agSrc("src/SerialCommNode.cpp").contains(QStringLiteral("AH8d"))
+             && agSrc("src/SerialCommNode.cpp").contains(QStringLiteral("[this, port, selfGuard]")),
+             "串口 IO 线程回调须用 QPointer 守卫节点");
+    QVERIFY2(agSrc("src/MainWindow.cpp").contains(QStringLiteral("QEventLoop::ExcludeUserInputEvents")),
+             "同步执行前的 processEvents 不得处理用户输入删节点");
+    QVERIFY2(agSrc("src/FlowScene.cpp").contains(QStringLiteral("AH8f"))
+             && agSrc("src/FlowScene.cpp").contains(QStringLiteral("node->setParent(nullptr)")),
+             "墓碑节点须脱离 QObject 父子链，否则场景析构绕过延迟删除 UAF");
+    QVERIFY2(agSrc("src/MainWindow.cpp").contains(QStringLiteral("teardownTimedOut")),
+             "执行器收尾超时后不得删除仍被工作线程引用的流程场景");
+    QVERIFY2(agSrc("src/AppDatabase.cpp").contains(QStringLiteral("AH8h")),
+             "数据库连接清理回调须与 threadDatabase 共用注册表锁");
+    QVERIFY2(agSrc("src/RecipeManager.cpp").contains(QStringLiteral("new RecipeManager()")),
+             "单例析构不得在退出时反查另一个静态单例");
+    QVERIFY2(agSrc("src/ProjectPaths.cpp").contains(QStringLiteral("g_schemePathMutex")),
+             "方案路径快照位的读写必须共用同一把锁");
+    QVERIFY2(agSrc("src/FlowExecutor.cpp").contains(QStringLiteral("AH8k")),
+             "执行状态变化信号须在锁外 emit，避免 GUI 槽回锁自死锁");
+    QVERIFY2(agSrc("src/GlobalCameraManager.cpp").contains(QStringLiteral("AH8l"))
+             && agSrc("src/GlobalCameraManager.cpp").contains(QStringLiteral("放弃读线状态")),
+             "所有取句柄调 SDK 的路径都须复核当前句柄");
+    QVERIFY2(agSrc("src/GlobalTriggerManager.cpp").contains(QStringLiteral("AH8m")),
+             "触发管理器不得持锁 emit");
+    QVERIFY2(agSrc("src/SchemeCrypto.cpp").contains(QStringLiteral("atomic_flag")),
+             "告警去重旗须用原子操作");
     // AG5e/f：CSV 公式起始字符与回滚删除可见性
     QVERIFY2(ahHead("include/CsvEscape.h").contains(QStringLiteral("cp == '\\n'"))
              && ahHead("include/CsvEscape.h").contains(QStringLiteral("0xFF1D")),

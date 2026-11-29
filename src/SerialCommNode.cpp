@@ -9,6 +9,7 @@
 #include <QPushButton>
 #include <QSerialPortInfo>
 #include <QSignalBlocker>
+#include <QPointer>
 
 SerialCommNode::SerialCommNode(QObject *parent) : CommunicationNodeBase(parent)
 {
@@ -175,12 +176,15 @@ bool SerialCommNode::openConnection()
     bool ok = false;
     bool retryable = false;
     QString err;
+    // AH8d：readyRead 的 context=port（IO 线程），节点析构不会断连；已投递的事件
+    // 可能在节点析构过程中到达，lambda 里的裸 this 会 UAF。按值捕获 QPointer。
+    QPointer<SerialCommNode> selfGuard(this);
     QSerialPort *port = nullptr;
     {
         QMutexLocker<QMutex> locker(&m_stateMutex);
         port = m_serial;   // 归属 IO 线程（见构造）
     }
-    auto doOpen = [this, port, &ok, &err, &retryable, portName, baud]() {
+    auto doOpen = [this, port, selfGuard, &ok, &err, &retryable, portName, baud]() {
         port->setPortName(portName);
         if (!port->setBaudRate(baud)) {
             err = QStringLiteral("baud rate %1 unsupported").arg(baud);
@@ -196,7 +200,8 @@ bool SerialCommNode::openConnection()
         // UniqueConnection 对 lambda 无效（每个 lambda 是不同对象）→ 先断再接。
         disconnect(port, &QSerialPort::readyRead, nullptr, nullptr);
         disconnect(port, &QSerialPort::errorOccurred, nullptr, nullptr);
-        connect(port, &QSerialPort::readyRead, port, [this, port]() {
+        connect(port, &QSerialPort::readyRead, port, [this, port, selfGuard]() {
+            if (!selfGuard) return;
             const QByteArray data = port->readAll();
             emit dataReceived(data);
             setParamDirect(QStringLiteral("lastReceived"), QString::fromLatin1(data));

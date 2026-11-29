@@ -456,6 +456,11 @@ bool GlobalCameraManager::readCameraParams(const QString &cameraName)
         return false;
     }
     QMutexLocker sdkLock(&sdkMutexFor(hCamera));   // 同一句柄的全部 SDK 读写串行（递归锁可嵌套）
+    // AH8l：closeCamera 会先把表项置空再在 sdk 锁内拆句柄；复制出来后必须复核。
+    if (!isHandleCurrent(cameraName, hCamera)) {
+        VFP_DEBUG << "相机句柄已被拆除，放弃读取参数:" << cameraName;
+        return false;
+    }
 
     try {
         int nRet = 0;
@@ -569,6 +574,12 @@ bool GlobalCameraManager::setCameraLineMode(const QString &cameraName, int lineI
         VFP_DEBUG << "setCameraLineMode 失败：相机未打开/未找到" << cameraName;
         return false;
     }
+    // AH8l：IO 线操作也必须进同句柄 sdk 锁并复核句柄，否则解绑/关窗时 UAF。
+    QMutexLocker sdkLock(&sdkMutexFor(hCamera));
+    if (!isHandleCurrent(cameraName, hCamera)) {
+        VFP_DEBUG << "相机句柄已被拆除，放弃设置线方向:" << cameraName;
+        return false;
+    }
     // 线方向：GenICam LineMode 枚举 Input=0 / Output=1
     int nRet = MV_CC_SetEnumValue(hCamera, "LineSelector", static_cast<unsigned int>(lineIndex));
     if (nRet != MV_OK) {
@@ -596,6 +607,10 @@ bool GlobalCameraManager::setCameraLineValue(const QString &cameraName, int line
         return false;
     }
     QMutexLocker sdkLock(&sdkMutexFor(hCamera));
+    if (!isHandleCurrent(cameraName, hCamera)) {
+        VFP_DEBUG << "相机句柄已被拆除，放弃写线状态:" << cameraName;
+        return false;
+    }
     int nRet = MV_CC_SetEnumValue(hCamera, "LineSelector", static_cast<unsigned int>(lineIndex));
     if (nRet != MV_OK) {
         VFP_DEBUG << "setCameraLineValue LineSelector 失败，错误码:" << nRet;
@@ -628,6 +643,10 @@ bool GlobalCameraManager::getCameraLineValue(const QString &cameraName, int line
         return false;
     }
     QMutexLocker sdkLock(&sdkMutexFor(hCamera));
+    if (!isHandleCurrent(cameraName, hCamera)) {
+        VFP_DEBUG << "相机句柄已被拆除，放弃读线状态:" << cameraName;
+        return false;
+    }
     int nRet = MV_CC_SetEnumValue(hCamera, "LineSelector", static_cast<unsigned int>(lineIndex));
     if (nRet != MV_OK) {
         VFP_DEBUG << "getCameraLineValue LineSelector 失败，错误码:" << nRet;

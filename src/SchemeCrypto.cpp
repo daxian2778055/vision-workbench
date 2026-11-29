@@ -3,6 +3,7 @@
 #include <QDebug>
 #include <QCryptographicHash>
 #include <array>
+#include <atomic>
 #include <cstdint>
 
 #if defined(Q_OS_WIN)
@@ -276,10 +277,10 @@ private:
 // 兜底告警的去重旗：竞态无害（同时到位顶多各警告一枚）。它是在日志里认得出
 // “这台机器退了自实现”的唯一线索——两只后端逐位一致（对照腿钉死），别无行为差。
 void warnCngFallbackOnce() {
-    static bool warned = false;
-    if (warned)
+    // AH8o：裸 static bool 的读-改-写是 C++ 数据竞争（虽只多打一条日志也是 UB）。
+    static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+    if (warned.test_and_set())
         return;
-    warned = true;
     qWarning("SchemeCrypto: CNG backend unavailable, falling back to self-contained crypto "
              "(bit-exact twin legs in scheme_package_test pin both)");
 }

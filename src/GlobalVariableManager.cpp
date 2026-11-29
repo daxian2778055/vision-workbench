@@ -190,6 +190,6 @@ bool GlobalVariableManager::loadFromFile(const QString &fileName)
 
     fromJson(doc.object());
 
-    VFP_DEBUG << "Loaded" << m_variables.size() << "global variables from" << fileName;
+    VFP_DEBUG << "Loaded" << variables().size() << "global variables from" << fileName;   // AH8n：走加锁快照
     return true;
 }

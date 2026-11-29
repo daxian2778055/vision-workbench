@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QPushButton>
 #include <QVBoxLayout>
+#include <QPointer>
 
 OpencvTrainClassifierNode::OpencvTrainClassifierNode(QObject *parent) : HalconNode(parent)
 {
@@ -111,7 +112,11 @@ QWidget *OpencvTrainClassifierNode::createParamPanel()
     if (auto *lay = qobject_cast<QVBoxLayout *>(panel->layout())) {
         auto *btn = new QPushButton(QStringLiteral("打开标注窗…"));
         lay->addWidget(btn);
-        QObject::connect(btn, &QPushButton::clicked, panel, [this, panel]() {
+        // AH8：context=panel 只保护面板一侧；节点可先被 removeNode 销毁，
+        // 此时按钮点击仍会解引用 this（同 U-20 族）。用 QPointer 守卫。
+        QPointer<OpencvTrainClassifierNode> selfGuard(this);
+        QObject::connect(btn, &QPushButton::clicked, panel, [this, panel, selfGuard]() {
+            if (!selfGuard) return;
             QString dir = ProjectPaths::resolveExecutionPath(m_params.value(QStringLiteral("trainDir")).toString()).trimmed();
             if (dir.isEmpty())
                 dir = QDir::currentPath() + QStringLiteral("/annotations");

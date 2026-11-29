@@ -1973,6 +1973,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 响应全局相机刷新结果
     connect(this, &MvsImageSourceNode::globalCamerasUpdated, panel, [=](const QStringList &cameraNames) {
+        if (!selfGuard) return;
         refillGlobalCombo(globalCameraCombo, getGlobalCameraName());
     });
 

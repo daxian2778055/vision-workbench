@@ -149,6 +149,10 @@ FlowScene::~FlowScene()
                 Q_ASSERT(live == 0);
         }
     }
+    // AH8f：墓碑节点已 setParent(nullptr)，只能由 flushRetired 删除。场景析构前给
+    // 相机后台任务一次有界排空机会，正常路径仍可释放；超时则墓碑故意泄漏，
+    // 绝不让 ~QObject 递归删掉仍被 QThreadPool 任务使用的节点（UAF）。
+    CameraTaskLedger::waitDrained(CameraTaskLedger::drainTimeoutMs());
     clearScene();
 }
 
@@ -339,6 +343,11 @@ void FlowScene::removeNode(NodeBase *node)
             qobject_cast<MvsImageSourceNode *>(node) && CameraTaskLedger::inFlight() > 0;
         deferred = (m_liveSnapshotCount > 0) || cameraTasksBusy;
         if (deferred) {
+            // AH8f：仅相机任务在飞时脱离 QObject 父子链，否则 ~FlowScene 的 ~QObject
+            // 会递归删掉仍被 QThreadPool 任务使用的节点，墓碑机制被整条绕开（P0）。
+            // 纯快照存活的墓碑仍由 ~QObject 回收（node_state_body 的所有权契约）。
+            if (cameraTasksBusy)
+                node->setParent(nullptr);
             m_retiredNodes.append(node);
         }
     }

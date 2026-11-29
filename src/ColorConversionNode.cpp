@@ -284,13 +284,19 @@ QWidget *ColorConversionNode::createParamPanel()
         conversionTypeCombo->addItems(getAvailableConversions());
         conversionTypeCombo->setCurrentIndex(getParam(QStringLiteral("conversionType")).toInt());
         
+        // AH8b：三参数 connect 无 context，节点先删而面板后删时 lambda 的裸 this 会 UAF。
+        // 守卫必须前置到 connect 之前并作为 context 之外的一层防线。
+        QPointer<ColorConversionNode> selfGuard(this);
+
         // 连接信号
-        connect(conversionTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int index) {
+        connect(conversionTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+            if (!selfGuard) return;
             setParam(QStringLiteral("conversionType"), index);
         });
         
         // 连接输入图像选择信号
-        connect(inputImageCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int index) {
+        connect(inputImageCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel, [=](int index) {
+            if (!selfGuard) return;
             QVariant data = inputImageCombo->itemData(index);
             if (data.canConvert<QPair<NodeBase*, int>>()) {
                 QPair<NodeBase*, int> pair = data.value<QPair<NodeBase*, int>>();
@@ -310,8 +316,7 @@ QWidget *ColorConversionNode::createParamPanel()
         
         // 延迟初始化输入图像下拉菜单，确保能获取到场景
         // 上下文对象=inputImageCombo：面板销毁时这条待定定时器必须一起取消（推进计划 §3.26 U-20）
-        QPointer<ColorConversionNode> selfGuard(this);   // 节点可先于面板销毁（FlowScene::removeNode），U-20
-        QTimer::singleShot(100, inputImageCombo, [=]() {
+        QTimer::singleShot(100, inputImageCombo, [=]() {   // AH8b：selfGuard 已前置
             if (!selfGuard) {
                 return;              // 节点已亡：这次延迟初始化不再有意义
             }
