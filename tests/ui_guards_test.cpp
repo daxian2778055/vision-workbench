@@ -1569,6 +1569,18 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         f.close();
         return s;
     };
+    // AH6：MVS 图像源文件夹/多选语义
+    QVERIFY2(agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("pickFilesButton"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("getOpenFileNames"))
+             && agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("&QLineEdit::editingFinished")),
+             "面板须支持手输路径、选文件夹与框选多张图像");
+    QVERIFY2(agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("if (m_filePath.isEmpty())\n            m_imageFiles.clear();")),
+             "清空路径必须同步清空旧图清单");
+    QVERIFY2(agSrc("src/MvsImageSourceNode.cpp").contains(QStringLiteral("setLocalImageFiles"))
+             && agSrc("src/ProjectPackager.cpp").contains(QStringLiteral("pendingLists")),
+             "框选的多图清单必须纳入打包并写回");
+    QVERIFY2(agSrc("src/ProjectManager.cpp").contains(QStringLiteral("prevAnchor")),
+             "加载/另存为必须先按目标方案提交相对路径锚点");
     // AG5e/f：CSV 公式起始字符与回滚删除可见性
     QVERIFY2(ahHead("include/CsvEscape.h").contains(QStringLiteral("cp == '\\n'"))
              && ahHead("include/CsvEscape.h").contains(QStringLiteral("0xFF1D")),

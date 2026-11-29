@@ -19,6 +19,7 @@
 #include "NodeGroupItem.h"
 #include "FlowSnippet.h"
 #include "ProjectPaths.h"   // U-201 载入门禁：目录外路径的确认清单（U-215 含相对逃逸）
+#include "ImageFileFilter.h"
 #include "YieldMonitor.h"
 #include "InspectionRecord.h"
 #include "ReportAutoExport.h"
@@ -1150,7 +1151,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
                         m_localImageNode->getParam(QStringLiteral("filePath")).toString();
                     const QStringList files = QFileDialog::getOpenFileNames(
                         this, tr("选择本地图像"), startDir,
-                        tr("图像文件 (*.bmp *.jpg *.jpeg *.png *.tif *.tiff);;所有文件 (*.*)"));
+                        tr(imageFileDialogFilter()));
                     if (files.isEmpty())
                         return;
                     if (!m_localImageNode->addLocalImageFiles(files)) {
@@ -1194,7 +1195,11 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
                         m_localImageNode->getParam(QStringLiteral("filePath")).toString());
                     if (dir.isEmpty())
                         return;
-                    m_localImageNode->setParam(QStringLiteral("filePath"), dir);
+                    // AH6e：与节点面板"浏览…"同口径，方案目录内选的图库写相对形态，
+                    // 否则方案整体搬移后路径失效、路径审查也会误报目录外。
+                    const QString stored = ProjectPaths::makeSchemeRelativeIfInside(
+                        ProjectPaths::currentSchemeFilePath(), dir);
+                    m_localImageNode->setParam(QStringLiteral("filePath"), stored);
                     refreshLocalImagePanel(m_localImageNode);
                     logMessage(tr("本地图文件夹已设置：%1").arg(dir));
                 });

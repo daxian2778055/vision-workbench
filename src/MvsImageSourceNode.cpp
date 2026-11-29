@@ -4,6 +4,7 @@
 #include "GlobalCameraDialog.h"
 #include "CameraTaskLedger.h"   // P2-3：相机线程池任务的在飞账
 #include "ProjectPaths.h"   // 179 行：目录快照位执行锚定方案目录
+#include "ImageFileFilter.h"
 #include <QDebug>
 #include <QDir>
 #include <QThread>
@@ -16,6 +17,7 @@
 #include <QComboBox>
 #include <QPushButton>
 #include <QFileDialog>
+#include <QMessageBox>
 #include <QThreadPool>
 #include <QTimer>
 #include <QGroupBox>
@@ -254,12 +256,16 @@ void MvsImageSourceNode::setParam(const QString &key, const QVariant &value)
     } else if (key == "triggerMode") {
         m_triggerMode = static_cast<TriggerMode>(value.toInt());
     } else if (key == "filePath") {
-        m_filePath = value.toString();
+        m_filePath = value.toString().trimmed();
         // P10 补齐：写文件路径即视为选择"本地文件"图像源（与 ImageReadNode 行为等价——
         // 它的 filePath 就是输入），否则默认 CAMERA 会忽略路径去等相机，流程读不到图。
         m_sourceType = LOCAL_FILE;
         m_isDirectory = true;
         m_currentImageIndex = 0;
+        // AH6a：空路径必须清空旧清单——updateImageFiles 对空路径早退，
+        // 不清会让"已清空"的路径仍按上一批图继续读（219-220 行注释点名的危害）。
+        if (m_filePath.isEmpty())
+            m_imageFiles.clear();
         updateImageFiles();
     } else if (key == "imageWidth") {
         m_imageWidth = value.toInt();
@@ -277,6 +283,10 @@ void MvsImageSourceNode::setParam(const QString &key, const QVariant &value)
     }
 
     emit paramChanged(key, value);
+    // AH6b：路径/源类型变化会重建图清单，必须通知主窗口本地图区刷新，
+    // 否则列表/索引标签仍是上一批图（面板浏览换目录或脚本改路径都踩到）。
+    if (key == QStringLiteral("filePath") || key == QStringLiteral("sourceType"))
+        emit thumbnailUpdated();
 }
 
 QVariant MvsImageSourceNode::getParam(const QString &key) const
@@ -671,6 +681,9 @@ bool MvsImageSourceNode::loadImageFromFile()
         m_executionSuccess = false;
         m_params[QStringLiteral("moduleStatus")] = false;
         m_params[QStringLiteral("lastError")] = why;
+        // AH6c：一次性"本轮不前进"标志必须在失败轮也复位，
+        // 否则本地图区点选失败后，后续连续轮会永远少前进一张。
+        m_allowAutoAdvance = true;
         VFP_DEBUG << "MVS 本地读图失败:" << why;
         return false;
     };
@@ -1430,10 +1443,22 @@ bool MvsImageSourceNode::addLocalImageFiles(const QStringList &files)
         // 与 ImageReadNode 同口径：显式清单直接成为本地序列（多图/单选文件都走这里）
         m_sourceType = LOCAL_FILE;
         m_isDirectory = false;
+        // AH6d：清单与 filePath 是两种互斥形态，必须清掉旧路径，
+        // 否则 toJson 同时写两者、reviewScenes/打包器还会去处理那个旧路径。
+        m_filePath.clear();
         QStringList valid;
         for (const QString &f : files) {
-            if (!f.isEmpty() && QFileInfo::exists(f))
-                valid.append(ProjectPaths::resolveExecutionPath(f));
+            if (f.trimmed().isEmpty())
+                continue;
+            // 先按方案锚解析相对形态，再校验真实文件与后缀，顺序反了会误丢相对路径
+            const QString resolved = ProjectPaths::resolveExecutionPath(f.trimmed());
+            const QFileInfo info(resolved);
+            if (!info.isFile())
+                continue;
+            static const QStringList kImageSuffixes{"bmp", "jpg", "jpeg", "png", "tif", "tiff"};
+            if (!kImageSuffixes.contains(info.suffix().toLower()))
+                continue;
+            valid.append(resolved);
         }
         if (valid.isEmpty())
             return false;
@@ -1441,6 +1466,24 @@ bool MvsImageSourceNode::addLocalImageFiles(const QStringList &files)
         m_currentImageIndex = 0;
     }
     emit thumbnailUpdated();
+    emit paramChanged(QStringLiteral("filePath"), QString());
+    return true;
+}
+
+bool MvsImageSourceNode::setLocalImageFiles(const QStringList &files)
+{
+    {
+        QMutexLocker locker(&m_mutex);
+        m_sourceType = LOCAL_FILE;
+        m_isDirectory = false;
+        m_filePath.clear();
+        if (files.isEmpty())
+            return false;
+        m_imageFiles = files;
+        m_currentImageIndex = 0;
+    }
+    emit thumbnailUpdated();
+    emit paramChanged(QStringLiteral("filePath"), QString());
     return true;
 }
 
@@ -1557,10 +1600,14 @@ QWidget *MvsImageSourceNode::createParamPanel()
     QLabel *fileLabel = new QLabel(QStringLiteral("\u6587\u4EF6\u8DEF\u5F84:"));
     QLineEdit *fileEdit = new QLineEdit(m_filePath);
     fileEdit->setObjectName("filePathEdit");
-    QPushButton *browseButton = new QPushButton(QStringLiteral("\u6D4F\u89C8\u2026"));
+    QPushButton *browseButton = new QPushButton(QStringLiteral("\u9009\u6587\u4EF6\u5939\u2026"));
+    browseButton->setToolTip(QStringLiteral("选择一个文件夹，按文件名排序逐张读取"));
+    QPushButton *pickFilesButton = new QPushButton(QStringLiteral("\u6846\u9009\u56FE\u50CF\u2026"));
+    pickFilesButton->setToolTip(QStringLiteral("可一次多选若干图像文件，不必把它们放进同一个文件夹"));
     QHBoxLayout *fileLayout = new QHBoxLayout();
     fileLayout->addWidget(fileEdit);
     fileLayout->addWidget(browseButton);
+    fileLayout->addWidget(pickFilesButton);
     layout->addWidget(fileLabel);
     layout->addLayout(fileLayout);
 
@@ -1764,6 +1811,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
         fileEdit->setVisible(index == LOCAL_FILE);
         fileLayout->parentWidget() ? void() : void();
         browseButton->setVisible(index == LOCAL_FILE);
+        pickFilesButton->setVisible(index == LOCAL_FILE);
     });
 
     // 本地相机选择
@@ -1788,7 +1836,23 @@ QWidget *MvsImageSourceNode::createParamPanel()
         });
     });
 
-    // 浏览文件
+    // AH6f：手输路径（单文件/文件夹/相对路径）必须真的写入节点，原实现无任何绑定，
+    // 输入框是死的——用户回车后参数与图清单都不变。
+    connect(fileEdit, &QLineEdit::editingFinished, panel, [=]() {
+        const QString typed = fileEdit->text().trimmed();
+        if (typed == getFilePath())
+            return;
+        QString stored = typed;
+        if (!typed.isEmpty() && QFileInfo::exists(
+                ProjectPaths::resolveExecutionPath(typed))) {
+            stored = ProjectPaths::makeSchemeRelativeIfInside(
+                ProjectPaths::currentSchemeFilePath(), typed);
+        }
+        fileEdit->setText(stored);
+        setFilePath(stored);
+    });
+
+    // 选文件夹（逐张读取）
     connect(browseButton, &QPushButton::clicked, panel, [=]() {
         QString path = QFileDialog::getExistingDirectory(panel,
             QStringLiteral("\u9009\u62E9\u56FE\u50CF\u6587\u4EF6\u5939"));
@@ -1800,6 +1864,23 @@ QWidget *MvsImageSourceNode::createParamPanel()
         }
     });
 
+    // AH6g：框选多张图像（不必是文件夹本身），与主窗口"添加图片"同一契约
+    connect(pickFilesButton, &QPushButton::clicked, panel, [=]() {
+        const QString startDir = QFileInfo(
+            ProjectPaths::resolveExecutionPath(getFilePath())).absolutePath();
+        const QStringList files = QFileDialog::getOpenFileNames(
+            panel, QStringLiteral("\u6846\u9009\u56FE\u50CF\u6587\u4EF6"), startDir,
+            QString::fromUtf8(imageFileDialogFilter()));
+        if (files.isEmpty())
+            return;
+        if (!addLocalImageFiles(files)) {
+            QMessageBox::warning(panel, QStringLiteral("\u5931\u8D25"),
+                                 QStringLiteral("\u6240\u9009\u6587\u4EF6\u4E0D\u53EF\u8BFB\u6216\u4E0D\u662F\u56FE\u50CF"));
+            return;
+        }
+        fileEdit->clear();   // 清单形态不再用 filePath
+    });
+
     // 初始可见性
     cameraCombo->setVisible(m_sourceType == CAMERA);
     cameraLabel->setVisible(m_sourceType == CAMERA);
@@ -1807,6 +1888,7 @@ QWidget *MvsImageSourceNode::createParamPanel()
     fileLabel->setVisible(m_sourceType == LOCAL_FILE);
     fileEdit->setVisible(m_sourceType == LOCAL_FILE);
     browseButton->setVisible(m_sourceType == LOCAL_FILE);
+    pickFilesButton->setVisible(m_sourceType == LOCAL_FILE);
 
     // 初始填充本地相机
     refillCameraCombo(m_cameraName);

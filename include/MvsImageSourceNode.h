@@ -78,6 +78,8 @@ public:
     void setLocalImageIndex(int index);
     void clearLocalImages();
     bool addLocalImageFiles(const QStringList &files);
+    /// AH6h：把打包器改写后的清单整体写回（保持 LOCAL_FILE + 清单形态，filePath 留空）
+    bool setLocalImageFiles(const QStringList &files);
     bool isLocalFileSource() const;
 
     /// 本地序列接口：指定某张执行（缩略图点选/上一张/下一张/首张/全部）——本轮读完不自动前进。

@@ -137,6 +137,10 @@ bool ProjectManager::saveProject(const QString &filePath, const QList<FlowScene 
     // saveProjectInteractive 的只读覆盖守卫。
     // 序列化与自动保存共用同一实现（buildProjectJson）：两套实现一旦分叉，表现是
     // "崩溃恢复出来的方案缺东西 / 与手动保存不一致"——极难发现，故此处不留第二份拷贝。
+    // AH6j：序列化必须按**目标**方案目录算相对形态（另存为新目录时不能沿旧锚），
+    // 但锚只在成功提交时才真正换；三条失败支先把临时锚恢复，避免"没写成却改了基目录"。
+    const QString prevAnchor = ProjectPaths::currentSchemeFilePath();
+    ProjectPaths::setCurrentSchemeFilePath(filePath);
     const QJsonObject root = buildProjectJson(scenes);
 
     QJsonDocument doc(root);
@@ -146,6 +150,7 @@ bool ProjectManager::saveProject(const QString &filePath, const QList<FlowScene 
     QSaveFile file(filePath);
     if (!file.open(QIODevice::WriteOnly)) {
         VFP_DEBUG << "方案保存失败：无法写入" << filePath << file.errorString();
+        ProjectPaths::setCurrentSchemeFilePath(prevAnchor);
         return false;
     }
 
@@ -155,10 +160,12 @@ bool ProjectManager::saveProject(const QString &filePath, const QList<FlowScene 
         VFP_DEBUG << "方案保存不完整:" << written << "/" << payload.size()
                   << " error:" << file.errorString();
         file.cancelWriting();
+        ProjectPaths::setCurrentSchemeFilePath(prevAnchor);
         return false;
     }
     if (!file.commit()) {
         VFP_DEBUG << "方案保存失败（commit）:" << filePath << file.errorString();
+        ProjectPaths::setCurrentSchemeFilePath(prevAnchor);
         return false;
     }
 
@@ -272,6 +279,9 @@ bool ProjectManager::loadProject(const QString &filePath, QList<FlowScene *> &sc
             rollbackSnapshot();
             return false;
         }
+        // AH6j：节点 fromJson 会用执行锚解析相对清单，必须先把锚指向本次方案文件；
+        // 失败支 rollbackSnapshot 经漏斗回灌旧锚（与 m_lastFilePath 同口径）。
+        ProjectPaths::setCurrentSchemeFilePath(filePath);
         if (!buildScenesFromJson(doc.object(), scenes)) {
             rollbackSnapshot();
             return false;

@@ -80,7 +80,8 @@ import sys
 # 由编辑工具以 LF 落盘；tracked 同步到 764。
 # Re-frozen at 2026-11-29 228 -> 230：新增 include/CameraAcquisitionRestart.h 与
 # tests/reliability_regression_test.cpp，由编辑工具以 LF 落盘；tracked 同步到 766。
-EXPECTED_TOOL_WRITTEN = 230
+# Re-frozen at 2026-11-29 230 -> 231：AH6 新增 include/ImageFileFilter.h（共享图像过滤器字面量）。
+EXPECTED_TOOL_WRITTEN = 231
 TAG = "EOL"
 
 

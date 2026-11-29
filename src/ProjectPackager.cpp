@@ -5,6 +5,7 @@
 #include "HalconNode.h"
 #include "ProjectPaths.h"
 #include "PathSafety.h"
+#include "MvsImageSourceNode.h"   // AH6i：打包 MVS 多选图清单
 
 #include <QDir>
 #include <QFile>
@@ -49,45 +50,45 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
         QString rel;
     };
     QVector<PendingRewrite> pending;
+    /// MVS 多选清单：整表写回，不能塞进单参数 PendingRewrite
+    struct PendingListRewrite { NodeBase *node = nullptr; QStringList rels; };
+    QVector<PendingListRewrite> pendingLists;
     // 本轮已复制出来的目标（2026-10-29 r15 P2-13）：失败时删掉，否则残留文件会把
     // 下一轮成功的拷贝挤成 name_2.ext
     QStringList createdTargets;
     bool pathRejected = false;
     const QString schemeRealForPack = resolveFinalPath(schemeDir);
-    // T2：单参数处理收成一份，既走 ParamSpec::FilePath，也补扫无规格节点的 filePath。
-    auto processParam = [&](NodeBase *node, const QString &paramName) {
-        const QString raw = node->getParam(paramName).toString().trimmed();
+    // 复制一个外部依赖到 assets/，返回可写回的相对路径（空串=跳过或失败）。
+    // MVS 多选图清单与单参数共用同一套复制/落点校验，避免两条路径行为漂移。
+    auto copyDependency = [&](const QString &label, const QString &raw) -> QString {
         if (raw.isEmpty())
-            return;
+            return QString();
         // 按入参方案文件锚定，而不是全局执行锚点：用户选的打包目录可能不是已载入方案目录
         const QString abs = ProjectPaths::resolveSchemePath(raw, schemeFilePath);
         const QFileInfo fi(abs);
         if (!fi.exists() || !fi.isFile()) {
-            r.skipped << QStringLiteral("%1（不是文件：%2）").arg(paramName, raw);
-            return;
+            r.skipped << QStringLiteral("%1（不是文件：%2）").arg(label, raw);
+            return QString();
         }
         const QString srcReal0 = resolveFinalPath(fi.absoluteFilePath());
         const QString srcAbs = srcReal0.isEmpty() ? fi.absoluteFilePath() : srcReal0;
         const auto already = copiedBySource.find(srcAbs);
         if (already != copiedBySource.end()) {
-            pending.append(PendingRewrite{node, paramName, already.value()});
-            r.skipped << QStringLiteral("%1（同源已打包）").arg(paramName);
-            return;
+            r.skipped << QStringLiteral("%1（同源已打包）").arg(label);
+            return already.value();
         }
         // 真实落点不可信时 fail-closed，不能当成"目录外"去复制
         if (srcReal0.isEmpty() || schemeRealForPack.isEmpty()) {
-            r.skipped << QStringLiteral("%1（真实路径解析失败，已跳过：%2）").arg(paramName, raw);
-            return;
+            r.skipped << QStringLiteral("%1（真实路径解析失败，已跳过：%2）").arg(label, raw);
+            return QString();
         }
         const QString schemeAbs = QDir(schemeDir).absolutePath() + QLatin1Char('/');
         const bool insideByPath = fi.absoluteFilePath().startsWith(schemeAbs, Qt::CaseInsensitive);
         const bool insideByReal = srcReal0 == schemeRealForPack
             || srcReal0.startsWith(schemeRealForPack + QLatin1Char('/'));
         if (insideByPath && insideByReal) {
-            const QString rel = fi.absoluteFilePath().mid(schemeAbs.size());
-            pending.append(PendingRewrite{node, paramName, rel});
-            r.skipped << QStringLiteral("%1（已在方案内）").arg(paramName);
-            return;
+            r.skipped << QStringLiteral("%1（已在方案内）").arg(label);
+            return fi.absoluteFilePath().mid(schemeAbs.size());
         }
         QString targetName = fi.fileName();
         QString target = assetsDir + QLatin1Char('/') + targetName;
@@ -100,23 +101,28 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
         }
         // AG4c：assets 目标也必须按真实落点校验——assetsDir 内的 junction 会把复制写到方案外。
         if (!ProjectPaths::isInsideSchemeByCanonical(target, schemeFilePath)) {
-            // AG5b：失败必须传回外层——只 return 出 lambda，外层仍会 r.ok=true 并显示打包完成。
             r.error = QStringLiteral("复制目标经目录联接指向方案目录之外，已拒绝：%1").arg(target);
             pathRejected = true;
-            return;
+            return QString();
         }
         if (!QFile::copy(fi.absoluteFilePath(), target)) {
-            // AG5g：只置失败原因；回滚与残留检查统一在外层做一次，避免两处分支重复删除
-            // 并把已被删掉的文件误报成残留。
             pathRejected = true;
             r.error = QStringLiteral("复制失败：%1 → %2").arg(fi.absoluteFilePath(), target);
-            return;
+            return QString();
         }
         createdTargets << target;
         const QString rel = QStringLiteral("assets/") + QFileInfo(target).fileName();
-        pending.append(PendingRewrite{node, paramName, rel});
         copiedBySource.insert(srcAbs, rel);
-        r.copied << QStringLiteral("%1 → %2").arg(paramName, rel);
+        r.copied << QStringLiteral("%1 → %2").arg(label, rel);
+        return rel;
+    };
+
+    // T2：单参数处理收成一份，既走 ParamSpec::FilePath，也补扫无规格节点的 filePath。
+    auto processParam = [&](NodeBase *node, const QString &paramName) {
+        const QString rel = copyDependency(paramName,
+                                           node->getParam(paramName).toString().trimmed());
+        if (!rel.isEmpty())
+            pending.append(PendingRewrite{node, paramName, rel});
     };
 
     QList<NodeBase *> stableOrder;
@@ -148,6 +154,22 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
         // MVS/Halcon 图像源本地文件模式无 ParamSpec，但 filePath 是真实依赖
         if (!filePathSpecSeen && node->getParam(QStringLiteral("filePath")).isValid())
             processParam(node, QStringLiteral("filePath"));
+        // AH6i：MVS 框选的多图清单必须逐张打包并改写，否则换机后方案带不动
+        if (auto *mvs = qobject_cast<MvsImageSourceNode *>(node)) {
+            QStringList rels;
+            const QStringList files = mvs->localImageFiles();
+            for (const QString &f : files) {
+                const QString rel = copyDependency(QStringLiteral("localImageFiles"), f);
+                if (rel.isEmpty()) {
+                    if (pathRejected)
+                        break;
+                    continue;
+                }
+                rels.append(rel);
+            }
+            if (rels.size() == files.size() && !rels.isEmpty())
+                pendingLists.append(PendingListRewrite{node, rels});
+        }
     }
     // AG5b：落点校验被拒时清理已复制文件、不改写参数，并向调用方返回失败
     if (pathRejected) {
@@ -170,6 +192,10 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
     for (const PendingRewrite &w : pending) {
         if (w.node)
             w.node->setParam(w.param, w.rel);
+    }
+    for (const PendingListRewrite &w : pendingLists) {
+        if (auto *mvs = qobject_cast<MvsImageSourceNode *>(w.node))
+            mvs->setLocalImageFiles(w.rels);
     }
     r.ok = true;
     return r;
