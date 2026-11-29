@@ -9,6 +9,7 @@ class FlowRunContext;
 #include <QList>
 #include <QJsonObject>
 #include <QMutex>
+#include <QPointer>
 
 class ReceiveEvent;
 class TextProtocolReceiveEvent;
@@ -161,10 +162,12 @@ private:
     QHash<QString, QByteArray> m_frameBuffers;
     QHash<QString, QTimer *> m_frameTimers;
 
-    QMap<QString, CommunicationNodeBase *> m_devices;
+    // AH9a：三项都是跨线程共享的裸指针；GUI 侧 removeDevice/fromJson 会在工作线程
+    // 使用期间 delete 对象。改用 QPointer 值容器，对象销毁自动置空，取用处按值持有守卫。
+    QMap<QString, QPointer<CommunicationNodeBase>> m_devices;
     QMap<QString, CommDeviceInfo> m_deviceInfos;
-    QMap<QString, ReceiveEvent *> m_receiveEvents;
-    QMap<QString, SendEvent *> m_sendEvents;
+    QMap<QString, QPointer<ReceiveEvent>> m_receiveEvents;
+    QMap<QString, QPointer<SendEvent>> m_sendEvents;
 
     /// 保护上述 map 的并发读写（通信线程回调与界面线程共享）。
     /// 约束：严禁在持锁期间调用节点方法（openConnection/closeConnection/setParam 等），

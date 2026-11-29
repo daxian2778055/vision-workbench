@@ -70,6 +70,8 @@ std::shared_ptr<DnnNetEntry> DnnNetCache::acquire(const QString &absPath, bool u
         return {};
     }
 
+    std::shared_ptr<DnnNetEntry> result;
+    {
     QMutexLocker locker(&mapMutex());
     InjectionHook inj = injectionHook();
 
@@ -120,9 +122,7 @@ std::shared_ptr<DnnNetEntry> DnnNetCache::acquire(const QString &absPath, bool u
         entry->backend = useOpenCL ? 1 : 0;
     }
 
-    ReadyHook ready = readyHook();
-    if (ready)
-        ready(path, entry->net);
+    result = entry;
 
     // 同路径换文件：把旧 mtime 的条目摘掉（否则模型残留、内存随换型增长）
     for (QHash<QString, std::shared_ptr<DnnNetEntry>>::iterator it = table().begin();
@@ -146,7 +146,13 @@ std::shared_ptr<DnnNetEntry> DnnNetCache::acquire(const QString &absPath, bool u
                 ++i;
         }
     }
-    return entry;
+    }   // AH9g：map 锁到此释放，下面钩子回调放到锁外
+
+    // AH9g：ReadyHook 可能回调 size()/clear()/acquire()，在锁内调用会自锁非递归 mapMutex。
+    ReadyHook ready = readyHook();
+    if (ready && result)
+        ready(path, result->net);
+    return result;
 }
 
 QString DnnNetCache::textLoadFailed()

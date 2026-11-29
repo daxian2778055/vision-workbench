@@ -26,6 +26,7 @@
 #include <exception>
 #include <csignal>
 #include <cstring>
+#include <string>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 #include <windows.h>
@@ -42,6 +43,9 @@ Q_DECLARE_METATYPE(HalconCpp::HXLD)
 namespace {
 
 QMutex g_crashMutex;
+/// AH9i：信号处理器专用的**启动时预开**裸句柄。信号上下文禁止 Qt 文件/字符串/锁操作，
+/// 只能在预开句柄上做定长 WriteFile。
+HANDLE g_signalLogHandle = INVALID_HANDLE_VALUE;
 
 namespace {
 
@@ -194,15 +198,30 @@ void dumpStackToLog(QTextStream &out)
 
 void signalHandler(int sig)
 {
-    TryLocker locker(g_crashMutex);
-    const QString logPath = prepareCrashLog();
-    QFile file(logPath);
-    if (file.open(QIODevice::Append | QIODevice::Text)) {
-        QTextStream out(&file);
-        out << QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"))
-            << " [CrashSignal] " << sig << '\n';
-        dumpStackToLog(out);
-        file.close();
+    // AH9i：信号处理器只能做 async-signal-safe 的事。原实现在这里调 QMutex::tryLock、
+    // QDir/QFile/QDateTime/QString::arg/SymFromAddr——若故障线程正持有 malloc/Qt 内部锁
+    // （或同一个 g_crashMutex）就会自锁或二次崩溃，连日志都留不下。
+    // 现在只往启动阶段预开的句柄写一条定长 ASCII 记录；完整栈与现场交给 SEH/minidump。
+    if (g_signalLogHandle != INVALID_HANDLE_VALUE) {
+        char buf[96];
+        unsigned pos = 0;
+        const char prefix[] = "\n[CrashSignal] sig=";
+        for (unsigned i = 0; i < sizeof(prefix) - 1 && pos < sizeof(buf) - 8; ++i)
+            buf[pos++] = prefix[i];
+        char num[16];
+        unsigned n = 0;
+        unsigned int v = static_cast<unsigned int>(sig);
+        if (v == 0)
+            num[n++] = '0';
+        while (v > 0 && n < sizeof(num)) {
+            num[n++] = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        }
+        while (n > 0 && pos < sizeof(buf) - 1)
+            buf[pos++] = num[--n];
+        buf[pos++] = '\n';
+        DWORD written = 0;
+        WriteFile(g_signalLogHandle, buf, pos, &written, nullptr);
     }
     std::signal(sig, SIG_DFL);
     std::raise(sig);
@@ -352,6 +371,12 @@ int main(int argc, char *argv[])
     try {
         qInstallMessageHandler(crashLogHandler);
         std::set_terminate(uncaughtExceptionHandler);
+        {
+            // AH9i：在用信号处理器之前开好裸句柄，路径计算/目录创建都在正常上下文中完成。
+            const std::wstring logPath = prepareCrashLog().toStdWString();
+            g_signalLogHandle = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
+                                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
         std::signal(SIGABRT, signalHandler);
         std::signal(SIGSEGV, signalHandler);
         std::signal(SIGILL, signalHandler);
@@ -518,16 +543,23 @@ int main(int argc, char *argv[])
         // 改为：启动后延迟执行 → 之后每日一次 → 放到后台线程执行（不阻塞界面）。
         // 后台线程可安全访问数据库：AppDatabase 已按线程建立独立连接（见 threadDatabase）。
         auto *purgeTimer = new QTimer(&a);
+        // AH9k：QFuture 必须留句柄，进程退出前排空。原实现丢弃 future，VACUUM 可能与
+        // QApplication/数据库线程数据一起被拆，退出期 Qt 告警或崩溃。
+        auto purgeFuture = std::make_shared<QFuture<void>>();
+        auto runPurge = [purgeFuture]() {
+            *purgeFuture = QtConcurrent::run([]() {
+                AppDatabase::instance()->purgeOldRecords(kDatabaseRetainDays);
+            });
+        };
         purgeTimer->setInterval(kDatabasePurgeIntervalMs);
-        QObject::connect(purgeTimer, &QTimer::timeout, &a, []() {
-            (void)QtConcurrent::run([]() {
-                AppDatabase::instance()->purgeOldRecords(kDatabaseRetainDays);
-            });
+        QObject::connect(purgeTimer, &QTimer::timeout, &a, runPurge);
+        QObject::connect(&a, &QCoreApplication::aboutToQuit, &a, [purgeTimer, purgeFuture]() {
+            purgeTimer->stop();
+            if (purgeFuture->isRunning())
+                purgeFuture->waitForFinished();
         });
-        QTimer::singleShot(kDatabasePurgeFirstDelayMs, &a, [purgeTimer]() {
-            (void)QtConcurrent::run([]() {
-                AppDatabase::instance()->purgeOldRecords(kDatabaseRetainDays);
-            });
+        QTimer::singleShot(kDatabasePurgeFirstDelayMs, &a, [purgeTimer, runPurge]() {
+            runPurge();
             purgeTimer->start();   // 首次完成后开始每日周期
         });
 

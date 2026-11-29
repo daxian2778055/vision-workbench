@@ -34,9 +34,9 @@ CommunicationManager::CommunicationManager(QObject *parent)
 CommunicationManager::~CommunicationManager()
 {
     // 同 fromJson：锁内只清容器，节点的 closeConnection 放到锁外
-    QList<CommunicationNodeBase *> nodes;
-    QList<ReceiveEvent *> recvEvents;
-    QList<SendEvent *> sendEvents;
+    QList<QPointer<CommunicationNodeBase>> nodes;
+    QList<QPointer<ReceiveEvent>> recvEvents;
+    QList<QPointer<SendEvent>> sendEvents;
     {
         QMutexLocker locker(&m_mutex);
         nodes = m_devices.values();
@@ -47,12 +47,13 @@ CommunicationManager::~CommunicationManager()
         m_sendEvents.clear();
     }
 
-    for (auto *node : nodes) {
+    for (auto &node : nodes) {
+        if (!node) continue;
         node->closeConnection();
-        delete node;
+        delete node.data();
     }
-    for (auto *ev : recvEvents) delete ev;
-    for (auto *ev : sendEvents) delete ev;
+    for (auto &ev : recvEvents) { if (ev) delete ev.data(); }
+    for (auto &ev : sendEvents) { if (ev) delete ev.data(); }
 }
 
 // ---- Device Management ----
@@ -121,11 +122,11 @@ bool CommunicationManager::updateDeviceConfig(const QString &name, const QJsonOb
 
 bool CommunicationManager::removeDevice(const QString &name, bool cleanupReferences)
 {
-    CommunicationNodeBase *node = nullptr;
+    QPointer<CommunicationNodeBase> node;
     {
         QMutexLocker locker(&m_mutex);
         if (!m_deviceInfos.contains(name)) return false;
-        node = m_devices.value(name, nullptr);
+        node = m_devices.value(name);
         m_devices.remove(name);
         m_deviceInfos.remove(name);
     }
@@ -503,16 +504,19 @@ bool CommunicationManager::createDeviceNode(const QString &name, const QString &
         }
     }
 
-    QMutexLocker locker(&m_mutex);
-    if (m_devices.contains(name)) {
-        // 同名设备已存在：原实现会把刚创建的节点直接丢弃（泄漏），此处显式回收
-        locker.unlock();
-        node->closeConnection();
-        node->deleteLater();
-        VFP_DEBUG << "Device already exists, drop duplicate node:" << name;
-        return true;   // 重复节点已显式回收；登记已存在，对调用方算成功
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_devices.contains(name)) {
+            // 同名设备已存在：原实现会把刚创建的节点直接丢弃（泄漏），此处显式回收
+            locker.unlock();
+            node->closeConnection();
+            node->deleteLater();
+            VFP_DEBUG << "Device already exists, drop duplicate node:" << name;
+            return true;   // 重复节点已显式回收；登记已存在，对调用方算成功
+        }
+        m_devices[name] = node;
     }
-    m_devices[name] = node;
+    // AH9d：头文件明确禁止持锁调用节点方法；setDeviceName/connect 一律放到锁外。
     node->setDeviceName(name);
 
     {
@@ -621,11 +625,14 @@ QByteArray CommunicationManager::decodeEscapes(const QString &text)
 
 void CommunicationManager::feedFrameAssembler(const QString &deviceName, const QByteArray &data)
 {
-    // 数据帧率与原样转发路径一致：无组帧配置时零开销（不建缓冲、不加定时器）
-    CommunicationNodeBase *node = deviceNode(deviceName);
+    // AH9c：组帧回调可能在通信线程，按值持 QPointer；节点被 GUI 删除后自动置空。
+    QPointer<CommunicationNodeBase> node;
+    {
+        QMutexLocker locker(&m_mutex);
+        node = m_devices.value(deviceName);
+    }
     const int timeoutMs = node ? node->getParam(QStringLiteral("frameTimeoutMs")).toInt() : 0;
-    const QString termText =
-        node ? node->getParam(QStringLiteral("frameTerminator")).toString() : QString();
+    const QString termText = node ? node->getParam(QStringLiteral("frameTerminator")).toString() : QString();
 
     if (timeoutMs <= 0 && termText.isEmpty()) {
         emit dataReceived(deviceName, data);   // 未启用组帧：原样转发（与历史行为一致）
@@ -691,7 +698,11 @@ CommunicationNodeBase *CommunicationManager::deviceNode(const QString &name) con
 
 bool CommunicationManager::isDataUploadEnabled(const QString &deviceName) const
 {
-    CommunicationNodeBase *node = deviceNode(deviceName);
+    QPointer<CommunicationNodeBase> node;
+    {
+        QMutexLocker locker(&m_mutex);
+        node = m_devices.value(deviceName);
+    }
     // 设备不存在时视为启用：调用方多为"数据到达后的消费判定"，
     // 未知设备不该被静默改写为“不上传”（事件路径也不依赖本判定）。
     if (!node) return true;
@@ -701,11 +712,11 @@ bool CommunicationManager::isDataUploadEnabled(const QString &deviceName) const
 
 bool CommunicationManager::openDevice(const QString &name)
 {
-    // 锁内只取指针；openConnection 会同步 emit connectionOpened，必须在锁外执行
-    CommunicationNodeBase *node = nullptr;
+    // 锁内只取守卫；openConnection 会同步 emit connectionOpened，必须在锁外执行
+    QPointer<CommunicationNodeBase> node;
     {
         QMutexLocker locker(&m_mutex);
-        node = m_devices.value(name, nullptr);
+        node = m_devices.value(name);
     }
     if (!node) return false;
     return node->openConnection();
@@ -713,10 +724,10 @@ bool CommunicationManager::openDevice(const QString &name)
 
 bool CommunicationManager::closeDevice(const QString &name)
 {
-    CommunicationNodeBase *node = nullptr;
+    QPointer<CommunicationNodeBase> node;
     {
         QMutexLocker locker(&m_mutex);
-        node = m_devices.value(name, nullptr);
+        node = m_devices.value(name);
     }
     if (!node) return false;
     node->closeConnection();
@@ -726,10 +737,11 @@ bool CommunicationManager::closeDevice(const QString &name)
 bool CommunicationManager::sendData(const QString &deviceName, const QByteArray &data,
                                     const std::shared_ptr<FlowRunContext> &flow)
 {
-    CommunicationNodeBase *node = nullptr;
+    // AH9b：按值持有 QPointer；GUI 侧删除设备后自动置空，后续每次调用前复核。
+    QPointer<CommunicationNodeBase> node;
     {
         QMutexLocker locker(&m_mutex);
-        node = m_devices.value(deviceName, nullptr);
+        node = m_devices.value(deviceName);
     }
     if (!node || !node->isConnected()) {
         CommunicationNodeBase::recordSendFailure(flow.get());
@@ -739,6 +751,10 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
     // Modbus/PLC 是寄存器语义（写寄存器），没有「裸字节发送」。历史行为是一路投递到基类
     // onSendRequested 的空实现 → 静默 no-op：上层以为回写成功、设备其实什么都没收到。
     // 这里提前失败并留痕，让调用方（如「发送数据」算子）能正确上报失败。
+    if (!node) {   // AH9b：设备可能在锁外被 GUI 删除
+        CommunicationNodeBase::recordSendFailure(flow.get());
+        return false;
+    }
     if (!node->supportsRawSend()) {
         CommunicationNodeBase::recordSendFailure(flow.get());
         qWarning() << QStringLiteral("CommunicationManager: 该设备不支持原始字节发送"
@@ -749,9 +765,11 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
 
     // 通过信号队列投递到节点线程执行实际 write（跨线程安全）
     // AH1b：流程归属随请求显式传入，去掉"先 set、后 request"两步之间的覆盖窗口。
-    if (!node->requestSend(data, flow))
+    if (!node || !node->requestSend(data, flow))
         return false;
     // 兼容旧逻辑：数据写入参数供节点/UI 读取
+    if (!node)
+        return false;
     node->setParam(QStringLiteral("sendData"), QString::fromLatin1(data));
     emit dataSent(deviceName, data);
     return true;
@@ -945,13 +963,21 @@ bool CommunicationManager::renameSendEvent(const QString &oldId, const QString &
 
 QJsonObject CommunicationManager::toJson() const
 {
-    QMutexLocker locker(&m_mutex);
-
     QJsonObject root;
+    // AH9e：锁内只做容器快照；事件 toJson() 是虚函数回调，持锁调用违反本类锁约束。
+    QMap<QString, CommDeviceInfo> infos;
+    QList<QPointer<ReceiveEvent>> recvs;
+    QList<QPointer<SendEvent>> sends;
+    {
+        QMutexLocker locker(&m_mutex);
+        infos = m_deviceInfos;
+        recvs = m_receiveEvents.values();
+        sends = m_sendEvents.values();
+    }
 
     // Devices
     QJsonArray devicesArr;
-    for (auto it = m_deviceInfos.constBegin(); it != m_deviceInfos.constEnd(); ++it) {
+    for (auto it = infos.constBegin(); it != infos.constEnd(); ++it) {
         QJsonObject dObj;
         dObj[QStringLiteral("name")] = it.key();
         dObj[QStringLiteral("type")] = it.value().type;
@@ -962,15 +988,15 @@ QJsonObject CommunicationManager::toJson() const
 
     // Receive events
     QJsonArray recvArr;
-    for (auto it = m_receiveEvents.constBegin(); it != m_receiveEvents.constEnd(); ++it) {
-        recvArr.append(it.value()->toJson());
+    for (const auto &ev : recvs) {
+        if (ev) recvArr.append(ev->toJson());
     }
     root[QStringLiteral("receiveEvents")] = recvArr;
 
     // Send events
     QJsonArray sendArr;
-    for (auto it = m_sendEvents.constBegin(); it != m_sendEvents.constEnd(); ++it) {
-        sendArr.append(it.value()->toJson());
+    for (const auto &ev : sends) {
+        if (ev) sendArr.append(ev->toJson());
     }
     root[QStringLiteral("sendEvents")] = sendArr;
 
@@ -997,18 +1023,19 @@ void CommunicationManager::fromJson(const QJsonObject &json)
 {
     // 清空现有数据：锁内只做容器操作，节点的关闭放到锁外
     // （closeConnection 会同步 emit connectionClosed → 其槽函数需重新进入 m_mutex）
-    QList<CommunicationNodeBase *> oldNodes;
+    QList<QPointer<CommunicationNodeBase>> oldNodes;
     {
         QMutexLocker locker(&m_mutex);
         oldNodes = m_devices.values();
         m_devices.clear();
         m_deviceInfos.clear();
-        for (auto *e : m_receiveEvents) delete e;
+        for (auto &e : m_receiveEvents) { if (e) delete e.data(); }
         m_receiveEvents.clear();
-        for (auto *e : m_sendEvents) delete e;
+        for (auto &e : m_sendEvents) { if (e) delete e.data(); }
         m_sendEvents.clear();
     }
-    for (auto *n : oldNodes) {
+    for (auto &n : oldNodes) {
+        if (!n) continue;
         n->closeConnection();
         n->deleteLater();
     }

@@ -1635,6 +1635,26 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "触发管理器不得持锁 emit");
     QVERIFY2(agSrc("src/SchemeCrypto.cpp").contains(QStringLiteral("atomic_flag")),
              "告警去重旗须用原子操作");
+    // AH9：第二轮高风险工具族
+    QVERIFY2(ahHead("include/CommunicationManager.h").contains(QStringLiteral("QPointer<CommunicationNodeBase>> m_devices"))
+             && agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9b")),
+             "通信设备/事件容器须用 QPointer，跨线程取用按值守卫");
+    QVERIFY2(agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9d"))
+             && agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9e")),
+             "通信设备创建与序列化不得持锁调用节点方法");
+    QVERIFY2(agSrc("src/ScriptNode.cpp").contains(QStringLiteral("AH9f"))
+             && agSrc("src/DnnNetCache.cpp").contains(QStringLiteral("AH9g")),
+             "脚本输出缓冲先于 QProcess 构造；DNN 钩子在锁外回调");
+    QVERIFY2(agSrc("src/TrainingRunner.cpp").contains(QStringLiteral("AH9h")),
+             "训练器反复启动须回收旧 QProcess 并按趟捕获指针");
+    QVERIFY2(agSrc("src/main.cpp").contains(QStringLiteral("AH9i"))
+             && agSrc("src/main.cpp").contains(QStringLiteral("g_signalLogHandle")),
+             "信号处理器不得调用 Qt 文件/字符串/锁，只用预开句柄");
+    QVERIFY2(agSrc("src/SerialCommNode.cpp").contains(QStringLiteral("runOnPortThread"))
+             && agSrc("src/SerialCommNode.cpp").count(QStringLiteral("Qt::BlockingQueuedConnection")) == 0,
+             "串口 IO 操作须有界等待，不得阻塞 GUI 无限期");
+    QVERIFY2(agSrc("src/main.cpp").contains(QStringLiteral("purgeFuture->waitForFinished")),
+             "后台数据库 purge 须在退出前排空");
     // AG5e/f：CSV 公式起始字符与回滚删除可见性
     QVERIFY2(ahHead("include/CsvEscape.h").contains(QStringLiteral("cp == '\\n'"))
              && ahHead("include/CsvEscape.h").contains(QStringLiteral("0xFF1D")),

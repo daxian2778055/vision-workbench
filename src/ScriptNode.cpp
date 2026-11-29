@@ -280,10 +280,12 @@ QString ScriptNode::executePythonScript(const QString &script, const QStringList
         return stdOut.trimmed();
     }
 
-    QProcess process;
-    // AG4d：边产出边排空并按上限保留，避免 Qt 内部缓冲无限增长
+    // AH9f：缓冲必须先于 QProcess 构造——C++ 逆序析构，~QProcess 内部仍会排空管道，
+    // 若缓冲先析构，readyRead 回调就会 append 到已释放的 QByteArray（kill 后的窗口）。
     QByteArray cappedOut;
     QByteArray cappedErr;
+    QProcess process;
+    // AG4d：边产出边排空并按上限保留，避免 Qt 内部缓冲无限增长
     QObject::connect(&process, &QProcess::readyReadStandardOutput,
                      [&]() { appendCappedOutput(cappedOut, process.readAllStandardOutput()); });
     QObject::connect(&process, &QProcess::readyReadStandardError,
@@ -389,10 +391,12 @@ QString ScriptNode::executeLuaScript(const QString &script, const QStringList &a
         return stdOut.trimmed();
     }
 
-    QProcess process;
-    // AG4d：边产出边排空并按上限保留，避免 Qt 内部缓冲无限增长
+    // AH9f：缓冲必须先于 QProcess 构造——C++ 逆序析构，~QProcess 内部仍会排空管道，
+    // 若缓冲先析构，readyRead 回调就会 append 到已释放的 QByteArray（kill 后的窗口）。
     QByteArray cappedOut;
     QByteArray cappedErr;
+    QProcess process;
+    // AG4d：边产出边排空并按上限保留，避免 Qt 内部缓冲无限增长
     QObject::connect(&process, &QProcess::readyReadStandardOutput,
                      [&]() { appendCappedOutput(cappedOut, process.readAllStandardOutput()); });
     QObject::connect(&process, &QProcess::readyReadStandardError,

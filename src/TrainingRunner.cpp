@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QStandardPaths>
+#include <QPointer>
 
 TrainingRunner::TrainingRunner(QObject *parent) : QObject(parent) {}
 
@@ -73,20 +74,28 @@ void TrainingRunner::start(const QString &program, const QStringList &args, cons
     // 新一趟开跑后把它误杀，日志还会误报"5 秒内未退出"。
     if (m_killTimer)
         m_killTimer->stop();
+    // AH9h：上一趟的 QProcess 从不回收会随训练次数累积；其迟到信号还会被本趟日志读到。
+    if (m_proc) {
+        disconnect(m_proc, nullptr, this, nullptr);
+        m_proc->deleteLater();
+        m_proc = nullptr;
+    }
     m_proc = new QProcess(this);
+    QPointer<QProcess> procGuard(m_proc);   // 按趟捕获，丢失的旧进程不会读到新进程输出
     m_proc->setProcessChannelMode(QProcess::MergedChannels);
     if (!workDir.isEmpty())
         m_proc->setWorkingDirectory(workDir);
 
-    connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
-        const QString chunk = QString::fromLocal8Bit(m_proc->readAll());
+    connect(m_proc, &QProcess::readyReadStandardOutput, this, [this, procGuard]() {
+        if (!procGuard) return;
+        const QString chunk = QString::fromLocal8Bit(procGuard->readAll());
         for (const QString &line : chunk.split(QLatin1Char('\n')))
             if (!line.trimmed().isEmpty())
                 emit logLine(line.trimmed());
     });
-    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart)
-            emit finished(false, QStringLiteral("启动失败：%1").arg(m_proc->errorString()));
+    connect(m_proc, &QProcess::errorOccurred, this, [this, procGuard](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart && procGuard)
+            emit finished(false, QStringLiteral("启动失败：%1").arg(procGuard->errorString()));
     });
     connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this](int code, QProcess::ExitStatus status) {

@@ -10,6 +10,32 @@
 #include <QSerialPortInfo>
 #include <QSignalBlocker>
 #include <QPointer>
+#include <QSemaphore>
+#include <memory>
+
+namespace {
+
+/// AH9j：把闭包投到端口所属 IO 线程并**有界**等待。原实现用 BlockingQueuedConnection，
+/// IO 线程被驱动卡住时 GUI 永久死锁。闭包只能按值/shared_ptr 捕获，避免超时后引用栈变量。
+constexpr int kIoWaitMs = 3000;
+template <typename F>
+bool runOnPortThread(QObject *context, F fn)
+{
+    if (!context)
+        return false;
+    if (QThread::currentThread() == context->thread()) {
+        fn();
+        return true;
+    }
+    auto done = std::make_shared<QSemaphore>();
+    QMetaObject::invokeMethod(context, [fn, done]() {
+        fn();
+        done->release();
+    }, Qt::QueuedConnection);
+    return done->tryAcquire(1, kIoWaitMs);
+}
+
+}   // namespace
 
 SerialCommNode::SerialCommNode(QObject *parent) : CommunicationNodeBase(parent)
 {
@@ -33,13 +59,9 @@ QThread *SerialCommNode::probeIoThreadForTest()
     QSerialPort *port = m_serial;
     if (!port)
         return nullptr;
-    QThread *seen = nullptr;
-    auto probe = [&seen]() { seen = QThread::currentThread(); };
-    if (QThread::currentThread() == port->thread())
-        probe();
-    else
-        QMetaObject::invokeMethod(port, probe, Qt::BlockingQueuedConnection);
-    return seen;
+    auto seen = std::make_shared<QThread *>(nullptr);
+    runOnPortThread(port, [seen]() { *seen = QThread::currentThread(); });
+    return *seen;
 }
 
 QThread *SerialCommNode::serialIoThreadForTest() const
@@ -53,13 +75,9 @@ SerialCommNode::~SerialCommNode()
     if (m_serial) {
         QSerialPort *port = m_serial;
         m_serial = nullptr;
-        if (QThread::currentThread() == port->thread()) {
-            port->close();
-            delete port;
-        } else {
-            QMetaObject::invokeMethod(port, [port]() { port->close(); delete port; },
-                                      Qt::BlockingQueuedConnection);
-        }
+        // AH9j：超时则故意不删端口（留给进程退出回收），绝不让 GUI 无限阻塞。
+        if (!runOnPortThread(port, [port]() { port->close(); delete port; }))
+            VFP_DEBUG << "串口 IO 线程未在 3s 内排空，放弃删除端口";
     }
     if (m_ioThread) {
         m_ioThread->quit();
@@ -173,9 +191,9 @@ bool SerialCommNode::openConnection()
     // while write() comes from the node thread and readyRead must arrive on the port's
     // own thread. The IO thread always has a running event loop and never waits on the
     // GUI, so no deadlock with joinForDestroy (P1-13).
-    bool ok = false;
-    bool retryable = false;
-    QString err;
+    // AH9j：结果放到堆上按值共享，Queued 超时后局部变量也不会被迟到回调写坏。
+    struct OpenResult { bool ok = false; bool retryable = false; QString err; };
+    auto result = std::make_shared<OpenResult>();
     // AH8d：readyRead 的 context=port（IO 线程），节点析构不会断连；已投递的事件
     // 可能在节点析构过程中到达，lambda 里的裸 this 会 UAF。按值捕获 QPointer。
     QPointer<SerialCommNode> selfGuard(this);
@@ -184,16 +202,18 @@ bool SerialCommNode::openConnection()
         QMutexLocker<QMutex> locker(&m_stateMutex);
         port = m_serial;   // 归属 IO 线程（见构造）
     }
-    auto doOpen = [this, port, selfGuard, &ok, &err, &retryable, portName, baud]() {
+    auto doOpen = [this, port, selfGuard, result, portName, baud]() {
+        if (!selfGuard || !port)
+            return;
         port->setPortName(portName);
         if (!port->setBaudRate(baud)) {
-            err = QStringLiteral("baud rate %1 unsupported").arg(baud);
+            result->err = QStringLiteral("baud rate %1 unsupported").arg(baud);
             return;
         }
         applyPortSettings(port);
         if (!port->open(QIODevice::ReadWrite)) {
-            err = QStringLiteral("open failed: %1").arg(port->errorString());
-            retryable = true;
+            result->err = QStringLiteral("open failed: %1").arg(port->errorString());
+            result->retryable = true;
             return;
         }
         // r19 P1-17：每次 open 都会再 connect 一层，重连 N 次后一帧数据触发 N 次。
@@ -207,18 +227,20 @@ bool SerialCommNode::openConnection()
             setParamDirect(QStringLiteral("lastReceived"), QString::fromLatin1(data));
         });
         connect(port, &QSerialPort::errorOccurred, this, &SerialCommNode::onSerialError);
-        ok = true;
+        result->ok = true;
     };
-    if (port && QThread::currentThread() == port->thread())
-        doOpen();   // 已在 IO 线程：直接调（blocking queued 到自己是死锁）
-    else
-        QMetaObject::invokeMethod(port, doOpen, Qt::BlockingQueuedConnection);
+    const bool dispatched = runOnPortThread(port, doOpen);
+    if (!dispatched) {
+        result->err = QStringLiteral("串口 IO 线程未在 3s 内响应打开请求");
+        result->retryable = true;
+    }
 
-    if (!ok) {
-        emit communicationError(err.isEmpty() ? QStringLiteral("serial open failed") : err);
+    if (!result->ok) {
+        emit communicationError(result->err.isEmpty() ? QStringLiteral("serial open failed")
+                                                      : result->err);
         m_connected = false;
         setParamDirect(QStringLiteral("connected"), false);
-        if (retryable)
+        if (result->retryable)
             scheduleReconnect();
         return false;
     }
@@ -251,18 +273,15 @@ void SerialCommNode::onSerialError(QSerialPort::SerialPortError error)
         QMutexLocker<QMutex> locker(&m_stateMutex);
         port = m_serial;
     }
-    QString errorText;
+    auto errorText = std::make_shared<QString>();   // AH9j：共享持有，超时安全
     if (port) {
-        auto doClose = [port, &errorText]() {
-            errorText = port->errorString();
+        runOnPortThread(port, [port, errorText]() {
+            *errorText = port->errorString();
             if (port->isOpen())
                 port->close();
-        };
-        if (QThread::currentThread() == port->thread())
-            doClose();
-        else
-            QMetaObject::invokeMethod(port, doClose, Qt::BlockingQueuedConnection);
+        });
     }
+    const QString errorStringValue = *errorText;
 
     bool wasConnected = false;
     {
@@ -273,9 +292,9 @@ void SerialCommNode::onSerialError(QSerialPort::SerialPortError error)
     if (wasConnected) {
         setParamDirect(QStringLiteral("connected"), false);
         emit communicationError(QStringLiteral("\u4E32\u53E3\u8FDE\u63A5\u4E2D\u65AD: %1")
-                                    .arg(errorText.isEmpty()
+                                    .arg(errorStringValue.isEmpty()
                                              ? QStringLiteral("\u8bbe\u5907\u79fb\u9664")
-                                             : errorText));
+                                             : errorStringValue));
         emit connectionClosed();
     }
     scheduleReconnect();
@@ -294,11 +313,7 @@ void SerialCommNode::closeConnection()
     }
     if (port) {
         // 关闭在 IO 线程做（r19 P1-12 修正：context 用端口，不用 QThread 对象）
-        auto doClose = [port]() { port->close(); };
-        if (QThread::currentThread() == port->thread())
-            doClose();
-        else
-            QMetaObject::invokeMethod(port, doClose, Qt::BlockingQueuedConnection);
+        runOnPortThread(port, [port]() { port->close(); });   // AH9j：有界等待
     }
     setParamDirect(QStringLiteral("connected"), false);
     if (!wasConnected)
@@ -343,24 +358,21 @@ void SerialCommNode::onSendRequested(const QByteArray &data)
         return;
     }
     // write() also runs in the IO thread (r19 P1-12)
-    qint64 written = -1;
-    bool bufferFull = false;
-    auto doWrite = [port, data, &written, &bufferFull]() {
+    // AH9j：结果按值共享，Queued 超时后不会有迟到回调写栈变量
+    struct WriteResult { qint64 written = -1; bool bufferFull = false; };
+    auto result = std::make_shared<WriteResult>();
+    runOnPortThread(port, [port, data, result]() {
         if (data.size() > kMaxTransportBufferBytes - port->bytesToWrite()) {
-            bufferFull = true;
+            result->bufferFull = true;
             return;
         }
-        written = port->write(data);
-        if (written == data.size())
+        result->written = port->write(data);
+        if (result->written == data.size())
             port->flush();
-    };
-    if (QThread::currentThread() == port->thread())
-        doWrite();
-    else
-        QMetaObject::invokeMethod(port, doWrite, Qt::BlockingQueuedConnection);
-    if (written != data.size()) {
-        noteSendWriteFailure(bufferFull ? QStringLiteral("串口发送缓冲已满，拒绝继续积压")
-                                       : QStringLiteral("serial send failed: %1").arg(port->errorString()));
+    });
+    if (result->written != data.size()) {
+        noteSendWriteFailure(result->bufferFull ? QStringLiteral("串口发送缓冲已满，拒绝继续积压")
+                                               : QStringLiteral("serial send failed: %1").arg(port->errorString()));
         return;
     }
     setParamDirect(QStringLiteral("lastSent"), QString::fromLatin1(data));
