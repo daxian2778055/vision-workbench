@@ -9,6 +9,7 @@
 #include <QMap>
 #include <QQueue>
 #include <QSharedPointer>
+#include <QPointer>   // AC3：跨线程节点信号传弱句柄，节点在事件排队期间被删时自动变空
 #include <QSet>
 #include <QList>
 #include <QPair>   // m_subFlowIOs 的元素类型（不依赖其它头间接引入）
@@ -25,6 +26,7 @@
 #include "FlowSceneAliveBlock.h"   // 切片 C 段二：场景存活控制块（executor 借当值场景自代的块，shared_ptr 持有）
 #include "SubFlowDefs.h"   // FR15.10 运行期子流程定义（值类型；段二：collectSubFlowBodies 改吃定义副本）
 #include "FlowRuntimeStats.h"
+#include "NodeBase.h"   // AC3：QPointer<NodeBase> 信号参数需要完整类型
 #include "FlowCachePurgeLedger.h"   // 缓存清理登记账（切片 A 抽出：账叶锁与登记列随账走）
 
 class FlowScene;
@@ -210,23 +212,26 @@ signals:
     /// 订阅方不得在此槽内读取节点参数：此刻参数仍是本轮解析值，尚未经
     /// ParamRefRestorer 还原（与 nodeExecuted 的时序约束不同）。
     /// 与 nodeExecuted 的区别：后者在节点执行完、参数还原之后才发。
-    void nodeExecutionStarted(NodeBase *node);
-    void nodeExecuted(NodeBase *node, bool success);
+    // AC3：六个跨线程信号改传 QPointer<NodeBase> 值。节点在事件排队期间被删时
+    // 自动变空，订阅方拿到的裸指针为 nullptr，不会再解引用悬垂对象。
+    // 现有取 NodeBase* 的槽由 QPointer 的隐式转换继续工作，无需逐个改签名。
+    void nodeExecutionStarted(QPointer<NodeBase> node);
+    void nodeExecuted(QPointer<NodeBase> node, bool success);
     void executionFinished();
     void roundFinished(const FlowRoundSnapshot &snapshot);
-    void imageReady(NodeBase *node, const HalconCpp::HImage &image);
+    void imageReady(QPointer<NodeBase> node, const HalconCpp::HImage &image);
     /// 任意节点有图像输出时发出（供运行界面按节点名推送；imageReady 仍保持末端语义）
-    void imageAvailable(NodeBase *node, const HalconCpp::HImage &image);
+    void imageAvailable(QPointer<NodeBase> node, const HalconCpp::HImage &image);
     /// 流程运行模式变更（int 避免 Qt MOC 对 enum class 推导问题）
     void flowModeChanged(int mode);
     /// 单算子执行耗时信号（供性能面板接收）
     /// AH3：跨线程排队只传值，不传裸 NodeBase*；末尾 int 为模块号，供点击定位用。
     void nodeExecutionTime(const QString &nodeName, int nodeType, int moduleId, qint64 elapsedMs);
     /// 节点执行后的输出变量快照（供结果数据表；跨线程排队传递，UI 侧无需加锁读缓存）
-    void nodeOutputsUpdated(NodeBase *node, bool success, qint64 elapsedMs, const QVariantMap &vars);
+    void nodeOutputsUpdated(QPointer<NodeBase> node, bool success, qint64 elapsedMs, const QVariantMap &vars);
     /// 节点被跳过（未激活分支 / 循环体由 LoopNode 调度）——三态可视化用，
     /// 结果面板据此把该模块标为"跳过"（灰色），与"失败"区分开
-    void nodeSkipped(NodeBase *node, const QString &reason);
+    void nodeSkipped(QPointer<NodeBase> node, const QString &reason);
     /// 整体流程执行耗时信号
     void flowExecutionTime(qint64 totalMs);
 
@@ -440,3 +445,5 @@ private:
     static QMutex s_currentContextMutex;
     static std::shared_ptr<FlowRunContext> s_currentContext;
 };
+
+Q_DECLARE_METATYPE(QPointer<NodeBase>)   // AC3：跨线程排队所需的元类型

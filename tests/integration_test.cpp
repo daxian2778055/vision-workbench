@@ -5638,7 +5638,8 @@ void IntegrationTest::testResultNgRoundRefreshesDownstream()
     QList<bool> srcSuccess;
     for (int i = 0; i < outSpy.count(); ++i) {
         const QList<QVariant> args = outSpy.at(i);
-        if (args.size() < 4 || args.at(0).value<NodeBase *>() != src)
+        // AC3：信号参数改传 QPointer 弱句柄，QSignalSpy 里需解包后再比较
+        if (args.size() < 4 || args.at(0).value<QPointer<NodeBase>>().data() != src)
             continue;
         srcVars.append(args.at(3).toMap());
         srcSuccess.append(args.at(1).toBool());

@@ -1809,6 +1809,9 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     // 守卫钉死后再评估全量改值签名的收益（测试侧改动面很大）。
     QVERIFY2(agSrc("src/MainWindow.cpp").count(QStringLiteral("isNodeLive(node")) == 5,
              "裸节点指针的全部生产订阅点须保留存活守卫");
+    QVERIFY2(ahHead("include/FlowExecutor.h").contains(QStringLiteral("void nodeExecuted(QPointer<NodeBase>"))
+             && agSrc("src/FlowExecutor.cpp").count(QStringLiteral("QPointer<NodeBase>(node)")) == 8,
+             "跨线程节点信号改传弱句柄，节点删除后订阅方拿到空指针");
     // ㉜ 流程域 I：后台流程编辑锁按自身场景更新、局部执行收集子流程定义
     const QString mwSrc = readSrc("src/MainWindow.cpp");
     QVERIFY2(mwSrc.contains(QStringLiteral("refreshEditLockForExecutor"))

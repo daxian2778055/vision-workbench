@@ -44,6 +44,7 @@ FlowExecutor::FlowExecutor()
     , m_runContext(std::make_shared<FlowRunContext>())
 {
     qRegisterMetaType<FlowRoundSnapshot>();
+    qRegisterMetaType<QPointer<NodeBase>>("QPointer<NodeBase>");   // AC3：跨线程节点弱句柄
     s_currentInstance = this;
     {
         // 「最近一个执行器」的上下文块：与 s_currentInstance 同样的置位点（构造即置）
@@ -1411,7 +1412,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
         // 只传指针；参数此刻仍是本轮解析值，订阅方不应读参数（见头文件声明）。
         // 放在 execute() 之前而非 executeNode() 入口，是为了保证参数解析、输出清空
         // 都已完成，订阅方看到的就是「马上要跑这个节点」。
-        emit nodeExecutionStarted(node);
+        emit nodeExecutionStarted(QPointer<NodeBase>(node));
 
         success = node->execute();
 
@@ -1505,7 +1506,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
         paramRefs.restore();
 
         // 发出nodeExecuted信号，通知UI更新
-        emit nodeExecuted(node, success);
+        emit nodeExecuted(QPointer<NodeBase>(node), success);
 
         // 发出节点执行耗时信号
         emit nodeExecutionTime(node->name(), static_cast<int>(node->type()),
@@ -1551,7 +1552,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
                 QMutexLocker cacheLock(&m_graphCacheMutex);
                 m_roundModuleVars.insert(node->moduleId(), success ? vars : QVariantMap());
             }
-            emit nodeOutputsUpdated(node, success, nodeElapsed, vars);
+            emit nodeOutputsUpdated(QPointer<NodeBase>(node), success, nodeElapsed, vars);
         }
 
         // Phase 4: 保存检测结果到数据库
@@ -1588,7 +1589,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
             if (nodeOut0) {
                 HalconCpp::HImage img = nodeOut0->getHImage();
                 if (img.IsInitialized()) {
-                    emit imageAvailable(node, img);
+                    emit imageAvailable(QPointer<NodeBase>(node), img);
                 }
             }
 
@@ -1638,7 +1639,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
             if (nodeOut0) {
                 HalconCpp::HImage image = nodeOut0->getHImage();
                 if (image.IsInitialized()) {
-                    emit imageReady(node, image);
+                    emit imageReady(QPointer<NodeBase>(node), image);
                 }
             }
         }
@@ -1647,7 +1648,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
         success = false;        // 见函数尾注释：异常一律按失败收口，不再被 m_lastNodeSuccess 覆盖回 true
         clearNodeCachesOnException(node);   // P2-5：异常出口与正常失败路径同一套收口
         emit executionError(tr("Error executing node %1: %2").arg(node->name()).arg(e.what()));
-        emit nodeExecuted(node, false);
+        emit nodeExecuted(QPointer<NodeBase>(node), false);
     } catch (...) {
         // E1 残留②：这个 `try` 原来只捕 `const std::exception &`。逃出它的异常会一路离开 executeNode
         // （run() 里没有 catch ⇒ std::terminate），而参数就永久停在解析出的常量上。
@@ -1657,7 +1658,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode)
         success = false;
         clearNodeCachesOnException(node);   // P2-5：同上
         emit executionError(tr("算子 %1 执行期间抛出非标准异常（类型未知），本轮按失败处理").arg(node->name()));
-        emit nodeExecuted(node, false);
+        emit nodeExecuted(QPointer<NodeBase>(node), false);
     }
 
     // 异常路径已在上面把 success 置假 ⇒ 失败一定拦停（旧写法在 handler 里写 m_lastNodeSuccess=false，
@@ -2500,7 +2501,7 @@ void FlowExecutor::recordNodeSkipped(NodeBase *node, const QString &reason)
     // 跳过 = 第三态（2026-10-28 P3-14）：画布琥珀表示"本轮未执行"，不是绿（成功）
     node->resetRoundState();   // 本轮跳过：不得沿用上一轮的 NG 态
     node->setRunAborted(true);
-    emit nodeSkipped(node, reason);
+    emit nodeSkipped(QPointer<NodeBase>(node), reason);
 }
 
 void FlowExecutor::recordRoundFinished(qint64 roundMs)
