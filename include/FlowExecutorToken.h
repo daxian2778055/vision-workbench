@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <atomic>
 #include <QSemaphore>
 
 class FlowExecutor;
@@ -60,8 +61,14 @@ private:
     /// 超时未退出的收尾（r19 P1-13）：置可观测终态 + finished 自删，绝不 delete
     static void abandonBody(FlowExecutor *ex, int timeoutMs);
     /// 后台收尾是否已启动（waitForFinish 与析构共用，避免重复启动/重复删除）
-    bool m_teardownStarted = false;
+    std::atomic<bool> m_teardownStarted{false};
     void startBackgroundCleanup(FlowExecutor *ex);
+    /// AC2：后台线程只做 join 并发布结果；删除/放弃一律回 GUI 侧同步完成，
+    /// 不再依赖 a.exec() 仍在跑（退出阶段 queued 回调永不执行 = 本体泄漏）。
+    void finalizeBackground();
+    std::shared_ptr<std::atomic<bool>> m_joined;
+    FlowExecutor *m_pendingEx = nullptr;
+    bool m_disposed = false;
     /// 本体由本令牌拥有；收尾后交出（超时分支由自删路径接管）。
     FlowExecutor *m_owner = nullptr;
     /// 收尾策略（默认空 = joinForDestroy；测试可注入以钉超时分支）。

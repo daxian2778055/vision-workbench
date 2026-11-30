@@ -255,7 +255,9 @@ void CommWritebackTest::testSendDataReachesSimulatedPlc()
     QVERIFY2(cm->addDevice(QStringLiteral("SIM_PLC"), QStringLiteral("TCP"),
                            tcpClientConfig(plc.serverPort())),
              "addDevice 失败");
-    QVERIFY2(cm->openDevice(QStringLiteral("SIM_PLC")), "连接模拟 PLC 失败（同步 waitForConnected）");
+    QVERIFY2(cm->openDevice(QStringLiteral("SIM_PLC")), "连接模拟 PLC 失败");
+    // AA2：手动连接改异步，测试需等 connected 信号后再发数据
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_PLC"))->isConnected(), 3000);
 
     // 成功发送不得误报错误：flush() 返回 false 只代表写缓冲已空（数据早已交给内核），
     // 历史实现把它当失败 → 每次成功回写都刷一条"TCP发送失败"且 lastSent 不更新
@@ -286,6 +288,7 @@ void CommWritebackTest::testPipelineWritebackWithSuffix()
     QVERIFY(cm->addDevice(QStringLiteral("SIM_PLC_FLOW"), QStringLiteral("TCP"),
                           tcpClientConfig(plc.serverPort())));
     QVERIFY(cm->openDevice(QStringLiteral("SIM_PLC_FLOW")));
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_PLC_FLOW"))->isConnected(), 3000);
 
     // 流程：单个「发送数据」算子，绑定模拟 PLC；无上游输入时用 sendText 参数回写
     FlowScene scene;
@@ -655,6 +658,7 @@ void CommWritebackTest::testSendEventsActuallySend()
     QVERIFY(cm->addDevice(QStringLiteral("SIM_SE"), QStringLiteral("TCP"),
                           tcpClientConfig(plc.serverPort())));
     QVERIFY(cm->openDevice(QStringLiteral("SIM_SE")));
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_SE"))->isConnected(), 3000);
 
     // ① 文本-直接输出：模板 {} 替换 + 行尾后缀，且必须真的落线
     auto *txt = new TextDirectSendEvent(QStringLiteral("SE_TXT"), QStringLiteral("SIM_SE"), cm);
@@ -811,6 +815,7 @@ void CommWritebackTest::testEnabledSendEventsFireOnRoundEnd()
     QVERIFY(cm->addDevice(QStringLiteral("SIM_RSE"), QStringLiteral("TCP"),
                           tcpClientConfig(plc.serverPort())));
     QVERIFY(cm->openDevice(QStringLiteral("SIM_RSE")));
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_RSE"))->isConnected(), 3000);
 
     auto *on = new TextDirectSendEvent(QStringLiteral("RSE_ON"), QStringLiteral("SIM_RSE"), cm);
     on->setTemplate(QStringLiteral("ROUND-END"));
@@ -1126,6 +1131,7 @@ void CommWritebackTest::testMultiFieldTemplateWithInjectedData()
     QVERIFY(cm->addDevice(QStringLiteral("SIM_TMPL"), QStringLiteral("TCP"),
                           tcpClientConfig(plc.serverPort())));
     QVERIFY(cm->openDevice(QStringLiteral("SIM_TMPL")));
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_TMPL"))->isConnected(), 3000);
 
     auto *ev = new TextDirectSendEvent(QStringLiteral("TMPL_MULTI"),
                                        QStringLiteral("SIM_TMPL"), cm);
@@ -1256,6 +1262,7 @@ void CommWritebackTest::testTcpAutoReconnect()
     cfg[QStringLiteral("reconnectInterval")] = kReconnectIntervalMs;
     QVERIFY(cm->addDevice(QStringLiteral("SIM_RC"), QStringLiteral("TCP"), cfg));
     QVERIFY(cm->openDevice(QStringLiteral("SIM_RC")));
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_RC"))->isConnected(), 3000);
     QVERIFY2(cm->sendData(QStringLiteral("SIM_RC"), QByteArray("BEFORE")), "初始发送失败");
     QTRY_VERIFY_WITH_TIMEOUT(received.contains("BEFORE"), 3000);
 
@@ -1299,8 +1306,14 @@ void CommWritebackTest::testTcpAutoReconnect()
     node->setParam(QStringLiteral("autoReconnect"), false);
     QVERIFY(cm->closeDevice(QStringLiteral("SIM_RC")));
     QVERIFY(cm->openDevice(QStringLiteral("SIM_RC")));
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_RC"))->isConnected(), 3000);
+    // QTcpServer::close() 只关监听套接字，已 accept 的客户端仍连着：显式断开它
+    for (QTcpSocket *cli : plc.findChildren<QTcpSocket *>())
+        cli->close();
     plc.close();
-    QTest::qWait(kReconnectIntervalMs * 3);
+    // AA2：异步连接/断开由信号驱动，用有界等待替代固定 sleep
+    QTRY_VERIFY_WITH_TIMEOUT(!node->isConnected(), kReconnectIntervalMs * 3);
+    QTest::qWait(kReconnectIntervalMs);   // 再观察一个重连周期，确认没有自行重连
     QVERIFY2(!node->isConnected(), "关闭自动重连后不得自行重连");
 
     QVERIFY(cm->closeDevice(QStringLiteral("SIM_RC")));

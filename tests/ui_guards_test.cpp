@@ -1661,6 +1661,10 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9n"))
              && agSrc("src/CommunicationManager.cpp").count(QStringLiteral("delete ev.data()")) == 2,
              "方案载入时事件对象改延迟删除，避免裸指针竞态");
+    QVERIFY2(agSrc("src/SchemeCrypto.cpp").contains(QStringLiteral("passwordLocal")),
+             "口令参与 CNG 长循环前须深拷贝，避免隐式共享 detach");
+    QVERIFY2(agSrc("src/TcpCommNode.cpp").count(QStringLiteral("m_socket->waitForConnected")) == 0,
+             "TCP 手动连接不得同步阻塞 GUI");
     // AG5e/f：CSV 公式起始字符与回滚删除可见性
     QVERIFY2(ahHead("include/CsvEscape.h").contains(QStringLiteral("cp == '\\n'"))
              && ahHead("include/CsvEscape.h").contains(QStringLiteral("0xFF1D")),
@@ -1798,6 +1802,13 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && tokSrc.contains(QStringLiteral("startBackgroundCleanup(ex)"))
              && tokSrc.contains(QStringLiteral("m_teardownStarted")),
              "waitForFinish 必须在 reset() 前真正收尾：内联等待 + 后台兜底 + 防重复启动");
+    QVERIFY2(tokSrc.contains(QStringLiteral("finalizeBackground"))
+             && !tokSrc.contains(QStringLiteral("QMetaObject::invokeMethod")),
+             "执行器删除不得投递到可能已停止的事件循环，须由 GUI 侧同步收口");
+    // AC3：跨线程信号当前仍传裸 NodeBase*，五处生产订阅必须逐一经 isNodeLive 守卫；
+    // 守卫钉死后再评估全量改值签名的收益（测试侧改动面很大）。
+    QVERIFY2(agSrc("src/MainWindow.cpp").count(QStringLiteral("isNodeLive(node")) == 5,
+             "裸节点指针的全部生产订阅点须保留存活守卫");
     // ㉜ 流程域 I：后台流程编辑锁按自身场景更新、局部执行收集子流程定义
     const QString mwSrc = readSrc("src/MainWindow.cpp");
     QVERIFY2(mwSrc.contains(QStringLiteral("refreshEditLockForExecutor"))

@@ -326,11 +326,15 @@ bool cngPbkdf2HmacSha256(const QByteArray &password, const QByteArray &salt,
     if (!BCRYPT_SUCCESS(st))
         return false;
     // 开销可以忽略：一次派生的主体是派生本身（万轮计），开句柄是微秒档。
+    // AA1：入口处深拷贝，避免长循环里隐式共享的 QByteArray 被别的线程 detach，
+    // 导致 constData() 指针在 CNG 调用中途失效。
+    const QByteArray passwordLocal(password);
+    const QByteArray saltLocal(salt);
     dk.resize(dkLen);
     st = ::BCryptDeriveKeyPBKDF2(
         alg,
-        (PUCHAR)password.constData(), ULONG(password.size()),
-        (PUCHAR)salt.constData(), ULONG(salt.size()),
+        (PUCHAR)passwordLocal.constData(), ULONG(passwordLocal.size()),
+        (PUCHAR)saltLocal.constData(), ULONG(saltLocal.size()),
         quint64(iterations),
         (PUCHAR)dk.data(), ULONG(dkLen), 0);
     ::BCryptCloseAlgorithmProvider(alg, 0);

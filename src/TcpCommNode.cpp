@@ -156,17 +156,9 @@ bool TcpCommNode::openConnection()
             m_socket->connectToHost(ip, port);
             return true;
         }
+        // AA2：手动连接也走异步，不再 waitForConnected(1500) 阻塞 GUI。
+        // 连接结果由 hookSocket 的 connected/errorOccurred 统一驱动（与自动重连同口径）。
         m_socket->connectToHost(ip, port);
-        if (!m_socket->waitForConnected(1500)) {   // 手动连接：短等待（局域网连接通常 <100ms）
-            emit communicationError(QStringLiteral("\u8FDE\u63A5TCP\u670D\u52A1\u5668\u5931\u8D25: %1").arg(m_socket->errorString()));
-            m_connected = false;
-            setParamDirect(QStringLiteral("connected"), false);
-            scheduleReconnect();   // 首次连接失败也自动重试（现场上电顺序不定）
-            return false;
-        }
-        m_connected = true;
-        setParamDirect(QStringLiteral("connected"), true);
-        emit connectionOpened();
     }
     return true;
 }
@@ -200,8 +192,12 @@ void TcpCommNode::hookSocket(QTcpSocket *socket)
     connect(socket, &QAbstractSocket::errorOccurred, this,
             [this, socket](QAbstractSocket::SocketError) {
         if (socket != m_socket) return;
-        if (!m_connected)
+        if (!m_connected) {
+            // AA2：异步连接失败也要可见（原来只有手动同步分支报错）
+            emit communicationError(QStringLiteral("\u8FDE\u63A5TCP\u670D\u52A1\u5668\u5931\u8D25: %1")
+                                        .arg(socket->errorString()));
             scheduleReconnect();
+        }
     });
 }
 

@@ -34,10 +34,17 @@ std::shared_ptr<FlowExecutorToken> FlowExecutorToken::create(FlowExecutor *execu
 
 FlowExecutorToken::~FlowExecutorToken()
 {
-    if (!m_owner || m_teardownStarted) {
-        // 后台收尾已由 waitForFinish 启动：完成信号由线程强持，令牌此刻销毁安全。
+    if (m_disposed)
+        return;
+    if (m_teardownStarted) {
+        // AC2：即使调用方忘了 wait，析构也做一次有界等待并同步收口；
+        // 删除不再投递到可能已经停止的事件循环。
+        if (m_finishSem && m_finishSem->tryAcquire(1, 1500))
+            finalizeBackground();
         return;
     }
+    if (!m_owner)
+        return;
     FlowExecutor *ex = m_owner;
     m_owner = nullptr;   // 收尾期间令牌不再借出本体
     constexpr int kFinishTimeoutMs = 15000;
@@ -66,27 +73,35 @@ FlowExecutorToken::~FlowExecutorToken()
 
 void FlowExecutorToken::startBackgroundCleanup(FlowExecutor *ex)
 {
-    m_teardownStarted = true;
+    m_teardownStarted.store(true, std::memory_order_release);
+    m_pendingEx = ex;
     // 完成信号（r19 P1-15）：shared_ptr 由线程持一份，令牌先销毁也不悬垂
     m_finishSem = std::make_shared<QSemaphore>();
+    m_joined = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<QSemaphore> finishSem = m_finishSem;
-    std::thread([ex, finishSem]() {
+    std::shared_ptr<std::atomic<bool>> joined = m_joined;
+    std::thread([ex, finishSem, joined]() {
         constexpr int kRestMs = 15000 - 300;
-        const bool joined = ex->joinForDestroy(kRestMs);
-        // 删除与收尾都回 GUI 线程（r19 P1-13 复核）：FlowExecutor 是 QThread，亲和性在 GUI，
-        // 从 detached std::thread 里 delete/connect 它不受支持（切换方案时会 UAF/崩）。
-        QMetaObject::invokeMethod(
-            ex,
-            [ex, joined]() {
-                if (joined) {
-                    delete ex;
-                    return;
-                }
-                abandonBody(ex, 15000);
-            },
-            Qt::QueuedConnection);
-        finishSem->release();   // 收尾完成（r19 P1-15）
+        const bool ok = ex->joinForDestroy(kRestMs);
+        // AC2：线程里只保留这一处 ex 解引用；结果发布后立即 release，之后不再碰本体。
+        // 删除/abandon 由 GUI 侧 finalizeBackground 同步完成——原实现把 delete 投进
+        // ex 的 queued 回调，事件循环一停（MainWindow 析构发生在 a.exec() 之后）就永不执行。
+        joined->store(ok, std::memory_order_release);
+        finishSem->release();
     }).detach();
+}
+
+void FlowExecutorToken::finalizeBackground()
+{
+    if (m_disposed || !m_pendingEx)
+        return;
+    m_disposed = true;
+    FlowExecutor *ex = m_pendingEx;
+    m_pendingEx = nullptr;
+    if (m_joined && m_joined->load(std::memory_order_acquire))
+        delete ex;
+    else
+        abandonBody(ex, 15000);   // 绝不硬杀：置终态 + finished 自删
 }
 
 bool FlowExecutorToken::waitForFinish(int timeoutMs)
@@ -96,8 +111,15 @@ bool FlowExecutorToken::waitForFinish(int timeoutMs)
     // 析构只等 300ms 就 detach 并返回，调用方紧接着 qDeleteAll(m_flowScenes)，
     // 工作线程仍持裸节点指针 ⇒ UAF。这里让本函数自己驱动收尾，而不是空等一个
     // 还不存在的信号量。
-    if (m_teardownStarted)
-        return m_finishSem && m_finishSem->tryAcquire(1, timeoutMs);
+    if (m_teardownStarted) {
+        if (m_disposed)
+            return true;   // AC2：幂等，重复调用不会吞掉别人的信号量
+        if (m_finishSem && m_finishSem->tryAcquire(1, timeoutMs)) {
+            finalizeBackground();   // GUI 侧同步删除，返回时本体已收口
+            return true;
+        }
+        return false;
+    }
     if (!m_owner)
         return true;   // 已经收干净
 
