@@ -59,10 +59,15 @@ def out(line):
     sys.stdout.flush()
 
 
+# 自测臂"git 不可读"用环境变量指向不存在的可执行文件来隔离。受控 TEMP 常位于仓库
+# build/ 下，空目录里的 git -C 会沿父目录找到真 HEAD，导致该臂假绿；生产运行时不设此变量。
+GIT_BIN = os.environ.get("VFP_RM_GIT_BIN", "git")
+
+
 def run_git(repo, *args):
     """返回 (rc, stdout.strip, stderr.strip)。git 缺失/失败都由调用方转成 finding。"""
     try:
-        p = subprocess.run(["git", "-C", repo] + list(args),
+        p = subprocess.run([GIT_BIN, "-C", repo] + list(args),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return (p.returncode,
                 p.stdout.decode("utf-8", "replace").strip(),

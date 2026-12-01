@@ -47,6 +47,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFileInfo>
+#include <QFile>
 #include <opencv2/imgcodecs.hpp>
 #include <QFormLayout>
 #include <QLabel>
@@ -103,6 +104,7 @@ private slots:
     void testThresholdBasic();
     void testThresholdVmModesAndRoi();
     void testThresholdResultDisplaySpec();
+    void algorithmContractFixture();   // OP-005：算法真值与缺输入失败夹具
     void testGenericResultJudgment();
     void testMorphVmParamsAndRoi();
     void testMorphResultDisplaySpec();
@@ -3856,6 +3858,74 @@ void NodeCoreTest::testFailedRoundClearsStaleModuleStatus()
     QVERIFY2(!node.execute(), "无输入必须判失败");
     QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
              "失败轮不得沿用上一轮遗留的 moduleStatus=true");
+}
+
+void NodeCoreTest::algorithmContractFixture()
+{
+    const QString path = QFINDTESTDATA("fixtures/algorithm/contract-v1.json");
+    QFile file(path);
+    QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(path));
+    QJsonParseError parseError;
+    const auto doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    const auto root = doc.object();
+    QCOMPARE(root.value(QStringLiteral("version")).toInt(), 1);
+
+    const auto imageSpec = root.value(QStringLiteral("image")).toObject();
+    const auto rect = imageSpec.value(QStringLiteral("whiteRect")).toArray();
+    cv::Mat img(imageSpec.value(QStringLiteral("height")).toInt(),
+                imageSpec.value(QStringLiteral("width")).toInt(), CV_8UC1, cv::Scalar(0));
+    cv::rectangle(img, cv::Rect(rect.at(0).toInt(), rect.at(1).toInt(),
+                                rect.at(2).toInt(), rect.at(3).toInt()),
+                  cv::Scalar(255), cv::FILLED);
+
+    const auto applyParams = [](OpencvThresholdNode &node, const QJsonObject &params) {
+        for (auto it = params.constBegin(); it != params.constEnd(); ++it)
+            node.setParam(it.key(), it.value().toVariant());
+    };
+
+    const auto cases = root.value(QStringLiteral("successCases")).toArray();
+    QCOMPARE(cases.size(), qsizetype(2));
+    for (const auto &value : cases) {
+        const auto row = value.toObject();
+        OpencvThresholdNode node;
+        node.init();
+        applyParams(node, row.value(QStringLiteral("params")).toObject());
+        node.setInputImage(OpencvUtil::matToHimage(img));
+        node.run(false);
+        const QString id = row.value(QStringLiteral("id")).toString();
+        const auto expect = row.value(QStringLiteral("expect")).toObject();
+        QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+                 qPrintable(id + QStringLiteral(" moduleStatus")));
+        QCOMPARE(node.getParam(QStringLiteral("foregroundPixels")).toInt(),
+                 expect.value(QStringLiteral("foregroundPixels")).toInt());
+        const char *doubleKeys[] = {"roiCenterX", "roiCenterY", "roiWidth", "roiHeight", "roiAngle"};
+        for (const char *key : doubleKeys) {
+            const QString k = QString::fromLatin1(key);
+            QVERIFY2(qAbs(node.getParam(k).toDouble() - expect.value(k).toDouble()) < 1e-9,
+                     qPrintable(id + QStringLiteral(" ") + k));
+        }
+    }
+
+    const auto failures = root.value(QStringLiteral("failureCases")).toArray();
+    QCOMPARE(failures.size(), qsizetype(1));
+    for (const auto &value : failures) {
+        const auto row = value.toObject();
+        OpencvThresholdNode node;
+        node.init();
+        applyParams(node, row.value(QStringLiteral("params")).toObject());
+        if (row.value(QStringLiteral("setInput")).toBool())
+            node.setInputImage(OpencvUtil::matToHimage(img));
+        node.run(false);
+        QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                 == row.value(QStringLiteral("expectModuleStatus")).toBool(),
+                 qPrintable(row.value(QStringLiteral("id")).toString()
+                            + QStringLiteral(" moduleStatus")));
+        const QString lastError = node.getParam(QStringLiteral("lastError")).toString();
+        QVERIFY2(lastError.isEmpty() != row.value(QStringLiteral("expectErrorNonEmpty")).toBool(),
+                 qPrintable(row.value(QStringLiteral("id")).toString()
+                            + QStringLiteral(" lastError=") + lastError));
+    }
 }
 
 QTEST_MAIN(NodeCoreTest)

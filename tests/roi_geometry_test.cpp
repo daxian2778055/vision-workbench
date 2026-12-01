@@ -4,6 +4,11 @@
 // 红臂破坏位 = 线段整体移动的投影距离阈值（八像素）——线段腿当场红，余腿臂内原样绿。
 #include <QtTest>
 #include <QPointF>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 
 #include "RoiGeometry.h"
 #include "RoiShape.h"
@@ -35,6 +40,44 @@ RoiShape makeRotated()
     return s;
 }
 
+RoiShape shapeFromFixture(const QJsonObject &obj)
+{
+    RoiShape s;
+    const QString type = obj.value(QStringLiteral("type")).toString();
+    if (type == QStringLiteral("Rect")) s.type = RoiType::Rect;
+    else if (type == QStringLiteral("RotatedRect")) s.type = RoiType::RotatedRect;
+    else if (type == QStringLiteral("Line")) s.type = RoiType::Line;
+    else if (type == QStringLiteral("Circle")) s.type = RoiType::Circle;
+    else if (type == QStringLiteral("Point")) s.type = RoiType::Point;
+    const auto p = obj.value(QStringLiteral("p1")).toArray();
+    const auto q = obj.value(QStringLiteral("p2")).toArray();
+    if (p.size() == 2) s.p1 = QPointF(p.at(0).toDouble(), p.at(1).toDouble());
+    if (q.size() == 2) s.p2 = QPointF(q.at(0).toDouble(), q.at(1).toDouble());
+    s.width = obj.value(QStringLiteral("width")).toDouble();
+    s.height = obj.value(QStringLiteral("height")).toDouble();
+    s.angleDeg = obj.value(QStringLiteral("angleDeg")).toDouble();
+    return s;
+}
+
+RoiHandle handleFromFixture(const QString &text)
+{
+    if (text == QStringLiteral("C0")) return RoiHandle::C0;
+    if (text == QStringLiteral("C1")) return RoiHandle::C1;
+    if (text == QStringLiteral("C2")) return RoiHandle::C2;
+    if (text == QStringLiteral("C3")) return RoiHandle::C3;
+    if (text == QStringLiteral("Rotate")) return RoiHandle::Rotate;
+    if (text == QStringLiteral("End1")) return RoiHandle::End1;
+    if (text == QStringLiteral("End2")) return RoiHandle::End2;
+    if (text == QStringLiteral("Move")) return RoiHandle::Move;
+    return RoiHandle::None;
+}
+
+QPointF pointFromFixture(const QJsonValue &v)
+{
+    const auto a = v.toArray();
+    return QPointF(a.at(0).toDouble(), a.at(1).toDouble());
+}
+
 }   // namespace
 
 class RoiGeometryTest : public QObject
@@ -47,6 +90,7 @@ private slots:
     void testLineHandlesMoveAndDrag();   // 线段族（红臂靶腿）
     void testCircleAndPoint();           // 圆与点族
     void testNoShapeThresholdAndGuards();// 无形状、阈值边界与两条守卫
+    void testZoomPanFixture();           // OP-005：缩放/平移 ROI 夹具（独立手工期望）
 };
 
 void RoiGeometryTest::testRectHandlesMoveAndDrag()
@@ -172,6 +216,62 @@ void RoiGeometryTest::testNoShapeThresholdAndGuards()
     QCOMPARE(RoiGeometry::hitTest(rect, QPoint(30, 25), kScale, kOffX, kOffY, false), RoiHandle::None);
     // 守卫二：缩放退化同样不给整体移动
     QCOMPARE(RoiGeometry::hitTest(rect, QPoint(30, 25), 0.0, kOffX, kOffY, true), RoiHandle::None);
+}
+
+void RoiGeometryTest::testZoomPanFixture()
+{
+    const QString path = QFINDTESTDATA("fixtures/roi/zoom-pan-v1.json");
+    QFile file(path);
+    QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(path));
+    QJsonParseError parseError;
+    const auto doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    const auto root = doc.object();
+    QCOMPARE(root.value(QStringLiteral("version")).toInt(), 1);
+    const auto tr = root.value(QStringLiteral("transform")).toObject();
+    const double scale = tr.value(QStringLiteral("scale")).toDouble();
+    const qreal offX = tr.value(QStringLiteral("offsetX")).toDouble();
+    const qreal offY = tr.value(QStringLiteral("offsetY")).toDouble();
+    QVERIFY(qAbs(scale - 2.0) < 1e-9 && qAbs(offX - 100.0) < 1e-9 && qAbs(offY - 50.0) < 1e-9);
+
+    const auto cases = root.value(QStringLiteral("cases")).toArray();
+    QCOMPARE(cases.size(), qsizetype(3));
+    for (const auto &entry : cases) {
+        const auto row = entry.toObject();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        const RoiShape shape = shapeFromFixture(row.value(QStringLiteral("shape")).toObject());
+        const auto probes = row.value(QStringLiteral("probes")).toArray();
+        QVERIFY2(!probes.isEmpty(), qPrintable(id));
+        for (const auto &probeValue : probes) {
+            const auto probe = probeValue.toObject();
+            const QJsonArray w = probe.value(QStringLiteral("widget")).toArray();
+            const QPoint widget(int(w.at(0).toInt()), int(w.at(1).toInt()));
+            const RoiHandle expected = handleFromFixture(
+                probe.value(QStringLiteral("handle")).toString());
+            const RoiHandle actual = RoiGeometry::hitTest(shape, widget, scale, offX, offY, true);
+            QVERIFY2(actual == expected, qPrintable(id + QStringLiteral(" widget=")
+                     + QString::number(widget.x()) + QStringLiteral(",")
+                     + QString::number(widget.y())));
+        }
+    }
+
+    const auto drags = root.value(QStringLiteral("drags")).toArray();
+    QCOMPARE(drags.size(), qsizetype(2));
+    for (const auto &entry : drags) {
+        const auto row = entry.toObject();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        const RoiShape shape = shapeFromFixture(row.value(QStringLiteral("shape")).toObject());
+        const RoiShape after = RoiGeometry::dragShape(
+            shape, handleFromFixture(row.value(QStringLiteral("handle")).toString()),
+            pointFromFixture(row.value(QStringLiteral("endImage"))),
+            pointFromFixture(row.value(QStringLiteral("startImage"))));
+        const QPointF p1 = pointFromFixture(row.value(QStringLiteral("expectedP1")));
+        const QPointF p2 = pointFromFixture(row.value(QStringLiteral("expectedP2")));
+        QVERIFY2(qAbs(after.p1.x() - p1.x()) < 1e-6 && qAbs(after.p1.y() - p1.y()) < 1e-6,
+                 qPrintable(id + QStringLiteral(" p1")));
+        QVERIFY2(qAbs(after.p2.x() - p2.x()) < 1e-6 && qAbs(after.p2.y() - p2.y()) < 1e-6,
+                 qPrintable(id + QStringLiteral(" p2")));
+    }
 }
 
 QTEST_MAIN(RoiGeometryTest)

@@ -135,10 +135,25 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
 {
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
+    m_outputImage.Clear();
+    setOutputData(0, {});
+    setOutputData(1, {});
+    setOutputData(2, {});
+    m_params[QStringLiteral("foregroundPixels")] = 0;
+    m_params[QStringLiteral("elapsedMs")] = 0.0;
+    m_params[QStringLiteral("roiCenterX")] = 0.0;
+    m_params[QStringLiteral("roiCenterY")] = 0.0;
+    m_params[QStringLiteral("roiWidth")] = 0.0;
+    m_params[QStringLiteral("roiHeight")] = 0.0;
+    m_params[QStringLiteral("roiAngle")] = 0.0;
+    m_params[QStringLiteral("lastError")] = QString();
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("二值化：未收到输入图像");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_params[QStringLiteral("elapsedMs")] = static_cast<double>(runTimer.elapsed());
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);
@@ -146,6 +161,7 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("二值化：输入图像无法转换为 OpenCV 矩阵");
             m_params["moduleStatus"] = false;
+            m_params[QStringLiteral("elapsedMs")] = static_cast<double>(runTimer.elapsed());
             return;
         }
         // 非 8 位输入的显式拒绝：阈值 0-255 / at<uchar> 都按 8 位写死——静默错值比判红更糟。
@@ -297,10 +313,12 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("lastError")] = QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        m_params[QStringLiteral("elapsedMs")] = static_cast<double>(runTimer.elapsed());
     } catch (...) {
         m_params[QStringLiteral("lastError")] = unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        m_params[QStringLiteral("elapsedMs")] = static_cast<double>(runTimer.elapsed());
     }
 }
 

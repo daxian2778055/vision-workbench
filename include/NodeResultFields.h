@@ -20,7 +20,7 @@ inline QString unknownExceptionReason()
 }
 
 /// 规则：键 == "lastError" 或以 "Note" 结尾。
-/// 依据（2026-11-29 AH6k 重测的写侧站点表，共 312 处）：lastError 231 / *Note 47 / trainStatus 34。
+/// 依据（2026-11-30 OP-005 算法夹具后重测的写侧站点表，共 313 处）：lastError 232 / *Note 47 / trainStatus 34。新增站点为 OpencvThresholdNode 缺输入显式写原因。
 /// 接收数据有效性门控将 lastDataNote 的成功/失败出口合并，较上一表减少 1 处写侧站点。
 /// AG4c 新增 1 处 lastError：写入文件目标经目录联接指向方案目录之外时拒绝写入。
 /// X2 新增 3 处 lastError：卡尺图转换失败、卡尺信号点不足、边缘图转换失败。

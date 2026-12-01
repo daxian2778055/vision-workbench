@@ -1,4 +1,5 @@
 #include "SendEvent.h"
+#include "BytePackLayout.h"   // OP-010：纯布局规则层
 #include "CommunicationManager.h"
 #include "CommunicationNodeBase.h"
 #include <QJsonArray>
@@ -138,6 +139,8 @@ BytePackSendEvent::BytePackSendEvent(const QString &id, const QString &deviceNam
                                        QObject *parent)
     : SendEvent(id, deviceName, BYTE_PACK, parent)
 {
+    // OP-010：无版本键的历史事件按 Legacy 处理；程序化新建按 Strict 写 version=2。
+    setProperty("vfpLayoutVersion", 2);
 }
 
 void BytePackSendEvent::addField(const BytePackField &field)
@@ -153,23 +156,15 @@ void BytePackSendEvent::clearFields()
 bool BytePackSendEvent::resolveFieldLayout(const BytePackField &field, qsizetype currentSize,
                                           qsizetype &position, qsizetype &width)
 {
-    int natural = 0;
-    if (field.dataType == QStringLiteral("byte")) natural = 1;
-    else if (field.dataType == QStringLiteral("int16") || field.dataType == QStringLiteral("uint16")) natural = 2;
-    else if (field.dataType == QStringLiteral("int32") || field.dataType == QStringLiteral("uint32")
-             || field.dataType == QStringLiteral("float")) natural = 4;
-    else return false;
-
-    if (field.length < 0 || currentSize < 0 || currentSize > CommunicationNodeBase::kMaxSendBytes)
+    // OP-010：位置判定下沉到 BytePack 纯规则层，与 UI/加载的 validateLayout 同源。
+    // 这里沿用 Legacy 口径（旧配置与现有夹具逐字节不变），不引入 Strict 拒绝。
+    if (currentSize < 0 || currentSize > CommunicationNodeBase::kMaxSendBytes)
         return false;
-    const qsizetype candidateWidth = field.length > 0 ? field.length : natural;
-    const qsizetype candidatePosition = field.absoluteOffset ? field.offset : currentSize;
-    if (candidatePosition < 0 || candidatePosition > CommunicationNodeBase::kMaxSendBytes
-        || candidateWidth > CommunicationNodeBase::kMaxSendBytes - candidatePosition)
-        return false; // 先减后比较，禁止偏移与长度求和溢出；长度 0 使用真实类型宽度
-    position = candidatePosition;
-    width = candidateWidth;
-    return true;
+    BytePack::ValidateOptions opt;
+    opt.maxPacketBytes = CommunicationNodeBase::kMaxSendBytes;
+    return BytePack::resolvePosition(field.offset, field.length, field.dataType,
+                                     field.absoluteOffset, currentSize,
+                                     position, width, opt);
 }
 
 bool BytePackSendEvent::encodeFieldValue(const QString &dataType, const QVariant &value, QByteArray &encoded)
@@ -201,6 +196,22 @@ bool BytePackSendEvent::encodeFieldValue(const QString &dataType, const QVariant
 
 QByteArray BytePackSendEvent::packData(const QVariant &source) const
 {
+    if (property("vfpLayoutVersion").toInt() >= 2) {
+        QJsonArray layout;
+        for (const BytePackField &field : m_fields) {
+            layout.append(QJsonObject{
+                {QStringLiteral("offset"), field.offset},
+                {QStringLiteral("absoluteOffset"), field.absoluteOffset},
+                {QStringLiteral("length"), field.length},
+                {QStringLiteral("dataType"), field.dataType}});
+        }
+        BytePack::ValidateOptions opt;
+        opt.policy = BytePack::Policy::Strict;
+        opt.maxPacketBytes = CommunicationNodeBase::kMaxSendBytes;
+        if (!BytePack::validateLayout(layout, opt).ok)
+            return {};
+    }
+
     QByteArray result;
     const bool mapSource = source.typeId() == QMetaType::QVariantMap;
     const QVariantMap values = mapSource ? source.toMap() : QVariantMap();
@@ -274,6 +285,9 @@ QJsonObject BytePackSendEvent::toJson() const
         fieldsArr.append(fObj);
     }
     obj[QStringLiteral("fields")] = fieldsArr;
+    // 旧事件（version=1）不新增键，逐字节/逐 JSON 保持冻结夹具；显式新配置才写版本。
+    if (property("vfpLayoutVersion").toInt() >= 2)
+        obj[QStringLiteral("layoutVersion")] = property("vfpLayoutVersion").toInt();
     return obj;
 }
 
@@ -281,7 +295,23 @@ void BytePackSendEvent::fromJson(const QJsonObject &json)
 {
     SendEvent::fromJson(json);
     m_fields.clear();
+    // 旧事件没有本键 ⇒ 1（Legacy），逐字节沿用冻结夹具；显式 >=2 才按新配置校验。
+    setProperty("vfpLayoutVersion", json.value(QStringLiteral("layoutVersion")).toInt(1));
     QJsonArray fieldsArr = json[QStringLiteral("fields")].toArray();
+    // OP-010：加载面用同一套纯规则逐字段拒绝坏布局；旧版本按 Legacy 放行冻结语义，
+    // 新版本按 Strict 拒绝隐式模式/短宽度/重叠等，不再静默装入到运行期才发现。
+    BytePack::ValidateOptions opt;
+    opt.policy = property("vfpLayoutVersion").toInt() >= 2
+                     ? BytePack::Policy::Strict : BytePack::Policy::Legacy;
+    opt.maxPacketBytes = CommunicationNodeBase::kMaxSendBytes;
+    const BytePack::LayoutResult checked = BytePack::validateLayout(fieldsArr, opt);
+    // OP-010：把布局诊断交给载入期接收器（ProjectManager 转成 loadNote）。
+    // 仍不在加载期丢字段：旧夹具与负向运行时用例依赖"坏字段到 packData 才失败"。
+    if (BytePack::loadDiagnosticSink()) {
+        for (const BytePack::Diagnostic &d : checked.diagnostics) {
+            BytePack::loadDiagnosticSink()(static_cast<int>(d.code), d.fieldIndex);
+        }
+    }
     for (const auto &v : fieldsArr) {
         const QJsonObject fObj = v.toObject(); // const 读取不插入缺失键，兼容无 offset 的顺序字段
         BytePackField f;

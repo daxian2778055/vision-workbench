@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "uint32-low-byte",
+      "fields": [{"dataType": "uint32", "length": 1, "fixedValue": 305419896}],
+      "expectedHex": "78"
+    },
+    {
+      "id": "uint32-low-three-bytes",
+      "fields": [{"dataType": "uint32", "length": 3, "fixedValue": 305419896}],
+      "expectedHex": "785634"
+    },
+    {
+      "id": "signed-low-byte",
+      "fields": [{"dataType": "int16", "length": 1, "fixedValue": -2}],
+      "expectedHex": "fe"
+    },
+    {
+      "id": "signed-padding-is-zero-not-sign-extension",
+      "fields": [{"dataType": "int16", "length": 4, "fixedValue": -2}],
+      "expectedHex": "feff0000"
+    },
+    {
+      "id": "float-low-two-bytes",
+      "fields": [{"dataType": "float", "length": 2, "fixedValue": 1.5}],
+      "expectedHex": "0000"
+    },
+    {
+      "id": "float-zero-padding",
+      "fields": [{"dataType": "float", "length": 6, "fixedValue": 1.5}],
+      "expectedHex": "0000c03f0000"
+    },
+    {
+      "id": "absolute-gap-auto-width",
+      "fields": [{"dataType": "byte", "offset": 3, "absoluteOffset": true, "length": 0, "fixedValue": 183}],
+      "expectedHex": "000000b7"
+    },
+    {
+      "id": "overlap-last-writer-and-append-at-high-water",
+      "fields": [
+        {"dataType": "uint32", "offset": 2, "absoluteOffset": true, "length": 0, "fixedValue": 305419896},
+        {"dataType": "byte", "offset": 3, "absoluteOffset": true, "length": 1, "fixedValue": 170},
+        {"dataType": "byte", "offset": 999, "absoluteOffset": false, "length": 1, "sourceKey": "round.value"}
+      ],
+      "source": {"round.value": 187},
+      "expectedHex": "000078aa3412bb"
+    },
+    {
+      "id": "overlap-reverse-order-changes-winner",
+      "fields": [
+        {"dataType": "byte", "offset": 3, "absoluteOffset": true, "length": 1, "fixedValue": 170},
+        {"dataType": "uint32", "offset": 2, "absoluteOffset": true, "length": 0, "fixedValue": 305419896},
+        {"dataType": "byte", "offset": 999, "absoluteOffset": false, "length": 1, "sourceKey": "round.value"}
+      ],
+      "source": {"round.value": 187},
+      "expectedHex": "000078563412bb"
+    },
+    {
+      "id": "prefix-overwrite-keeps-tail-before-sequential-field",
+      "fields": [
+        {"dataType": "uint32", "offset": 0, "absoluteOffset": true, "length": 4, "fixedValue": 305419896},
+        {"dataType": "byte", "offset": 0, "absoluteOffset": true, "length": 1, "fixedValue": 255},
+        {"dataType": "uint16", "offset": 1, "absoluteOffset": false, "length": 2, "fixedValue": 39612}
+      ],
+      "expectedHex": "ff563412bc9a"
+    },
+    {
+      "id": "legacy-offset-presence-means-absolute",
+      "fields": [
+        {"dataType": "uint16", "offset": 2, "fixedValue": 4660},
+        {"dataType": "uint16", "offset": 6, "fixedValue": 22136}
+      ],
+      "expectedHex": "0000341200007856"
+    },
+    {
+      "id": "legacy-no-offset-means-sequential",
+      "fields": [
+        {"dataType": "uint16", "fixedValue": 4660},
+        {"dataType": "uint16", "fixedValue": 22136}
+      ],
+      "expectedHex": "34127856"
+    }
+  ]
+}

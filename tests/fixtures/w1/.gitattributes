@@ -1,0 +1,3 @@
+*.pgm text eol=lf
+*.vfp text eol=lf
+*.json text eol=lf

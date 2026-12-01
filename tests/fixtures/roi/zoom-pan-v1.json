@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "transform": {
+    "scale": 2.0,
+    "offsetX": 100,
+    "offsetY": 50
+  },
+  "cases": [
+    {
+      "id": "rect-zoom-pan",
+      "shape": {
+        "type": "Rect",
+        "p1": [10, 10],
+        "p2": [50, 40]
+      },
+      "probes": [
+        { "widget": [120, 70], "handle": "C0" },
+        { "widget": [200, 70], "handle": "C1" },
+        { "widget": [200, 130], "handle": "C2" },
+        { "widget": [120, 130], "handle": "C3" },
+        { "widget": [160, 100], "handle": "Move" },
+        { "widget": [400, 300], "handle": "None" }
+      ]
+    },
+    {
+      "id": "rotated-zoom-pan",
+      "shape": {
+        "type": "RotatedRect",
+        "p1": [100, 100],
+        "width": 40,
+        "height": 20,
+        "angleDeg": 0
+      },
+      "probes": [
+        { "widget": [260, 230], "handle": "C0" },
+        { "widget": [340, 230], "handle": "C1" },
+        { "widget": [340, 270], "handle": "C2" },
+        { "widget": [260, 270], "handle": "C3" },
+        { "widget": [300, 174], "handle": "Rotate" },
+        { "widget": [300, 250], "handle": "Move" }
+      ]
+    },
+    {
+      "id": "line-zoom-pan",
+      "shape": {
+        "type": "Line",
+        "p1": [0, 0],
+        "p2": [100, 0]
+      },
+      "probes": [
+        { "widget": [100, 50], "handle": "End1" },
+        { "widget": [300, 50], "handle": "End2" },
+        { "widget": [200, 56], "handle": "Move" },
+        { "widget": [200, 150], "handle": "None" }
+      ]
+    }
+  ],
+  "drags": [
+    {
+      "id": "rect-move-under-zoom",
+      "shape": {
+        "type": "Rect",
+        "p1": [10, 10],
+        "p2": [50, 40]
+      },
+      "handle": "Move",
+      "startImage": [30, 25],
+      "endImage": [35, 30],
+      "expectedP1": [15, 15],
+      "expectedP2": [55, 45]
+    },
+    {
+      "id": "line-end-under-zoom",
+      "shape": {
+        "type": "Line",
+        "p1": [0, 0],
+        "p2": [100, 0]
+      },
+      "handle": "End2",
+      "startImage": [100, 0],
+      "endImage": [90, 20],
+      "expectedP1": [0, 0],
+      "expectedP2": [90, 20]
+    }
+  ]
+}

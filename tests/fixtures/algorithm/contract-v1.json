@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "image": {
+    "width": 100,
+    "height": 100,
+    "whiteRect": [30, 40, 10, 10]
+  },
+  "successCases": [
+    {
+      "id": "roi-wider-than-target",
+      "params": {
+        "binaryType": 0,
+        "lowThreshold": 100,
+        "highThreshold": 255,
+        "roiRectRow": 30,
+        "roiRectCol": 20,
+        "roiRectWidth": 40,
+        "roiRectHeight": 50
+      },
+      "expect": {
+        "foregroundPixels": 100,
+        "roiCenterX": 40.0,
+        "roiCenterY": 55.0,
+        "roiWidth": 40.0,
+        "roiHeight": 50.0,
+        "roiAngle": 0.0
+      }
+    },
+    {
+      "id": "roi-exact-target",
+      "params": {
+        "binaryType": 0,
+        "lowThreshold": 100,
+        "highThreshold": 255,
+        "roiRectRow": 40,
+        "roiRectCol": 30,
+        "roiRectWidth": 10,
+        "roiRectHeight": 10
+      },
+      "expect": {
+        "foregroundPixels": 100,
+        "roiCenterX": 35.0,
+        "roiCenterY": 45.0,
+        "roiWidth": 10.0,
+        "roiHeight": 10.0,
+        "roiAngle": 0.0
+      }
+    }
+  ],
+  "failureCases": [
+    {
+      "id": "missing-input",
+      "setInput": false,
+      "params": {
+        "binaryType": 0,
+        "lowThreshold": 100,
+        "highThreshold": 255
+      },
+      "expectModuleStatus": false,
+      "expectErrorNonEmpty": true
+    }
+  ]
+}

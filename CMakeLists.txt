@@ -582,6 +582,8 @@ set(HEADERS
     include/UiLogBus.h
     include/ReceiveEvent.h
     include/SendEvent.h
+    include/BytePackLayout.h
+    include/GraphDocument.h
     include/HeartbeatManager.h
     include/GlobalTriggerManager.h
     include/GlobalTriggerDialog.h
@@ -1567,6 +1569,12 @@ add_executable(fixture_validation_test tests/fixture_validation_test.cpp)
 target_link_libraries(fixture_validation_test PRIVATE vfp_core Qt6::Test)
 vfp_add_qtest(NAME FixtureValidationTest TARGET fixture_validation_test)
 
+# OP-011 图文档 v1（纯 QtCore 值类型，不链 vfp_core 以证明无 GUI 依赖）
+add_executable(graph_document_test tests/graph_document_test.cpp)
+target_include_directories(graph_document_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(graph_document_test PRIVATE Qt6::Core Qt6::Test)
+vfp_add_qtest(NAME GraphDocumentTest TARGET graph_document_test)
+
 # 运行上下文块（词条切片 C 立项书 P2a 期：块与承载）：状态与模式与上下文存在性与取消信号四项，
 # 互斥量为叶子；本座钉取消等待的三条语义（停则醒、暂停不扣预算、正常耗时返回真）
 add_executable(flow_run_context_test tests/flow_run_context_test.cpp)
@@ -1638,7 +1646,7 @@ if(MSVC)
                   AuxDialogMenuRouterTest ModuleEditorRegistryTest UITranslatorTest
                   ManualPathResolverTest RoundVariableFeedTest NodeIconPaletteTest UpstreamWalkTest
                   CalibrationBoardTest DiagnosticsCollectorTest CalibrationWizardTest DeepOcrToolTest
-                  FlowExecutorOwnershipTest RoiGeometryTest FixtureValidationTest
+                  FlowExecutorOwnershipTest RoiGeometryTest FixtureValidationTest GraphDocumentTest
                   FlowRunContextTest NodeRunContextTest FlowExecutorTokenTest
                   RegisterValueParseTest NodeStateBodyTest FinsTest LatestFrameQueueTest)
     if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)

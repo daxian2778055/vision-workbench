@@ -8,6 +8,7 @@
 #include "GlobalVariableManager.h"
 #include "GlobalCameraManager.h"
 #include "CommunicationManager.h"
+#include "BytePackLayout.h"   // OP-010：载入期字节布局诊断
 #include "GlobalTriggerManager.h"
 #include "HeartbeatManager.h"
 #include "CalibrationManager.h"
@@ -493,8 +494,20 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
             [&rejectedDevices](const QString &, const QString &, const QString &) {
                 ++rejectedDevices;
             });
-        comm->fromJson(root[QStringLiteral("communication")].toObject());
+        // OP-010：载入期的字节布局诊断接同一条 loadNote 通道，不再静默装入坏配置。
+        int layoutDiagnostics = 0;
+        {
+            BytePack::ScopedDiagnosticSink sink([&layoutDiagnostics](int, int) {
+                ++layoutDiagnostics;
+            });
+            comm->fromJson(root[QStringLiteral("communication")].toObject());
+        }
         disconnect(conn);
+        if (layoutDiagnostics > 0) {
+            reportLoadNote(QStringLiteral(
+                "方案载入：发送事件字节布局有 %1 处已按历史兼容规则载入；"
+                "如需新配置校验请在发送事件编辑器中逐项确认").arg(layoutDiagnostics));
+        }
         if (rejectedDevices > 0) {
             comm->fromJson(backupComm);
             GlobalTriggerManager::instance()->fromJson(backupTriggers);

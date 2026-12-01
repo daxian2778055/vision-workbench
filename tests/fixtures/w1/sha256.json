@@ -1,0 +1,7 @@
+{
+  "contract.json": "1063f81270ba31b31fd9985a50ffad264bcc92a7600da5c847c040fb1dcf86af",
+  "project.vfp": "97cbb8a8e45d804bcf97291f9da628b30e9adee49fe95f4010959e9acc6ed55c",
+  "input-ok.pgm": "fb5b109b3d4a518dd6df63bee610a3108ca194ba943bfa58cdc89e7fccba9751",
+  "input-ng.pgm": "86d46811b964fafc280ccb25453a911ac66999a3c21e4d7c3dece75655dde8eb",
+  "input-empty.pgm": "b4ca16f26603f29679758200b34bfd8260b10ff35e3c0aedd3f5ca67b476123d"
+}

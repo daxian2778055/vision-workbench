@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "scenes": [{
+    "nodes": [
+      {"id": 0, "moduleId": 1, "nodeType": 0, "nodeName": "MVS图像源", "typeId": "MvsImageSourceNode", "sourceType": 0, "filePath": "input-ok.pgm", "position": {"x": 0, "y": 0}},
+      {"id": 1, "moduleId": 2, "nodeType": 1, "nodeName": "二值化", "typeId": "OpencvThresholdNode", "enabled": true, "position": {"x": 180, "y": 0}, "params": {"binaryType": 0, "lowThreshold": 128, "highThreshold": 255}},
+      {"id": 2, "moduleId": 3, "nodeType": 1, "nodeName": "Blob分析", "typeId": "OpencvBlobNode", "enabled": true, "position": {"x": 360, "y": 0}, "params": {"thresholdType": 0, "selectByArea": true, "minArea": 1, "maxArea": 192, "okWhenNumIsZero": true}},
+      {"id": 3, "moduleId": 4, "nodeType": 4, "nodeName": "数据分类", "typeId": "ClassifyNode", "enabled": true, "position": {"x": 540, "y": 0}, "params": {"thresholdLow": 10, "thresholdHigh": 14, "nameLow": "NG", "nameMid": "OK", "nameHigh": "NG"}}
+    ],
+    "connections": [
+      {"sourceNode": 0, "sourcePortIndex": 0, "targetNode": 1, "targetPortIndex": 0},
+      {"sourceNode": 1, "sourcePortIndex": 0, "targetNode": 2, "targetPortIndex": 0},
+      {"sourceNode": 1, "sourcePortIndex": 0, "targetNode": 3, "targetPortIndex": 0}
+    ]
+  }]
+}

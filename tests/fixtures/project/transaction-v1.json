@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "baseline": {
+    "file": "baseline.vfp",
+    "schemaVersion": 2,
+    "scenes": [
+      {
+        "name": "FixtureFlow",
+        "nodes": [],
+        "connections": []
+      }
+    ]
+  },
+  "failureCases": [
+    {
+      "id": "malformed-json",
+      "file": "broken.vfp",
+      "raw": "{\"schemaVersion\":2,\"scenes\":[",
+      "wantLoad": false
+    },
+    {
+      "id": "no-scenes",
+      "file": "no-scenes.vfp",
+      "json": {
+        "schemaVersion": 2,
+        "scenes": []
+      },
+      "wantLoad": false
+    }
+  ]
+}

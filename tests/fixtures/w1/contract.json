@@ -1,0 +1,14 @@
+{
+  "id": "W1-v1",
+  "version": 1,
+  "project": "project.vfp",
+  "cases": [
+    {"id": "ok", "image": "input-ok.pgm", "area": 12, "count": 1, "category": "OK", "expectedHex": "0c000100"},
+    {"id": "ng-small", "image": "input-ng.pgm", "area": 6, "count": 1, "category": "NG", "expectedHex": "06000100"},
+    {"id": "ng-empty", "image": "input-empty.pgm", "area": 0, "count": 0, "category": "NG", "expectedHex": "00000000"}
+  ],
+  "fields": [
+    {"offset": 0, "absoluteOffset": true, "length": 2, "dataType": "uint16", "sourceKey": "3.maxBlobArea"},
+    {"offset": 2, "absoluteOffset": true, "length": 2, "dataType": "uint16", "sourceKey": "3.blobCount"}
+  ]
+}

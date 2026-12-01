@@ -60,6 +60,8 @@
 #include <QCoreApplication>
 #include <QTemporaryDir>
 #include <QJsonDocument>   // U-204：旧明文打包的拒收腿要手工包 v1 字节
+#include <QJsonObject>
+#include <QJsonArray>
 #include "SchemePackage.h"  // U-204：v1 旧明文打包的字节形状（magic 与版本号）
 #include <QFile>
 #include <QDir>
@@ -120,6 +122,7 @@ private slots:
     // 回归测试（复审 P1/P2）
     void testLoopIterationOrder();
     void testDelayStopCancellable();
+    void testLifecycleStopFixture();   // OP-005：停止/暂停行为夹具（独立手工终态）
     void testDelayPauseResumeKeepsRemaining();
     void testContinuousSecondRoundClearsStaleData();
     void testDestroyWhileRunningIsSafe();
@@ -410,6 +413,108 @@ void IntegrationTest::testDelayStopCancellable()
     QVERIFY2(finished, "停止后执行器线程未在 3 秒内退出");
     QVERIFY2(elapsed < 2500,
              qPrintable(QStringLiteral("延时 5000ms 被停止后仍耗时 %1ms，取消等待未生效").arg(elapsed)));
+}
+
+namespace {
+
+ExecutionState lifecycleStateFromFixture(const QString &text)
+{
+    if (text == QStringLiteral("Running")) return ExecutionState::Running;
+    if (text == QStringLiteral("Paused")) return ExecutionState::Paused;
+    if (text == QStringLiteral("Stopped")) return ExecutionState::Stopped;
+    if (text == QStringLiteral("Error")) return ExecutionState::Error;
+    return ExecutionState::Idle;
+}
+
+}   // namespace
+
+void IntegrationTest::testLifecycleStopFixture()
+{
+    const QString path = QFINDTESTDATA("fixtures/lifecycle/stop-v1.json");
+    QFile file(path);
+    QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(path));
+    QJsonParseError parseError;
+    const auto doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    const auto root = doc.object();
+    QCOMPARE(root.value(QStringLiteral("version")).toInt(), 1);
+
+    const auto scenarios = root.value(QStringLiteral("scenarios")).toArray();
+    QCOMPARE(scenarios.size(), qsizetype(3));
+    for (const auto &value : scenarios) {
+        const auto row = value.toObject();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        FlowScene scene;
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        auto *exec = token->executor();
+        exec->setFlowName(id);
+        NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Delay"));
+        QVERIFY(delay != nullptr);
+        delay->setParam(QStringLiteral("delayMs"), row.value(QStringLiteral("delayMs")).toInt());
+        exec->setFlowScene(&scene);
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+
+        QElapsedTimer timer;
+        timer.start();
+        const QString action = row.value(QStringLiteral("action")).toString();
+        if (action == QStringLiteral("stop_immediately")) {
+            exec->stopExecution();
+        } else {
+            QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+            QTest::qWait(row.value(QStringLiteral("waitBeforeMs")).toInt());
+            QTRY_VERIFY_WITH_TIMEOUT(exec->getState() == ExecutionState::Running, 2000);
+            exec->stopExecution();
+            QVERIFY2(exec->getState() == lifecycleStateFromFixture(
+                         row.value(QStringLiteral("instantState")).toString()),
+                     qPrintable(id + QStringLiteral(" stop must be observable immediately")));
+            if (action == QStringLiteral("stop_twice")) {
+                const int gap = row.value(QStringLiteral("gapMs")).toInt();
+                if (gap > 0)
+                    QTest::qWait(gap);
+                exec->stopExecution();   // 第二次仍在 worker 退出前，终态不得被改写
+            }
+        }
+        const bool ended = exec->wait(3000);
+        const qint64 elapsed = timer.elapsed();
+        exec->setFlowScene(nullptr);
+        QCoreApplication::processEvents();
+
+        QVERIFY2(ended, qPrintable(id + QStringLiteral(" worker did not drain")));
+        QVERIFY2(elapsed <= row.value(QStringLiteral("maxElapsedMs")).toInt(),
+                 qPrintable(id + QStringLiteral(" elapsed=") + QString::number(elapsed)));
+        QVERIFY2(exec->getState() == lifecycleStateFromFixture(
+                     row.value(QStringLiteral("expectedState")).toString()),
+                 qPrintable(id + QStringLiteral(" unexpected terminal state")));
+    }
+
+    const auto pr = root.value(QStringLiteral("pauseResume")).toObject();
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *exec = token->executor();
+    exec->setFlowName(QStringLiteral("lifecycle-pause-resume"));
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Delay"));
+    QVERIFY(delay != nullptr);
+    delay->setParam(QStringLiteral("delayMs"), pr.value(QStringLiteral("delayMs")).toInt());
+    exec->setFlowScene(&scene);
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+
+    QElapsedTimer timer;
+    timer.start();
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTest::qWait(pr.value(QStringLiteral("waitBeforeMs")).toInt());
+    QTRY_VERIFY_WITH_TIMEOUT(exec->getState() == ExecutionState::Running, 2000);
+    exec->pauseExecution();
+    QTRY_VERIFY_WITH_TIMEOUT(exec->getState() ==
+                             lifecycleStateFromFixture(pr.value(QStringLiteral("pausedState")).toString()), 4000);
+    // 暂停落在延时节点内部时不走 parkWhilePausedLocked，编辑锁不放开；这里只钉状态与恢复。
+    exec->resumeExecution();
+    QVERIFY(exec->wait(4000));
+    QTRY_VERIFY_WITH_TIMEOUT(exec->getState() ==
+                             lifecycleStateFromFixture(pr.value(QStringLiteral("finalState")).toString()), 4000);
+    QVERIFY2(timer.elapsed() <= pr.value(QStringLiteral("maxElapsedMs")).toInt(),
+             qPrintable(QStringLiteral("pause-resume elapsed=") + QString::number(timer.elapsed())));
+    exec->setFlowScene(nullptr);
+    QCoreApplication::processEvents();
 }
 
 // S1（执行期图快照 + 墓碑延迟析构）：

@@ -1,6 +1,7 @@
 #include "CommEventEditDialogs.h"
 #include "ReceiveEvent.h"
 #include "SendEvent.h"
+#include "BytePackLayout.h"
 #include "GlobalTriggerManager.h"
 #include "CommunicationNodeBase.h"
 
@@ -18,6 +19,8 @@
 #include <QDialogButtonBox>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QJsonArray>
+#include <QJsonObject>
 
 namespace {
 bool readBytePackLayout(QTableWidget *table, int row, BytePackField &field)
@@ -430,6 +433,34 @@ void SendEventEditDialog::onAddField()
     field.absoluteOffset = true;
     field.offset = int(end); // resolveFieldLayout 已保证 end 不超过报文上限
     if (!checkBytePackExtent(m_fieldsTable, m_fieldsTable->rowCount(), field, end)) return;
+    auto *bev = qobject_cast<BytePackSendEvent *>(m_event);
+    if (bev && bev->property("vfpLayoutVersion").toInt() >= 2) {
+        QJsonArray layout;
+        for (int row = 0; row < m_fieldsTable->rowCount(); ++row) {
+            BytePackField one;
+            if (!readBytePackLayout(m_fieldsTable, row, one)) return;
+            QJsonObject obj;
+            obj[QStringLiteral("offset")] = one.offset;
+            obj[QStringLiteral("absoluteOffset")] = one.absoluteOffset;
+            obj[QStringLiteral("length")] = one.length;
+            obj[QStringLiteral("dataType")] = one.dataType;
+            layout.append(obj);
+        }
+        BytePack::ValidateOptions opt;
+        opt.maxPacketBytes = CommunicationNodeBase::kMaxSendBytes;
+        opt.policy = BytePack::Policy::Strict;
+        const BytePack::LayoutResult checked = BytePack::validateLayout(layout, opt);
+        if (!checked.ok && !checked.diagnostics.isEmpty()) {
+            const BytePack::Diagnostic &d = checked.diagnostics.first();
+            const int row = d.fieldIndex >= 0 ? d.fieldIndex : 0;
+            if (row < m_fieldsTable->rowCount())
+                m_fieldsTable->setCurrentCell(row, 1);
+            QMessageBox::warning(this, QStringLiteral("字段布局无效"),
+                QStringLiteral("第 %1 行：%2").arg(row + 1)
+                    .arg(BytePack::diagnosticText(d.code)));
+            return;
+        }
+    }
     appendFieldRow(field); // 新建与已加载字段共用类型/模式/变量编辑器
 }
 
@@ -473,6 +504,34 @@ void SendEventEditDialog::onAccept()
             }
             fields.append(f);
         }
+        // OP-010 / ADR-006：按 VM4.4 口径，新配置的字段表必须显式模式且不得重叠、
+        // 不得在顺序模式下留一个会被忽略的 offset；长度仍由用户显式给定，短/超宽只提示。
+        // 旧事件（无 layoutVersion）继续走 Legacy，冻结夹具与运行时兼容不受影响。
+        QJsonArray layoutJson;
+        for (const auto &f : fields) {
+            QJsonObject one;
+            one[QStringLiteral("offset")] = f.offset;
+            one[QStringLiteral("absoluteOffset")] = f.absoluteOffset;
+            one[QStringLiteral("length")] = f.length;
+            one[QStringLiteral("dataType")] = f.dataType;
+            layoutJson.append(one);
+        }
+        BytePack::ValidateOptions opt;
+        opt.maxPacketBytes = CommunicationNodeBase::kMaxSendBytes;
+        opt.policy = bev->property("vfpLayoutVersion").toInt() >= 2
+                         ? BytePack::Policy::Strict : BytePack::Policy::Legacy;
+        const BytePack::LayoutResult checked = BytePack::validateLayout(layoutJson, opt);
+        if (!checked.ok && !checked.diagnostics.isEmpty()) {
+            const BytePack::Diagnostic &d = checked.diagnostics.first();
+            const int row = d.fieldIndex >= 0 ? d.fieldIndex : 0;
+            if (row < m_fieldsTable->rowCount())
+                m_fieldsTable->setCurrentCell(row, 1);
+            QMessageBox::warning(this, QStringLiteral("字段布局无效"),
+                QStringLiteral("第 %1 行：%2").arg(row + 1)
+                    .arg(BytePack::diagnosticText(d.code)));
+            return;   // 校验不通过不写回字段，对话框保持 Rejected
+        }
+        bev->setProperty("vfpLayoutVersion", opt.policy == BytePack::Policy::Strict ? 2 : 1);
         bev->clearFields();
         for (const auto &field : fields) bev->addField(field);
     }

@@ -67,11 +67,16 @@ def read_text(path):
         return fh.read().decode("utf-8", "replace")
 
 
+# 自测臂4 用假 git 路径隔离，不依赖"目录恰好不在工作树内"——受控 TEMP 常放在仓库
+# build/ 下，git 会沿父目录找到真仓库，导致臂4 假绿。生产运行时始终是 "git"。
+GIT_BIN = "git"
+
+
 def git_short(repo):
     """读不到 HEAD 返回 None，不能用 "unknown" 哨兵——刷新脚本同样会写 unknown，
     下游的「赋值正确」和「两生成器等价」两条断言会因此恒真（AC2）。"""
     try:
-        p = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
+        p = subprocess.run([GIT_BIN, "-C", repo, "rev-parse", "--short", "HEAD"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError:
         return None
@@ -234,9 +239,14 @@ def selftest(repo, template, refresh_script):
                 out("[VHC] selftest_arm3=FAIL（日期位塞版本号后仍判绿：这道闸有盲点）")
         # 臂4：git 读不到 HEAD（AC2）。旧实现返回 "unknown"，与刷新脚本的哨兵相同，
         # 赋值/等价两条断言恒真，整闸 GREEN。
-        no_git = os.path.join(tmp, "no_git_repo")
-        os.makedirs(no_git, exist_ok=True)
-        f4 = check(no_git, template, refresh_script)
+        # 只把本进程里的 git 可执行文件换成不存在的路径；不新建"看似无 git"的目录。
+        # 受控 TEMP 可能位于仓库工作树内，git -C <dir> 会沿父目录命中真 HEAD。
+        saved_git = GIT_BIN
+        try:
+            globals()["GIT_BIN"] = os.path.join(tmp, "no_such_git_binary")
+            f4 = check(repo, template, refresh_script)
+        finally:
+            globals()["GIT_BIN"] = saved_git
         if "git_hash_unreadable" in f4:
             out("[VHC] selftest_arm4=ok（git 不可读时判红）")
         else:

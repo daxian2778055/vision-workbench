@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "stop-during-delay",
+      "delayMs": 5000,
+      "action": "stop",
+      "waitBeforeMs": 200,
+      "instantState": "Stopped",
+      "expectedState": "Idle",
+      "maxElapsedMs": 2500
+    },
+    {
+      "id": "stop-twice",
+      "delayMs": 5000,
+      "action": "stop_twice",
+      "waitBeforeMs": 200,
+      "gapMs": 0,
+      "instantState": "Stopped",
+      "expectedState": "Idle",
+      "maxElapsedMs": 2500
+    },
+    {
+      "id": "stop-before-start",
+      "delayMs": 50,
+      "action": "stop_immediately",
+      "expectedState": "Stopped",
+      "maxElapsedMs": 500
+    }
+  ],
+  "pauseResume": {
+    "delayMs": 2000,
+    "waitBeforeMs": 100,
+    "pausedState": "Paused",
+    "finalState": "Idle",
+    "maxElapsedMs": 3000
+  }
+}

@@ -14,6 +14,9 @@
   INV3 相机线程池任务的生命周期（2026-10-25 复核 P2-3：关相机与在飞任务抢句柄）
        CameraOperationTask 必须进出 CameraTaskLedger，且 closeCamera 拆句柄前必须
        waitDrained（先关闸再排空；超时跳过关闭），否则就是 use-after-free。
+  INV4 M1 接口前置（OP-007/ADR-001/002/003/004）：候选 domain 头不得依赖 GUI；
+       注册表稳定类型 ID 必须非空且唯一；schema 版本不得低于冻结的 W1 夹具；
+       FlowRoundSnapshot 只带值字段，不得携带 NodeBase/QWidget 指针。
 
 用法：python tools/wiring_checks.py [--repo .] [--selftest]
 输出契约（ci.ps1 按前缀筛行）：
@@ -28,6 +31,7 @@
 
 import argparse
 import glob
+import json
 import os
 import re
 import sys
@@ -469,6 +473,78 @@ def check_param_registration(repo):
     return findings
 
 
+M1_DOMAIN_HEADERS = [
+    os.path.join("include", "FlowExecutionEnums.h"),
+    os.path.join("include", "FlowRunContext.h"),
+    os.path.join("include", "NodeStateBody.h"),
+    os.path.join("include", "ParamSpec.h"),
+    os.path.join("include", "ProjectPaths.h"),
+    os.path.join("include", "BytePackLayout.h"),
+    os.path.join("include", "GraphDocument.h"),
+]
+M1_GUI_INCLUDE_RX = re.compile(
+    r'^\s*#include\s*[<"](?:QWidget|QGraphicsScene|QGraphicsView|QGraphicsItem|'
+    r'MainWindow|HalconWindow|NodeBase)[>"]', re.M)
+M1_VFP_REG_RX = re.compile(r'^\s*VFP_REG\(\s*\w+\s*,\s*"([^"]+)"', re.M)
+M1_SCHEMA_RX = re.compile(r'kProjectSchemaVersion\s*=\s*(\d+)')
+M1_SNAPSHOT_RX = re.compile(r'struct\s+FlowRoundSnapshot\s*\{(.*?)\};', re.S)
+
+
+def check_m1_contract(repo):
+    """OP-007：把 ADR 的方向变成可执行的依赖/身份/版本/快照形状检查。"""
+    findings = []
+
+    def read_rel(rel):
+        path = os.path.join(repo, rel)
+        if not os.path.isfile(path):
+            findings.append("m1_missing_file: %s" % rel)
+            return ""
+        with open(path, "rb") as fh:
+            return fh.read().decode("utf-8", "replace")
+
+    for rel in M1_DOMAIN_HEADERS:
+        text = read_rel(rel)
+        if text and M1_GUI_INCLUDE_RX.search(text):
+            findings.append("m1_domain_gui_dependency: %s" % rel)
+
+    reg = read_rel(os.path.join("src", "NodeRegistry.cpp"))
+    ids = M1_VFP_REG_RX.findall(reg)
+    if not ids:
+        findings.append("m1_registry_unreadable: no active VFP_REG ids")
+    else:
+        seen = set()
+        for type_id in ids:
+            if type_id in seen:
+                findings.append("m1_duplicate_type_id: %s" % type_id)
+            seen.add(type_id)
+            if not re.fullmatch(r"[A-Za-z_]\w*", type_id):
+                findings.append("m1_invalid_type_id: %r" % type_id)
+
+    pm = read_rel(os.path.join("src", "ProjectManager.cpp"))
+    match = M1_SCHEMA_RX.search(pm)
+    if not match:
+        findings.append("m1_schema_version_unreadable")
+    else:
+        schema = int(match.group(1))
+        try:
+            contract = json.loads(read_rel(
+                os.path.join("tests", "fixtures", "w1", "contract.json")))
+            frozen = int(contract.get("version", 0))
+            if schema < frozen:
+                findings.append("m1_schema_regressed: code=%d frozen_fixture=%d"
+                                % (schema, frozen))
+        except (ValueError, TypeError):
+            findings.append("m1_frozen_fixture_unreadable")
+
+    executor = read_rel(os.path.join("include", "FlowExecutor.h"))
+    snapshot = M1_SNAPSHOT_RX.search(executor)
+    if not snapshot:
+        findings.append("m1_round_snapshot_missing")
+    elif re.search(r"NodeBase\s*\*|QWidget", snapshot.group(1)):
+        findings.append("m1_round_snapshot_carries_ui_or_node_pointer")
+    return findings
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=".")
@@ -493,6 +569,7 @@ def main():
     findings += check_camera_lifecycle(os.path.join(repo, MVS_REL))
     findings += check_round_start_hook(repo)
     findings += check_param_registration(repo)
+    findings += check_m1_contract(repo)
 
     out("[ELW-INV] findings=%d" % len(findings))
     for _f in findings:

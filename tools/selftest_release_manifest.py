@@ -169,8 +169,18 @@ def main():
         repo_nogit = os.path.join(tmp, "repo_nogit")
         os.makedirs(repo_nogit, exist_ok=True)
         make_package(repo_nogit, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "none")
-        results.append(expect("git_unreadable_auto_red", repo_nogit, [], 1, "RED",
-                              ["git_head_unreadable"]))
+        # 不能靠"目录里没有 .git"模拟 git 不可读：受控 TEMP 在仓库工作树内时，git -C
+        # 会沿父目录命中真 HEAD。让子进程使用不存在的 git 可执行文件，稳定触发判红。
+        saved_git = os.environ.get("VFP_RM_GIT_BIN")
+        os.environ["VFP_RM_GIT_BIN"] = os.path.join(tmp, "no_such_git_binary")
+        try:
+            results.append(expect("git_unreadable_auto_red", repo_nogit, [], 1, "RED",
+                                  ["git_head_unreadable"]))
+        finally:
+            if saved_git is None:
+                os.environ.pop("VFP_RM_GIT_BIN", None)
+            else:
+                os.environ["VFP_RM_GIT_BIN"] = saved_git
 
         # 2) 无 tag + require → RED no_release_tag
         results.append(expect("no_tag_require_red", repo_plain, ["--mode", "require"], 1, "RED",
