@@ -154,6 +154,7 @@ private slots:
     void bytePackLayoutSurvivesEditorAndReload();
     void bytePackLegacyLayoutFixtures_data();
     void offlineW1Workload();
+    void flowSceneGraphDocumentProjection();
     void bytePackLegacyLayoutFixtures();
     void bytePackSharedValidation();
     void bytePackEditorCancelPreservesLayout_data();
@@ -1343,6 +1344,71 @@ void ReliabilityRegressionTest::offlineW1Workload()
     executor->setFlowScene(nullptr);
 }
 
+void ReliabilityRegressionTest::flowSceneGraphDocumentProjection()
+{
+    const QString fixturePath = QFINDTESTDATA("fixtures/w1/project.vfp");
+    QFile fixture(fixturePath);
+    QVERIFY(fixture.open(QIODevice::ReadOnly));
+    QJsonParseError parseError;
+    const QJsonObject root = QJsonDocument::fromJson(fixture.readAll(), &parseError).object();
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    const QJsonObject sourceJson = root.value(QStringLiteral("scenes")).toArray().at(0).toObject();
+
+    ProjectManager manager;
+    FlowScene source;
+    manager.sceneFromJson(sourceJson, &source);
+    QString error;
+    const auto document = source.toGraphDocument(&error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(document.nodes.size(), 4);
+    QCOMPARE(document.edges.size(), 3);
+
+    QMap<int, QString> expectedNodeUids;
+    QMap<QString, QStringList> expectedEdges;
+    for (const auto &node : document.nodes) {
+        QVERIFY(!node.uid.isEmpty());
+        expectedNodeUids.insert(node.moduleId, node.uid);
+    }
+    for (const auto &edge : document.edges) {
+        QVERIFY(!edge.uid.isEmpty());
+        expectedEdges.insert(edge.uid,
+                             {edge.from, edge.to, QString::number(edge.fromPort),
+                              QString::number(edge.toPort)});
+    }
+
+    FlowScene restored;
+    QVERIFY2(restored.applyGraphDocument(document, &error), qPrintable(error));
+    const auto roundTrip = restored.toGraphDocument(&error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(roundTrip.nodes.size(), document.nodes.size());
+    QCOMPARE(roundTrip.edges.size(), document.edges.size());
+    for (const auto &node : roundTrip.nodes)
+        QCOMPARE(node.uid, expectedNodeUids.value(node.moduleId));
+    for (const auto &edge : roundTrip.edges) {
+        QCOMPARE(expectedEdges.value(edge.uid),
+                 QStringList({edge.from, edge.to, QString::number(edge.fromPort),
+                              QString::number(edge.toPort)}));
+    }
+
+    auto invalid = document;
+    invalid.edges[0].to = vfp::domain::makeNodeUid();
+    const auto beforeReject = restored.toGraphDocument(&error);
+    QVERIFY2(!restored.applyGraphDocument(invalid, &error), "悬空边必须在改动场景前拒绝");
+    QVERIFY(!error.isEmpty());
+    const auto afterReject = restored.toGraphDocument(&error);
+    QCOMPARE(afterReject.nodes.size(), beforeReject.nodes.size());
+    for (int i = 0; i < beforeReject.nodes.size(); ++i)
+        QCOMPARE(afterReject.nodes[i].uid, beforeReject.nodes[i].uid);
+
+    invalid = document;
+    invalid.edges[0].fromPort = 9999;
+    QVERIFY2(!restored.applyGraphDocument(invalid, &error),
+             "场景投影无法保留的越界端口必须在替换前拒绝");
+    const auto afterPortReject = restored.toGraphDocument(&error);
+    QCOMPARE(afterPortReject.nodes.size(), beforeReject.nodes.size());
+    QCOMPARE(afterPortReject.edges.size(), beforeReject.edges.size());
+}
+
 void ReliabilityRegressionTest::bytePackLegacyLayoutFixtures_data()
 {
     QTest::addColumn<QJsonArray>("fields");
@@ -1742,6 +1808,91 @@ void ReliabilityRegressionTest::projectLoadTransactionFixture()
     QVERIFY2(manager.loadProject(baselinePath, reopened), "失败后合法工程仍须可加载");
     QCOMPARE(reopened.size(), 1);
     qDeleteAll(reopened);
+
+    const QString schemaFixturePath = QFINDTESTDATA("fixtures/project/schema-compat-v1.json");
+    QFile schemaFixture(schemaFixturePath);
+    QVERIFY2(schemaFixture.open(QIODevice::ReadOnly), qPrintable(schemaFixturePath));
+    const auto schemaFixtureRoot =
+        QJsonDocument::fromJson(schemaFixture.readAll(), &parseError).object();
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    QCOMPARE(schemaFixtureRoot.value(QStringLiteral("version")).toInt(), 1);
+
+    const auto stateBeforeMigration = manager.snapshotLoadState();
+    const auto legacyCases = schemaFixtureRoot.value(QStringLiteral("legacyCases")).toArray();
+    QCOMPARE(legacyCases.size(), qsizetype(2));
+    for (const auto &value : legacyCases) {
+        const auto row = value.toObject();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        const QJsonObject legacyRoot = row.value(QStringLiteral("json")).toObject();
+        const QString legacyPath = workspace.filePath(id + QStringLiteral(".vfp"));
+        QFile out(legacyPath);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        const QByteArray originalBytes = QJsonDocument(legacyRoot).toJson();
+        QCOMPARE(out.write(originalBytes), qint64(originalBytes.size()));
+        out.close();
+
+        QList<FlowScene *> legacyScenes;
+        QVERIFY2(manager.loadProject(legacyPath, legacyScenes),
+                 qPrintable(id + QStringLiteral(" 旧 schema 必须按兼容路径加载")));
+        QCOMPARE(legacyScenes.size(), 1);
+        QCOMPARE(legacyScenes.first()->nodes().size(), 1);
+        QCOMPARE(manager.lastLoadedRoot(), legacyRoot);
+        const QJsonObject migrated = manager.buildProjectJson(legacyScenes);
+        QCOMPARE(migrated.value(QStringLiteral("schemaVersion")).toInt(), 2);
+        const auto migratedNode = migrated.value(QStringLiteral("scenes")).toArray()
+                                      .first().toObject().value(QStringLiteral("nodes")).toArray()
+                                      .first().toObject();
+        QCOMPARE(migratedNode.value(QStringLiteral("typeId")).toString(),
+                 QStringLiteral("OpencvThresholdNode"));
+        QCOMPARE(migratedNode.value(QStringLiteral("moduleId")).toInt(),
+                 legacyRoot.value(QStringLiteral("scenes")).toArray()
+                     .first().toObject().value(QStringLiteral("nodes")).toArray()
+                     .first().toObject().value(QStringLiteral("moduleId")).toInt());
+        qDeleteAll(legacyScenes);
+    }
+
+    const auto acceptedLegacyState = manager.snapshotLoadState();
+    QJsonObject globalsBeforeSchemaReject;
+    QVERIFY(manager.snapshotGlobals(globalsBeforeSchemaReject));
+    const auto schemaFailures =
+        schemaFixtureRoot.value(QStringLiteral("failureCases")).toArray();
+    QCOMPARE(schemaFailures.size(), qsizetype(3));
+    for (const auto &value : schemaFailures) {
+        const auto row = value.toObject();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        const QString badPath = workspace.filePath(id + QStringLiteral(".vfp"));
+        QFile out(badPath);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        const QByteArray originalBytes =
+            QJsonDocument(row.value(QStringLiteral("json")).toObject()).toJson();
+        QCOMPARE(out.write(originalBytes), qint64(originalBytes.size()));
+        out.close();
+
+        QList<FlowScene *> rejectedScenes;
+        QVERIFY2(!manager.loadProject(badPath, rejectedScenes) &&
+                     !row.value(QStringLiteral("wantLoad")).toBool(),
+                 qPrintable(id + QStringLiteral(" 不支持的 schema 必须明确拒绝")));
+        QVERIFY(rejectedScenes.isEmpty());
+        QCOMPARE(manager.lastFilePath(), acceptedLegacyState.lastFilePath);
+        QCOMPARE(manager.lastIntegrityNote(), acceptedLegacyState.integrityNote);
+        QCOMPARE(manager.lastLoadedRoot(), acceptedLegacyState.loadedRoot);
+        QCOMPARE(ProjectPaths::currentSchemeFilePath(), acceptedLegacyState.schemeAnchorPath);
+        QJsonObject globalsAfterSchemaReject;
+        QVERIFY(manager.snapshotGlobals(globalsAfterSchemaReject));
+        QCOMPARE(globalsAfterSchemaReject, globalsBeforeSchemaReject);
+        QVERIFY(!manager.lastLoadRefusedForOutsidePaths());
+        QVERIFY(!manager.lastLoadRefusedForIntegrity());
+
+        QFile unchanged(badPath);
+        QVERIFY(unchanged.open(QIODevice::ReadOnly));
+        QCOMPARE(unchanged.readAll(), originalBytes);
+    }
+
+    manager.restoreLoadState(stateBeforeMigration);
+    QCOMPARE(manager.lastFilePath(), stateBeforeMigration.lastFilePath);
+    QCOMPARE(manager.lastIntegrityNote(), stateBeforeMigration.integrityNote);
+    QCOMPARE(manager.lastLoadedRoot(), stateBeforeMigration.loadedRoot);
+    QCOMPARE(ProjectPaths::currentSchemeFilePath(), stateBeforeMigration.schemeAnchorPath);
 }
 
 void ReliabilityRegressionTest::bytePackSharedValidation()

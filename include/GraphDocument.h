@@ -9,6 +9,7 @@
 #include <QUuid>
 #include <QSet>
 #include <QVector>
+#include <QRegularExpression>
 #include <functional>
 
 /// OP-011：纯 QtCore 的图文档与稳定 ID。不依赖 QObject / QWidget / NodeBase / FlowScene，
@@ -90,6 +91,11 @@ inline GraphEdge *edge(GraphDocument &doc, const EdgeUid &uid)
     for (auto &e : doc.edges) if (e.uid == uid) return &e;
     return nullptr;
 }
+inline const GraphEdge *edge(const GraphDocument &doc, const EdgeUid &uid)
+{
+    for (const auto &e : doc.edges) if (e.uid == uid) return &e;
+    return nullptr;
+}
 inline NodeUid uidForModuleId(const GraphDocument &doc, int moduleId)
 {
     for (const auto &n : doc.nodes) if (n.moduleId == moduleId) return n.uid;
@@ -166,11 +172,132 @@ inline bool removeEdge(GraphDocument &doc, const EdgeUid &uid)
 inline QHash<int, int> legacyToCurrentModuleIds(const GraphDocument &doc)
 {
     QHash<int, int> out;
+    QSet<int> ambiguous;
     for (auto it = doc.legacyModuleIds.cbegin(); it != doc.legacyModuleIds.cend(); ++it) {
         const int current = moduleIdForUid(doc, it.key());
-        if (current > 0) out.insert(it.value(), current);
+        const int legacy = it.value();
+        if (legacy <= 0 || current <= 0 || ambiguous.contains(legacy))
+            continue;
+        const auto existing = out.constFind(legacy);
+        if (existing != out.cend() && existing.value() != current) {
+            out.remove(legacy);
+            ambiguous.insert(legacy);
+            continue;
+        }
+        out.insert(legacy, current);
     }
     return out;
+}
+
+inline QString remapModuleReferenceText(const QString &text, const QHash<int, int> &moduleIds)
+{
+    static const QRegularExpression referencePattern(
+        QStringLiteral(R"(\{([0-9]+)\.([^{}]+)\})"));
+    QString result;
+    qsizetype copiedThrough = 0;
+    auto iterator = referencePattern.globalMatch(text);
+    while (iterator.hasNext()) {
+        const auto match = iterator.next();
+        bool ok = false;
+        const int legacy = match.captured(1).toInt(&ok);
+        if (!ok || !moduleIds.contains(legacy))
+            continue;
+        result += text.mid(copiedThrough, match.capturedStart() - copiedThrough);
+        result += QLatin1Char('{') + QString::number(moduleIds.value(legacy)) +
+                  QLatin1Char('.') + match.captured(2) + QLatin1Char('}');
+        copiedThrough = match.capturedEnd();
+    }
+    if (copiedThrough == 0)
+        return text;
+    result += text.mid(copiedThrough);
+    return result;
+}
+
+inline QJsonValue remapModuleReferences(const QJsonValue &value,
+                                        const QHash<int, int> &moduleIds)
+{
+    if (value.isString())
+        return remapModuleReferenceText(value.toString(), moduleIds);
+    if (value.isArray()) {
+        QJsonArray remapped;
+        for (const auto &item : value.toArray())
+            remapped.append(remapModuleReferences(item, moduleIds));
+        return remapped;
+    }
+    if (value.isObject()) {
+        QJsonObject remapped;
+        const auto object = value.toObject();
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it)
+            remapped.insert(it.key(), remapModuleReferences(it.value(), moduleIds));
+        return remapped;
+    }
+    return value;
+}
+
+inline int remapModuleId(int moduleId, const QHash<int, int> &moduleIds)
+{
+    return moduleIds.value(moduleId, moduleId);
+}
+
+inline QJsonArray remapInputBindingModuleIds(const QJsonArray &bindings,
+                                             const QHash<int, int> &moduleIds)
+{
+    QJsonArray remapped;
+    for (const auto &value : bindings) {
+        QJsonObject binding = value.toObject();
+        const QJsonValue source = binding.value(QStringLiteral("sourceModuleId"));
+        if (source.isDouble()) {
+            const int oldId = source.toInt(-1);
+            if (oldId > 0)
+                binding.insert(QStringLiteral("sourceModuleId"),
+                               remapModuleId(oldId, moduleIds));
+        }
+        remapped.append(binding);
+    }
+    return remapped;
+}
+
+inline QJsonObject remapSceneExtrasModuleIds(const QJsonObject &extras,
+                                             const QHash<int, int> &moduleIds)
+{
+    QJsonObject remapped = extras;
+    for (const QString &key : {QStringLiteral("nodeGroups"), QStringLiteral("subFlows")}) {
+        const QJsonValue recordsValue = remapped.value(key);
+        if (!recordsValue.isArray())
+            continue;
+        QJsonArray records;
+        for (const auto &value : recordsValue.toArray()) {
+            QJsonObject record = value.toObject();
+            if (record.contains(QStringLiteral("members"))) {
+                QJsonArray members;
+                for (const auto &member : record.value(QStringLiteral("members")).toArray()) {
+                    if (!member.isDouble()) {
+                        members.append(member);
+                        continue;
+                    }
+                    const int oldId = member.toInt(-1);
+                    if (oldId > 0)
+                        members.append(remapModuleId(oldId, moduleIds));
+                    else
+                        members.append(member);
+                }
+                record.insert(QStringLiteral("members"), members);
+            }
+            if (key == QStringLiteral("subFlows")) {
+                for (const QString &endpoint : {QStringLiteral("input"), QStringLiteral("output")}) {
+                    const QJsonValue oldValue = record.value(endpoint);
+                    if (oldValue.isDouble()) {
+                        const int oldId = oldValue.toInt(-1);
+                        if (oldId > 0)
+                            record.insert(endpoint, remapModuleId(oldId, moduleIds));
+                    }
+                }
+            }
+            records.append(record);
+        }
+        remapped.insert(key, records);
+    }
+    return remapped;
 }
 
 inline QVector<ValidationIssue> validate(const GraphDocument &doc, const ValidateConfig &cfg = {})
@@ -179,6 +306,8 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
     auto add = [&issues](IssueCode code, const QString &subject, const QString &message) {
         issues.append(ValidationIssue{code, subject, message});
     };
+    if (doc.graphVersion != 1)
+        add(IssueCode::BadVersion, QStringLiteral("graphVersion"), QStringLiteral("不支持的图文档版本"));
     QSet<NodeUid> uids;
     QSet<int> moduleIds;
     for (const auto &n : doc.nodes) {
@@ -346,7 +475,9 @@ inline GraphDocument fromLegacySceneJson(const QJsonObject &scene, QString *erro
 {
     if (error) error->clear();
     GraphDocument doc;
+    doc.flowName = scene.value(QStringLiteral("flowName")).toString();
     QHash<int, NodeUid> byFileId;
+    QHash<NodeUid, int> byUid;
     QSet<int> fileIds;
     const QJsonArray nodes = scene.value(QStringLiteral("nodes")).toArray();
     for (const auto &v : nodes) {
@@ -363,43 +494,69 @@ inline GraphDocument fromLegacySceneJson(const QJsonObject &scene, QString *erro
         fileIds.insert(fileId);
 
         GraphNode n;
-        n.uid = makeNodeUid();
+        n.uid = obj.value(QStringLiteral("uid")).toString();
+        if (n.uid.isEmpty()) n.uid = makeNodeUid();
+        if (byUid.contains(n.uid)) {
+            if (error) *error = QStringLiteral("旧节点稳定 UID 重复");
+            return {};
+        }
         n.moduleId = obj.value(QStringLiteral("moduleId")).toInt();
         n.typeId = obj.value(QStringLiteral("typeId")).toString();
         n.legacyNodeType = obj.value(QStringLiteral("nodeType")).toInt(-1);
         n.name = obj.value(QStringLiteral("nodeName")).toString();
         n.position = QPointF(obj.value(QStringLiteral("position")).toObject().value(QStringLiteral("x")).toDouble(),
                              obj.value(QStringLiteral("position")).toObject().value(QStringLiteral("y")).toDouble());
+        n.size = QSizeF(obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toDouble(120),
+                        obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("height")).toDouble(80));
         n.enabled = obj.value(QStringLiteral("enabled")).toBool(true);
         n.params = obj.value(QStringLiteral("params")).toObject();
         n.inputBindings = obj.value(QStringLiteral("inputBindings")).toArray();
         QJsonObject payload = obj;
-        for (const char *key : {"id", "moduleId", "typeId", "nodeType", "nodeName",
+        for (const char *key : {"id", "uid", "moduleId", "typeId", "nodeType", "nodeName",
                                 "position", "size", "enabled", "params", "inputBindings"})
             payload.remove(QString::fromLatin1(key));
         n.payload = payload;
         doc.nodes.append(n);
         doc.legacyModuleIds.insert(n.uid, n.moduleId);
         byFileId.insert(fileId, n.uid);
+        byUid.insert(n.uid, fileId);
     }
     const QJsonArray edges = scene.value(QStringLiteral("connections")).toArray();
     for (const auto &v : edges) {
         const auto obj = v.toObject();
         GraphEdge e;
-        e.uid = makeEdgeUid();
+        e.uid = obj.value(QStringLiteral("uid")).toString();
+        if (e.uid.isEmpty()) e.uid = makeEdgeUid();
         const int fromId = obj.value(QStringLiteral("sourceNode")).toInt(-1);
         const int toId = obj.value(QStringLiteral("targetNode")).toInt(-1);
         e.legacyFromId = fromId;
         e.legacyToId = toId;
-        if (!byFileId.contains(fromId) || !byFileId.contains(toId)) {
-            if (error) *error = QStringLiteral("连线指向不存在的旧节点编号");
-            return {};
+        const QString fromUid = obj.value(QStringLiteral("sourceUid")).toString();
+        const QString toUid = obj.value(QStringLiteral("targetUid")).toString();
+        if (!fromUid.isEmpty() || !toUid.isEmpty()) {
+            if (fromUid.isEmpty() || toUid.isEmpty() ||
+                !byUid.contains(fromUid) || !byUid.contains(toUid)) {
+                if (error) *error = QStringLiteral("连线指向不存在的稳定节点 UID");
+                return {};
+            }
+            e.from = fromUid;
+            e.to = toUid;
+        } else {
+            if (!byFileId.contains(fromId) || !byFileId.contains(toId)) {
+                if (error) *error = QStringLiteral("连线指向不存在的旧节点编号");
+                return {};
+            }
+            e.from = byFileId.value(fromId);
+            e.to = byFileId.value(toId);
         }
-        e.from = byFileId.value(fromId);
-        e.to = byFileId.value(toId);
         e.fromPort = obj.value(QStringLiteral("sourcePortIndex")).toInt();
         e.toPort = obj.value(QStringLiteral("targetPortIndex")).toInt();
         doc.edges.append(e);
+    }
+    for (auto it = scene.constBegin(); it != scene.constEnd(); ++it) {
+        if (it.key() != QStringLiteral("nodes") &&
+            it.key() != QStringLiteral("connections"))
+            doc.extras.insert(it.key(), it.value());
     }
     return doc;
 }
@@ -407,12 +564,14 @@ inline GraphDocument fromLegacySceneJson(const QJsonObject &scene, QString *erro
 inline QJsonObject toLegacySceneJson(const GraphDocument &doc)
 {
     QJsonObject scene;
+    const QHash<int, int> moduleIds = legacyToCurrentModuleIds(doc);
     QJsonArray nodesArr;
     int fileId = 0;
     QHash<NodeUid, int> byUid;
     for (const auto &n : doc.nodes) {
         QJsonObject obj = n.payload;
         obj[QStringLiteral("id")] = fileId;
+        obj[QStringLiteral("uid")] = n.uid;
         obj[QStringLiteral("moduleId")] = n.moduleId;
         obj[QStringLiteral("nodeType")] = n.legacyNodeType;
         obj[QStringLiteral("nodeName")] = n.name;
@@ -422,20 +581,31 @@ inline QJsonObject toLegacySceneJson(const GraphDocument &doc)
         obj[QStringLiteral("size")] = QJsonObject{{QStringLiteral("width"), n.size.width()},
                                                   {QStringLiteral("height"), n.size.height()}};
         obj[QStringLiteral("enabled")] = n.enabled;
-        obj[QStringLiteral("params")] = n.params;
-        obj[QStringLiteral("inputBindings")] = n.inputBindings;
+        obj[QStringLiteral("params")] = remapModuleReferences(n.params, moduleIds);
+        obj[QStringLiteral("inputBindings")] =
+            remapInputBindingModuleIds(n.inputBindings, moduleIds);
         nodesArr.append(obj);
         byUid.insert(n.uid, fileId++);
     }
     scene[QStringLiteral("nodes")] = nodesArr;
     QJsonArray edgesArr;
     for (const auto &e : doc.edges) {
-        edgesArr.append(QJsonObject{{QStringLiteral("sourceNode"), byUid.value(e.from, -1)},
+        edgesArr.append(QJsonObject{{QStringLiteral("uid"), e.uid},
+                                    {QStringLiteral("sourceUid"), e.from},
+                                    {QStringLiteral("targetUid"), e.to},
+                                    {QStringLiteral("sourceNode"), byUid.value(e.from, -1)},
                                     {QStringLiteral("sourcePortIndex"), e.fromPort},
                                     {QStringLiteral("targetNode"), byUid.value(e.to, -1)},
                                     {QStringLiteral("targetPortIndex"), e.toPort}});
     }
     scene[QStringLiteral("connections")] = edgesArr;
+    const QJsonObject remappedExtras = remapSceneExtrasModuleIds(doc.extras, moduleIds);
+    for (auto it = remappedExtras.constBegin(); it != remappedExtras.constEnd(); ++it) {
+        if (it.key() != QStringLiteral("nodes") &&
+            it.key() != QStringLiteral("connections"))
+            scene.insert(it.key(), it.value());
+    }
+    scene.insert(QStringLiteral("flowName"), doc.flowName);
     return scene;
 }
 

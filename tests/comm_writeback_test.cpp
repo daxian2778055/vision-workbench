@@ -1935,6 +1935,7 @@ void CommWritebackTest::testSendWhileDisconnectedIsReported()
         auto *node = cm->deviceNode(name);
         QVERIFY(node != nullptr);
         QVERIFY(!node->isConnected());
+        QVERIFY(!cm->sendData(name, QByteArray("X")));
 
         QSignalSpy errSpy(node, &CommunicationNodeBase::communicationError);
         // 模拟"调用瞬间 isConnected() 为真、投递到这里链路已断"：直接触发节点的发送槽

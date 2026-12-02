@@ -15,6 +15,7 @@
 #include "AppLog.h"
 #include "SessionManager.h"
 #include "RuntimeInterface.h"
+#include "GraphDocument.h"
 #include <QFile>
 #include <QDir>
 #include <QFileInfo>
@@ -28,6 +29,7 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QWidget>
+#include <cmath>
 
 namespace {
 /// 运行界面布局文件（与 RuntimeInterfaceDesigner::defaultLayoutPath 一致）
@@ -214,6 +216,8 @@ bool ProjectManager::loadProject(const QString &filePath, QList<FlowScene *> &sc
                                  const QString &passphrase,
                                  const QString &schemeAnchorPath)
 {
+    m_lastLoadRefusedForOutsidePaths = false;
+    m_lastLoadRefusedForIntegrity = false;
     const QString gatePath = schemeAnchorPath.isEmpty() ? filePath : schemeAnchorPath;
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -246,8 +250,6 @@ bool ProjectManager::loadProject(const QString &filePath, QList<FlowScene *> &sc
         m_loadedReadonly = prevReadonly;
         m_lastIntegrityNote = prevIntegrityNote;
     };
-    m_lastLoadRefusedForOutsidePaths = false;   // U-201：每次载入复位（这次的决定不留给下一次）
-    m_lastLoadRefusedForIntegrity = false;      // U-204：同上（本次载入的拒载原因不留给下一次）
     m_lastIntegrityNote.clear();
     // 信封方案（加密 / 只读打包）：解密 → 解析 JSON → 应用；老明文 .vfp 走原路径。
     if (SchemePackage::isEnvelope(raw)) {
@@ -425,6 +427,28 @@ QString ProjectManager::lastFilePath() const
     return m_lastFilePath;
 }
 
+ProjectManager::LoadStateSnapshot ProjectManager::snapshotLoadState() const
+{
+    return {m_lastFilePath,
+            ProjectPaths::currentSchemeFilePath(),
+            m_loadedReadonly,
+            m_lastIntegrityNote,
+            m_lastLoadedRoot,
+            m_lastLoadRefusedForOutsidePaths,
+            m_lastLoadRefusedForIntegrity};
+}
+
+void ProjectManager::restoreLoadState(const LoadStateSnapshot &snapshot)
+{
+    m_lastFilePath = snapshot.lastFilePath;
+    ProjectPaths::setCurrentSchemeFilePath(snapshot.schemeAnchorPath);
+    m_loadedReadonly = snapshot.readonlyLoaded;
+    m_lastIntegrityNote = snapshot.integrityNote;
+    m_lastLoadedRoot = snapshot.loadedRoot;
+    m_lastLoadRefusedForOutsidePaths = snapshot.refusedForOutsidePaths;
+    m_lastLoadRefusedForIntegrity = snapshot.refusedForIntegrity;
+}
+
 void ProjectManager::reportLoadNote(const QString &text)
 {
     // 两条面共用这一份文案。日志文件那半不撤：crashLogHandler 对 QtDebugMsg 只写文件、
@@ -439,9 +463,30 @@ bool ProjectManager::applyProjectJson(const QJsonObject &root, QList<FlowScene *
     // 内存应用入口（不触盘、无方案目录锚）：U-201 起拆成「建场景」与「应用全局配置」两段，
     // 供载入面在两段之间插入路径审查与确认。本入口本身不设门禁（门禁在文件载入口 loadProject）。
     // U-219：不闸的边界钉成行为——目录外载荷经本入口放行且确认器不得被叫起（项目路径座腿）。
-    if (!buildScenesFromJson(root, scenes))
+    // 场景和全局配置先在临时候选态构建；全局应用失败时回滚并销毁候选场景，调用方不接收半套结果。
+    QList<FlowScene *> stagedScenes;
+    if (!buildScenesFromJson(root, stagedScenes)) {
+        qDeleteAll(stagedScenes);
         return false;
-    return applyGlobalsFromJson(root);
+    }
+
+    QJsonObject globalsBefore;
+    if (!snapshotGlobals(globalsBefore)) {
+        qDeleteAll(stagedScenes);
+        reportLoadNote(QStringLiteral(
+            "方案加载失败：无法完整读取载入前的全局配置快照，未应用新配置"));
+        return false;
+    }
+    if (!applyGlobalsFromJson(root)) {
+        qDeleteAll(stagedScenes);
+        if (!restoreGlobals(globalsBefore)) {
+            reportLoadNote(QStringLiteral(
+                "方案加载失败后，全局配置回滚未能完整完成；请检查通信设备、相机配置与运行界面布局"));
+        }
+        return false;
+    }
+    scenes.append(stagedScenes);
+    return true;
 }
 
 bool ProjectManager::buildScenesFromJson(const QJsonObject &root, QList<FlowScene *> &scenes)
@@ -451,10 +496,19 @@ bool ProjectManager::buildScenesFromJson(const QJsonObject &root, QList<FlowScen
     // 不是为了让第二轮带着上一轮的数复读（第二轮无新损失时就该一句都不发）。
     m_loadNodeTypeLossCount = 0;
     m_loadEdgeLossCount = 0;
-    const int schemaVersion = root.value(QStringLiteral("schemaVersion")).toInt(1);
-    if (schemaVersion > kProjectSchemaVersion) {
-        reportLoadNote(QStringLiteral("警告：方案文件版本 %1 高于本程序支持的版本 %2，可能存在无法识别的算子，请勿直接覆盖保存")
-                       .arg(schemaVersion).arg(kProjectSchemaVersion));
+    const QJsonValue schemaValue = root.value(QStringLiteral("schemaVersion"));
+    // 无字段的旧版工程按 v1 迁移。
+    if (!schemaValue.isUndefined()) {
+        const double rawVersion = schemaValue.toDouble(-1.0);
+        if (!schemaValue.isDouble() || !std::isfinite(rawVersion) ||
+            std::floor(rawVersion) != rawVersion || rawVersion < 1 ||
+            rawVersion > kProjectSchemaVersion) {
+            reportLoadNote(QStringLiteral(
+                "方案加载失败：schemaVersion 无效或不受支持（本程序支持版本 1–%1），"
+                "原文件未修改；请使用兼容版本转换后再打开")
+                .arg(kProjectSchemaVersion));
+            return false;
+        }
     }
 
     QJsonArray sceneArray = root[QStringLiteral("scenes")].toArray();
@@ -477,8 +531,6 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
     // 恢复全局配置（兼容旧项目文件：缺失字段时跳过）
     if (root.contains(QStringLiteral("globalVariables")))
         GlobalVariableManager::instance()->fromJson(root[QStringLiteral("globalVariables")].toObject());
-    if (root.contains(QStringLiteral("cameras")))
-        GlobalCameraManager::instance()->fromJson(root[QStringLiteral("cameras")].toObject());
     if (root.contains(QStringLiteral("communication"))) {
         // 通信设备建不出来时必须走与其它载入损失同一条上报通道（2026-10-25 复核 P3-12 残留）：
         // 静默丢设备 = "打开方案后设备不见了"，且下一次保存会把该条目整条抹掉。
@@ -558,13 +610,20 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
             RuntimeInterface layoutCheck;
             if (layoutDoc.isObject() && layoutCheck.fromJson(layoutDoc.object())) {
                 QSaveFile layoutFile(runtimeLayoutPath());
-                if (layoutFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                    const QByteArray payload = layout.toUtf8();
-                    if (layoutFile.write(payload) != payload.size() || !layoutFile.commit()) {
-                        reportLoadNote(QStringLiteral(
-                            "方案内 runtimeLayout 写入运行界面布局文件失败（%1），本次仍按旧布局运行")
-                                           .arg(layoutFile.errorString()));
-                    }
+                if (!layoutFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                    reportLoadNote(QStringLiteral(
+                        "方案全局配置提交失败：无法打开运行界面布局文件（%1）")
+                                       .arg(layoutFile.errorString()));
+                    return false;
+                }
+                const QByteArray payload = layout.toUtf8();
+                if (layoutFile.write(payload) != payload.size() || !layoutFile.commit()) {
+                    const QString error = layoutFile.errorString();
+                    layoutFile.cancelWriting();
+                    reportLoadNote(QStringLiteral(
+                        "方案全局配置提交失败：运行界面布局文件未能完整写入（%1）")
+                                       .arg(error));
+                    return false;
                 }
             } else {
                 const QString why = layoutCheck.lastLoadWarning().isEmpty()
@@ -576,6 +635,11 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
             }
         }
     }
+
+    // 相机重绑定可能关闭已打开的 SDK 句柄。延后到通信和布局等所有可失败步骤之后，
+    // 避免后续事务失败时只能恢复配置值、却无法恢复原有实时句柄。
+    if (root.contains(QStringLiteral("cameras")))
+        GlobalCameraManager::instance()->fromJson(root[QStringLiteral("cameras")].toObject());
 
     // U-36（复核意见 S-1′）：逐条留痕只说了"这条没装进来"，没说"下一次保存会把它从文件里抹掉"。
     // 操作员看到提示后顺手按保存是常态，而那时原始载荷已经不在内存里了——事前无从预期这一步，
@@ -611,18 +675,26 @@ bool ProjectManager::commitLoadedGlobals()
 {
     if (m_lastLoadedRoot.isEmpty())
         return false;   // 没有成功载入过的方案可提交
-    const QJsonObject globalsBefore = snapshotGlobals();
+    QJsonObject globalsBefore;
+    if (!snapshotGlobals(globalsBefore)) {
+        reportLoadNote(QStringLiteral(
+            "方案加载失败：无法完整读取载入前的全局配置快照，未应用新配置"));
+        return false;
+    }
     if (!applyGlobalsFromJson(m_lastLoadedRoot)) {
-        restoreGlobals(globalsBefore);
+        if (!restoreGlobals(globalsBefore)) {
+            reportLoadNote(QStringLiteral(
+                "方案加载失败后，全局配置回滚未能完整完成；请检查通信设备、相机配置与运行界面布局"));
+        }
         return false;
     }
     return true;
 }
 
-QJsonObject ProjectManager::snapshotGlobals() const
+bool ProjectManager::snapshotGlobals(QJsonObject &s) const
 {
-    // 与 applyGlobalsFromJson 同源的六类全局配置 + 运行布局文件，供执行器超时中止时整组回滚。
-    QJsonObject s;
+    // 与 applyGlobalsFromJson 同源的六类全局配置 + 运行布局文件，用于候选全局提交失败时整组回滚。
+    s = QJsonObject();
     s[QStringLiteral("globalVariables")] = GlobalVariableManager::instance()->toJson();
     s[QStringLiteral("cameras")] = GlobalCameraManager::instance()->toJson();
     s[QStringLiteral("communication")] = CommunicationManager::instance()->toJson();
@@ -630,13 +702,19 @@ QJsonObject ProjectManager::snapshotGlobals() const
     s[QStringLiteral("heartbeat")] = HeartbeatManager::instance()->toJson();
     s[QStringLiteral("calibrations")] = CalibrationManager::instance()->toJson();
     QFile layout(runtimeLayoutPath());
-    if (layout.open(QIODevice::ReadOnly))
-        s[QStringLiteral("runtimeLayout")] = QString::fromUtf8(layout.readAll());
-    else
+    if (!layout.open(QIODevice::ReadOnly)) {
+        if (QFileInfo::exists(runtimeLayoutPath()))
+            return false;
         // P3 复核：显式记"原本无文件"——否则 restore 无法区分"没快照"与"原本无文件"，
         // 被中止方案的布局会残留磁盘上，下次启动仍加载。
         s[QStringLiteral("runtimeLayoutAbsent")] = true;
-    return s;
+    } else {
+        const QByteArray contents = layout.readAll();
+        if (layout.error() != QFileDevice::NoError)
+            return false;
+        s[QStringLiteral("runtimeLayout")] = QString::fromUtf8(contents);
+    }
+    return true;
 }
 
 bool ProjectManager::restoreGlobals(const QJsonObject &snapshot)
@@ -667,7 +745,11 @@ bool ProjectManager::restoreGlobals(const QJsonObject &snapshot)
     QSaveFile layoutFile(runtimeLayoutPath());
     if (!layoutFile.open(QIODevice::WriteOnly | QIODevice::Text))
         return false;
-    layoutFile.write(snapshot[QStringLiteral("runtimeLayout")].toString().toUtf8());
+    const QByteArray contents = snapshot[QStringLiteral("runtimeLayout")].toString().toUtf8();
+    if (layoutFile.write(contents) != contents.size()) {
+        layoutFile.cancelWriting();
+        return false;
+    }
     return layoutFile.commit();
 }
 
@@ -679,6 +761,7 @@ QJsonObject ProjectManager::sceneToJson(FlowScene *scene) const
     
     // Save nodes with unique IDs
     QMap<NodeBase *, int> nodeIds;
+    QMap<NodeBase *, QString> nodeUids;
     int nodeId = 0;
     for (NodeBase *node : scene->nodes()) {
         QJsonObject nodeJson = node->toJson();
@@ -687,6 +770,12 @@ QJsonObject ProjectManager::sceneToJson(FlowScene *scene) const
         nodeJson["executionSuccess"] = node->executionSuccess();
         nodeJson["nodeType"] = node->type();
         nodeJson["nodeName"] = node->name();
+        QString nodeUid = node->property("vfpNodeUid").toString();
+        if (nodeUid.isEmpty()) {
+            nodeUid = vfp::domain::makeNodeUid();
+            node->setProperty("vfpNodeUid", nodeUid);
+        }
+        nodeJson["uid"] = nodeUid;
 
         // 写入注册表类型 ID，使方案文件自描述。
         // 仅靠 nodeName（显示名）重建节点时，显示名被改名或被另一实现复用时
@@ -735,6 +824,7 @@ QJsonObject ProjectManager::sceneToJson(FlowScene *scene) const
         // 这里不再重复拼装。
         nodesArray.append(nodeJson);
         nodeIds[node] = nodeId;
+        nodeUids[node] = nodeUid;
         nodeId++;
     }
     
@@ -749,6 +839,14 @@ QJsonObject ProjectManager::sceneToJson(FlowScene *scene) const
             NodeBase *targetNode = targetPort->node();
             
             if (nodeIds.contains(sourceNode) && nodeIds.contains(targetNode)) {
+                QString edgeUid = conn->property("vfpEdgeUid").toString();
+                if (edgeUid.isEmpty()) {
+                    edgeUid = vfp::domain::makeEdgeUid();
+                    conn->setProperty("vfpEdgeUid", edgeUid);
+                }
+                connJson["uid"] = edgeUid;
+                connJson["sourceUid"] = nodeUids.value(sourceNode);
+                connJson["targetUid"] = nodeUids.value(targetNode);
                 connJson["sourceNode"] = nodeIds[sourceNode];
                 connJson["sourcePortIndex"] = sourceNode->outputPorts().indexOf(sourcePort);
                 connJson["targetNode"] = nodeIds[targetNode];
@@ -775,6 +873,9 @@ void ProjectManager::sceneFromJson(const QJsonObject &json, FlowScene *scene)
     // Load nodes
     QJsonArray nodesArray = json["nodes"].toArray();
     QMap<int, NodeBase *> nodeMap;
+    QMap<QString, NodeBase *> nodeUidMap;
+    QSet<QString> usedNodeUids;
+    bool duplicateNodeUids = false;
     QSet<int> usedModuleIds;   ///< 已占用的模块号（防"同一个号两个算子"的脏文件）
     
     for (int i = 0; i < nodesArray.size(); ++i) {
@@ -785,13 +886,13 @@ void ProjectManager::sceneFromJson(const QJsonObject &json, FlowScene *scene)
         QString nodeName = nodeJson["nodeName"].toString();
         QPointF pos(nodeJson["position"].toObject()["x"].toDouble(),
                     nodeJson["position"].toObject()["y"].toDouble());
+        const QString wantTypeId = nodeJson[kTypeIdKey].toString();
         
-        // 使用nodeName创建节点，确保创建正确的节点类型
+        // 保留现有载入语义：按文件中的节点类别/名称重建，再用 typeId 诊断实现变化。
         NodeBase *node = scene->createNode(type, pos, nodeName);
         if (node) {
             // 算子类型一致性校验：识别「算子已下线被降级成通用算子」与「显示名被另一实现复用」
             // 两种情况。原实现为静默降级，算法直接消失或换成另一套实现而用户毫无察觉。
-            const QString wantTypeId = nodeJson[kTypeIdKey].toString();
             const QString gotTypeId = node->property("vfpNodeTypeId").toString();
             if (gotTypeId.isEmpty()) {
                 reportLoadNote(QStringLiteral("警告：方案中的算子未注册，已降级为通用算子（算法已丢失）: %1 期望类型: %2")
@@ -840,6 +941,19 @@ void ProjectManager::sceneFromJson(const QJsonObject &json, FlowScene *scene)
 
             int nodeId = nodeJson["id"].toInt();
             nodeMap[nodeId] = node;
+
+            QString nodeUid = nodeJson.value(QStringLiteral("uid")).toString();
+            if (nodeUid.isEmpty())
+                nodeUid = vfp::domain::makeNodeUid();
+            if (usedNodeUids.contains(nodeUid)) {
+                duplicateNodeUids = true;
+                reportLoadNote(QStringLiteral("警告：方案中出现重复稳定节点 UID，已重新生成该节点身份: %1")
+                                   .arg(nodeName));
+                nodeUid = vfp::domain::makeNodeUid();
+            }
+            usedNodeUids.insert(nodeUid);
+            node->setProperty("vfpNodeUid", nodeUid);
+            nodeUidMap.insert(nodeUid, node);
             
             // 恢复模块状态
             // 注意：executionSuccess是运行时状态，不应该从文件恢复
@@ -853,23 +967,46 @@ void ProjectManager::sceneFromJson(const QJsonObject &json, FlowScene *scene)
 
     // Load connections
     QJsonArray connectionsArray = json["connections"].toArray();
+    QSet<QString> usedEdgeUids;
     for (int i = 0; i < connectionsArray.size(); ++i) {
         QJsonObject connJson = connectionsArray[i].toObject();
         int sourceNodeId = connJson["sourceNode"].toInt();
         int sourcePortIndex = connJson["sourcePortIndex"].toInt();
         int targetNodeId = connJson["targetNode"].toInt();
         int targetPortIndex = connJson["targetPortIndex"].toInt();
-        
-        if (nodeMap.contains(sourceNodeId) && nodeMap.contains(targetNodeId)) {
-            NodeBase *sourceNode = nodeMap[sourceNodeId];
-            NodeBase *targetNode = nodeMap[targetNodeId];
+
+        NodeBase *sourceNode = nullptr;
+        NodeBase *targetNode = nullptr;
+        const QString sourceUid = connJson.value(QStringLiteral("sourceUid")).toString();
+        const QString targetUid = connJson.value(QStringLiteral("targetUid")).toString();
+        const bool hasUidEndpoints = connJson.contains(QStringLiteral("sourceUid")) ||
+                                     connJson.contains(QStringLiteral("targetUid"));
+        if (hasUidEndpoints && !duplicateNodeUids) {
+            if (!sourceUid.isEmpty() && !targetUid.isEmpty() &&
+                nodeUidMap.contains(sourceUid) && nodeUidMap.contains(targetUid)) {
+                sourceNode = nodeUidMap.value(sourceUid);
+                targetNode = nodeUidMap.value(targetUid);
+            }
+        } else if (nodeMap.contains(sourceNodeId) && nodeMap.contains(targetNodeId)) {
+            sourceNode = nodeMap.value(sourceNodeId);
+            targetNode = nodeMap.value(targetNodeId);
+        }
+
+        if (sourceNode && targetNode) {
             
             if (sourcePortIndex >= 0 && sourcePortIndex < sourceNode->outputPorts().size() &&
                 targetPortIndex >= 0 && targetPortIndex < targetNode->inputPorts().size()) {
                 Port *sourcePort = sourceNode->outputPorts()[sourcePortIndex];
                 Port *targetPort = targetNode->inputPorts()[targetPortIndex];
 
-                scene->createConnection(sourcePort, targetPort, true);
+                MyConnection *connection = scene->createConnection(sourcePort, targetPort, true);
+                if (connection) {
+                    QString edgeUid = connJson.value(QStringLiteral("uid")).toString();
+                    if (edgeUid.isEmpty() || usedEdgeUids.contains(edgeUid))
+                        edgeUid = vfp::domain::makeEdgeUid();
+                    usedEdgeUids.insert(edgeUid);
+                    connection->setProperty("vfpEdgeUid", edgeUid);
+                }
             } else {
                 // U-38：原实现这里静默跳过 ⇒ 文件里那条线在下一次保存整条不再写回，而现场读不出任何迹象。
                 // 最常见的原因是源算子被降级：它的端口清单被改写成通用算子的那一份（1 出 1 入），
@@ -882,7 +1019,7 @@ void ProjectManager::sceneFromJson(const QJsonObject &json, FlowScene *scene)
                 ++m_loadEdgeLossCount;
             }
         } else {
-            // U-38：端点算子整条没进表（建不出来或模块号非法）时，挂在它下面的线同样落不回文件。
+            // 稳定 UID 端点缺失或端点算子整条没进表时，挂在它下面的线同样落不回文件。
             reportLoadNote(QStringLiteral("警告：方案中的连线未接回: 端点算子缺失（源 %1 目标 %2，端口 %3/%4）")
                                .arg(sourceNodeId).arg(targetNodeId)
                                .arg(sourcePortIndex).arg(targetPortIndex));

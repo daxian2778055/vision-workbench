@@ -740,6 +740,29 @@ const NodeRegistration *NodeRegistry::findByName(const QString &name) const
     return nullptr;
 }
 
+NodeDescriptor NodeRegistry::describeById(const QString &id) const
+{
+    const NodeRegistration *reg = findById(id);
+    if (!reg || !reg->factory)
+        return {};
+
+    NodeBase *node = reg->factory(nullptr);
+    if (!node)
+        return {};
+
+    node->setProperty("vfpNodeTypeId", reg->id);
+    if (node->name().isEmpty())
+        node->setName(reg->displayName);
+    node->init();
+
+    NodeDescriptor descriptor = node->descriptor();
+    descriptor.id = reg->id;
+    descriptor.displayName = reg->displayName;
+    descriptor.category = static_cast<int>(reg->category);
+    delete node;
+    return descriptor;
+}
+
 bool NodeRegistry::matchesSearchKeyword(const NodeRegistration &reg, const QString &keyword)
 {
     const QString q = keyword.trimmed();

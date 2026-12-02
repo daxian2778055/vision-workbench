@@ -737,13 +737,26 @@ bool CommunicationManager::closeDevice(const QString &name)
 bool CommunicationManager::sendData(const QString &deviceName, const QByteArray &data,
                                     const std::shared_ptr<FlowRunContext> &flow)
 {
-    // AH9b：按值持有 QPointer；GUI 侧删除设备后自动置空，后续每次调用前复核。
-    QPointer<CommunicationNodeBase> node;
+    bool connected = false;
+    bool supported = false;
+    bool queued = false;
     {
         QMutexLocker locker(&m_mutex);
-        node = m_devices.value(deviceName);
+        const auto info = m_deviceInfos.constFind(deviceName);
+        QPointer<CommunicationNodeBase> node = m_devices.value(deviceName);
+        if (info != m_deviceInfos.cend() && node) {
+            connected = info->isConnected;
+            if (connected && node->supportsRawSend()) {
+                supported = true;
+                // Keep removal from scheduling destruction until requestSend has posted
+                // its self-targeted queued signal. The node destructor settles dropped sends.
+                queued = node->requestSend(data, flow);
+            } else if (connected) {
+                supported = false;
+            }
+        }
     }
-    if (!node || !node->isConnected()) {
+    if (!connected) {
         CommunicationNodeBase::recordSendFailure(flow.get());
         return false;
     }
@@ -751,11 +764,7 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
     // Modbus/PLC 是寄存器语义（写寄存器），没有「裸字节发送」。历史行为是一路投递到基类
     // onSendRequested 的空实现 → 静默 no-op：上层以为回写成功、设备其实什么都没收到。
     // 这里提前失败并留痕，让调用方（如「发送数据」算子）能正确上报失败。
-    if (!node) {   // AH9b：设备可能在锁外被 GUI 删除
-        CommunicationNodeBase::recordSendFailure(flow.get());
-        return false;
-    }
-    if (!node->supportsRawSend()) {
+    if (!supported) {
         CommunicationNodeBase::recordSendFailure(flow.get());
         qWarning() << QStringLiteral("CommunicationManager: 该设备不支持原始字节发送"
                                      "（Modbus/PLC 请使用写寄存器）：")
@@ -765,12 +774,8 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
 
     // 通过信号队列投递到节点线程执行实际 write（跨线程安全）
     // AH1b：流程归属随请求显式传入，去掉"先 set、后 request"两步之间的覆盖窗口。
-    if (!node || !node->requestSend(data, flow))
+    if (!queued)
         return false;
-    // 兼容旧逻辑：数据写入参数供节点/UI 读取
-    if (!node)
-        return false;
-    node->setParam(QStringLiteral("sendData"), QString::fromLatin1(data));
     emit dataSent(deviceName, data);
     return true;
 }

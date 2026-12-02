@@ -24,6 +24,7 @@
 #include "FlowRunContext.h"   // 归属上下文块（切片 C 立项书 P2c 期：算子侧改持它）
 #include "FlowExecutorToken.h"   // 生命周期令牌（切片 C P3c 期：残余面改持它的弱引用）
 #include "NodeResultFields.h"   // 结果字段展示口径（VM「模块结果」）
+#include "NodeDescriptor.h"
 
 #include <QSet>
 
@@ -55,6 +56,9 @@ public:
     virtual QVariant getParam(const QString &name) const = 0;
     /// 全部参数名（供全局变量输出等按名扫描）
     virtual QList<QString> getAllParamNames() const { return {}; }
+    /// 节点共享描述：参数、结果、端口和执行线程契约。
+    /// 未覆写的节点返回身份与分类的最小描述；带声明参数/端口的 HalconNode 覆写返回完整描述。
+    virtual NodeDescriptor descriptor() const;
     /// 「当前结果」面板只显示这里声明过的结果字段（顺序/名称/单位/精度即官方口径）。
     /// 默认空表 = 沿用旧行为（面板平铺全部参数）；对齐 VM 的算子覆写本函数。
     virtual QVector<NodeResultField> resultDisplayFields() const { return {}; }

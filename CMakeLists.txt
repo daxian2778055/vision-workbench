@@ -429,6 +429,7 @@ set(HEADERS
     include/BrandHeader.h
     include/VisionIntegrationPolicy.h
     include/ParamSpec.h
+    include/NodeDescriptor.h
     include/NodeFactory.h
     include/NodeRegistry.h
     include/MainWindow.h
@@ -639,6 +640,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/tesseract/lib/cmake/tesseract/
     set(tesseract_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/tesseract/lib/cmake/tesseract")
     find_package(tesseract REQUIRED)
 endif()
+
+# ---------------------------------------------------------------
+# OP-013 首个独立 domain/interface 目标
+# ---------------------------------------------------------------
+# vfp_domain 不编译 QObject/Widget/QGraphics 实现，只暴露纯 QtCore 值类型契约。
+# 旧 vfp_core 继续复用这些头；新测试不链 vfp_core，确保依赖方向可独立验证。
+add_library(vfp_domain STATIC
+    src/FlowRunContext.cpp
+)
+target_include_directories(vfp_domain PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(vfp_domain PUBLIC Qt6::Core)
 
 # ---------------------------------------------------------------
 # 核心对象库
@@ -1574,6 +1588,11 @@ add_executable(graph_document_test tests/graph_document_test.cpp)
 target_include_directories(graph_document_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(graph_document_test PRIVATE Qt6::Core Qt6::Test)
 vfp_add_qtest(NAME GraphDocumentTest TARGET graph_document_test)
+
+# OP-013 首个独立 domain 目标：只链 vfp_domain + QtTest，不链 vfp_core/GUI 实现
+add_executable(domain_contract_test tests/domain_contract_test.cpp)
+target_link_libraries(domain_contract_test PRIVATE vfp_domain Qt6::Test)
+vfp_add_qtest(NAME DomainContractTest TARGET domain_contract_test)
 
 # 运行上下文块（词条切片 C 立项书 P2a 期：块与承载）：状态与模式与上下文存在性与取消信号四项，
 # 互斥量为叶子；本座钉取消等待的三条语义（停则醒、暂停不扣预算、正常耗时返回真）

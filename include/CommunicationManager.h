@@ -118,6 +118,7 @@ public:
     /// data: 原始字节；flow: 发起方的流程上下文（SendDataNode 的 ownerContext），
     /// 用于把稍后入队执行的写失败记回本轮——通信节点不在 FlowScene 节点之列，
     /// 自身 ownerContext 恒空，必须由调用方传入。
+    /// true 表示请求已入队，不代表对端已确认；节点连接状态和实际写入在节点线程复核。
     bool sendData(const QString &deviceName, const QByteArray &data,
                   const std::shared_ptr<FlowRunContext> &flow = std::shared_ptr<FlowRunContext>());
 

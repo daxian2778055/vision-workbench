@@ -16,6 +16,7 @@
 #include "FlowSceneAliveBlock.h"   // 切片 C 段二：每场景自建存活块（体首 markGone；executor 借 shared_ptr）
 #include "FlowFixture.h"   // 命名夹具值类型（切片 B 夹具族首抽自此头拆出）
 #include "SubFlowDefs.h"   // FR15.10 运行期子流程定义（值类型，随方案与撤销快照持久化）
+#include "GraphDocument.h"
 
 class QPainter;
 class QKeyEvent;
@@ -268,6 +269,10 @@ public:
     void setFlowMode(int mode) { m_flowMode = mode; }
 
     QJsonObject extrasToJson() const;
+    /// M1 图文档与编辑场景之间的显式投影；非法文档在清空场景前拒绝。
+    vfp::domain::GraphDocument toGraphDocument(QString *error = nullptr);
+    bool applyGraphDocument(const vfp::domain::GraphDocument &document,
+                            QString *error = nullptr);
     /// U-31：夹具条目在载入侧要过与写侧同一套形（名称非空／矩阵恰好 6 项且逐项有限数值／位姿逐项是数值）。
     /// 不合形的部分降级成「没有矩阵／没有位姿」，降级以「夹具名 :: 原因」追加进 rejected（可空，同 U-27 口径）。
     void extrasFromJson(const QJsonObject &json, QStringList *rejected = nullptr);

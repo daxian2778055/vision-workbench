@@ -2,8 +2,10 @@
 
 #include <QString>
 #include <QVariant>
+#include <QMetaType>
 #include <QList>
 #include <QStringList>
+#include <cmath>
 
 /// 参数类型
 enum class ParamType {
@@ -34,6 +36,104 @@ struct ParamSpec {
 };
 
 using ParamSpecList = QList<ParamSpec>;
+
+inline QVariant normalizeParamValue(const ParamSpec &spec, const QVariant &value)
+{
+    auto invalidFallback = [&spec]() -> QVariant {
+        if (!spec.defaultValue.isValid())
+            return QVariant();
+        switch (spec.type) {
+        case ParamType::Int: {
+            bool ok = false;
+            spec.defaultValue.toInt(&ok);
+            return ok ? spec.defaultValue : QVariant();
+        }
+        case ParamType::Double: {
+            bool ok = false;
+            const double fallback = spec.defaultValue.toDouble(&ok);
+            return ok && std::isfinite(fallback) ? spec.defaultValue : QVariant();
+        }
+        case ParamType::Bool:
+            return spec.defaultValue.metaType().id() == QMetaType::Bool
+                ? spec.defaultValue : QVariant();
+        case ParamType::Enum: {
+            bool ok = false;
+            const int index = spec.defaultValue.toInt(&ok);
+            return ok && index >= 0 && index < spec.enumValues.size()
+                ? spec.defaultValue : QVariant();
+        }
+        default:
+            return spec.defaultValue;
+        }
+    };
+
+    switch (spec.type) {
+    case ParamType::Int: {
+        bool ok = false;
+        const int parsed = value.toInt(&ok);
+        if (!ok)
+            return invalidFallback();
+        if (spec.hasRange) {
+            bool minOk = false;
+            bool maxOk = false;
+            const int minimum = spec.minValue.toInt(&minOk);
+            const int maximum = spec.maxValue.toInt(&maxOk);
+            if (!minOk || !maxOk || minimum > maximum)
+                return parsed;
+            return QVariant(qBound(minimum, parsed, maximum));
+        }
+        return QVariant(parsed);
+    }
+    case ParamType::Double: {
+        bool ok = false;
+        const double parsed = value.toDouble(&ok);
+        if (!ok || !std::isfinite(parsed))
+            return invalidFallback();
+        if (spec.hasRange) {
+            bool minOk = false;
+            bool maxOk = false;
+            const double minimum = spec.minValue.toDouble(&minOk);
+            const double maximum = spec.maxValue.toDouble(&maxOk);
+            if (!minOk || !maxOk || !std::isfinite(minimum) || !std::isfinite(maximum)
+                || minimum > maximum)
+                return QVariant(parsed);
+            return QVariant(qBound(minimum, parsed, maximum));
+        }
+        return QVariant(parsed);
+    }
+    case ParamType::Bool: {
+        if (value.metaType().id() == QMetaType::Bool)
+            return value;
+        if (value.metaType().id() == QMetaType::QString) {
+            const QString text = value.toString().trimmed().toLower();
+            if (text == QStringLiteral("true") || text == QStringLiteral("1"))
+                return true;
+            if (text == QStringLiteral("false") || text == QStringLiteral("0"))
+                return false;
+            return invalidFallback();
+        }
+        bool ok = false;
+        const double parsed = value.toDouble(&ok);
+        if (!ok || !std::isfinite(parsed) || (parsed != 0.0 && parsed != 1.0))
+            return invalidFallback();
+        return parsed == 1.0;
+    }
+    case ParamType::Enum: {
+        bool ok = false;
+        const int index = value.toInt(&ok);
+        return ok && index >= 0 && index < spec.enumValues.size()
+            ? QVariant(index) : invalidFallback();
+    }
+    case ParamType::String:
+    case ParamType::FilePath:
+    case ParamType::MultiLine:
+        return value.toString();
+    case ParamType::Point:
+    case ParamType::Rect:
+        return value;
+    }
+    return value;
+}
 
 inline ParamSpec makeIntParam(const QString &name, int def, int minV, int maxV,
                               const QString &label, const QString &unit = QString())

@@ -478,6 +478,7 @@ M1_DOMAIN_HEADERS = [
     os.path.join("include", "FlowRunContext.h"),
     os.path.join("include", "NodeStateBody.h"),
     os.path.join("include", "ParamSpec.h"),
+    os.path.join("include", "NodeDescriptor.h"),
     os.path.join("include", "ProjectPaths.h"),
     os.path.join("include", "BytePackLayout.h"),
     os.path.join("include", "GraphDocument.h"),

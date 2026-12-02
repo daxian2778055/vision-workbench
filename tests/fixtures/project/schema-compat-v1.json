@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "legacyCases": [
+    {
+      "id": "explicit-v1",
+      "json": {
+        "schemaVersion": 1,
+        "scenes": [
+          {
+            "name": "LegacyExplicit",
+            "nodes": [
+              {
+                "id": 0,
+                "moduleId": 23,
+                "nodeType": 1,
+                "nodeName": "二值化",
+                "position": { "x": 40, "y": 20 },
+                "params": {
+                  "binaryType": 0,
+                  "lowThreshold": 128,
+                  "highThreshold": 255
+                }
+              }
+            ],
+            "connections": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "implicit-v1",
+      "json": {
+        "scenes": [
+          {
+            "name": "LegacyImplicit",
+            "nodes": [
+              {
+                "id": 0,
+                "moduleId": 24,
+                "nodeType": 1,
+                "nodeName": "二值化",
+                "position": { "x": 60, "y": 30 },
+                "params": {
+                  "binaryType": 0,
+                  "lowThreshold": 128,
+                  "highThreshold": 255
+                }
+              }
+            ],
+            "connections": []
+          }
+        ]
+      }
+    }
+  ],
+  "failureCases": [
+    {
+      "id": "future-version",
+      "json": {
+        "schemaVersion": 9999,
+        "scenes": [
+          {
+            "name": "FutureSchema",
+            "nodes": [],
+            "connections": []
+          }
+        ]
+      },
+      "wantLoad": false
+    },
+    {
+      "id": "fractional-version",
+      "json": {
+        "schemaVersion": 2.5,
+        "scenes": [
+          {
+            "name": "FractionalSchema",
+            "nodes": [],
+            "connections": []
+          }
+        ]
+      },
+      "wantLoad": false
+    },
+    {
+      "id": "non-numeric-version",
+      "json": {
+        "schemaVersion": "2",
+        "scenes": [
+          {
+            "name": "StringSchema",
+            "nodes": [],
+            "connections": []
+          }
+        ]
+      },
+      "wantLoad": false
+    }
+  ]
+}

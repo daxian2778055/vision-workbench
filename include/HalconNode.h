@@ -45,6 +45,7 @@ public:
     virtual void setParam(const QString &name, const QVariant &value) override;
     virtual QVariant getParam(const QString &name) const override;
     virtual QList<QString> getAllParamNames() const override { return m_params.keys(); }
+    NodeDescriptor descriptor() const override;
     /// 参数内核共享句柄（切片 C 立项书 P2 期段一）：快照捕获时随快照列入列，
     /// 壳先亡（场景销毁）时参数表仍可读（§13.1 净收益）。
     std::shared_ptr<ThreadSafeParams::Core> paramCore() const override { return m_params.core(); }

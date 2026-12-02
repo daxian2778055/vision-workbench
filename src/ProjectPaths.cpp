@@ -37,6 +37,30 @@ bool sameOrInsideDir(const QString &candidateAbs, const QString &dirAbs)
     return c.left(prefix.size()).compare(prefix, Qt::CaseInsensitive) == 0;
 }
 
+/// Resolve an existing path through reparse points, retaining any missing tail.
+/// This lets path review catch a missing asset below an in-scheme junction too.
+QString resolveFinalPathWithMissingTail(const QString &candidateAbs)
+{
+    QFileInfo current(QDir::cleanPath(candidateAbs));
+    QString missingTail;
+    while (!current.exists() && !current.isSymLink()) {
+        const QString name = current.fileName();
+        const QString parent = current.absolutePath();
+        if (name.isEmpty()
+            || QDir::cleanPath(parent).compare(QDir::cleanPath(current.absoluteFilePath()),
+                                               Qt::CaseInsensitive) == 0) {
+            return QString();
+        }
+        missingTail.prepend(QLatin1Char('/') + name);
+        current.setFile(parent);
+    }
+
+    const QString realBase = resolveFinalPath(current.absoluteFilePath());
+    if (realBase.isEmpty())
+        return QString();
+    return QDir::cleanPath(realBase + missingTail);
+}
+
 /// 遗传三节点（ImageReadNode / WriteFileNode / ToolboxOperatorNode）直接往参数表写
 /// filePath，不经 makeFilePathParam 规格——审查面在此点名，规格 Array 覆盖形之外补一查。
 const QLatin1String kLegacyFilePathKey("filePath");
@@ -98,12 +122,26 @@ PathScope classifySchemePath(const QString &raw, const QString &schemeFilePath)
         // RelativeRaw；逃出去的（相对 `..` 形态）给 EscapedRelative，与目录外绝对路径同进
         // 确认闸——既有拍板口径「目录外未确认即拒载」在相对形态上同权执行。
         const QString resolved = resolveSchemePath(v, schemeFilePath);
-        if (sameOrInsideDir(resolved, schemeBaseDir(schemeFilePath)))
-            return PathScope::RelativeRaw;
+        if (sameOrInsideDir(resolved, schemeBaseDir(schemeFilePath))) {
+            const QString schemeReal = resolveFinalPathWithMissingTail(
+                schemeBaseDir(schemeFilePath));
+            const QString candidateReal = resolveFinalPathWithMissingTail(resolved);
+            if (!schemeReal.isEmpty() && !candidateReal.isEmpty()
+                && sameOrInsideDir(candidateReal, schemeReal)) {
+                return PathScope::RelativeRaw;
+            }
+        }
         return PathScope::EscapedRelative;
     }
-    if (sameOrInsideDir(v, schemeBaseDir(schemeFilePath)))
-        return PathScope::InSchemeDir;
+    if (sameOrInsideDir(v, schemeBaseDir(schemeFilePath))) {
+        const QString schemeReal = resolveFinalPathWithMissingTail(
+            schemeBaseDir(schemeFilePath));
+        const QString candidateReal = resolveFinalPathWithMissingTail(v);
+        if (!schemeReal.isEmpty() && !candidateReal.isEmpty()
+            && sameOrInsideDir(candidateReal, schemeReal)) {
+            return PathScope::InSchemeDir;
+        }
+    }
     return PathScope::OutsideSchemeDir;
 }
 

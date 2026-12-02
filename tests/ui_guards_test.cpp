@@ -1013,9 +1013,9 @@ void UiGuardsTest::p9SystemGuards()
              "模块编辑入口必须查角色权限");
 
     // ② 载入中止回滚元数据
-    QVERIFY2(main.contains(QStringLiteral("const QString prevFilePath = pm->lastFilePath()"))
-             && main.contains(QStringLiteral("pm->setLastFilePath(prevFilePath)")),
-             "执行器停止超时的中止分支必须回滚 lastFilePath");
+    QVERIFY2(main.contains(QStringLiteral("pm->snapshotLoadState()"))
+             && main.contains(QStringLiteral("pm->restoreLoadState(previousLoadState)")),
+             "执行器停止超时的中止分支必须回滚完整载入元数据");
 
     // ③ 多流程打包
     const int pk = main.indexOf(QStringLiteral("ProjectPackager::pack(m_flowScenes"));
@@ -1636,9 +1636,13 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(agSrc("src/SchemeCrypto.cpp").contains(QStringLiteral("atomic_flag")),
              "告警去重旗须用原子操作");
     // AH9：第二轮高风险工具族
+    const QString commManagerSrc = agSrc("src/CommunicationManager.cpp");
     QVERIFY2(ahHead("include/CommunicationManager.h").contains(QStringLiteral("QPointer<CommunicationNodeBase>> m_devices"))
-             && agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9b")),
-             "通信设备/事件容器须用 QPointer，跨线程取用按值守卫");
+             && commManagerSrc.contains(QStringLiteral("const auto info = m_deviceInfos.constFind(deviceName);"))
+             && commManagerSrc.contains(QStringLiteral("queued = node->requestSend(data, flow);"))
+             && !commManagerSrc.contains(QStringLiteral("node->isConnected()"))
+             && !commManagerSrc.contains(QStringLiteral("node->setParam(QStringLiteral(\"sendData\")")),
+             "发送路由须用管理器状态快照并在节点生命周期锁内入队，不能跨线程读写节点状态");
     QVERIFY2(agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9d"))
              && agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9e")),
              "通信设备创建与序列化不得持锁调用节点方法");
@@ -1912,7 +1916,7 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     // ㊴ 方案域 O：失败恢复回报、通信设备门禁与全局回滚、注记回滚、布局写盘留痕
     QVERIFY2(mwSrc.contains(QStringLiteral("bool MainWindow::loadProjectFile"))
              && mwSrc.contains(QStringLiteral("if (!loadProjectFile(restorePath"))
-             && mwSrc.contains(QStringLiteral("pm->setLastIntegrityNote(prevIntegrityNote)")),
+             && mwSrc.contains(QStringLiteral("pm->restoreLoadState(previousLoadState)")),
              "崩溃恢复失败必须保留临时件/改锚只发生在成功路径，中止要回滚注记");
     const QString pmSrc = readSrc("src/ProjectManager.cpp");
     QVERIFY2(pmSrc.contains(QStringLiteral("rejectedDevices > 0"))

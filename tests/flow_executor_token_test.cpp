@@ -8,14 +8,37 @@
 // U-203 增一腿：删除权只经令牌（本体从外部不可析构，编译期封闭）。
 #include <QtTest>
 #include <QPointer>
+#include <QThread>
 
+#include <atomic>
 #include <type_traits>   // U-203：删除权契约的类型 traits 断言（is_destructible）
 
 #include "FlowExecutor.h"
 #include "FlowExecutorToken.h"
 #include "FlowScene.h"
 #include "GlobalTriggerManager.h"
+#include "HalconNode.h"
 #include "NodeBase.h"
+
+class SlowTeardownNode final : public HalconNode
+{
+public:
+    explicit SlowTeardownNode(QObject *parent = nullptr) : HalconNode(parent, false) {}
+
+    void run(bool) override
+    {
+        started.store(true, std::memory_order_release);
+        QThread::msleep(4000);
+        setParam(QStringLiteral("moduleStatus"), true);
+        finished.store(true, std::memory_order_release);
+    }
+
+    bool requiresInputImage() const override { return false; }
+    bool requiresImageOutput() const override { return false; }
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> finished{false};
+};
 
 class FlowExecutorTokenTest : public QObject
 {
@@ -28,6 +51,8 @@ private slots:
     void testExecutorUsableWhileHeld();   // 持有期间本体可调用
     void testReleaseIsSynchronous();      // 释放返回时本体已收干净（P3b 界面侧依赖的同步语义）
     void testWaitForFinishDrivesTeardown(); // 流程域 P0：reset 前等待必须真的收尾（关窗删场景的前提）
+    void testBackgroundWaitFinalizesExecutor();
+    void testDestructorReclaimsAfterBackgroundCompletion();
     void testNodeBorrowsExecutorThroughToken();     // P3c：节点面经令牌借本体，收尾后借不到
     void testTriggerBindingBorrowsThroughToken();   // P3c：触发面经令牌取用，路由副本强持期间本体不死
     void testAbandonedExecutorEntersTerminalState(); // P3d：收尾超时 ⇒ 可观测终态，进程不中止
@@ -119,6 +144,47 @@ void FlowExecutorTokenTest::testWaitForFinishDrivesTeardown()
              "waitForFinish 返回时本体必须已回收——MainWindow 随后就删场景/节点");
     token.reset();
     QVERIFY(watch.isNull());
+}
+
+void FlowExecutorTokenTest::testBackgroundWaitFinalizesExecutor()
+{
+    FlowScene scene;
+    auto *node = new SlowTeardownNode(&scene);
+    node->init();
+    node->setFlowSceneRef(&scene);
+    scene.adoptNode(node, QPointF(0, 0));
+
+    FlowExecutor *ex = new FlowExecutor();
+    QPointer<FlowExecutor> watch(ex);
+    auto token = std::make_shared<FlowExecutorToken>(ex);
+    ex->setFlowScene(&scene);
+    ex->startExecution();
+    QTRY_VERIFY_WITH_TIMEOUT(node->started.load(std::memory_order_acquire), 3000);
+
+    QVERIFY2(token->waitForFinish(5000), "后台收尾应在总等待期限内完成");
+    QVERIFY2(watch.isNull(), "后台完成信号量被消费后必须同步回收执行器");
+    token.reset();
+    QVERIFY(watch.isNull());
+}
+
+void FlowExecutorTokenTest::testDestructorReclaimsAfterBackgroundCompletion()
+{
+    FlowScene scene;
+    auto *node = new SlowTeardownNode(&scene);
+    node->init();
+    node->setFlowSceneRef(&scene);
+    scene.adoptNode(node, QPointF(0, 0));
+
+    FlowExecutor *ex = new FlowExecutor();
+    QPointer<FlowExecutor> watch(ex);
+    auto token = std::make_shared<FlowExecutorToken>(ex);
+    ex->setFlowScene(&scene);
+    ex->startExecution();
+    QTRY_VERIFY_WITH_TIMEOUT(node->started.load(std::memory_order_acquire), 3000);
+
+    token.reset(); // 超过令牌析构的有界等待后，后台仍需完成回收。
+    QTRY_VERIFY_WITH_TIMEOUT(node->finished.load(std::memory_order_acquire), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(watch.isNull(), 3000);
 }
 
 void FlowExecutorTokenTest::testNodeBorrowsExecutorThroughToken()

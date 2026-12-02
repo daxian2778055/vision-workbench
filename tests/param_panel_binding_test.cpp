@@ -61,7 +61,10 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPushButton>
+#include <limits>
 
+#include "CalibrationNode.h"
+#include "TcpCommNode.h"
 #include "ColorConversionNode.h"
 #include "HalconImageSourceNode.h"
 #include "HalconNode.h"
@@ -199,6 +202,8 @@ private slots:
     void testRealOperatorsValueLevelPanelSweep();
     // U-17：把「载入侧（fromJson）对声明过区间的参数做钳制／回退」立成闸（见 §3.21）
     void testLoadPathClampsOutOfRangeSpecValues();
+    void testInvalidSpecValuesFallBackAcrossEntryPoints();
+    void testNodeDescriptorExposesParamsResultsPortsAndThread();
     // U-8：把「哪些算子一个参数声明都不发」立成显式名单闸（见 §3.22）
     void testOperatorsWithoutParamSpecsAreExactlyThisRoster();
     // U-5 T15：两处无名 findChild（FilePath 浏览按钮／变量引用内嵌腿）的「单候选」运行期读数
@@ -679,15 +684,18 @@ void ParamPanelBindingTest::testU4GateHasTeethOnSyntheticProbes()
         QCOMPARE(r.dupNames.size(), 0);
         QCOMPARE(r.threw.size(), 0);
     }
-    // 臂②：重复声明 ⇒ dupNames 恰 1（且不误报 miss：两个同名控件确实都在面板里）
+    // 臂②：重复声明由 registerParam 按名字去重，保留后声明并在描述表中只剩一条
     {
         U4ProbeNode node(DupNameProbe);
         node.init();
         SweepResult r;
         sweepNodePanel(QStringLiteral("DupNameProbe"), &node, r);
         dumpSweep("T7-DUP", r);
-        QCOMPARE(r.dupNames.size(), 1);
+        QCOMPARE(r.dupNames.size(), 0);
         QCOMPARE(r.misses.size(), 0);
+        QCOMPARE(node.paramSpecs().size(), 1);
+        QCOMPARE(node.paramSpecs().constFirst().label, QStringLiteral("B"));
+        QCOMPARE(node.paramSpecs().constFirst().defaultValue.toDouble(), 2.0);
     }
     // 臂③：控件缺失／同名不同类型 ⇒ misses 恰 2，其中 namedWrongClass 恰 1
     {
@@ -2105,6 +2113,108 @@ void ParamPanelBindingTest::testLoadPathClampsOutOfRangeSpecValues()
              qPrintable(QStringLiteral("腿⑤写侧下界只执行了 %1 条 ⇒ setParam 钳制那条腿已空转").arg(writeLowLeg)));
     QVERIFY2(writeHighLeg > 150,
              qPrintable(QStringLiteral("腿⑤写侧上界只执行了 %1 条 ⇒ setParam 钳制那条腿已空转").arg(writeHighLeg)));
+}
+
+void ParamPanelBindingTest::testInvalidSpecValuesFallBackAcrossEntryPoints()
+{
+    class TestCalibrationNode : public CalibrationNode {
+    public:
+        using HalconNode::setParamDirect;
+    };
+    TestCalibrationNode node;
+    node.init();
+
+    const double defaultFocus = 16.0;
+    ParamSpec unboundedDouble;
+    unboundedDouble.name = QStringLiteral("unboundedDouble");
+    unboundedDouble.type = ParamType::Double;
+    unboundedDouble.defaultValue = 3.5;
+    node.registerParam(unboundedDouble);
+    ParamSpec declaredBool;
+    declaredBool.name = QStringLiteral("declaredBool");
+    declaredBool.type = ParamType::Bool;
+    declaredBool.defaultValue = false;
+    node.registerParam(declaredBool);
+
+    ParamSpec duplicateDouble = unboundedDouble;
+    duplicateDouble.defaultValue = 3.5;
+    node.registerParam(duplicateDouble);
+    int duplicateCount = 0;
+    for (const ParamSpec &spec : node.paramSpecs()) {
+        if (spec.name == QStringLiteral("unboundedDouble"))
+            ++duplicateCount;
+    }
+    QCOMPARE(duplicateCount, 1);
+    QCOMPARE(node.getParam(QStringLiteral("unboundedDouble")).toDouble(), 3.5);
+
+    ParamSpec invalidDefault;
+    invalidDefault.name = QStringLiteral("invalidDefault");
+    invalidDefault.type = ParamType::Double;
+    invalidDefault.defaultValue = std::numeric_limits<double>::infinity();
+    node.registerParam(invalidDefault);
+    QVERIFY(!node.hasParam(QStringLiteral("invalidDefault")));
+
+    ParamSpec stringSpec;
+    stringSpec.name = QStringLiteral("declaredString");
+    stringSpec.type = ParamType::String;
+    stringSpec.defaultValue = QStringLiteral("safe");
+    node.registerParam(stringSpec);
+
+    node.setParam(QStringLiteral("focus"),
+                  std::numeric_limits<double>::infinity());
+    QCOMPARE(node.getParam(QStringLiteral("focus")).toDouble(), defaultFocus);
+    node.setParam(QStringLiteral("unboundedDouble"),
+                   std::numeric_limits<double>::infinity());
+    QCOMPARE(node.getParam(QStringLiteral("unboundedDouble")).toDouble(), 3.5);
+    node.setParam(QStringLiteral("declaredBool"), true);
+    QVERIFY(node.getParam(QStringLiteral("declaredBool")).toBool());
+    node.setParam(QStringLiteral("declaredBool"), QStringLiteral("not-bool"));
+    QVERIFY(!node.getParam(QStringLiteral("declaredBool")).toBool());
+
+    const QJsonObject params{{QStringLiteral("focus"), QStringLiteral("NaN")},
+                              {QStringLiteral("declaredBool"), QStringLiteral("not-bool")}};
+    node.fromJson(QJsonObject{{QStringLiteral("params"), params}});
+    QCOMPARE(node.getParam(QStringLiteral("focus")).toDouble(), defaultFocus);
+    QVERIFY(!node.getParam(QStringLiteral("declaredBool")).toBool());
+
+    node.setParamDirect(QStringLiteral("focus"),
+                        std::numeric_limits<double>::quiet_NaN());
+    node.setParamDirect(QStringLiteral("unboundedDouble"),
+                        std::numeric_limits<double>::quiet_NaN());
+    node.setParamDirect(QStringLiteral("declaredBool"), QStringLiteral("not-bool"));
+    node.normalizeRuntimeParams();
+    QCOMPARE(node.getParam(QStringLiteral("focus")).toDouble(), defaultFocus);
+    QCOMPARE(node.getParam(QStringLiteral("unboundedDouble")).toDouble(), 3.5);
+    QVERIFY(!node.getParam(QStringLiteral("declaredBool")).toBool());
+}
+
+void ParamPanelBindingTest::testNodeDescriptorExposesParamsResultsPortsAndThread()
+{
+    registerAllNodes();
+    const NodeDescriptor descriptor =
+        NodeRegistry::instance().describeById(QStringLiteral("OpencvThresholdNode"));
+
+    QVERIFY(!descriptor.id.isEmpty());
+    QCOMPARE(descriptor.id, QStringLiteral("OpencvThresholdNode"));
+    QCOMPARE(descriptor.category, static_cast<int>(NodeBase::IMAGE_PROCESSING));
+    QVERIFY(!descriptor.params.isEmpty());
+    QVERIFY(!descriptor.results.isEmpty());
+    QVERIFY(!descriptor.ports.isEmpty());
+    QCOMPARE(descriptor.executionThread, NodeExecutionThread::WorkerThread);
+
+    bool sawInput = false;
+    bool sawOutput = false;
+    for (const NodePortDescriptor &port : descriptor.ports) {
+        sawInput |= port.direction == NodePortDescriptor::Direction::Input;
+        sawOutput |= port.direction == NodePortDescriptor::Direction::Output;
+    }
+    QVERIFY(sawInput);
+    QVERIFY(sawOutput);
+
+    TcpCommNode communicationNode;
+    communicationNode.init();
+    const NodeDescriptor communication = communicationNode.descriptor();
+    QCOMPARE(communication.executionThread, NodeExecutionThread::GuiThread);
 }
 
 // ── T14（U-8 本轮，推进计划 §3.22）：把「哪些算子一个参数声明都不发」立成显式名单闸 ──

@@ -75,6 +75,10 @@ void FlowExecutorToken::startBackgroundCleanup(FlowExecutor *ex)
 {
     m_teardownStarted.store(true, std::memory_order_release);
     m_pendingEx = ex;
+    // The token may be destroyed before the detached join finishes. Keep a
+    // completion-owned fallback so the executor is still reclaimed on its
+    // affinity thread after the worker exits.
+    QObject::connect(ex, &QThread::finished, ex, &QObject::deleteLater);
     // 完成信号（r19 P1-15）：shared_ptr 由线程持一份，令牌先销毁也不悬垂
     m_finishSem = std::make_shared<QSemaphore>();
     m_joined = std::make_shared<std::atomic<bool>>(false);
@@ -143,7 +147,11 @@ bool FlowExecutorToken::waitForFinish(int timeoutMs)
     startBackgroundCleanup(ex);
     m_owner = nullptr;   // 避免随后析构再次启动收尾/重复删除
     const int rest = timeoutMs - inlineMs;
-    return rest > 0 && m_finishSem && m_finishSem->tryAcquire(1, rest);
+    if (rest > 0 && m_finishSem && m_finishSem->tryAcquire(1, rest)) {
+        finalizeBackground();
+        return true;
+    }
+    return false;
 }
 
 void FlowExecutorToken::abandonBody(FlowExecutor *ex, int timeoutMs)

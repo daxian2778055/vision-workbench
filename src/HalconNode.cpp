@@ -220,6 +220,41 @@ QVector<NodeResultField> HalconNode::resultDisplayFields() const
     return fields;
 }
 
+NodeDescriptor HalconNode::descriptor() const
+{
+    NodeDescriptor descriptor = NodeBase::descriptor();
+    descriptor.params = m_paramSpecs;
+    descriptor.results = resultDisplayFields();
+    descriptor.executionThread = NodeExecutionThread::WorkerThread;
+    for (Port *port : m_inputPorts) {
+        if (!port)
+            continue;
+        NodePortDescriptor item;
+        item.name = port->name();
+        item.type = port->dataType();
+        item.direction = NodePortDescriptor::Direction::Input;
+        descriptor.ports.append(item);
+    }
+    for (Port *port : m_outputPorts) {
+        if (!port)
+            continue;
+        NodePortDescriptor item;
+        item.name = port->name();
+        item.type = m_declaredMainPortType;
+        item.direction = NodePortDescriptor::Direction::Output;
+        descriptor.ports.append(item);
+        break;
+    }
+    for (const auto &logical : m_logicalOutputs) {
+        NodePortDescriptor item;
+        item.name = logical.first;
+        item.type = logical.second;
+        item.direction = NodePortDescriptor::Direction::Output;
+        descriptor.ports.append(item);
+    }
+    return descriptor;
+}
+
 void HalconNode::run(bool autoSwitch)
 {
     // Default implementation - just pass through the image
@@ -230,35 +265,12 @@ void HalconNode::setParam(const QString &name, const QVariant &value)
 {
     QVariant normalized = value;
 
-    // 按 ParamSpec 声明的数值范围钳制越界值（仅 Int/Double 且显式声明了 hasRange）。
-    // 说明：早期只有 fromJson 会做范围校验，程序化 setParam（参数面板、通讯下发、
-    // 节点内部写参）可以写入 300 这类越界阈值直达算法，造成不可预期的结果。
-    // 此处只收窄数值，不改类型、不改枚举语义，避免影响既有节点行为。
+    // 数值类型统一归一化：显式范围负责钳制，未声明范围的数值仍需保证类型与有限性。
+    // 程序化写入（参数面板、通讯下发、节点内部写参）不能让无效数值绕过文件载入校验。
     for (const ParamSpec &spec : m_paramSpecs) {
-        if (spec.name != name || (!spec.hasRange && spec.type != ParamType::Enum))
+        if (spec.name != name)
             continue;
-        if (spec.type == ParamType::Int) {
-            bool ok = false;
-            const int intValue = value.toInt(&ok);
-            // 转换失败（参数引用解析成空串 / 非数值文本、通讯下发脏值）时不能把
-            // 字符串原样写进 Int 参数：run() 里 .toInt() 会静默变 0，可能触发
-            // 除零、负 vector size 或静默走错分支。回退到声明默认值。
-            normalized = ok ? qBound(spec.minValue.toInt(), intValue, spec.maxValue.toInt())
-                            : spec.defaultValue.toInt();
-        } else if (spec.type == ParamType::Double) {
-            bool ok = false;
-            const double doubleValue = value.toDouble(&ok);
-            normalized = ok ? qBound(spec.minValue.toDouble(), doubleValue,
-                                     spec.maxValue.toDouble())
-                            : spec.defaultValue.toDouble();
-        } else if (spec.type == ParamType::Enum) {
-            // S2 复核：fromJson 会校验枚举索引，运行期 setParam 却放过越界值，
-            // 算法读到非法索引走静默缺省分支。与 validateParamValue 同口径回退默认值。
-            bool ok = false;
-            const int idx = value.toInt(&ok);
-            normalized = (ok && idx >= 0 && idx < spec.enumValues.size())
-                             ? idx : spec.defaultValue.toInt();
-        }
+        normalized = normalizeParamValue(spec, value);
         break;
     }
 
@@ -455,48 +467,6 @@ void HalconNode::clearEditMask()
     m_editMask = QImage();
 }
 
-// 依据 ParamSpec 校验并修复参数值（类型/范围/枚举），非法时回退默认值
-static QVariant validateParamValue(const ParamSpec &spec, const QVariant &value)
-{
-    switch (spec.type) {
-    case ParamType::Int: {
-        bool ok = false;
-        const int v = value.toInt(&ok);
-        if (!ok) return spec.defaultValue;
-        int r = v;
-        if (spec.hasRange)
-            r = qBound(spec.minValue.toInt(), r, spec.maxValue.toInt());
-        return r;
-    }
-    case ParamType::Double: {
-        bool ok = false;
-        const double v = value.toDouble(&ok);
-        if (!ok) return spec.defaultValue;
-        double r = v;
-        if (spec.hasRange)
-            r = qBound(spec.minValue.toDouble(), r, spec.maxValue.toDouble());
-        return r;
-    }
-    case ParamType::Bool:
-        return value.toBool();
-    case ParamType::Enum: {
-        bool ok = false;
-        const int idx = value.toInt(&ok);
-        if (!ok || idx < 0 || idx >= spec.enumValues.size())
-            return spec.defaultValue;
-        return idx;
-    }
-    case ParamType::String:
-    case ParamType::FilePath:
-    case ParamType::MultiLine:
-        return value.toString();
-    case ParamType::Point:
-    case ParamType::Rect:
-        return value;  // 复合类型按原值
-    }
-    return value;
-}
-
 void HalconNode::fromJson(const QJsonObject &json)
 {
     setName(json["name"].toString());
@@ -553,7 +523,7 @@ void HalconNode::fromJson(const QJsonObject &json)
         }
         if (spec) {
             const QVariant raw = it.value().toVariant();
-            const QVariant fixed = validateParamValue(*spec, raw);
+            const QVariant fixed = normalizeParamValue(*spec, raw);
             if (fixed != raw) {
                 VFP_DEBUG << "ParamSchemaFix:" << name() << key
                           << "raw=" << raw.toString() << "->" << fixed.toString();
@@ -629,30 +599,10 @@ void HalconNode::normalizeRuntimeParams()
     // 就会静默变 0 或放行超大值（除零 / 负 vector size / 巨核 / 循环爆炸）。
     // 这里在每轮算法执行前统一按声明范围收口，一次覆盖全部派生算子。
     for (const ParamSpec &spec : m_paramSpecs) {
-        if (!spec.hasRange && spec.type != ParamType::Enum)
-            continue;
         const QVariant cur = m_params.value(spec.name);
         if (!cur.isValid())
             continue;   // 从未写过，交给 run() 自己的默认值回退
-        if (spec.type == ParamType::Int) {
-            bool ok = false;
-            const int v = cur.toInt(&ok);
-            m_params.insert(spec.name,
-                            ok ? qBound(spec.minValue.toInt(), v, spec.maxValue.toInt())
-                               : spec.defaultValue.toInt());
-        } else if (spec.type == ParamType::Double) {
-            bool ok = false;
-            const double v = cur.toDouble(&ok);
-            m_params.insert(spec.name,
-                            ok ? qBound(spec.minValue.toDouble(), v, spec.maxValue.toDouble())
-                               : spec.defaultValue.toDouble());
-        } else if (spec.type == ParamType::Enum) {
-            bool ok = false;
-            const int idx = cur.toInt(&ok);
-            m_params.insert(spec.name,
-                            (ok && idx >= 0 && idx < spec.enumValues.size())
-                                ? idx : spec.defaultValue.toInt());
-        }
+        m_params.insert(spec.name, normalizeParamValue(spec, cur));
     }
 }
 
@@ -1183,10 +1133,25 @@ void HalconNode::displayImage()
 
 void HalconNode::registerParam(const ParamSpec &spec)
 {
+    for (int i = 0; i < m_paramSpecs.size(); ++i) {
+        if (m_paramSpecs[i].name == spec.name) {
+            m_paramSpecs[i] = spec;
+            if (!m_params.contains(spec.name)) {
+                const QVariant normalized = normalizeParamValue(spec, spec.defaultValue);
+                if (normalized.isValid())
+                    m_params[spec.name] = normalized;
+            }
+            return;
+        }
+    }
+
     m_paramSpecs.append(spec);
-    // 默认值写入 m_params（不覆盖已有值）
-    if (!m_params.contains(spec.name) && spec.defaultValue.isValid())
-        m_params[spec.name] = spec.defaultValue;
+    // 默认值本身也必须过同一描述校验；不能把非有限数或非法枚举静默种进参数表。
+    if (!m_params.contains(spec.name) && spec.defaultValue.isValid()) {
+        const QVariant normalized = normalizeParamValue(spec, spec.defaultValue);
+        if (normalized.isValid())
+            m_params[spec.name] = normalized;
+    }
 }
 
 void HalconNode::registerParams(const ParamSpecList &specs)

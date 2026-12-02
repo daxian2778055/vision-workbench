@@ -5008,11 +5008,7 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
 
     // P9：loadProject 内部会提前提交 lastFilePath/只读标志。若后续执行器停止超时而
     // 中止打开，这些元数据会被污染成"未成功打开的方案"。先存旧值，超时分支回滚。
-    const QString prevFilePath = pm->lastFilePath();
-    const bool prevReadonly = pm->isReadonlyLoaded();
-    const QString prevIntegrityNote = pm->lastIntegrityNote();
-    // P9 修复：loadProject 成功尾已提前应用全局配置与布局文件；执行器超时中止时须整组回滚。
-    const QJsonObject globalsBefore = pm->snapshotGlobals();
+    const ProjectManager::LoadStateSnapshot previousLoadState = pm->snapshotLoadState();
 
     // 先加载到临时列表：只有加载成功才销毁当前方案。
     // 原实现是先 qDeleteAll 再加载，文件损坏时旧方案已丢、新方案为空，且仍报"加载成功"。
@@ -5066,23 +5062,12 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
         qDeleteAll(loadedScenes);
         loadedScenes.clear();
         // P9：回滚 loadProject 提前提交的元数据，否则后续保存/相对路径基准指向未打开的方案
-        pm->setLastFilePath(prevFilePath);
-        pm->setLastIntegrityNote(prevIntegrityNote);   // 中止回滚：注记也是 loadProject 提前提交的三件套之一
-        if (prevReadonly)
-            pm->setReadonlyLoaded(true);
-        else
-            pm->resetReadonlyFlag();
-        // P9 修复：全局配置与运行布局已在 loadProject 成功尾被新方案改写，必须一并回滚；
-        // applyReadonlyUI 在超时判定之前就跑过，中止后要按还原的只读态重算。
-        const bool globalsRestored = pm->restoreGlobals(globalsBefore);
+        pm->restoreLoadState(previousLoadState);
+        // 全局配置只会在旧执行器停稳后由 commitLoadedGlobals 提交；此处尚未改动全局状态。
         applyReadonlyUI();
         logMessage(tr("有流程执行线程超时未退出，已取消打开方案"));
-        QString msg = tr("有流程仍在执行且未能在限定时间内退出，已取消打开方案以避免程序崩溃。");
-        if (!globalsRestored) {
-            msg += tr("\n注意：全局配置或运行界面布局回滚失败，请检查后手动恢复。");
-            logMessage(msg);
-        }
-        QMessageBox::warning(this, tr("提示"), msg);
+        QMessageBox::warning(this, tr("提示"),
+                             tr("有流程仍在执行且未能在限定时间内退出，已取消打开方案以避免程序崩溃。"));
         return false;
     }
 
@@ -5093,12 +5078,7 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     if (!pm->commitLoadedGlobals()) {
         qDeleteAll(loadedScenes);
         loadedScenes.clear();
-        pm->setLastFilePath(prevFilePath);
-        pm->setLastIntegrityNote(prevIntegrityNote);
-        if (prevReadonly)
-            pm->setReadonlyLoaded(true);
-        else
-            pm->resetReadonlyFlag();
+        pm->restoreLoadState(previousLoadState);
         applyReadonlyUI();
         QMessageBox::warning(this, tr("提示"),
                              tr("方案全局配置未能完整装入（通信设备可能建立失败），已取消打开方案，当前方案保持不变。"));

@@ -19,6 +19,8 @@ private slots:
     void portBounds();
     void badVersionRejected();
     void legacyIdMapping();
+    void legacyReferenceMigration();
+    void ambiguousLegacyIdIsNotRemapped();
     void referenceTextCompat();
     void removeNodeDropsEdges();
     void legacySceneRejectsAmbiguousIds();
@@ -86,8 +88,16 @@ void GraphDocumentTest::w1LegacyFixtureMigration()
     const auto e0 = legacy.value(QStringLiteral("connections")).toArray().at(0).toObject();
     QCOMPARE(e0.value(QStringLiteral("sourceNode")).toInt(), 0);
     QCOMPARE(e0.value(QStringLiteral("targetNode")).toInt(), 1);
+    QVERIFY(!e0.value(QStringLiteral("uid")).toString().isEmpty());
+    QVERIFY(!e0.value(QStringLiteral("sourceUid")).toString().isEmpty());
     QCOMPARE(legacy.value(QStringLiteral("nodes")).toArray().at(0).toObject()
                  .value(QStringLiteral("moduleId")).toInt(), 1);
+    QString reloadError;
+    const GraphDocument reloaded = fromLegacySceneJson(legacy, &reloadError);
+    QVERIFY2(reloadError.isEmpty(), qPrintable(reloadError));
+    QCOMPARE(reloaded.nodes[0].uid, doc.nodes[0].uid);
+    QCOMPARE(reloaded.edges[0].uid, doc.edges[0].uid);
+    QCOMPARE(reloaded.edges[0].from, doc.edges[0].from);
 }
 
 void GraphDocumentTest::duplicateIdsAreReported()
@@ -201,6 +211,66 @@ void GraphDocumentTest::legacyIdMapping()
     // 映射表不随编辑删除而抹掉：旧引用 {7.x} 仍能定位到历史 uid（迁移由 OP-012 决定）
     QCOMPARE(moduleIdForUid(doc, a), 7);
     QVERIFY(!node(doc, a));
+}
+
+void GraphDocumentTest::legacyReferenceMigration()
+{
+    GraphDocument doc;
+    const auto a = addNode(doc, QStringLiteral("A"), 101, QStringLiteral("A"));
+    const auto b = addNode(doc, QStringLiteral("B"), 202, QStringLiteral("B"));
+    doc.legacyModuleIds[a] = 1;
+    doc.legacyModuleIds[b] = 2;
+    node(doc, a)->params.insert(QStringLiteral("expression"),
+                                QStringLiteral("x={1.value}+{2.value}+{77.value}+{global.count}"));
+    node(doc, a)->params.insert(QStringLiteral("nested"),
+                                QJsonArray{QStringLiteral("{2.other}")});
+    node(doc, b)->inputBindings = QJsonArray{
+        QJsonObject{{QStringLiteral("slot"), 4},
+                    {QStringLiteral("sourceModuleId"), 1},
+                    {QStringLiteral("sourcePort"), 0}}
+    };
+    doc.extras.insert(QStringLiteral("nodeGroups"), QJsonArray{
+        QJsonObject{{QStringLiteral("title"), QStringLiteral("G")},
+                    {QStringLiteral("members"), QJsonArray{1, 2}}}
+    });
+    doc.extras.insert(QStringLiteral("subFlows"), QJsonArray{
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("S")},
+                    {QStringLiteral("members"), QJsonArray{1, 2}},
+                    {QStringLiteral("input"), 1},
+                    {QStringLiteral("output"), 2}}
+    });
+
+    const QJsonObject scene = toLegacySceneJson(doc);
+    const auto nodes = scene.value(QStringLiteral("nodes")).toArray();
+    const auto remappedA = nodes.at(0).toObject();
+    const auto remappedB = nodes.at(1).toObject();
+    QCOMPARE(remappedA.value(QStringLiteral("params")).toObject()
+                 .value(QStringLiteral("expression")).toString(),
+             QStringLiteral("x={101.value}+{202.value}+{77.value}+{global.count}"));
+    QCOMPARE(remappedA.value(QStringLiteral("params")).toObject()
+                 .value(QStringLiteral("nested")).toArray().at(0).toString(),
+             QStringLiteral("{202.other}"));
+    QCOMPARE(remappedB.value(QStringLiteral("inputBindings")).toArray().at(0).toObject()
+                 .value(QStringLiteral("sourceModuleId")).toInt(), 101);
+    QCOMPARE(scene.value(QStringLiteral("nodeGroups")).toArray().at(0).toObject()
+                 .value(QStringLiteral("members")).toArray(), QJsonArray({101, 202}));
+    const auto subFlow = scene.value(QStringLiteral("subFlows")).toArray().at(0).toObject();
+    QCOMPARE(subFlow.value(QStringLiteral("members")).toArray(), QJsonArray({101, 202}));
+    QCOMPARE(subFlow.value(QStringLiteral("input")).toInt(), 101);
+    QCOMPARE(subFlow.value(QStringLiteral("output")).toInt(), 202);
+}
+
+void GraphDocumentTest::ambiguousLegacyIdIsNotRemapped()
+{
+    GraphDocument doc;
+    const auto first = addNode(doc, QStringLiteral("A"), 101, QStringLiteral("A"));
+    const auto second = addNode(doc, QStringLiteral("B"), 202, QStringLiteral("B"));
+    doc.legacyModuleIds[first] = 1;
+    doc.legacyModuleIds[second] = 1;
+    QVERIFY(!legacyToCurrentModuleIds(doc).contains(1));
+    QCOMPARE(remapModuleReferenceText(QStringLiteral("{1.value}"),
+                                      legacyToCurrentModuleIds(doc)),
+             QStringLiteral("{1.value}"));
 }
 
 void GraphDocumentTest::referenceTextCompat()

@@ -30,6 +30,16 @@ NodeBase::NodeBase(QObject *parent)
 NodeBase::~NodeBase()
 {
     NodeBase::releaseModuleId(m_stateBody->moduleId);
+}
+
+NodeDescriptor NodeBase::descriptor() const
+{
+    NodeDescriptor descriptor;
+    descriptor.id = property("vfpNodeTypeId").toString();
+    descriptor.displayName = name();
+    descriptor.category = static_cast<int>(m_type);
+    descriptor.executionThread = NodeExecutionThread::Unspecified;
+    return descriptor;
     qDeleteAll(m_inputPorts);
     qDeleteAll(m_outputPorts);
 }

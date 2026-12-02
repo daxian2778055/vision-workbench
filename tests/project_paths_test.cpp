@@ -12,7 +12,10 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QCoreApplication>
 
 #include "FlowScene.h"
 #include "HalconNode.h"
@@ -20,8 +23,10 @@
 #include "ParamSpec.h"
 #include "ProjectManager.h"
 #include "CalibrationManager.h"
+#include "GlobalCameraManager.h"
 #include "GlobalVariableManager.h"
 #include "ProjectPaths.h"
+#include "RuntimeInterface.h"
 #include "SchemePackage.h"
 #include "CommunicationManager.h"
 
@@ -43,6 +48,7 @@ private slots:
     void testOutsideSchemePathNeedsConfirmation();        // 未确认即拒载（清单清空 + 留痕）
     void testOutsideSchemePathAllowedAfterConfirm();       // 确认后放行（并留痕）
     void testSchemeWithoutOutsidePathSkipsConfirmation();  // 负对照：无目录外路径不叫确认器
+    void testInSchemeJunctionEscapeNeedsConfirmation();
     // U-214 失败回滚腿
     void testFailedLoadRestoresSnapshotAndReadonly();      // r11 P2-9：失败支回滚三件套（成功才提交）
     // U-215 相对逃逸腿
@@ -51,8 +57,10 @@ private slots:
     void testFailedSaveRestoresAnchorAndReadonly();        // r12 P2-10：保存失败不带走锚与只读守卫；导出全链不动锚
     // U-219 钉位缺口②（U-216 拍板维持：内存入口不闸）
     void testApplyProjectJsonStaysUngated();               // 边界钉形：内存应用入口不叫确认器、也无锚
-    void testGlobalSnapshotRollback();                     // P9：中止载入后全局配置整组复原
+    void testGlobalSnapshotRollback();                     // P9：失败事务后全局配置整组复原
     void testApplyProjectJsonRejectsUnknownCommDevice();   // 通信设备建不出来 ⇒ 整份方案拒收 + 旧配置回滚
+    void testCommitGlobalsFailureRollsBack();               // 全局提交失败时真实入口整组回滚
+    void testRuntimeLayoutFailuresAbortCommit();            // 布局快照/写入失败不得半提交
     void testGlobalsAppliedOnlyAfterExplicitCommit();       // P1-3：全局配置须在 commit 后才生效
     void testApplyWithoutCalibrationsClearsStale();          // X1：旧方案标定不得带入新方案
 
@@ -313,6 +321,47 @@ void ProjectPathsTest::testSchemeWithoutOutsidePathSkipsConfirmation()
     QCOMPARE(asked, 0);
     QVERIFY(!reopened.isEmpty());
     qDeleteAll(reopened);
+}
+
+void ProjectPathsTest::testInSchemeJunctionEscapeNeedsConfirmation()
+{
+    QTemporaryDir outside;
+    QVERIFY(outside.isValid());
+    const QString outsideFile = outside.filePath(QStringLiteral("payload.bin"));
+    QFile payload(outsideFile);
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    QCOMPARE(payload.write("payload"), qint64(7));
+    payload.close();
+
+    const QString link = m_tmp.filePath(QStringLiteral("linked_assets"));
+#ifdef Q_OS_WIN
+    const int rc = QProcess::execute(
+        QStringLiteral("cmd"),
+        {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+         QDir::toNativeSeparators(link), QDir::toNativeSeparators(outside.path())});
+    QVERIFY2(rc == 0, "无法创建 junction，路径审查回归用例前提不成立");
+    const QString rawPath = QStringLiteral("linked_assets/payload.bin");
+#else
+    if (!QFile::link(outsideFile, link))
+        QSKIP("本机无法创建符号链接，跳过目录内链接路径审查");
+    const QString rawPath = QStringLiteral("linked_assets");
+#endif
+
+    QCOMPARE(int(ProjectPaths::classifySchemePath(rawPath, m_scheme)),
+             int(ProjectPaths::PathScope::EscapedRelative));
+    QVERIFY(writeSchemeWithFilePath(rawPath));
+
+    ProjectManager loader;
+    QList<FlowScene *> reopened;
+    QVERIFY(!loader.loadProject(m_scheme, reopened));
+    QVERIFY(loader.lastLoadRefusedForOutsidePaths());
+    QVERIFY(reopened.isEmpty());
+
+#ifdef Q_OS_WIN
+    QDir().rmdir(link);
+#else
+    QFile::remove(link);
+#endif
 }
 
 void ProjectPathsTest::testFailedLoadRestoresSnapshotAndReadonly()
@@ -608,6 +657,14 @@ void ProjectPathsTest::testApplyProjectJsonStaysUngated()
 void ProjectPathsTest::testApplyProjectJsonRejectsUnknownCommDevice()
 {
     auto *cm = CommunicationManager::instance();
+    auto *gvm = GlobalVariableManager::instance();
+    const QString probeName = QStringLiteral("OP012_GLOBAL_ROLLBACK");
+    gvm->removeVariable(probeName);
+    QVERIFY(gvm->addVariable(probeName, GlobalVariableManager::IntType, 7));
+    QVERIFY(gvm->setVariable(probeName, 99));
+    const QJsonObject candidateVariables = gvm->toJson();
+    QVERIFY(gvm->setVariable(probeName, 7));
+
     QJsonObject existing;
     existing[QStringLiteral("mode")] = QStringLiteral("Client");
     existing[QStringLiteral("serverIp")] = QStringLiteral("127.0.0.1");
@@ -626,26 +683,34 @@ void ProjectPathsTest::testApplyProjectJsonRejectsUnknownCommDevice()
     scenes.append(QJsonObject());
     QJsonObject root;
     root[QStringLiteral("scenes")] = scenes;
+    root[QStringLiteral("globalVariables")] = candidateVariables;
     root[QStringLiteral("communication")] = comm;
 
     ProjectManager pm;
+    QJsonObject globalsBefore;
+    QVERIFY(pm.snapshotGlobals(globalsBefore));
     QList<FlowScene *> loaded;
     QVERIFY2(!pm.applyProjectJson(root, loaded), "通信设备建不出来必须拒收整份方案");
-    qDeleteAll(loaded);
+    QVERIFY(loaded.isEmpty());              // 失败时候选场景不得交给调用方
+    QCOMPARE(gvm->getVariable(probeName).toInt(), 7); // 前序全局字段必须整组回滚
     QCOMPARE(cm->toJson(), before);   // fromJson 先清空现场设备，失败须整组回滚
+    QJsonObject globalsAfter;
+    QVERIFY(pm.snapshotGlobals(globalsAfter));
+    QCOMPARE(globalsAfter, globalsBefore);
+    gvm->removeVariable(probeName);
     cm->removeDevice(QStringLiteral("O_PROBE"));
 }
 
 void ProjectPathsTest::testGlobalSnapshotRollback()
 {
-    // P9 修复的行为腿：loadProject 成功尾提前应用全局配置，执行器超时中止后必须整组复原，
-    // 否则场景没换、触发路由/通信设备/全局变量却已是新方案的"半切换"态。
+    // 全局配置只在旧执行器停稳后提交；提交失败时仍须整组复原。
     auto *gvm = GlobalVariableManager::instance();
     gvm->removeVariable(QStringLiteral("U220_ROLLBACK_PROBE"));
     QVERIFY(gvm->addVariable(QStringLiteral("U220_ROLLBACK_PROBE"),
                              GlobalVariableManager::IntType, 7));
     ProjectManager pm;
-    const QJsonObject before = pm.snapshotGlobals();
+    QJsonObject before;
+    QVERIFY(pm.snapshotGlobals(before));
     QVERIFY2(before.contains(QStringLiteral("globalVariables")), "快照应含全局变量表");
 
     // 模拟新方案已把该变量改成别的值
@@ -655,6 +720,170 @@ void ProjectPathsTest::testGlobalSnapshotRollback()
     QVERIFY2(pm.restoreGlobals(before), "回滚应成功");
     QCOMPARE(gvm->getVariable(QStringLiteral("U220_ROLLBACK_PROBE")).toInt(), 7);
     gvm->removeVariable(QStringLiteral("U220_ROLLBACK_PROBE"));
+}
+
+void ProjectPathsTest::testCommitGlobalsFailureRollsBack()
+{
+    auto *gvm = GlobalVariableManager::instance();
+    const QString probeName = QStringLiteral("OP012_COMMIT_ROLLBACK");
+    gvm->removeVariable(probeName);
+    QVERIFY(gvm->addVariable(probeName, GlobalVariableManager::IntType, 7));
+
+    QVERIFY(gvm->setVariable(probeName, 99));
+    const QJsonObject candidateVariables = gvm->toJson();
+    QVERIFY(gvm->setVariable(probeName, 7));
+
+    QJsonArray devices;
+    devices.append(QJsonObject{
+        {QStringLiteral("name"), QStringLiteral("OP012_BAD_DEVICE")},
+        {QStringLiteral("type"), QStringLiteral("NO_SUCH_TYPE")}
+    });
+    const QJsonObject communication{{QStringLiteral("devices"), devices}};
+    const QJsonArray scenes{QJsonObject{}};
+    const QJsonObject root{
+        {QStringLiteral("schemaVersion"), 2},
+        {QStringLiteral("scenes"), scenes},
+        {QStringLiteral("globalVariables"), candidateVariables},
+        {QStringLiteral("communication"), communication}
+    };
+
+    const QString path = m_tmp.filePath(QStringLiteral("commit_failure.vfp"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    const QByteArray payload = QJsonDocument(root).toJson();
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    ProjectManager loader;
+    QJsonObject globalsBefore;
+    QVERIFY(loader.snapshotGlobals(globalsBefore));
+    QList<FlowScene *> loaded;
+    QVERIFY(loader.loadProject(path, loaded));
+    QCOMPARE(loaded.size(), 1);
+    QVERIFY(loader.commitLoadedGlobals() == false);
+
+    QJsonObject globalsAfter;
+    QVERIFY(loader.snapshotGlobals(globalsAfter));
+    QCOMPARE(globalsAfter, globalsBefore);
+    QCOMPARE(gvm->getVariable(probeName).toInt(), 7);
+
+    qDeleteAll(loaded);
+    gvm->removeVariable(probeName);
+}
+
+void ProjectPathsTest::testRuntimeLayoutFailuresAbortCommit()
+{
+    auto *gvm = GlobalVariableManager::instance();
+    auto *cameraManager = GlobalCameraManager::instance();
+    const QString probeName = QStringLiteral("OP012_LAYOUT_ROLLBACK");
+    gvm->removeVariable(probeName);
+    auto cleanupProbe = qScopeGuard([gvm, probeName] {
+        gvm->removeVariable(probeName);
+    });
+    QVERIFY(gvm->addVariable(probeName, GlobalVariableManager::IntType, 7));
+    QVERIFY(gvm->setVariable(probeName, 99));
+    const QJsonObject candidateVariables = gvm->toJson();
+    QVERIFY(gvm->setVariable(probeName, 7));
+    QVERIFY(!cameraManager->getCameraHandle(QStringLiteral("Camera1")));
+    const QJsonObject camerasBefore = cameraManager->toJson();
+    QJsonArray candidateCameraEntries = camerasBefore.value(QStringLiteral("cameras")).toArray();
+    bool foundCamera = false;
+    for (qsizetype index = 0; index < candidateCameraEntries.size(); ++index) {
+        QJsonObject camera = candidateCameraEntries.at(index).toObject();
+        if (camera.value(QStringLiteral("name")).toString() != QStringLiteral("Camera1"))
+            continue;
+        camera.insert(QStringLiteral("deviceName"), QStringLiteral("OP012_FAKE_CAMERA"));
+        candidateCameraEntries.replace(index, camera);
+        foundCamera = true;
+        break;
+    }
+    QVERIFY(foundCamera);
+    const QJsonObject candidateCameras{{QStringLiteral("cameras"), candidateCameraEntries}};
+
+    const QString layoutPath = QDir(QCoreApplication::applicationDirPath())
+                                   .filePath(QStringLiteral("runtime_interface.json"));
+    const QString layoutBackup = m_tmp.filePath(QStringLiteral("runtime_interface.backup"));
+    const QFileInfo originalInfo(layoutPath);
+    QVERIFY2(!originalInfo.exists() || originalInfo.isFile(),
+             "layout fault injection requires an absent file or an existing regular file");
+    bool movedOriginal = false;
+    bool injectedDirectory = false;
+    auto cleanupLayout = qScopeGuard([&] {
+        if (injectedDirectory)
+            QDir().rmdir(layoutPath);
+        if (movedOriginal)
+            QFile::rename(layoutBackup, layoutPath);
+    });
+    if (originalInfo.exists()) {
+        QVERIFY(QFile::rename(layoutPath, layoutBackup));
+        movedOriginal = true;
+    }
+
+    RuntimeInterface layout;
+    QJsonObject badStringTrigger{
+        {QStringLiteral("id"), QStringLiteral("trg_op012_invalid")},
+        {QStringLiteral("type"), 0},
+        {QStringLiteral("triggerSource"), QString()},
+        {QStringLiteral("flowName"), QStringLiteral("FixtureFlow")}
+    };
+    const QJsonObject root{
+        {QStringLiteral("schemaVersion"), 2},
+        {QStringLiteral("scenes"), QJsonArray{QJsonObject{}}},
+        {QStringLiteral("globalVariables"), candidateVariables},
+        {QStringLiteral("cameras"), candidateCameras},
+        {QStringLiteral("globalTriggers"),
+         QJsonObject{{QStringLiteral("triggers"), QJsonArray{badStringTrigger}}}},
+        {QStringLiteral("runtimeLayout"),
+         QString::fromUtf8(QJsonDocument(layout.toJson()).toJson(QJsonDocument::Compact))}
+    };
+
+    const QString projectPath = m_tmp.filePath(QStringLiteral("layout_failure.vfp"));
+    QFile projectFile(projectPath);
+    QVERIFY(projectFile.open(QIODevice::WriteOnly));
+    const QByteArray payload = QJsonDocument(root).toJson();
+    QCOMPARE(projectFile.write(payload), qint64(payload.size()));
+    projectFile.close();
+
+    ProjectManager loader;
+    QJsonObject globalsBefore;
+    QVERIFY(loader.snapshotGlobals(globalsBefore));
+    QList<FlowScene *> loaded;
+    QVERIFY(loader.loadProject(projectPath, loaded));
+    QCOMPARE(loaded.size(), 1);
+
+    QVERIFY(QDir().mkdir(layoutPath));
+    injectedDirectory = true;
+    QVERIFY(!loader.commitLoadedGlobals());
+    QCOMPARE(gvm->getVariable(probeName).toInt(), 7);
+    QVERIFY(QDir().rmdir(layoutPath));
+    injectedDirectory = false;
+
+    bool cameraUnchangedAtWriteFailure = false;
+    const auto connection = connect(
+        &loader, &ProjectManager::loadNote, &loader,
+        [&](const QString &note) {
+            if (note.contains(QStringLiteral("触发条目未装进表"))) {
+                injectedDirectory = QDir().mkdir(layoutPath);
+            } else if (note.contains(QStringLiteral("运行界面布局文件未能完整写入")) ||
+                       note.contains(QStringLiteral("无法打开运行界面布局文件"))) {
+                cameraUnchangedAtWriteFailure = cameraManager->toJson() == camerasBefore;
+                if (injectedDirectory) {
+                    QDir().rmdir(layoutPath);
+                    injectedDirectory = false;
+                }
+            }
+        });
+    QVERIFY(!loader.commitLoadedGlobals());
+    disconnect(connection);
+    QVERIFY(cameraUnchangedAtWriteFailure);
+    QVERIFY(!injectedDirectory);
+    QVERIFY(!QFileInfo::exists(layoutPath));
+    QCOMPARE(gvm->getVariable(probeName).toInt(), 7);
+
+    QJsonObject globalsAfter;
+    QVERIFY(loader.snapshotGlobals(globalsAfter));
+    QCOMPARE(globalsAfter, globalsBefore);
+    qDeleteAll(loaded);
 }
 
 void ProjectPathsTest::testGlobalsAppliedOnlyAfterExplicitCommit()

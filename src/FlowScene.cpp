@@ -184,6 +184,7 @@ NodeBase *FlowScene::createNode(NodeBase::NodeType type, const QPointF &pos, con
     NodeBase *node = NodeFactory::createNode(this, type, nodeName);
 
     if (node) {
+        node->setProperty("vfpNodeUid", vfp::domain::makeNodeUid());
         node->setPosition(pos);
         node->setFlowSceneRef(this);
         node->init();
@@ -254,6 +255,8 @@ NodeBase *FlowScene::duplicateNode(NodeBase *node)
 void FlowScene::adoptNode(NodeBase *node, const QPointF &pos)
 {
     if (!node) return;
+    if (node->property("vfpNodeUid").toString().isEmpty())
+        node->setProperty("vfpNodeUid", vfp::domain::makeNodeUid());
     node->setPosition(pos);
 
     // 创建图形项并加入场景
@@ -399,6 +402,7 @@ MyProject::Connection *FlowScene::createConnection(Port *source, Port *target, b
 
     // Create connection
     MyProject::Connection *connection = new MyProject::Connection(source, target, this);
+    connection->setProperty("vfpEdgeUid", vfp::domain::makeEdgeUid());
     
     // Create graphics item
     ConnectionGraphicsItem *item = new ConnectionGraphicsItem(connection, nullptr);
@@ -1541,4 +1545,71 @@ void FlowScene::extrasFromJson(const QJsonObject &json, QStringList *rejected)
     }
     // 全部载完后统一重算一次：多分组叠加折叠的场景下，逐个载入时算不准
     refreshGroupVisibility();
+}
+
+vfp::domain::GraphDocument FlowScene::toGraphDocument(QString *error)
+{
+    if (error) error->clear();
+    ProjectManager projectManager;
+    const QJsonObject json = projectManager.sceneToJson(this);
+    QString parseError;
+    vfp::domain::GraphDocument document =
+        vfp::domain::fromLegacySceneJson(json, &parseError);
+    if (!parseError.isEmpty()) {
+        if (error) *error = parseError;
+        return {};
+    }
+    document.flowName = m_flowName;
+    return document;
+}
+
+bool FlowScene::applyGraphDocument(const vfp::domain::GraphDocument &document,
+                                  QString *error)
+{
+    if (error) error->clear();
+    vfp::domain::ValidateConfig config;
+    config.isKnownTypeId = [](const QString &typeId) {
+        return NodeRegistry::instance().findById(typeId) != nullptr;
+    };
+    const auto issues = vfp::domain::validate(document, config);
+    if (!issues.isEmpty()) {
+        if (error) *error = issues.first().message;
+        return false;
+    }
+
+    ProjectManager projectManager;
+    const QJsonObject sceneJson = vfp::domain::toLegacySceneJson(document);
+    FlowScene staged;
+    projectManager.sceneFromJson(sceneJson, &staged);
+    if (staged.nodes().size() != document.nodes.size() ||
+        staged.connections().size() != document.edges.size()) {
+        if (error) *error = QStringLiteral("图文档无法完整投影到场景");
+        return false;
+    }
+
+    QString stagedError;
+    const auto stagedDocument = staged.toGraphDocument(&stagedError);
+    if (!stagedError.isEmpty()) {
+        if (error) *error = stagedError;
+        return false;
+    }
+    for (const auto &expected : document.nodes) {
+        const auto *actual = vfp::domain::node(stagedDocument, expected.uid);
+        if (!actual || actual->moduleId != expected.moduleId ||
+            actual->typeId != expected.typeId) {
+            if (error) *error = QStringLiteral("图文档节点身份无法完整投影到场景");
+            return false;
+        }
+    }
+    for (const auto &expected : document.edges) {
+        const auto *actual = vfp::domain::edge(stagedDocument, expected.uid);
+        if (!actual || actual->from != expected.from || actual->to != expected.to ||
+            actual->fromPort != expected.fromPort || actual->toPort != expected.toPort) {
+            if (error) *error = QStringLiteral("图文档连线无法完整投影到场景");
+            return false;
+        }
+    }
+
+    projectManager.sceneFromJson(sceneJson, this);
+    return true;
 }

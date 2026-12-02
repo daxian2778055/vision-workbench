@@ -23,6 +23,13 @@ void CommunicationNodeBase::init()
     setParamDirect(QStringLiteral("connected"), false);
 }
 
+NodeDescriptor CommunicationNodeBase::descriptor() const
+{
+    NodeDescriptor descriptor = HalconNode::descriptor();
+    descriptor.executionThread = NodeExecutionThread::GuiThread;
+    return descriptor;
+}
+
 namespace {
 
 // r19 复核 P1-11：计数必须**按流程**分桶——进程级静态量会让 A 流程的发送失败把 B 流程
@@ -221,6 +228,8 @@ void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const vo
     m_activeSendFlow.store(flowKey, std::memory_order_release);
     m_handlingSend = true;
     try {
+        // Keep the compatibility parameter update on the node's owning thread.
+        setParam(QStringLiteral("sendData"), QString::fromLatin1(data));
         onSendRequested(data);                // 子类实现（串口/网络…）
     } catch (...) {
         noteSendWriteFailure(QStringLiteral("异步发送异常，报文未能完成本地写入"));

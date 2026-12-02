@@ -17,6 +17,16 @@ class ProjectManager : public QObject
     Q_OBJECT
 
 public:
+    struct LoadStateSnapshot {
+        QString lastFilePath;
+        QString schemeAnchorPath;
+        bool readonlyLoaded = false;
+        QString integrityNote;
+        QJsonObject loadedRoot;
+        bool refusedForOutsidePaths = false;
+        bool refusedForIntegrity = false;
+    };
+
     ProjectManager(QObject *parent = nullptr);
     ~ProjectManager();
 
@@ -25,6 +35,8 @@ public:
                      const QString &passphrase = QString(),
                      /// 路径门禁/相对路径解析的原方案锚点；崩溃恢复传原路径而非临时导出路径
                      const QString &schemeAnchorPath = QString());
+    LoadStateSnapshot snapshotLoadState() const;
+    void restoreLoadState(const LoadStateSnapshot &snapshot);
 
     /// 导出加密 / 只读方案（G-P1-10）。
     /// passphrase 非空时加密（AES-256-CTR + PBKDF2-HMAC-SHA256）；readonly 置只读标志。
@@ -38,9 +50,9 @@ public:
     /// P9：中止载入（执行器超时）时回滚到载入前的只读状态
     void setReadonlyLoaded(bool v) { m_loadedReadonly = v; }
 
-    /// P9 修复：loadProject 成功尾会提前应用全局配置与运行布局；执行器超时中止时须整组回滚。
-    /// 在调用 loadProject 之前取快照，中止分支用 restoreGlobals 复原，避免"场景没换、全局已换"的半切换。
-    QJsonObject snapshotGlobals() const;
+    /// 为 commitLoadedGlobals 失败后的整组回滚提供快照；loadProject 只解析候选场景和元数据，
+    /// 主窗口确认旧执行器停稳后才提交全局配置，停止超时路径不触碰这组全局状态。
+    bool snapshotGlobals(QJsonObject &snapshot) const;
     bool restoreGlobals(const QJsonObject &snapshot);
 
     /// 最近一次 loadProject 成功载入文件的旧格式注记（176 行）：

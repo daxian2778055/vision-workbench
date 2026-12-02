@@ -71,6 +71,7 @@ public:
     virtual bool isConnected() const = 0;
 
     CommType commType() const { return m_commType; }
+    NodeDescriptor descriptor() const override;
 
     /// 设置/获取设备名称（供 CommunicationManager 路由使用）
     void setDeviceName(const QString &name) { m_deviceName = name; }
