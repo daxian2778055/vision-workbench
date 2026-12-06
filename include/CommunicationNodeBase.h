@@ -158,7 +158,9 @@ protected:
  bool m_handlingSend = false;   // 节点线程私有：nullptr 也是合法的冻结 key
  void noteSendWriteFailure(const QString &why);
     CommType m_commType;
-    bool m_connected = false;
+    /// 连接态由节点所属线程写、执行线程可读：用原子避免跨线程数据竞争，
+    /// 让 CommunicationManager::sendData 能复核实时状态而不只读缓存快照。
+    std::atomic<bool> m_connected{false};
     QString m_deviceName;
 };
 

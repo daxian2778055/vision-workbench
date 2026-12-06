@@ -211,7 +211,7 @@ bool ScriptNode::waitCancellable(QProcess &process, int maxMs, QString &errOut)
             return false;
         }
         auto ctx = ownerContext();
-        if (ctx && ctx->state() == ExecutionState::Stopped) {
+        if (ctx && isHaltedExecutionState(ctx->state())) {
             process.kill();
             ScriptSecurityPolicy::instance().closeJob(&process);
             errOut = QStringLiteral("脚本执行被取消");
@@ -264,7 +264,7 @@ QString ScriptNode::executePythonScript(const QString &script, const QStringList
             interpreter, restrictedArgs, policy.maxExecutionMs(),
             [this]() {
                 auto ctx = ownerContext();
-                return ctx && ctx->state() == ExecutionState::Stopped;
+                return ctx && isHaltedExecutionState(ctx->state());
             },
             stdOut, stdErr, runError, &exitCode);
         if (!ok) {
@@ -375,7 +375,7 @@ QString ScriptNode::executeLuaScript(const QString &script, const QStringList &a
             interpreter, restrictedArgs, policy.maxExecutionMs(),
             [this]() {
                 auto ctx = ownerContext();
-                return ctx && ctx->state() == ExecutionState::Stopped;
+                return ctx && isHaltedExecutionState(ctx->state());
             },
             stdOut, stdErr, runError, &exitCode);
         if (!ok) {

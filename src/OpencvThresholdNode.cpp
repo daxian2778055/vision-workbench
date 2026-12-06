@@ -1,4 +1,5 @@
 #include "OpencvThresholdNode.h"
+#include "PureOperators.h"
 #include "NodeResultFields.h"
 #include "VmSharedText.h"
 #include "OpencvUtil.h"
@@ -183,13 +184,11 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
         cv::Mat bin;
         switch (binaryType) {
         case 0: {   // 硬阈值：低<高 → 区间内置 255；低>高 → 区间外置 255
-            const int lo = std::min(low, high);
-            const int hi = std::max(low, high);
-            cv::Mat inRangeMask;
-            cv::inRange(mat, cv::Scalar(lo), cv::Scalar(hi), inRangeMask);
-            if (low > high)
-                cv::bitwise_not(inRangeMask, inRangeMask);
-            bin = inRangeMask;
+            // OP-021：纯算子层只做像素判定，ROI/掩膜仍由节点按 HImage 总线适配。
+            const auto result = vfp::operators::thresholdHard(mat, low, high, cv::Mat());
+            if (!result.ok)
+                throw std::runtime_error(result.error.toStdString());
+            bin = result.binary;
             break;
         }
         case 1: {   // 均值二值化：原图 − 均值背景图

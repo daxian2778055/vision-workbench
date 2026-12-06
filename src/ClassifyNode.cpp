@@ -1,4 +1,5 @@
 #include "ClassifyNode.h"
+#include "PureOperators.h"
 #include "DataObject.h"
 #include "Port.h"
 #include "PortDataType.h"
@@ -47,18 +48,24 @@ void ClassifyNode::run(bool /*autoSwitch*/)
         v = data->primaryNumber(&ok);   // B1：测量结果/数值主值统一取数
     }
 
-    QString category;
-    if (!ok) {
-        category = nameMid;
-    } else if (v < thresholdLow) {
-        category = nameLow;
-    } else if (v > thresholdHigh) {
-        category = nameHigh;
-    } else {
-        category = nameMid;
+    // OP-021：分类判定下沉到纯算子层；缺值显式用 hasValue 传入，不能把 0 当缺值。
+    vfp::operators::ClassifyParams params;
+    params.low = thresholdLow;
+    params.high = thresholdHigh;
+    params.nameLow = nameLow;
+    params.nameMid = nameMid;
+    params.nameHigh = nameHigh;
+    const auto classified = vfp::operators::classify(ok, v, params);
+    if (!classified.valid) {
+        // 无效输入不是工件 NG，更不是“中/OK”：本轮判执行失败并清空输出，
+        // 防止下游拿到上一轮分类或把缺值误判为合格。
+        m_params[QStringLiteral("lastError")] = classified.error;
+        m_params[QStringLiteral("moduleStatus")] = false;
+        return;
     }
 
-    auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::String, QVariant(category));
+    auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::String,
+                                                  QVariant(classified.category));
     setOutputData(0, obj);
 }
 

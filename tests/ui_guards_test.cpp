@@ -86,6 +86,7 @@ void p7TrainingToolGuards();            // 命令预览刷新、产物限定目�
 void p8DataPanelGuards();               // 输出查看器 setNode/连接、报警真删、汇总可见行、CSV 转义（源码守卫）
 void p9SystemGuards();                  // 角色闸、载入中止回滚、多流程打包（源码守卫）
 void p10CrossCutGuards();               // 会话信号有消费者、裸指针 QPointer 兜底、标题 tr（源码守卫）
+void nodeExecutionPreviewGuards();      // EXEC-15：预览非阻塞、节点执行段串行、归属上下文加锁
 void moduleEditorRegistryCloseAll();    // 权限降级收窗：簿位真销毁
 void csvFieldEscapesFormulaInjection(); // 导出字段：列结构＋公式注入统一转义
 void csvBomHeaderIsWritten();           // 实测：UTF-8 BOM 三字节必须真的落到文件头
@@ -1233,6 +1234,115 @@ void UiGuardsTest::p10CrossCutGuards()
              "%n 与自动加序两条路径都必须在序号用尽时判红返回，不覆盖已有文件");
 }
 
+void UiGuardsTest::nodeExecutionPreviewGuards()
+{
+    const auto source = [](const char *relativePath) {
+        QFile file(QStringLiteral(SRC_DIR "/") + QString::fromLatin1(relativePath));
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            return QString();
+        return QString::fromUtf8(file.readAll());
+    };
+
+    const QString nodeBaseHeader = source("include/NodeBase.h");
+    const QString nodeBaseSource = source("src/NodeBase.cpp");
+    const QString halconSource = source("src/HalconNode.cpp");
+    const QString executorSource = source("src/FlowExecutor.cpp");
+    const QString mainWindowSource = source("src/MainWindow.cpp");
+
+    QVERIFY2(nodeBaseHeader.contains(QStringLiteral("mutable QRecursiveMutex m_executionMutex;"))
+             && nodeBaseHeader.contains(QStringLiteral("mutable QMutex m_ownerContextMutex;")),
+             "节点必须保留执行递归锁与归属上下文短锁");
+    QVERIFY2(nodeBaseSource.contains(QStringLiteral("QMutexLocker executionLocker(&m_executionMutex);"))
+             && nodeBaseSource.contains(QStringLiteral("QMutexLocker locker(&m_ownerContextMutex);")),
+             "execute() 与 ownerContext 读写必须实际使用对应互斥");
+
+    const int previewBegin = halconSource.indexOf(QStringLiteral("void HalconNode::executePreview()"));
+    const int previewEnd = halconSource.indexOf(QStringLiteral("void HalconNode::drawResult()"), previewBegin);
+    QVERIFY(previewBegin >= 0 && previewEnd > previewBegin);
+    const QString previewBody = halconSource.mid(previewBegin, previewEnd - previewBegin);
+    QVERIFY2(previewBody.contains(QStringLiteral("if (isExecutionActive())"))
+             && previewBody.contains(QStringLiteral("if (!m_executionMutex.tryLock())"))
+             && previewBody.contains(QStringLiteral("m_executionMutex.unlock()")),
+             "自动预览遇到执行活动只能非阻塞跳过，不得在 GUI 线程等待 worker");
+    QVERIFY2(!previewBody.contains(QStringLiteral("m_inputData.begin()"))
+             && previewBody.contains(QStringLiteral("getInputData(slot)")),
+             "预览检查输入必须经数据锁访问器，不得直接遍历 m_inputData");
+
+    const int executeNodeBegin = executorSource.indexOf(QStringLiteral("void FlowExecutor::executeNode("));
+    const int executeNodeEnd = executorSource.indexOf(QStringLiteral("QString FlowExecutor::spillFilePath"),
+                                                       executeNodeBegin);
+    QVERIFY(executeNodeBegin >= 0 && executeNodeEnd > executeNodeBegin);
+    const QString executeNodeBody = executorSource.mid(executeNodeBegin,
+                                                        executeNodeEnd - executeNodeBegin);
+    QVERIFY2(executeNodeBody.contains(
+                 QStringLiteral("QMutexLocker nodeExecutionLocker(&node->executionMutex());"))
+             && executeNodeBody.contains(QStringLiteral("node->beginExecutionActivity();"))
+             && executeNodeBody.contains(QStringLiteral("node->endExecutionActivity();")),
+             "worker 的传播/执行/结果收集段必须持有节点执行锁并登记活动");
+
+    const int manualBegin = mainWindowSource.indexOf(QStringLiteral("void MainWindow::executeNodeOnce"));
+    const int manualEnd = mainWindowSource.indexOf(QStringLiteral("void MainWindow::onNodeAdded"),
+                                                   manualBegin);
+    QVERIFY(manualBegin >= 0 && manualEnd > manualBegin);
+    const QString manualBody = mainWindowSource.mid(manualBegin, manualEnd - manualBegin);
+    QVERIFY2(manualBody.contains(QStringLiteral("node->executionMutex().tryLock()"))
+             && manualBody.contains(QStringLiteral("上一轮仍在收尾")),
+             "手动单算子执行遇到旧 worker 必须明确拒绝，不得阻塞 GUI 或与旧轮并发");
+
+    const auto functionBody = [&halconSource](const QString &signature, const QString &nextSignature) {
+        const int begin = halconSource.indexOf(signature);
+        const int end = halconSource.indexOf(nextSignature, begin);
+        return begin >= 0 && end > begin ? halconSource.mid(begin, end - begin) : QString();
+    };
+    const QString inputGetter = functionBody(
+        QStringLiteral("HObject HalconNode::getInputImage() const"),
+        QStringLiteral("void HalconNode::setInputImage("));
+    const QString outputGetter = functionBody(
+        QStringLiteral("HObject HalconNode::getOutputImage() const"),
+        QStringLiteral("QVariantMap HalconNode::commonResultFields("));
+    QVERIFY2(inputGetter.contains(QStringLiteral("m_executionMutex.tryLock()"))
+             && inputGetter.contains(QStringLiteral("getInputData(0)"))
+             && outputGetter.contains(QStringLiteral("m_executionMutex.tryLock()"))
+             && outputGetter.contains(QStringLiteral("getOutputData(0)")),
+             "图像 getter 忙时必须返回同侧端口快照，不能无锁复制成员或等待长推理");
+    const QString inputSetter = functionBody(
+        QStringLiteral("void HalconNode::setInputImage("),
+        QStringLiteral("HObject HalconNode::getOutputImage() const"));
+    QVERIFY2(inputSetter.contains(QStringLiteral("QMutexLocker executionLocker(&m_executionMutex);")),
+             "setInputImage 必须与执行/读取使用同一把节点递归锁");
+
+    // EXEC-17：UI 显示函数不得绕开 DataObject 快照直接复制图像成员。
+    const auto displayBody = [&source](const char *file, const QString &signature,
+                                       const QString &nextSignature) {
+        const QString text = source(file);
+        const int begin = text.indexOf(signature);
+        const int end = nextSignature.isEmpty() ? text.size()
+                                                 : text.indexOf(nextSignature, begin);
+        return begin >= 0 && end > begin ? text.mid(begin, end - begin) : QString();
+    };
+    const QString halconSourceDisplay = displayBody(
+        "src/HalconImageSourceNode.cpp",
+        QStringLiteral("void HalconImageSourceNode::displayImage()"),
+        QString());
+    const QString mvsDisplay = displayBody(
+        "src/MvsImageSourceNode.cpp",
+        QStringLiteral("void MvsImageSourceNode::displayImage()"),
+        QStringLiteral("void MvsImageSourceNode::run("));
+    const QString colorDisplay = displayBody(
+        "src/ColorConversionNode.cpp",
+        QStringLiteral("void ColorConversionNode::displayImage()"),
+        QStringLiteral("bool ColorConversionNode::execute()"));
+    QVERIFY2(!halconSourceDisplay.isEmpty() && !mvsDisplay.isEmpty() && !colorDisplay.isEmpty(),
+             "必须能定位三个显示函数以执行图像成员审查");
+    QVERIFY2(!halconSourceDisplay.contains(QStringLiteral("m_inputImage"))
+             && !halconSourceDisplay.contains(QStringLiteral("m_outputImage"))
+             && !mvsDisplay.contains(QStringLiteral("m_inputImage"))
+             && !mvsDisplay.contains(QStringLiteral("m_outputImage"))
+             && !colorDisplay.contains(QStringLiteral("m_inputImage"))
+             && !colorDisplay.contains(QStringLiteral("m_outputImage")),
+             "displayImage 应读取 DataObject 快照或保持空实现，不得直接访问图像成员");
+}
+
 void UiGuardsTest::f1DataPanelFollowupGuards()
 {
     QFile lf(QStringLiteral(SRC_DIR "/src/LargeFileImageStore.cpp"));
@@ -1534,9 +1644,18 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
                  QStringLiteral("reconcileSendFailureBaseline(bool deferred, bool drained, int currentCount"))
              && feSrc.contains(QStringLiteral("reconcileSendFailureBaseline(m_sendFailureBaselineDeferred, startDrained")),
              "deferred 标记必须被真正读取并参与基线重算");
-    QVERIFY2(feSrc.contains(QStringLiteral("bool FlowExecutor::drainDeferredSendBeforeRound()"))
+    QVERIFY2(feSrc.contains(QStringLiteral(
+                 "bool FlowExecutor::drainDeferredSendBeforeRound(QString *errorMessage)"))
              && feSrc.contains(QStringLiteral("if (!m_sendFailureBaselineDeferred)")),
              "deferred 收口集中到 helper，连续轮次与 startExecution 共用");
+    QVERIFY2(feSrc.contains(QStringLiteral("startExecutionLocked(&errorMessage)"))
+             && feSrc.contains(QStringLiteral("outcome = startExecutionLocked(&errorMessage);"))
+             && feSrc.contains(QStringLiteral("if (!errorMessage.isEmpty())"))
+             && feSrc.contains(QStringLiteral("emit executionError(errorMessage, errorSession);"))
+             && feSrc.contains(QStringLiteral("const StartOutcome outcome = startExecutionLocked(&roundStartError);"))
+             && feSrc.contains(QStringLiteral("if (!roundStartError.isEmpty())"))
+             && feSrc.contains(QStringLiteral("emit executionError(roundStartError, roundStartErrorSession);")),
+             "启动/外触的排空错误必须暂存到解锁后发射，避免 GUI 槽回调 allowsGraphEditing 重入 m_mutex");
     QVERIFY2(!feSrc.contains(QStringLiteral("&GlobalTriggerManager::triggerFired,"))
              && feSrc.contains(QStringLiteral("AH2m：triggerFired 只是")),
              "triggerFired 不得在 requestExternalRound 之外二次启动流程，避免一次触发双跑");
@@ -1544,13 +1663,26 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && ahHead("include/FlowExecutor.h").contains(QStringLiteral("enum class StartOutcome"))
              && feSrc.contains(QStringLiteral("return StartOutcome::AlreadyRunning;"))
              && !feSrc.contains(QStringLiteral("&& outcome == StartOutcome::DeferredRejected"))
-             && feSrc.contains(QStringLiteral("startExecutionLocked() == StartOutcome::Started"))
+             && feSrc.contains(QStringLiteral("const StartOutcome outcome = startExecutionLocked(&roundStartError);"))
+             && feSrc.contains(QStringLiteral("if (outcome == StartOutcome::Started)"))
+             && feSrc.contains(QStringLiteral("if (outcome == StartOutcome::AlreadyRunning)"))
              && feSrc.contains(QStringLiteral("AH2p：状态判断、启动与入队全部在同一把锁内完成")),
-             "起轮须区分已运行与 deferred 拒绝；状态回转时重试，避免外部触发丢失");
+             "起轮须区分已运行与 deferred 拒绝；外部触发保留启动拒绝原因，状态回转时重试，避免触发丢失");
     QVERIFY2(feSrc.contains(QStringLiteral("QThread::currentThread() == QCoreApplication::instance()->thread()"))
              && !feSrc.contains(QStringLiteral("if (false && QCoreApplication"))
              && feSrc.contains(QStringLiteral("pendingSendCount(m_runContext.get()) > 0")),
              "GUI 线程不得同步等待排空，避免饿死通信节点的 QueuedConnection 槽");
+    QVERIFY2(ahHead("include/FlowExecutor.h").contains(QStringLiteral("std::atomic<bool> m_roundActive"))
+             && feSrc.contains(QStringLiteral("if (m_roundActive.load(std::memory_order_acquire))"))
+             && feSrc.contains(QStringLiteral("上一轮仍在执行或结算，请等待轮次结束后再启动"))
+             && feSrc.contains(QStringLiteral("m_roundActive.store(true, std::memory_order_release);"))
+             && feSrc.contains(QStringLiteral("m_roundActive.store(false, std::memory_order_release);"))
+             && feSrc.contains(QStringLiteral("const auto roundActiveGuard = qScopeGuard")),
+             "旧轮节点/结算未结束时不得接受新会话；轮末信号前清除并由作用域守卫兜底");
+    QVERIFY2(feSrc.contains(QStringLiteral("QHash<QString, QVariant> collected;"))
+             && feSrc.contains(QStringLiteral("collected = m_nodeOutputVars.value(node->moduleId());"))
+             && feSrc.contains(QStringLiteral("QMutexLocker cacheLock(&m_graphCacheMutex);\n                    collected = m_nodeOutputVars.value(node->moduleId());")),
+             "节点输出变量拷贝必须持图缓存锁；停止后立刻重启时 GUI resetState 会清空同一 QHash");
     const QString ahMainWindow = []() {
         QFile f(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
         f.open(QIODevice::ReadOnly | QIODevice::Text);
@@ -1640,9 +1772,10 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(ahHead("include/CommunicationManager.h").contains(QStringLiteral("QPointer<CommunicationNodeBase>> m_devices"))
              && commManagerSrc.contains(QStringLiteral("const auto info = m_deviceInfos.constFind(deviceName);"))
              && commManagerSrc.contains(QStringLiteral("queued = node->requestSend(data, flow);"))
-             && !commManagerSrc.contains(QStringLiteral("node->isConnected()"))
+             && commManagerSrc.contains(
+                    QStringLiteral("info->isConnected && node->isConnected()"))
              && !commManagerSrc.contains(QStringLiteral("node->setParam(QStringLiteral(\"sendData\")")),
-             "发送路由须用管理器状态快照并在节点生命周期锁内入队，不能跨线程读写节点状态");
+             "发送路由须同时核对管理器快照与节点实时连接态（atomic），并在锁内入队");
     QVERIFY2(agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9d"))
              && agSrc("src/CommunicationManager.cpp").contains(QStringLiteral("AH9e")),
              "通信设备创建与序列化不得持锁调用节点方法");
@@ -1707,7 +1840,7 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "轮首不得以旧基线继续记账，即使排空仍未完成也须重取当前计数");
     QVERIFY2(feSrc.contains(QStringLiteral("拒绝/跳过新轮以避免错账"))
              && feSrc.contains(QStringLiteral("waitSendDrain(m_runContext.get(), 2000)"))
-             && feSrc.count(QStringLiteral("drainDeferredSendBeforeRound()")) >= 3
+             && feSrc.count(QStringLiteral("drainDeferredSendBeforeRound(")) >= 3
              && !ahHead("include/FlowExecutor.h").contains(QStringLiteral("m_suppressSendAccounting")),
              "startExecution 与连续轮次必须共用 deferred 收口，旧轮未排空时拒绝/跳过新轮");
     for (const char *file : { "src/ModbusNode.cpp", "src/PlcCommNode.cpp" }) {
@@ -1813,9 +1946,11 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     // 守卫钉死后再评估全量改值签名的收益（测试侧改动面很大）。
     QVERIFY2(agSrc("src/MainWindow.cpp").count(QStringLiteral("isNodeLive(node")) == 5,
              "裸节点指针的全部生产订阅点须保留存活守卫");
+    // OP-033：订阅解析失败的两个提前返回也发送 nodeExecuted(false)，故弱句柄构造点由 8 增至 10；
+    // 计数覆盖节点开始/完成、输出、图像与跳过等全部 QPointer 信号发送，不允许退回裸指针。
     QVERIFY2(ahHead("include/FlowExecutor.h").contains(QStringLiteral("void nodeExecuted(QPointer<NodeBase>"))
-             && agSrc("src/FlowExecutor.cpp").count(QStringLiteral("QPointer<NodeBase>(node)")) == 8,
-             "跨线程节点信号改传弱句柄，节点删除后订阅方拿到空指针");
+             && agSrc("src/FlowExecutor.cpp").count(QStringLiteral("QPointer<NodeBase>(node)")) == 10,
+             "跨线程节点信号改传弱句柄，节点删除后订阅方拿到空指针；新增失败出口也必须使用弱句柄");
     // ㉜ 流程域 I：后台流程编辑锁按自身场景更新、局部执行收集子流程定义
     const QString mwSrc = readSrc("src/MainWindow.cpp");
     QVERIFY2(mwSrc.contains(QStringLiteral("refreshEditLockForExecutor"))
@@ -1871,7 +2006,7 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     // ㊱ 相机域 L：imageReady 末节点、RGB 行距、图像预算释放
     const int lastExecIndex = feLocalSrc.indexOf(QStringLiteral("NodeBase *lastExecuted = nullptr;"));
     QVERIFY2(lastExecIndex >= 0
-             && feLocalSrc.contains(QStringLiteral("executeNode(node, node == lastExecuted)"))
+             && feLocalSrc.contains(QStringLiteral("executeNode(node, node == lastExecuted, planDriven)"))
              && !feLocalSrc.contains(QStringLiteral("executeNode(node, i == sortedNodes.size() - 1)")),
              "imageReady 的 isLastNode 必须取本轮实际最后执行的节点，而非拓扑下标");
     const QString hwSrc = readSrc("src/HalconWindow.cpp");
@@ -1976,7 +2111,8 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && seSrc.contains(QStringLiteral("BytePack::resolvePosition"))
              && layoutSrc.contains(QStringLiteral("length > 0 ? qsizetype(length)"))
              && layoutSrc.contains(QStringLiteral("absoluteOffset ? qsizetype(offset)")),
-             "组包字段 offset/length 必须真正生效，位置规则下沉到纯规则层后仍须可检验");
+             "组包字段 offset/length 必须真正生效；纯字符串守卫的跨文件脆弱性由 "
+             "bytePackSharedValidation 的逐字段运行时等价断言兜住");
     const QString cedSrc = readSrc("src/CommEventEditDialogs.cpp");
     QVERIFY2(cedSrc.contains(QStringLiteral("uint16")) && cedSrc.contains(QStringLiteral("byte")),
              "事件类型下拉须覆盖底层支持的类型，未识别类型原样保留");

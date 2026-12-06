@@ -19,6 +19,7 @@
 #include "GlobalTriggerManager.h"
 #include "HalconNode.h"
 #include "NodeBase.h"
+#include "NodeRegistry.h"
 
 class SlowTeardownNode final : public HalconNode
 {
@@ -56,6 +57,7 @@ private slots:
     void testNodeBorrowsExecutorThroughToken();     // P3c：节点面经令牌借本体，收尾后借不到
     void testTriggerBindingBorrowsThroughToken();   // P3c：触发面经令牌取用，路由副本强持期间本体不死
     void testAbandonedExecutorEntersTerminalState(); // P3d：收尾超时 ⇒ 可观测终态，进程不中止
+    void testAbandonedRunningRoundCancelsCooperativeNodes(); // OP-030：Error 唤醒等待且不调度后续节点
     void testExecutorBodyNotDestructibleOutside();  // U-203：删除权只经令牌（编译期封闭）
 };
 
@@ -256,8 +258,78 @@ void FlowExecutorTokenTest::testAbandonedExecutorEntersTerminalState()
     QVERIFY(why.contains(QStringLiteral("可观测终态")));
     QVERIFY(!ex->allowsGraphEditing());                // 工作线程可能仍在跑 ⇒ 图必须保持锁定
 
+    // OP-030：放弃路径必须幂等——重复标记不得重发专用信号或把终态改回可编辑/运行。
+    ex->markExecutionAbandoned(QStringLiteral("second abandoned marker"));
+    QCOMPARE(abandonedSpy.count(), 1);
+    QCOMPARE(ex->getState(), ExecutionState::Error);
+    QVERIFY(ex->isAbandoned());
+    QVERIFY(!ex->allowsGraphEditing());
+    ex->stopExecution();
+    QCOMPARE(ex->getState(), ExecutionState::Error);   // stop 不得覆盖 abandoned 终态位
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::DeferredRejected);
+    ex->pauseExecution();
+    ex->resumeExecution();
+    ex->stepExecution();   // 全部运行控制入口都不得解除 Error 或触发 resumed 信号
+    QCOMPARE(ex->getState(), ExecutionState::Error);
+    QVERIFY(!ex->allowsGraphEditing());
+
     // U-203：本体不可从外部直接析构（删除权只经令牌）⇒ 本腿不再 delete；
     // 放弃路径下的本体靠 finished 自删，而本腿的线程从未启动 ⇒ 进程退出时随内存回收。
+}
+
+void FlowExecutorTokenTest::testAbandonedRunningRoundCancelsCooperativeNodes()
+{
+    // 真实 DelayNode 走 ownerContext()->interruptibleSleep。abandoned 后必须立即唤醒它，
+    // 且节点边界不得再调度下游；否则“已放弃”只是显示状态，worker 仍可能继续跑完整张图。
+    registerAllNodes();
+    FlowScene scene;
+    NodeBase *first = scene.createNodeByTypeIdOrName(
+        QStringLiteral("DelayNode"), NodeBase::LOGIC, QStringLiteral("abandon_delay"));
+    QVERIFY(first);
+    first->setParam(QStringLiteral("delayMs"), 10000);
+    NodeBase *second = scene.createNodeByTypeIdOrName(
+        QStringLiteral("DelayNode"), NodeBase::LOGIC, QStringLiteral("must_not_run"));
+    QVERIFY(second);
+    second->setParam(QStringLiteral("delayMs"), 0);
+    scene.adoptNode(first, QPointF(0, 0));
+    scene.adoptNode(second, QPointF(200, 0));
+    QVERIFY(scene.createConnection(first->outputPorts().value(0),
+                                   second->inputPorts().value(0)));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("abandon_running"));
+    ex->setStatsLogIntervalMs(0);
+    QSignalSpy stoppedSpy(ex, &FlowExecutor::executionStopped);
+    QSignalSpy roundSpy(ex, &FlowExecutor::roundFinished);
+    QSignalSpy nodeSpy(ex, &FlowExecutor::nodeExecuted);
+    QSignalSpy nodeStartingSpy(ex, &FlowExecutor::nodeExecutionStarted);
+    QVERIFY(nodeStartingSpy.isValid());
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(ex->getState() == ExecutionState::Running, 3000);
+    // 不能用固定 qWait 猜节点是否已开始：高负载下 abandon 可能落在轮内节点循环之前，
+    // 那条路径按设计直接退出且没有轮末快照，会使本用例的“取消已开始节点”前提失效。
+    QTRY_VERIFY_WITH_TIMEOUT(nodeStartingSpy.count() >= 1, 5000);
+    const auto startingNode = nodeStartingSpy.at(0).at(0).value<QPointer<NodeBase>>();
+    QCOMPARE(startingNode.data(), first);
+
+    ex->markExecutionAbandoned(QStringLiteral("test abandoned running round"));
+    QVERIFY2(ex->wait(5000), "abandoned 后协作节点未及时退出，worker 仍被长延时占住");
+    QCOMPARE(ex->getState(), ExecutionState::Error);
+    QVERIFY(!ex->allowsGraphEditing());
+    QCOMPARE(stoppedSpy.count(), 0);   // 不得以普通 Stopped 解锁画布
+    QTRY_COMPARE(roundSpy.count(), 1); // 排队到测试线程的轮末信号需要事件循环收取
+    QCOMPARE(nodeSpy.count(), 1);      // 下游节点不得再被调度
+    const auto abortedNode = nodeSpy.at(0).at(0).value<QPointer<NodeBase>>();
+    QCOMPARE(abortedNode.data(), first);
+    // 中止不是“节点执行失败”：第三态由 runAborted 表达，不能把调用点记成 NG。
+    QVERIFY(nodeSpy.at(0).at(1).toBool());
+    QVERIFY(roundSpy.at(0).at(0).value<FlowRoundSnapshot>().aborted);
+    QVERIFY(!roundSpy.at(0).at(0).value<FlowRoundSnapshot>().algorithmPassed);
+    QVERIFY(!roundSpy.at(0).at(0).value<FlowRoundSnapshot>().roundResult.values
+                 .contains(QStringLiteral("%1.result").arg(second->moduleId())));
+    ex->setFlowScene(nullptr);
 }
 
 void FlowExecutorTokenTest::testExecutorBodyNotDestructibleOutside()

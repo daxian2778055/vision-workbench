@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QMetaType>
+#include <QScopeGuard>
 
 // 模块 ID 分配器：单调且**不回收**。
 // 回收复用会让"新节点"继承"旧节点"在执行器缓存里的输出变量表（S4：删 A 后新建 B 复用同号
@@ -30,6 +31,8 @@ NodeBase::NodeBase(QObject *parent)
 NodeBase::~NodeBase()
 {
     NodeBase::releaseModuleId(m_stateBody->moduleId);
+    qDeleteAll(m_inputPorts);
+    qDeleteAll(m_outputPorts);
 }
 
 NodeDescriptor NodeBase::descriptor() const
@@ -40,8 +43,6 @@ NodeDescriptor NodeBase::descriptor() const
     descriptor.category = static_cast<int>(m_type);
     descriptor.executionThread = NodeExecutionThread::Unspecified;
     return descriptor;
-    qDeleteAll(m_inputPorts);
-    qDeleteAll(m_outputPorts);
 }
 
 void NodeBase::setPosition(const QPointF &pos)
@@ -369,8 +370,25 @@ bool NodeBase::evaluateResultJudgment(const QVariantMap &commonFields, QString *
     return false;
 }
 
+void NodeBase::setOwnerContext(std::shared_ptr<FlowRunContext> ctx)
+{
+    QMutexLocker locker(&m_ownerContextMutex);
+    m_ownerContext = std::move(ctx);
+}
+
+std::shared_ptr<FlowRunContext> NodeBase::ownerContext() const
+{
+    QMutexLocker locker(&m_ownerContextMutex);
+    return m_ownerContext;
+}
+
 bool NodeBase::execute()
 {
+    // 手动单算子执行、GUI 预览和 worker 都经此唯一入口。递归锁与 executeNode()
+    // 外层锁配套，避免算法及其结果状态被另一线程的执行/预览覆盖。
+    QMutexLocker executionLocker(&m_executionMutex);
+    beginExecutionActivity();
+    const auto activityGuard = qScopeGuard([this] { endExecutionActivity(); });
     // 每轮统一复位整轮结果状态（executed / moduleOk / resultNg 一起清）：这是所有节点
     // 执行的唯一入口，覆盖禁用、自定义 process()、processDataOutputs() 等全部路径。
     // 未被本轮执行的节点另由 FlowExecutor 的轮首遍历 / 跳过记录复位。

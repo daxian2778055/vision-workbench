@@ -30,6 +30,9 @@
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QSignalSpy>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #if defined(Q_OS_WIN)
 #  include <windows.h>   // GetProcessTimes：进程累计 CPU 时间（O-1 节拍基线用）
@@ -367,7 +370,12 @@ void SoakTest::testContinuousSoak()
         QVERIFY2(st.executions > 0,
                  qPrintable(QStringLiteral("节点 %1 在长跑期间从未执行").arg(n->fullName())));
         QVERIFY2(st.failures == 0,
-                 qPrintable(QStringLiteral("节点 %1 出现 %2 次失败").arg(n->fullName()).arg(st.failures)));
+                 qPrintable(QStringLiteral("节点 %1 出现 %2 次失败；lastError=%3 moduleStatus=%4 aborted=%5")
+                                .arg(n->fullName())
+                                .arg(st.failures)
+                                .arg(n->getParam(QStringLiteral("lastError")).toString(),
+                                     n->getParam(QStringLiteral("moduleStatus")).toString())
+                                .arg(n->executionAborted())));
     }
 }
 
@@ -382,6 +390,9 @@ void SoakTest::testPipelineBench()
         seconds = 8;
     const bool withDb = (qEnvironmentVariable("VFP_BENCH_DB") == QStringLiteral("1"));
     const QString reportPath = qEnvironmentVariable("VFP_BENCH_REPORT");
+    // OP-070：分段画像默认关闭；VFP_BENCH_PHASES=1 时随基准窗口采集并输出 JSON。
+    const bool withPhases = (qEnvironmentVariable("VFP_BENCH_PHASES") == QStringLiteral("1"));
+    const QString phaseJsonPath = qEnvironmentVariable("VFP_BENCH_PHASE_JSON");
 
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -439,11 +450,13 @@ void SoakTest::testPipelineBench()
     }
 
     exec.setFlowScene(&scene);
+    // 画像在预热后开启，使 phase 样本与 s1-s0 的基准窗口严格同窗。
+    exec.setPhaseProfilingEnabled(false);
     exec.resetRuntimeStats();
     exec.startExecution();
     QTRY_VERIFY_WITH_TIMEOUT(exec.getState() == ExecutionState::Running, 5000);
     QTest::qWait(1000);   // 预热：首轮读图/懒初始化不进基线
-
+    exec.setPhaseProfilingEnabled(withPhases);
     const FlowRuntimeStats s0 = exec.runtimeStats();
     const qint64 cpu0 = processCpuMs();
     QElapsedTimer timer;
@@ -482,6 +495,31 @@ void SoakTest::testPipelineBench()
         if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
             QTextStream(&f) << line << '\n';
         }
+    }
+
+    if (withPhases) {
+        QJsonArray phaseArray;
+        QStringList keys = s1.phases.keys();
+        keys.sort();
+        for (const QString &key : keys)
+            phaseArray.append(phaseProfileToJson(summarizePhaseProfile(s1.phases.value(key))));
+        QJsonObject root;
+        root.insert(QStringLiteral("schema"), QStringLiteral("vfp-phase-profile-v1"));
+        root.insert(QStringLiteral("db"), withDb ? 1 : 0);
+        root.insert(QStringLiteral("seconds"), seconds);
+        root.insert(QStringLiteral("window_ms"), windowMs);
+        root.insert(QStringLiteral("rounds"), qint64(rounds));
+        root.insert(QStringLiteral("ms_per_round"), msPerRound);
+        root.insert(QStringLiteral("phases"), phaseArray);
+        const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+        if (!phaseJsonPath.isEmpty()) {
+            QFile f(phaseJsonPath);
+            QVERIFY2(f.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                     qPrintable(QStringLiteral("无法写分段画像: %1").arg(phaseJsonPath)));
+            QVERIFY2(f.write(bytes) == bytes.size(), "分段画像写入不完整");
+        }
+        qInfo().noquote() << QStringLiteral("BENCH-PHASES %1")
+                                 .arg(QString::fromUtf8(QJsonDocument(phaseArray).toJson(QJsonDocument::Compact)));
     }
 
     QVERIFY2(rounds >= 3, qPrintable(QStringLiteral("基准窗口内轮次过少：%1").arg(rounds)));

@@ -189,6 +189,7 @@ void ObjectCountingNode::init()
 
 void ObjectCountingNode::resetCounting()
 {
+    QMutexLocker locker(&m_countingMutex);
     m_totalCount = 0;
     m_perClassCount.clear();
     m_tracker.reset();
@@ -205,6 +206,9 @@ void ObjectCountingNode::onRoundStart()
 
 void ObjectCountingNode::run(bool /*autoSwitch*/)
 {
+    // 整帧检测可能较慢，但锁只在本节点的计数状态生命周期内有效；不跨节点/流程。
+    // 与 resetCounting() 同为递归锁，run 内的一次性清零不会自死锁。
+    QMutexLocker locker(&m_countingMutex);
     m_params[QStringLiteral("lastError")] = QString();
     setParamDirect(QStringLiteral("moduleStatus"), false);
     // AA2：失败帧的「本帧新增/在跟」必须归零，不能沿用上一帧；累计计数是跨帧语义，

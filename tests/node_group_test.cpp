@@ -541,6 +541,7 @@ void NodeGroupTest::testClickWithoutMoveKeepsRedo()
     NodeBase *a = addNode(&scene, QStringLiteral("Delay"), QPointF(100, 100));
     NodeBase *b = addNode(&scene, QStringLiteral("Delay"), QPointF(400, 100));
     QVERIFY(a && b);
+    const int testedModuleId = a->moduleId();
     const QJsonObject snapshot = scene.currentSceneSnapshot();
     scene.pushUndoSnapshot(snapshot);   // 建立一个可撤销的编辑步骤
     NodeGraphicsItem *item = scene.getGraphicsItemForNode(a);
@@ -549,6 +550,13 @@ void NodeGroupTest::testClickWithoutMoveKeepsRedo()
     item->syncNodeGeometry();
     QVERIFY(scene.undo());
     QVERIFY2(scene.canRedo() && scene.redoDepth() >= 1, "前置：撤销后应有可重做项");
+
+    // undo() 会 clearScene() 并按快照重建节点/图元，旧 item 已释放；必须按稳定模块号
+    // 重新取得本轮图元。旧实现直接解引用悬垂 item，会低频崩溃在 QGraphicsItem::pos。
+    NodeBase *restoredA = scene.nodeByModuleId(testedModuleId);
+    QVERIFY(restoredA);
+    item = scene.getGraphicsItemForNode(restoredA);
+    QVERIFY(item);
 
     // 真实鼠标路径：用 QGraphicsScene::sendEvent 走事件分发（mousePressEvent 是 protected）
     const QPointF before = item->pos();

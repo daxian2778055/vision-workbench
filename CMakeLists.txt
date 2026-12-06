@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(VisionFlowPlatform VERSION 1.0.0)
+project(VisionFlowPlatform VERSION 1.1.0)
 
 # ---------------------------------------------------------------
 # 版本信息注入（#520）：程序内「关于」框与包内自识别要能说清"装的是哪一版"。
@@ -585,6 +585,11 @@ set(HEADERS
     include/SendEvent.h
     include/BytePackLayout.h
     include/GraphDocument.h
+    include/ExecutionPlan.h
+    include/PlanNodeFactory.h
+    include/RoundResult.h
+    include/RoundResultOutput.h
+    include/RoundSummaryRecord.h
     include/HeartbeatManager.h
     include/GlobalTriggerManager.h
     include/GlobalTriggerDialog.h
@@ -654,6 +659,17 @@ target_include_directories(vfp_domain PUBLIC
 )
 target_link_libraries(vfp_domain PUBLIC Qt6::Core)
 
+# OP-021 代表算子的纯执行层：只依赖 QtCore + OpenCV，不依赖 vfp_core/GUI/HALCON
+add_library(vfp_operators STATIC
+    src/PureOperators.cpp
+)
+target_include_directories(vfp_operators PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${OpenCV_INCLUDE_DIRS}
+    ${HALCON_INCLUDE_DIRS}
+)
+target_link_libraries(vfp_operators PUBLIC Qt6::Core Qt6::Gui ${OpenCV_LIBS} ${HALCON_LIBRARIES})
+
 # ---------------------------------------------------------------
 # 核心对象库
 # ---------------------------------------------------------------
@@ -708,6 +724,7 @@ target_link_libraries(vfp_core PUBLIC
     ${HALCON_LIBRARIES}
     ${MVS_LIBRARIES}
     ${OpenCV_LIBS}
+    vfp_operators
     dbghelp.lib
     psapi.lib
 )
@@ -1589,6 +1606,38 @@ target_include_directories(graph_document_test PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(graph_document_test PRIVATE Qt6::Core Qt6::Test)
 vfp_add_qtest(NAME GraphDocumentTest TARGET graph_document_test)
 
+# OP-020 纯计划编译目标：只链 vfp_domain/QtCore/QtTest，不引入 GUI 或 vfp_core
+add_executable(plan_compiler_test tests/plan_compiler_test.cpp)
+target_include_directories(plan_compiler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(plan_compiler_test PRIVATE vfp_domain Qt6::Core Qt6::Test)
+vfp_add_qtest(NAME PlanCompilerTest TARGET plan_compiler_test)
+
+# OP-020 无界面回放腿：需要 vfp_core 里的在册算子实现，但不创建 FlowScene/FlowExecutor
+add_executable(plan_replay_test tests/plan_replay_test.cpp)
+target_link_libraries(plan_replay_test PRIVATE vfp_core Qt6::Test)
+vfp_add_qtest(NAME PlanReplayTest TARGET plan_replay_test)
+
+# OP-022 纯轮次结果/输出端口契约，只链 vfp_domain + QtCore/QtTest
+add_executable(round_result_port_test tests/round_result_port_test.cpp)
+target_include_directories(round_result_port_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(round_result_port_test PRIVATE vfp_domain Qt6::Core Qt6::Test)
+vfp_add_qtest(NAME RoundResultPortTest TARGET round_result_port_test)
+
+# OP-023 六类输入新旧差异报告：旧链(FlowExecutor)+新链(ExecutionPlan/纯算子)，均本地内存
+add_executable(op023_diff_report_test tests/op023_diff_report_test.cpp)
+target_include_directories(op023_diff_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(op023_diff_report_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+vfp_add_qtest(NAME Op023DiffReportTest TARGET op023_diff_report_test)
+
+# OP-024 真实 MainWindow 菜单动作/多流程开关/单次发起 UI 冒烟（专用无模态测试会话）
+add_executable(mainwindow_plan_ui_test tests/mainwindow_plan_ui_test.cpp)
+target_include_directories(mainwindow_plan_ui_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(mainwindow_plan_ui_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+target_compile_definitions(mainwindow_plan_ui_test PRIVATE
+    SRC_DIR="${VFP_UI_GUARD_SRC_DIR}")
+vfp_add_qtest(NAME MainWindowPlanUiTest TARGET mainwindow_plan_ui_test)
+vfp_configure_gui_test(MainWindowPlanUiTest)
+
 # OP-013 首个独立 domain 目标：只链 vfp_domain + QtTest，不链 vfp_core/GUI 实现
 add_executable(domain_contract_test tests/domain_contract_test.cpp)
 target_link_libraries(domain_contract_test PRIVATE vfp_domain Qt6::Test)
@@ -1665,7 +1714,7 @@ if(MSVC)
                   AuxDialogMenuRouterTest ModuleEditorRegistryTest UITranslatorTest
                   ManualPathResolverTest RoundVariableFeedTest NodeIconPaletteTest UpstreamWalkTest
                   CalibrationBoardTest DiagnosticsCollectorTest CalibrationWizardTest DeepOcrToolTest
-                  FlowExecutorOwnershipTest RoiGeometryTest FixtureValidationTest GraphDocumentTest
+                  FlowExecutorOwnershipTest RoiGeometryTest FixtureValidationTest GraphDocumentTest PlanCompilerTest PlanReplayTest RoundResultPortTest Op023DiffReportTest MainWindowPlanUiTest
                   FlowRunContextTest NodeRunContextTest FlowExecutorTokenTest
                   RegisterValueParseTest NodeStateBodyTest FinsTest LatestFrameQueueTest)
     if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)

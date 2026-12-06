@@ -33,6 +33,7 @@ class NodeStateBodyTest : public QObject
 private slots:
     void testIdentityBodySharedOwnership();   // ① 身份腿（红臂靶）
     void testParamsCoreSharedOwnership();     // ② 参数内核腿
+    void testExecutionViewKeysUnionAndRestore(); // ③ OP-033 键集快速路径契约
 };
 
 void NodeStateBodyTest::testIdentityBodySharedOwnership()
@@ -99,6 +100,62 @@ void NodeStateBodyTest::testParamsCoreSharedOwnership()
         QVERIFY(wCore.expired());
         FlowScene::setDanglingSnapshotAssertEnabled(true);
     }
+}
+
+void NodeStateBodyTest::testExecutionViewKeysUnionAndRestore()
+{
+    ThreadSafeParams params;
+    params.insert(QStringLiteral("beta"), QVariant(2));
+    params.insert(QStringLiteral("alpha"), QVariant(1));
+
+    // 无视图：QMap 正式键保持排序，不经过 QSet 重排。
+    QCOMPARE(params.keys(), QStringList({QStringLiteral("alpha"), QStringLiteral("beta")}));
+    QCOMPARE(params.value(QStringLiteral("alpha")).toInt(), 1);
+
+    QMap<QString, QVariant> frozen = params.snapshotFormal(params.core());
+    frozen.insert(QStringLiteral("view_only"), QVariant(3));
+    {
+        ThreadSafeParams::ExecutionViewScope outer(params.core(), frozen);
+        QCOMPARE(params.keys(),
+                 QStringList({QStringLiteral("alpha"), QStringLiteral("beta"),
+                              QStringLiteral("view_only")}));
+
+        // setExecutionValue 只改视图；运行期 insert 则按既有契约同时写正式结果表，
+        // 但不推进配置修订号。两者不能混为一谈。
+        const quint64 revisionBefore =
+            ThreadSafeParams::configurationRevision(params.core());
+        ThreadSafeParams::setExecutionValue(params.core(), QStringLiteral("alpha"), 11);
+        params.insert(QStringLiteral("runtime_result"), QVariant(4));
+        QCOMPARE(params.value(QStringLiteral("alpha")).toInt(), 11);
+        QCOMPARE(params.value(QStringLiteral("runtime_result")).toInt(), 4);
+        QCOMPARE(ThreadSafeParams::snapshotFormal(params.core())
+                     .value(QStringLiteral("alpha")).toInt(), 1);
+        QCOMPARE(ThreadSafeParams::snapshotFormal(params.core())
+                     .value(QStringLiteral("runtime_result")).toInt(), 4);
+        QCOMPARE(ThreadSafeParams::configurationRevision(params.core()), revisionBefore);
+
+        // 嵌套作用域只替换当前视图；keys() 仍是正式表与当前视图的并集。
+        QMap<QString, QVariant> innerFrozen{{QStringLiteral("beta"), QVariant(22)}};
+        {
+            ThreadSafeParams::ExecutionViewScope inner(params.core(), innerFrozen);
+            QCOMPARE(params.keys(),
+                     QStringList({QStringLiteral("alpha"), QStringLiteral("beta"),
+                                  QStringLiteral("runtime_result")}));
+            QCOMPARE(params.value(QStringLiteral("beta")).toInt(), 22);
+        }
+        QCOMPARE(params.value(QStringLiteral("alpha")).toInt(), 11);
+        QCOMPARE(params.value(QStringLiteral("view_only")).toInt(), 3);
+        QVERIFY(params.keys().contains(QStringLiteral("runtime_result")));
+    }
+
+    // 作用域退出后回到正式表；仅属于视图的新增键和表达式替换消失，
+    // 运行期 insert 的结果键仍按既有写回契约保留。
+    QCOMPARE(params.keys(),
+             QStringList({QStringLiteral("alpha"), QStringLiteral("beta"),
+                          QStringLiteral("runtime_result")}));
+    QCOMPARE(params.value(QStringLiteral("alpha")).toInt(), 1);
+    QVERIFY(!params.contains(QStringLiteral("view_only")));
+    QVERIFY(params.contains(QStringLiteral("runtime_result")));
 }
 
 QTEST_MAIN(NodeStateBodyTest)

@@ -117,6 +117,11 @@ public:
     void setAutoPreviewEnabled(bool enabled);
     /// 触发延迟预览（参数修改后调用）
     void triggerDelayedPreview();
+    /// OP-033：取消尚未触发的延时预览，并抑制关闭回滚期间的新触发。
+    /// 正在执行的同步 process() 不能从外部安全强杀；重新打开编辑器时恢复。
+    void cancelPendingPreview();
+    /// 新编辑会话开始：允许参数修改再次触发延时预览。
+    void resumePreviewForEditing();
 
     /// 模块编辑器：该算子需要在图上画的几何（None = 无需）
     virtual RoiType geometryRoiType() const { return RoiType::None; }
@@ -182,6 +187,10 @@ protected:
     // 实时预览相关
     bool m_autoPreviewEnabled = false;  /// 是否启用自动预览
     QTimer *m_previewTimer = nullptr;   /// 延迟预览定时器
+    /// OP-033：排队触发/取消代次；取消后旧的跨线程触发不得重新启动预览。
+    std::atomic<quint64> m_previewGeneration{0};
+    /// 编辑器关闭后的回滚/结果写参不得重新启动预览；节点析构前一直保持。
+    std::atomic<bool> m_previewSuppressed{false};
     static const int PREVIEW_DELAY_MS = 300;  /// 预览延迟毫秒数
 
     /// 执行单次预览（子类可重写自定义预览行为）

@@ -1,9 +1,57 @@
 #include "FlowRuntimeStats.h"
 
+#include <QJsonValue>
+#include <algorithm>
+#include <cmath>
+
 #if defined(Q_OS_WIN)
 #  include <windows.h>
 #  include <psapi.h>
 #endif
+
+PhaseProfileSummary summarizePhaseProfile(const PhaseProfile &profile)
+{
+    PhaseProfileSummary summary;
+    summary.phase = profile.phase;
+    summary.calls = profile.calls;
+    summary.totalUs = profile.totalUs;
+    summary.maxUs = profile.maxUs;
+    summary.samplesTruncated = profile.samplesTruncated;
+    if (profile.samplesUs.isEmpty())
+        return summary;
+
+    QVector<qint64> sorted = profile.samplesUs;
+    std::sort(sorted.begin(), sorted.end());
+    const int count = sorted.size();
+    const auto nearestRank = [count, &sorted](double ratio) -> qint64 {
+        // 最近秩：rank=ceil(ratio*N)，限定在 [1,N]；N=1 时各分位相同。
+        int rank = static_cast<int>(std::ceil(ratio * count));
+        rank = qBound(1, rank, count);
+        return sorted.at(rank - 1);
+    };
+    // mean/total/max 始终覆盖全部 calls；分位数只基于（可能已封顶的）保留样本。
+    summary.meanUs = double(profile.totalUs) / double(profile.calls);
+    summary.p50Us = nearestRank(0.50);
+    summary.p95Us = nearestRank(0.95);
+    summary.p99Us = nearestRank(0.99);
+    summary.maxUs = profile.maxUs;
+    return summary;
+}
+
+QJsonObject phaseProfileToJson(const PhaseProfileSummary &summary)
+{
+    return QJsonObject{
+        {QStringLiteral("phase"), summary.phase},
+        {QStringLiteral("calls"), qint64(summary.calls)},
+        {QStringLiteral("total_us"), summary.totalUs},
+        {QStringLiteral("mean_us"), summary.meanUs},
+        {QStringLiteral("p50_us"), summary.p50Us},
+        {QStringLiteral("p95_us"), summary.p95Us},
+        {QStringLiteral("p99_us"), summary.p99Us},
+        {QStringLiteral("max_us"), summary.maxUs},
+        {QStringLiteral("samples_truncated"), summary.samplesTruncated},
+    };
+}
 
 void FlowRuntimeStats::reset()
 {
@@ -15,6 +63,7 @@ void FlowRuntimeStats::reset()
     processHandleCount = 0;
     processWorkingSetBytes = 0;
     nodes.clear();
+    phases.clear();
 }
 
 void FlowRuntimeStats::sampleProcessResources()
@@ -67,6 +116,25 @@ void FlowRuntimeStats::onRoundFinished(qint64 roundMs, bool hadFailure)
     if (roundMs > maxRoundMs) {
         maxRoundMs = roundMs;
     }
+}
+
+void FlowRuntimeStats::onPhaseSample(const QString &phase, qint64 elapsedUs)
+{
+    // 20 万样本/阶段封顶：长跑画像不能自身变成无界内存增长。
+    constexpr int kMaxRetainedPhaseSamples = 200000;
+    const qint64 sampleUs = qMax<qint64>(0, elapsedUs);
+    PhaseProfile &profile = phases[phase];
+    if (profile.phase.isEmpty())
+        profile.phase = phase;
+    ++profile.calls;
+    if (profile.samplesUs.size() < kMaxRetainedPhaseSamples) {
+        profile.samplesUs.append(sampleUs);
+    } else {
+        profile.samplesTruncated = true;
+    }
+    profile.totalUs += sampleUs;
+    if (sampleUs > profile.maxUs)
+        profile.maxUs = sampleUs;
 }
 
 double FlowRuntimeStats::avgRoundMs() const

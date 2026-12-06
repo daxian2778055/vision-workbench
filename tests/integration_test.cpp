@@ -74,9 +74,58 @@
 #include <vector>
 #include <atomic>
 
+namespace {
+
+/// 压力规模只由测试进程环境变量覆盖；默认值保证普通 CTest 仍可快速完成。
+int stressIterationsFromEnv(const char *name, int defaultValue, int maximum)
+{
+    bool ok = false;
+    const int value = qEnvironmentVariableIntValue(name, &ok);
+    if (!ok || value <= 0)
+        return defaultValue;
+    return qMin(value, maximum);
+}
+
+} // namespace
+
 /// A1-④ 超时分支取证专用：run() 完全不看停止标志，只等测试放行。
 /// 这样 joinForDestroy(timeout) 必然走到"线程到点没退出"那条分支——
 /// 已有的 testDestroyWhileRunningIsSafe 走的是"节点被唤醒、快路径退出"，覆盖不到它。
+
+/// 停在 process() 内的可控节点：用于放大“stop 已置 Stopped、旧节点尚未退出”的窗口。
+class GateProcessNode final : public NodeBase
+{
+public:
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::atomic<int> roundStartCount{0};
+    QMutex mutex;
+    QWaitCondition condition;
+
+    GateProcessNode() : NodeBase(nullptr) { m_type = LOGIC; }
+    void init() override {}
+    void run(bool) override {}
+    void setParam(const QString &, const QVariant &) override {}
+    QVariant getParam(const QString &) const override { return {}; }
+    QJsonObject toJson() const override { return {}; }
+    void fromJson(const QJsonObject &) override {}
+    QWidget *createParamPanel() override { return nullptr; }
+    void updateParamPanel(QWidget *) override {}
+    void drawResult() override {}
+    void displayImage() override {}
+    void onRoundStart() override { roundStartCount.fetch_add(1, std::memory_order_acq_rel); }
+
+protected:
+    bool process() override
+    {
+        entered.store(true, std::memory_order_release);
+        QMutexLocker locker(&mutex);
+        if (!release.load(std::memory_order_acquire))
+            condition.wait(&mutex, 15000);
+        return true;
+    }
+};
+
 class StuckExecutor : public FlowExecutor
 {
 public:
@@ -139,6 +188,7 @@ private slots:
     void testConditionalBranchSkipClearsStaleOutput();
     void testNestedLoopIterations();
     void testParamRefResolvesEachRound();   // E1：参数引用跨轮必须重新解析上游最新值
+    void testOp033RoundFrozenConfigAndSubscriptionPersistence();
     // ---- A4（2026-09-25）：E1/E2/E3/E6 残留收口 ----
     void testParamRefRestoredBeforeNodeSignals();          // E1 残留①：信号窗口内不得看到解析值
     void testSendFailureBaselineDeferred();                // AH2c：超时轮的迟到失败不串下一轮
@@ -149,6 +199,7 @@ private slots:
     void testOwnerExecutorClearedWhenExecutorDestroyed();  // S-1：执行器析构后不得留悬垂归属
     void testRoundRateNotClampedByFixedInterval();         // E6：默认节拍下两轮间隔不再被 50ms 拉住
     void testRuntimeStatsCounters();
+    void testPhaseProfilePercentiles();
     void testRestrictedTokenLaunch();
     void testAppContainerSandboxLaunch();
     void testEndToEndPipelineSmoke();
@@ -167,6 +218,10 @@ private slots:
     void testDataObjectConcurrentAccess();
     void testStepModeExitRestoresNormalRun();
     void testBusyTriggerQueuedNotDropped();
+    void testConcurrentExternalTriggersKeepAccountingConsistent();
+    void testRepeatedStopRestartStress();
+    void testRestartRejectedWhilePreviousRoundStillActive();
+    void testMultiFlowConcurrentTriggerIsolation();
     void testSnapshotGuardSurvivesSceneDestruction();   // N-2：场景先亡时句柄释放不得回调已亡场景
     void testBusyOtherFlowDoesNotBlockTrigger();
     // 前缀歧义闸：互为前缀的两条触发源在进门处拒绝（命中谁本由散列序决定），精确重设不误伤
@@ -1228,9 +1283,13 @@ void IntegrationTest::testConditionalBranchSkipClearsStaleOutput()
     int trueRuns = 0;
     int falseRuns = 0;
     int rounds = 0;
+    int invalidExecutedGenerations = 0;
     const auto execHandle = QObject::connect(
         &exec, &FlowExecutor::nodeExecuted, &exec,
-        [&](NodeBase *n, bool success) {
+        [&](NodeBase *n, bool success, quint64 generation) {
+            // OP-030：真实 worker 信号必须携带本轮代次，不能发 0、上一轮或未来代次。
+            if (generation == 0 || generation != exec.executionGeneration())
+                ++invalidExecutedGenerations;
             if (!success) return;
             if (n == trueB) ++trueRuns;
             if (n == falseB) ++falseRuns;
@@ -1251,9 +1310,12 @@ void IntegrationTest::testConditionalBranchSkipClearsStaleOutput()
 
     // 三态可视化：TRUE 分支第二轮被跳过 → 必须发 nodeSkipped（结果面板据此标"跳过"）
     int trueSkipped = 0;
+    int invalidSkippedGenerations = 0;
     const auto skipHandle = QObject::connect(
         &exec, &FlowExecutor::nodeSkipped, &exec,
-        [&](NodeBase *n, const QString &reason) {
+        [&](NodeBase *n, const QString &reason, quint64 generation) {
+            if (generation == 0 || generation != exec.executionGeneration())
+                ++invalidSkippedGenerations;
             if (n == trueB && !reason.isEmpty()) ++trueSkipped;
         }, Qt::DirectConnection);
 
@@ -1269,6 +1331,8 @@ void IntegrationTest::testConditionalBranchSkipClearsStaleOutput()
     QObject::disconnect(finishHandle);
     QObject::disconnect(skipHandle);
     QVERIFY2(trueSkipped >= 1, "未选中分支的节点必须发 nodeSkipped（结果面板据此标\"跳过\"）");
+    QCOMPARE(invalidExecutedGenerations, 0);
+    QCOMPARE(invalidSkippedGenerations, 0);
 
     const bool trueOutputAfter = (trueB->getOutputData(0) != nullptr);
     const bool falseOutputAfter = (falseB->getOutputData(0) != nullptr);
@@ -1345,6 +1409,128 @@ void IntegrationTest::testParamRefResolvesEachRound()
     QCOMPARE(consumerValues.at(0), 8.0);    // 第一轮：7 + 1
     QCOMPARE(consumerValues.at(1), 10.0);   // 第二轮：9 + 1（重新解析，不是沿用 8）
     QVERIFY2(exprPreserved, "参数引用表达式被写回成常量（E1：应保留 {模块号} 引用）");
+}
+
+void IntegrationTest::testOp033RoundFrozenConfigAndSubscriptionPersistence()
+{
+    // OP-033：轮中改配置只能下一轮生效；表达式与 __sub__ 原文不得被执行期解析值覆盖。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("Op033RoundFrozenConfig"));
+
+    NodeBase *source = scene.createNode(NodeBase::LOGIC, QPointF(120, 200),
+                                        QStringLiteral("Formula"));
+    NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(340, 200),
+                                          QStringLiteral("Formula"));
+    QVERIFY(source);
+    QVERIFY(consumer);
+    source->setParam(QStringLiteral("expression"), QStringLiteral("7"));
+    const QString originalExpression = QStringLiteral("{%1} + 1").arg(source->moduleId());
+    const QString nextExpression = QStringLiteral("{%1} + 10").arg(source->moduleId());
+    consumer->setParam(QStringLiteral("expression"), originalExpression);
+    QVERIFY(scene.createConnection(source->outputPorts().first(),
+                                    consumer->inputPorts().first(), true));
+
+    QList<double> values;
+    int writeIssued = 0;
+    bool changedDuringFirstRound = false;
+    quint64 firstVersion = 0;
+    quint64 secondVersion = 0;
+    const QMetaObject::Connection outputsConnection = QObject::connect(
+        &exec, &FlowExecutor::nodeOutputsUpdated, this,
+        [&](NodeBase *node, bool ok, qint64, const QVariantMap &vars) {
+            if (!ok)
+                return;
+            if (node == consumer)
+                values.append(vars.value(QStringLiteral("value")).toDouble());
+        }, Qt::QueuedConnection);
+    // 在源节点开始后、后级执行前，从独立线程模拟 GUI 改正式配置。
+    // 使用阻塞队列让写入完成后再放行 worker，避免靠 sleep 猜时序。
+    QThread configWriterThread;
+    auto *configWriter = new QObject();
+    configWriter->moveToThread(&configWriterThread);
+    configWriterThread.start();
+    auto stopWriter = [&configWriterThread, configWriter] {
+        QMetaObject::invokeMethod(configWriter, &QObject::deleteLater, Qt::QueuedConnection);
+        configWriterThread.quit();
+        return configWriterThread.wait(3000);
+    };
+    auto writerGuard = qScopeGuard([&stopWriter] { stopWriter(); });
+    const QMetaObject::Connection startedConnection = QObject::connect(
+        &exec, &FlowExecutor::nodeExecutionStarted, &exec,
+                     [&](QPointer<NodeBase> node) {
+        if (node != source || writeIssued != 0)
+            return;
+        ++writeIssued;
+        QMetaObject::invokeMethod(configWriter, [&]() {
+            consumer->setParam(QStringLiteral("expression"), nextExpression);
+            changedDuringFirstRound = true;
+        }, Qt::BlockingQueuedConnection);
+    }, Qt::DirectConnection);
+    const QMetaObject::Connection roundsConnection = QObject::connect(
+        &exec, &FlowExecutor::roundFinished, &exec,
+                     [&](const FlowRoundSnapshot &snapshot) {
+        if (snapshot.sequence == 1)
+            firstVersion = snapshot.configurationVersion;
+        if (snapshot.sequence == 2) {
+            secondVersion = snapshot.configurationVersion;
+            exec.stopExecution();
+        }
+    }, Qt::DirectConnection);
+    const auto connectionsGuard = qScopeGuard([&] {
+        QObject::disconnect(outputsConnection);
+        QObject::disconnect(startedConnection);
+        QObject::disconnect(roundsConnection);
+    });
+
+    exec.setFlowScene(&scene);
+    exec.setFlowMode(FlowMode::Continuous);
+    exec.startExecution();
+    QVERIFY2(exec.wait(10000), "OP-033 两轮流程未在 10 秒内停止");
+    QVERIFY(stopWriter());
+    writerGuard.dismiss();   // 已显式清理：避免作用域末尾对可能已 deleteLater 的对象再调一次
+    exec.setFlowScene(nullptr);
+    QCoreApplication::processEvents();
+
+    QVERIFY(changedDuringFirstRound);
+    QCOMPARE(values.size(), 2);
+    QCOMPARE(values.at(0), 8.0);    // 轮中改动不得影响本轮后级
+    QCOMPARE(values.at(1), 17.0);   // 下一轮重新冻结后生效
+    QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(), nextExpression);
+    const QJsonObject serialized = consumer->toJson().value(QStringLiteral("params")).toObject();
+    QCOMPARE(serialized.value(QStringLiteral("expression")).toString(), nextExpression);
+    QVERIFY(firstVersion != 0);
+    QVERIFY(secondVersion != 0);
+    QVERIFY(firstVersion != secondVersion);
+
+    // 订阅原文是独立配置：执行期可覆盖目标键，但不得把 __sub__ 或目标表达式写成数值。
+    const QString subscriptionExpression = QStringLiteral("{%1.value}").arg(source->moduleId());
+    consumer->setParam(QStringLiteral("expression"), originalExpression);
+    consumer->setParam(QStringLiteral("__sub__expression"), subscriptionExpression);
+    exec.setFlowScene(&scene);
+    exec.executeUpTo(consumer);
+    exec.setFlowScene(nullptr);
+    QCOMPARE(consumer->getParam(QStringLiteral("__sub__expression")).toString(),
+             subscriptionExpression);
+    QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(), originalExpression);
+    const QJsonObject subscribedJson = consumer->toJson().value(QStringLiteral("params")).toObject();
+    QCOMPARE(subscribedJson.value(QStringLiteral("__sub__expression")).toString(),
+             subscriptionExpression);
+    QCOMPARE(subscribedJson.value(QStringLiteral("expression")).toString(), originalExpression);
+
+    // 工程载入/配方恢复走 fromJson 的批量写参；内容变化时必须推进配置版本。
+    QJsonObject changedJson = consumer->toJson();
+    QJsonObject changedParams = changedJson.value(QStringLiteral("params")).toObject();
+    changedParams.insert(QStringLiteral("expression"), nextExpression);
+    changedJson.insert(QStringLiteral("params"), changedParams);
+    const quint64 beforeLoadRevision =
+        ThreadSafeParams::configurationRevision(consumer->paramCore());
+    consumer->fromJson(changedJson);
+    const quint64 afterLoadRevision =
+        ThreadSafeParams::configurationRevision(consumer->paramCore());
+    QVERIFY(afterLoadRevision > beforeLoadRevision);
+    QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(), nextExpression);
 }
 
 namespace {
@@ -1982,6 +2168,63 @@ void IntegrationTest::testRuntimeStatsCounters()
         QVERIFY2(summary.contains(QStringLiteral("handles=")), "摘要缺少进程资源字段");
         QVERIFY2(summary.contains(QStringLiteral("failRounds=2")), "摘要缺少失败轮次字段");
     }
+}
+
+void IntegrationTest::testPhaseProfilePercentiles()
+{
+    // OP-070：最近秩分位、全量 total/mean/max、样本封顶标记与 JSON 字段。
+    PhaseProfile profile;
+    profile.phase = QStringLiteral("unit");
+    for (qint64 value = 1; value <= 100; ++value)
+        profile.samplesUs.append(value);
+    profile.calls = 100;
+    for (qint64 value : profile.samplesUs)
+        profile.totalUs += value;
+    profile.maxUs = 100;
+
+    const PhaseProfileSummary summary = summarizePhaseProfile(profile);
+    QCOMPARE(summary.calls, quint64(100));
+    QCOMPARE(summary.totalUs, qint64(5050));
+    QCOMPARE(summary.meanUs, 50.5);
+    QCOMPARE(summary.p50Us, qint64(50));
+    QCOMPARE(summary.p95Us, qint64(95));
+    QCOMPARE(summary.p99Us, qint64(99));
+    QCOMPARE(summary.maxUs, qint64(100));
+    QVERIFY(!summary.samplesTruncated);
+
+    const QJsonObject json = phaseProfileToJson(summary);
+    QCOMPARE(json.value(QStringLiteral("phase")).toString(), QStringLiteral("unit"));
+    QCOMPARE(json.value(QStringLiteral("p95_us")).toInteger(), qint64(95));
+    QCOMPARE(json.value(QStringLiteral("samples_truncated")).toBool(), false);
+
+    // 执行器默认不采集；开启后一轮真实节点执行应产生固定阶段键。
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *token->executor();
+    exec.setFlowName(QStringLiteral("PhaseProfile"));
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    exec.setStatsLogIntervalMs(0);
+    QVERIFY(!exec.phaseProfilingEnabled());
+    exec.setFlowScene(&scene);
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(5000));   // 空场景会显式终止，不产生阶段样本
+
+    NodeBase *formula = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Formula"));
+    QVERIFY(formula);
+    formula->setParam(QStringLiteral("expression"), QStringLiteral("1 + 2"));
+    exec.setPhaseProfilingEnabled(true);
+    exec.resetRuntimeStats();
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(5000));
+    const FlowRuntimeStats stats = exec.runtimeStats();
+    QVERIFY2(stats.phases.contains(QStringLiteral("node_execute")), "缺少 node_execute 阶段样本");
+    QVERIFY2(stats.phases.value(QStringLiteral("node_execute")).calls >= 1,
+             "node_execute 应至少采样一次");
+    QVERIFY(stats.phases.contains(QStringLiteral("propagate")));
+    QVERIFY(stats.phases.contains(QStringLiteral("param_resolve")));
+    QVERIFY(stats.phases.contains(QStringLiteral("output_collect")));
+    QVERIFY(stats.phases.contains(QStringLiteral("round_end")));
+    exec.setFlowScene(nullptr);
 }
 
 void IntegrationTest::testRestrictedTokenLaunch()
@@ -2682,6 +2925,7 @@ void IntegrationTest::testBusyTriggerQueuedNotDropped()
     QCOMPARE(triggerCount(), 0);
 
     QSignalSpy firedSpy(gtm, &GlobalTriggerManager::triggerFired);
+    QSignalSpy rejectedSpy(gtm, &GlobalTriggerManager::triggerRejected);
     QSignalSpy finishedSpy(exec, &FlowExecutor::executionFinished);
 
     exec->startExecution();
@@ -2696,6 +2940,15 @@ void IntegrationTest::testBusyTriggerQueuedNotDropped()
     QCOMPARE(exec->droppedExternalRounds(), quint64(1));   // 第 4 笔被丢
     QCOMPARE(firedSpy.count(), 3);                        // 仅"会被执行"的才通知
     QCOMPARE(triggerCount(), 3);                          // 计数口径：排队也算（不虚报、不漏报）
+    QCOMPARE(rejectedSpy.count(), 1);
+    QCOMPARE(rejectedSpy.at(0).at(0).toString(), flowName);
+    QCOMPARE(rejectedSpy.at(0).at(1).toString(), QStringLiteral("GO_BUSY"));
+    QVERIFY(rejectedSpy.at(0).at(2).toString().contains(QStringLiteral("队列已满")));
+    const auto rejection = gtm->lastTriggerRejection();
+    QCOMPARE(rejection.flowName, flowName);
+    QCOMPARE(rejection.triggerSource, QStringLiteral("GO_BUSY"));
+    QVERIFY(rejection.reason.contains(QStringLiteral("队列已满")));
+    QVERIFY(rejection.timestampMs > 0);
 
     // 每轮末消费一笔待补跑：1(首轮) + 3(补跑) = 4 轮
     QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 4, 20000);
@@ -2712,6 +2965,373 @@ void IntegrationTest::testBusyTriggerQueuedNotDropped()
     gtm->removeStringTrigger(QStringLiteral("GO_BUSY"));
     gtm->unregisterFlow(flowName);
     exec->setFlowScene(nullptr);
+}
+
+void IntegrationTest::testConcurrentExternalTriggersKeepAccountingConsistent()
+{
+    // 多通信线程同时匹配同一触发源：GTM 表锁只保护查找/计数，执行器锁负责启动与有界排队。
+    // 不依赖固定“前 3 笔排队”的线程先后，只验证守恒关系：
+    //   fired = triggerCount = 实际受理数；rejected = 丢弃数；受理 + 拒绝 = 总触发数。
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    const QString flowName = QStringLiteral("ConcurrentTriggerFlow");
+    exec->setFlowName(flowName);
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(100, 100),
+                                       QStringLiteral("Delay"));
+    QVERIFY(delay);
+    delay->setParam(QStringLiteral("delayMs"), 300);
+    exec->setFlowScene(&scene);
+
+    auto *gtm = GlobalTriggerManager::instance();
+    const QString source = QStringLiteral("GO_CONCURRENT");
+    gtm->removeStringTrigger(source);   // 先清掉可能的前次失败残留，不要求条目预先存在
+    gtm->unregisterFlow(flowName);
+    QVERIFY(gtm->setStringTrigger(source, flowName));
+    gtm->registerFlow(flowName, &scene, token);
+    const auto cleanup = qScopeGuard([&] {
+        gtm->removeStringTrigger(source);
+        gtm->unregisterFlow(flowName);
+        exec->stopExecution();
+        exec->wait(5000);
+        exec->setFlowScene(nullptr);
+    });
+
+    QSignalSpy firedSpy(gtm, &GlobalTriggerManager::triggerFired);
+    QSignalSpy rejectedSpy(gtm, &GlobalTriggerManager::triggerRejected);
+    constexpr int kProducerCount = 4;
+    constexpr int kTriggersPerProducer = 24;
+    constexpr int kTotalTriggers = kProducerCount * kTriggersPerProducer;
+
+    // 先发起一轮，让全部并发触发都落在 Running 窗口；2ms 节点很短，因此每轮另用
+    // 外部触发持续补队。即使部分触发落在轮间 Idle，也必须满足同一守恒式。
+    QVERIFY(exec->startExecution() != FlowExecutor::StartOutcome::DeferredRejected);
+    QTRY_VERIFY_WITH_TIMEOUT(exec->getState() == ExecutionState::Running, 3000);
+
+    std::vector<std::thread> producers;
+    producers.reserve(kProducerCount);
+    for (int producer = 0; producer < kProducerCount; ++producer) {
+        producers.emplace_back([&] {
+            for (int i = 0; i < kTriggersPerProducer; ++i) {
+                gtm->onDataReceived(QStringLiteral("TEST_DEV"), QByteArray(source.toUtf8()));
+                QThread::yieldCurrentThread();
+            }
+        });
+    }
+    for (auto &producer : producers)
+        producer.join();
+
+    // GTM 从各生产者线程发信号，QSignalSpy 位于主线程：先处理完排队事件再读数。
+    QTRY_VERIFY_WITH_TIMEOUT(firedSpy.count() + rejectedSpy.count() == kTotalTriggers, 5000);
+    const int rejected = rejectedSpy.count();
+    const int fired = firedSpy.count();
+    QCOMPARE(fired + rejected, kTotalTriggers);
+    QCOMPARE(rejected, static_cast<int>(exec->droppedExternalRounds()));
+    QCOMPARE(fired, kTotalTriggers - rejected);
+
+    int storedCount = -1;
+    for (const auto &entry : gtm->allTriggers()) {
+        if (entry.triggerSource == source)
+            storedCount = entry.triggerCount;
+    }
+    QCOMPARE(storedCount, fired);
+    QVERIFY2(rejected > 0, "64 笔并发触发应至少造成一次有界队列拒绝，否则压测强度不足");
+
+    // 停止会清掉未消费的补跑；不要求固定轮数，但所有已受理信号必须来自同一流程/源。
+    for (const auto &event : firedSpy) {
+        QCOMPARE(event.at(0).toString(), flowName);
+        QCOMPARE(event.at(1).toString(), source);
+    }
+    for (const auto &event : rejectedSpy) {
+        QCOMPARE(event.at(0).toString(), flowName);
+        QCOMPARE(event.at(1).toString(), source);
+        QVERIFY(!event.at(2).toString().isEmpty());
+    }
+}
+
+void IntegrationTest::testRepeatedStopRestartStress()
+{
+    // 长时停止/重启：交替覆盖“旧 worker 尚未退出就再次启动”和“join 后再启动”。
+    // 不要求每次都撞上 finalizing，但每次启动最终必须被受理，且线程可回收、会话单调。
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowName(QStringLiteral("RepeatedStopRestartStress"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(100, 100),
+                                       QStringLiteral("Delay"));
+    QVERIFY(delay);
+    delay->setParam(QStringLiteral("delayMs"), 10);
+    exec->setFlowScene(&scene);
+
+    const auto cleanup = qScopeGuard([&] {
+        exec->stopExecution();
+        exec->wait(15000);
+        exec->setFlowScene(nullptr);
+    });
+
+    const int cycles = stressIterationsFromEnv("VFP_RESTART_CYCLES", 40, 5000);
+    int deferredRejections = 0;
+    quint64 previousSession = exec->sessionGeneration();
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+    QSignalSpy abandonedSpy(exec, &FlowExecutor::executionAbandoned);
+    QSignalSpy finishedSpy(exec, &FlowExecutor::executionFinished);
+
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+        QElapsedTimer startTimer;
+        startTimer.start();
+        FlowExecutor::StartOutcome outcome = FlowExecutor::StartOutcome::DeferredRejected;
+        for (;;) {
+            outcome = exec->startExecution();
+            if (outcome == FlowExecutor::StartOutcome::Started)
+                break;
+            QCOMPARE(outcome, FlowExecutor::StartOutcome::DeferredRejected);
+            QVERIFY2(startTimer.elapsed() < 10000,
+                     qPrintable(QStringLiteral("第 %1 轮启动持续被拒绝：%2")
+                                    .arg(cycle + 1)
+                                    .arg(exec->lastStartRejectionReason())));
+            ++deferredRejections;
+            QTest::qWait(1);
+        }
+        QVERIFY2(!exec->isAbandoned(), "压力循环中执行器进入 abandoned");
+        const quint64 session = exec->sessionGeneration();
+        QVERIFY2(session > previousSession,
+                 qPrintable(QStringLiteral("第 %1 轮会话未递增：%2 → %3")
+                                .arg(cycle + 1).arg(previousSession).arg(session)));
+        previousSession = session;
+
+        // 给 worker 一个进入本轮的短窗口；随后立即停止，交替是否等待旧线程退出。
+        QTest::qWait(2);
+        exec->stopExecution();
+        QCOMPARE(exec->pendingExternalRounds(), 0);
+        if ((cycle & 1) != 0) {
+            QVERIFY2(exec->wait(15000),
+                     qPrintable(QStringLiteral("第 %1 轮停止后 worker 未退出").arg(cycle + 1)));
+        }
+        if ((cycle + 1) % 100 == 0) {
+            qInfo().noquote() << QStringLiteral(
+                "VFP-STRESS restart progress cycle=%1 session=%2 deferred_retries=%3")
+                .arg(cycle + 1).arg(exec->sessionGeneration()).arg(deferredRejections);
+        }
+    }
+
+    exec->stopExecution();
+    QVERIFY2(exec->wait(15000), "压力结束后 worker 未退出");
+    // 对已退出的执行器再次 stop 会保留 Stopped；正常跑完则是 Idle。
+    // 两者都必须已离开 Running 且不得落入 Error，画布编辑锁也应解除。
+    const ExecutionState finalState = exec->getState();
+    QVERIFY(finalState == ExecutionState::Idle || finalState == ExecutionState::Stopped);
+    QVERIFY(exec->allowsGraphEditing());
+    QCoreApplication::processEvents();
+    QVERIFY2(abandonedSpy.count() == 0, "停止/重启压力不得产生 abandoned 终态");
+    QVERIFY2(finishedSpy.count() > 0, "压力循环未完成任何轮次，测试强度不足");
+    QVERIFY(exec->droppedExternalRounds() == 0);
+
+    qInfo().noquote() << QStringLiteral(
+        "VFP-STRESS restart cycles=%1 deferred_retries=%2 sessions=%3 finished_signals=%4 elapsed_ms=%5")
+        .arg(cycles).arg(deferredRejections).arg(exec->sessionGeneration())
+        .arg(finishedSpy.count()).arg(totalTimer.elapsed());
+}
+
+void IntegrationTest::testRestartRejectedWhilePreviousRoundStillActive()
+{
+    FlowScene scene;
+    auto *gate = new GateProcessNode;
+    gate->setModuleId(7811);
+    scene.adoptNode(gate, QPointF(100, 100));
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowName(QStringLiteral("RoundActiveRestartGate"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setFlowScene(&scene);
+
+    const auto releaseGate = qScopeGuard([&] {
+        gate->release.store(true, std::memory_order_release);
+        QMutexLocker locker(&gate->mutex);
+        gate->condition.wakeAll();
+    });
+
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(gate->entered.load(std::memory_order_acquire), 5000);
+    QCOMPARE(gate->roundStartCount.load(), 1);
+
+    exec->stopExecution();
+    QCOMPARE(exec->getState(), ExecutionState::Stopped);
+    const quint64 sessionBefore = exec->sessionGeneration();
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::DeferredRejected);
+    QVERIFY(exec->lastStartRejectionReason().contains(QStringLiteral("上一轮仍在执行或结算")));
+    QCOMPARE(exec->sessionGeneration(), sessionBefore);
+    QCOMPARE(gate->roundStartCount.load(), 1);
+
+    QString externalReason;
+    QVERIFY(!exec->requestExternalRound(&externalReason));
+    QVERIFY(externalReason.contains(QStringLiteral("上一轮仍在执行或结算")));
+    QCOMPARE(exec->sessionGeneration(), sessionBefore);
+    QCOMPARE(gate->roundStartCount.load(), 1);
+
+    QSignalSpy finishedSpy(exec, &FlowExecutor::executionFinished);
+    {
+        QMutexLocker locker(&gate->mutex);
+        gate->release.store(true, std::memory_order_release);
+        gate->condition.wakeAll();
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 10000);
+    QVERIFY(exec->wait(10000));
+
+    // executionFinished 已开放轮末重启；线程退出后再次启动必须成功，不能被 active 标志粘住。
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_COMPARE(gate->roundStartCount.load(), 2);
+    exec->stopExecution();
+    QVERIFY(exec->wait(10000));
+    QCOMPARE(gate->roundStartCount.load(), 2);
+    exec->setFlowScene(nullptr);
+}
+
+void IntegrationTest::testMultiFlowConcurrentTriggerIsolation()
+{
+    // 三个流程各有独立执行器、触发源和队列；每流程两个线程并发投递。
+    // 除全局守恒外，还按 flowName/source 分组核对，防止 A 的计数/拒绝记到 B。
+    constexpr int kFlowCount = 3;
+    constexpr int kProducersPerFlow = 2;
+    FlowScene scenes[kFlowCount];
+    std::shared_ptr<FlowExecutorToken> tokens[kFlowCount];
+    FlowExecutor *executors[kFlowCount] = {};
+    QString names[kFlowCount];
+    QString sources[kFlowCount];
+
+    auto *gtm = GlobalTriggerManager::instance();
+    for (int i = 0; i < kFlowCount; ++i) {
+        names[i] = QStringLiteral("MultiFlowStress%1").arg(i);
+        sources[i] = QStringLiteral("GO_MF_STRESS_%1").arg(i);
+        gtm->removeStringTrigger(sources[i]);
+        gtm->unregisterFlow(names[i]);
+    }
+    const auto cleanup = qScopeGuard([&] {
+        for (int i = 0; i < kFlowCount; ++i) {
+            gtm->removeStringTrigger(sources[i]);
+            gtm->unregisterFlow(names[i]);
+            if (executors[i]) {
+                executors[i]->stopExecution();
+                executors[i]->wait(15000);
+                executors[i]->setFlowScene(nullptr);
+            }
+            tokens[i].reset();
+        }
+    });
+
+    for (int i = 0; i < kFlowCount; ++i) {
+        tokens[i] = FlowExecutorToken::create(new FlowExecutor());
+        executors[i] = tokens[i]->executor();
+        executors[i]->setFlowName(names[i]);
+        executors[i]->setFlowMode(FlowMode::SoftwareTrigger);
+        NodeBase *delay = scenes[i].createNode(NodeBase::LOGIC, QPointF(100, 100),
+                                               QStringLiteral("Delay"));
+        QVERIFY(delay);
+        delay->setParam(QStringLiteral("delayMs"), 120);
+        executors[i]->setFlowScene(&scenes[i]);
+        QVERIFY(gtm->setStringTrigger(sources[i], names[i]));
+        gtm->registerFlow(names[i], &scenes[i], tokens[i]);
+    }
+
+    QSignalSpy firedSpy(gtm, &GlobalTriggerManager::triggerFired);
+    QSignalSpy rejectedSpy(gtm, &GlobalTriggerManager::triggerRejected);
+    const int perProducer = stressIterationsFromEnv(
+        "VFP_MULTIFLOW_TRIGGERS_PER_PRODUCER", 16, 2000);
+    const int attemptsPerFlow = kProducersPerFlow * perProducer;
+    const int totalAttempts = kFlowCount * attemptsPerFlow;
+
+    for (FlowExecutor *exec : executors) {
+        QVERIFY(exec->startExecution() != FlowExecutor::StartOutcome::DeferredRejected);
+    }
+
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+    std::vector<std::thread> producers;
+    producers.reserve(kFlowCount * kProducersPerFlow);
+    for (int flow = 0; flow < kFlowCount; ++flow) {
+        for (int producer = 0; producer < kProducersPerFlow; ++producer) {
+            producers.emplace_back([&, flow] {
+                const QByteArray payload = sources[flow].toUtf8();
+                for (int i = 0; i < perProducer; ++i) {
+                    gtm->onDataReceived(QStringLiteral("TEST_DEV"), payload);
+                    QThread::yieldCurrentThread();
+                }
+            });
+        }
+    }
+    for (auto &producer : producers)
+        producer.join();
+
+    QTRY_VERIFY_WITH_TIMEOUT(firedSpy.count() + rejectedSpy.count() == totalAttempts, 10000);
+    QCOMPARE(firedSpy.count() + rejectedSpy.count(), totalAttempts);
+
+    int firedPerFlow[kFlowCount] = {};
+    int rejectedPerFlow[kFlowCount] = {};
+    for (const auto &event : firedSpy) {
+        bool matched = false;
+        for (int i = 0; i < kFlowCount; ++i) {
+            if (event.at(0).toString() == names[i]
+                && event.at(1).toString() == sources[i]) {
+                ++firedPerFlow[i];
+                matched = true;
+                break;
+            }
+        }
+        QVERIFY2(matched, "triggerFired 落入未知流程/触发源，存在跨流程串扰");
+    }
+    for (const auto &event : rejectedSpy) {
+        bool matched = false;
+        for (int i = 0; i < kFlowCount; ++i) {
+            if (event.at(0).toString() == names[i]
+                && event.at(1).toString() == sources[i]) {
+                ++rejectedPerFlow[i];
+                matched = true;
+                QVERIFY(!event.at(2).toString().isEmpty());
+                break;
+            }
+        }
+        QVERIFY2(matched, "triggerRejected 落入未知流程/触发源，存在跨流程串扰");
+    }
+
+    for (int i = 0; i < kFlowCount; ++i) {
+        QCOMPARE(firedPerFlow[i] + rejectedPerFlow[i], attemptsPerFlow);
+        QCOMPARE(rejectedPerFlow[i], static_cast<int>(executors[i]->droppedExternalRounds()));
+        int storedCount = -1;
+        for (const auto &entry : gtm->allTriggers()) {
+            if (entry.triggerSource == sources[i])
+                storedCount = entry.triggerCount;
+        }
+        QCOMPARE(storedCount, firedPerFlow[i]);
+        QVERIFY2(firedPerFlow[i] > 0, "每个流程都应有独立受理，不能被其他流程饿死");
+    }
+
+    // 停止流程 0 不得把另外两个流程一并停止或打入 abandoned。
+    // 仅看最终 Idle 不够（被停止后也会回 Idle），还要核对没有 executionStopped/新会话。
+    QSignalSpy stoppedSpy1(executors[1], &FlowExecutor::executionStopped);
+    QSignalSpy stoppedSpy2(executors[2], &FlowExecutor::executionStopped);
+    const quint64 session1Before = executors[1]->sessionGeneration();
+    const quint64 session2Before = executors[2]->sessionGeneration();
+    executors[0]->stopExecution();
+    QVERIFY2(executors[0]->wait(15000), "流程 0 未正常退出");
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(stoppedSpy1.count(), 0);
+    QCOMPARE(stoppedSpy2.count(), 0);
+    QCOMPARE(executors[1]->sessionGeneration(), session1Before);
+    QCOMPARE(executors[2]->sessionGeneration(), session2Before);
+    for (int i = 1; i < kFlowCount; ++i) {
+        QVERIFY2(!executors[i]->isAbandoned(), "其他流程被流程 0 的停止连带 abandoned");
+        QVERIFY2(executors[i]->getState() != ExecutionState::Stopped,
+                 "停止流程 0 连带停止了其他流程");
+    }
+
+    qInfo().noquote() << QStringLiteral(
+        "VFP-STRESS multiflow flows=%1 producers_per_flow=%2 per_producer=%3 fired=%4 rejected=%5 elapsed_ms=%6")
+        .arg(kFlowCount).arg(kProducersPerFlow).arg(perProducer)
+        .arg(firedSpy.count()).arg(rejectedSpy.count()).arg(totalTimer.elapsed());
 }
 
 // 前缀歧义闸：同一输入「起哪条流程」不再交给散列序。互为前缀的两条触发源在配置门拒绝；
@@ -2945,12 +3565,46 @@ void IntegrationTest::testExternalTriggerAcceptedOnlyInSoftwareMode()
 
     // 空闲：连续/硬触发都不得受理（连续流程由"载入自启 / 人工点开始"驱动，不由触发唤起）
     exec.setFlowMode(FlowMode::Continuous);
-    QVERIFY2(!exec.requestExternalRound(), "连续模式不得受理外部触发（幻影计数回归点）");
+    QString thisCallReason = QStringLiteral("旧值");
+    QVERIFY2(!exec.requestExternalRound(&thisCallReason),
+             "连续模式不得受理外部触发（幻影计数回归点）");
+    QCOMPARE(thisCallReason, QStringLiteral("流程不是软触发模式，外部触发不受理"));
+    QCOMPARE(exec.lastExternalRoundRejectionReason(), thisCallReason);
     QVERIFY2(!exec.requestExternalRound(), "连续模式重复触发同样不得受理");
     exec.setFlowMode(FlowMode::HardwareTrigger);
     QVERIFY2(!exec.requestExternalRound(), "硬触发模式不得受理外部触发");
+    QCOMPARE(exec.lastExternalRoundRejectionReason(),
+             QStringLiteral("流程不是软触发模式，外部触发不受理"));
 
-    // 软触发：语义不变——空闲时受理并能被唤起一轮
+    // GTM 层用 Continuous 验证“执行器明确拒绝”的新诊断；HardwareTrigger 在 GTM 中
+    // 保留“匹配即通知”的既有分支，不经过 requestExternalRound，不能套用 fired=0 断言。
+    exec.setFlowMode(FlowMode::Continuous);
+    auto *gtm = GlobalTriggerManager::instance();
+    const QString gtmFlowName = QStringLiteral("RegressionExtTriggerMode");
+    QVERIFY(gtm->setStringTrigger(QStringLiteral("GO_MODE"), gtmFlowName));
+    gtm->registerFlow(gtmFlowName, &scene, execToken);
+    QVERIFY(gtm->setEventTrigger(QStringLiteral("EV_GO_MODE"), gtmFlowName));
+    QSignalSpy firedSpy(gtm, &GlobalTriggerManager::triggerFired);
+    QSignalSpy rejectedSpy(gtm, &GlobalTriggerManager::triggerRejected);
+    gtm->onDataReceived(QStringLiteral("TEST_DEV"), QByteArray("GO_MODE"));
+    QCOMPARE(firedSpy.count(), 0);
+    QCOMPARE(rejectedSpy.count(), 1);
+    QCOMPARE(rejectedSpy.at(0).at(1).toString(), QStringLiteral("GO_MODE"));
+    QVERIFY(rejectedSpy.at(0).at(2).toString().contains(QStringLiteral("不是软触发模式")));
+    gtm->onEventTriggered(QStringLiteral("EV_GO_MODE"), {});
+    QCOMPARE(firedSpy.count(), 0);
+    QCOMPARE(rejectedSpy.count(), 2);
+    QCOMPARE(rejectedSpy.at(1).at(1).toString(), QStringLiteral("EV_GO_MODE"));
+    QVERIFY(rejectedSpy.at(1).at(2).toString().contains(QStringLiteral("不是软触发模式")));
+    for (const auto &entry : gtm->allTriggers()) {
+        if (entry.triggerSource == QStringLiteral("GO_MODE")
+            || entry.triggerSource == QStringLiteral("EV_GO_MODE"))
+            QCOMPARE(entry.triggerCount, 0);
+    }
+    gtm->removeStringTrigger(QStringLiteral("GO_MODE"));
+    gtm->removeEventTrigger(QStringLiteral("EV_GO_MODE"));
+    gtm->unregisterFlow(gtmFlowName);
+
     exec.setFlowMode(FlowMode::SoftwareTrigger);
     QVERIFY2(exec.requestExternalRound(), "软触发模式下外部触发必须受理（原语义）");
     exec.stopExecution();
@@ -2958,6 +3612,16 @@ void IntegrationTest::testExternalTriggerAcceptedOnlyInSoftwareMode()
     QVERIFY2(exec.requestExternalRound(), "软触发+停止后仍应受理（可再被触发唤起）");
     exec.stopExecution();
     QVERIFY(exec.wait(3000));
+
+    // abandoned 是启动拒绝的独立分支：外部触发也必须拿到具体原因，且不能重新拉起 worker。
+    exec.markExecutionAbandoned(QStringLiteral("外部触发拒绝原因测试：进入 abandoned"));
+    QString abandonedReason;
+    QVERIFY2(!exec.requestExternalRound(&abandonedReason),
+             "abandoned 终态不得被外部触发重启");
+    QVERIFY(abandonedReason.contains(QStringLiteral("abandoned")));
+    QCOMPARE(exec.lastExternalRoundRejectionReason(), abandonedReason);
+    QCOMPARE(exec.getState(), ExecutionState::Error);
+    QVERIFY(!exec.isRunning());
     exec.setFlowScene(nullptr);
 }
 
@@ -3681,6 +4345,53 @@ void IntegrationTest::testExecutionStatusController()
     QCOMPARE(ctrl.stateText(), QStringLiteral("状态: 已放弃（线程未退出）"));
     QVERIFY(!startAction.isEnabled() && !stopAction.isEnabled());
     QVERIFY(!singleShot.isEnabled() && !pauseBtn.isEnabled());
+
+    // OP-030：worker 退出时 executionFinished 可能晚于 abandoned 到达；不得按普通完成
+    // 重新启用按钮或把“已放弃”覆盖成“空闲/错误”。
+    ctrl.onFinished();
+    QCOMPARE(ctrl.stateText(), QStringLiteral("状态: 已放弃（线程未退出）"));
+    QVERIFY(!startAction.isEnabled() && !stopAction.isEnabled());
+    QVERIFY(!singleShot.isEnabled() && !pauseBtn.isEnabled());
+    ctrl.onStarted();
+    QCOMPARE(ctrl.stateText(), QStringLiteral("状态: 已放弃（线程未退出）"));
+    QVERIFY(!startAction.isEnabled());
+
+    // 切换到另一个未放弃的执行器：新上下文不能被旧执行器的粘滞终态永久禁用。
+    auto otherToken = FlowExecutorToken::create(new FlowExecutor());
+    ctrl.setExecutorProvider([&otherToken]() { return otherToken->executor(); });
+    ctrl.updateButtons(ExecutionState::Idle);
+    QVERIFY(startAction.isEnabled() && singleShot.isEnabled());
+    QVERIFY(!stopAction.isEnabled() && !pauseBtn.isEnabled());
+
+    // OP-030：会话身份过滤。先建立当前会话，再让上一会话的各类控制事件迟到。
+    auto *other = otherToken->executor();
+    QSignalSpy startedSpy(other, &FlowExecutor::executionStarted);
+    QVERIFY(other->startExecution() == FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY(startedSpy.count() == 1);
+    const quint64 session = other->sessionGeneration();
+    QVERIFY(session > 0);
+    const int countBeforeStale = ctrl.triggerCount();
+    const quint64 staleSession = session + 100;   // 非 0；0 是兼容入口，不能当旧会话。
+    ctrl.onStarted(session);
+    QCOMPARE(ctrl.stateText(), QStringLiteral("状态: 运行中"));
+    ctrl.onStopped(staleSession);
+    ctrl.onError(QStringLiteral("old-session-error"), staleSession);
+    ctrl.onFinished(staleSession);
+    ctrl.onPaused(staleSession);
+    ctrl.onResumed(staleSession);
+    QCOMPARE(ctrl.stateText(), QStringLiteral("状态: 运行中"));
+    QCOMPARE(ctrl.triggerCount(), countBeforeStale);
+    QVERIFY(stopAction.isEnabled());
+    other->stopExecution();
+    QVERIFY(other->wait(5000));
+    // 当前会话的轮完成仍正常计数；worker 最终退出收尾不再增加计数。
+    ctrl.onFinished(session);
+    QCOMPARE(ctrl.triggerCount(), countBeforeStale + 1);
+    ctrl.onFinished(session);   // 同一会话的连续轮次：每轮都计数，不能被当旧事件丢弃。
+    QCOMPARE(ctrl.triggerCount(), countBeforeStale + 2);
+    const int countBeforeEnded = ctrl.triggerCount();
+    ctrl.onSessionEnded(session);
+    QCOMPARE(ctrl.triggerCount(), countBeforeEnded);
 }
 
 void IntegrationTest::testRecentFilesMenu()
@@ -5075,11 +5786,13 @@ void IntegrationTest::testUnregisteredOperatorLossIsCountedAsSaveLoss()
         return;
     }
 
-    // —— 只改一处：把那个算子的显示名换成注册表里没有的名字（＝算子下线），其余逐字符不动
+    // ADR-002：typeId 优先于显示名。要模拟"算子下线"必须同时去掉有效 typeId，
+    // 否则按 typeId 仍能装回原实现，本腿失去对照意义。
     QJsonObject offSrc = realSrc;
     const QString offName = realSrc.value(QStringLiteral("nodeName")).toString()
                             + QStringLiteral("-已下线");
     offSrc[QStringLiteral("nodeName")] = offName;
+    offSrc[QStringLiteral("typeId")] = QStringLiteral("UnregisteredOfflineTypeId");
     QJsonArray offNodes = realNodes;
     offNodes.removeAt(srcIdx);
     offNodes.insert(srcIdx, offSrc);
@@ -5217,6 +5930,9 @@ void IntegrationTest::testUnregisteredOperatorLossIsCountedAsSaveLoss()
                         .arg(pickCat);
     } else {
         QJsonObject mixSrc = realSrc;
+        // ADR-002：typeId 优先于显示名。要触发"类型号被改写"这条损失路径，必须给一个
+        // 未注册 typeId，让加载回退到 nodeType+nodeName，才能与文件里的号不一致。
+        mixSrc[QStringLiteral("typeId")] = QStringLiteral("UnregisteredMixTypeId");
         mixSrc[QStringLiteral("nodeName")] = otherName;
         QJsonArray mixNodes = realNodes;
         mixNodes.removeAt(srcIdx);
@@ -5402,17 +6118,46 @@ void IntegrationTest::testUnregisteredOperatorLossIsCountedAsSaveLoss()
         else
             reuseNotes2.append(n);
     });
+    // ADR-002：typeId 优先后，原始 inRoot 往返不再产生损失；要钉"计数器每轮复位"，
+    // 第一轮必须改用真实有损的 mixRoot，否则第一轮本就没有合计句可复读。
+    QJsonArray reuseNodes = realNodes;
+    for (qsizetype i = 0; i < reuseNodes.size(); ++i) {
+        QJsonObject one = reuseNodes.at(i).toObject();
+        if (one.value(QStringLiteral("moduleId")).toInt() == srcModule) {
+            one[QStringLiteral("typeId")] = QStringLiteral("UnregisteredMixTypeId");
+            one[QStringLiteral("nodeName")] = otherName;
+            reuseNodes[i] = one;
+        }
+    }
+    QJsonObject reuseScene = realScene;
+    reuseScene[QStringLiteral("nodes")] = reuseNodes;
+    QJsonObject reuseRoot1;
+    {
+        QJsonArray arr;
+        arr.append(reuseScene);
+        reuseRoot1[QStringLiteral("scenes")] = arr;
+    }
     QList<FlowScene *> reuse1;
-    const bool reuseLoaded1 = reuse.applyProjectJson(inRoot, reuse1);
+    const bool reuseLoaded1 = reuse.applyProjectJson(reuseRoot1, reuse1);
+    const QJsonObject reuseSaved1 = reuse.buildProjectJson(reuse1)
+                                        .value(QStringLiteral("scenes")).toArray().at(0).toObject();
+    const Delta firstDelta = deltaOf(reuseScene, reuseSaved1);
+    const int reuseMeasured = firstDelta.typeIdLost + firstDelta.typeIdChanged + firstDelta.edgesLost;
+    QJsonObject reuseRoot2;
+    {
+        QJsonArray arr;
+        arr.append(reuseSaved1);
+        reuseRoot2[QStringLiteral("scenes")] = arr;
+    }
     reuseRound = 1;
     QList<FlowScene *> reuse2;
-    const bool reuseLoaded2 = reuse.applyProjectJson(root2, reuse2);
+    const bool reuseLoaded2 = reuse.applyProjectJson(reuseRoot2, reuse2);
     if (!reuseLoaded1 || !reuseLoaded2 || reuse1.size() != 1 || reuse2.size() != 1) {
         problems << QStringLiteral("前提：同一实例连装两次没成功（第1轮=%1/%2 第2轮=%3/%4）")
                         .arg(reuseLoaded1 ? QStringLiteral("yes") : QStringLiteral("no")).arg(int(reuse1.size()))
                         .arg(reuseLoaded2 ? QStringLiteral("yes") : QStringLiteral("no")).arg(int(reuse2.size()));
     } else {
-        const Delta rd = deltaOf(savedScene, reuse.buildProjectJson(reuse2)
+        const Delta rd = deltaOf(reuseSaved1, reuse.buildProjectJson(reuse2)
                                        .value(QStringLiteral("scenes")).toArray().at(0).toObject());
         QStringList reuseLoss1;
         QStringList reuseLoss2;
@@ -5426,16 +6171,17 @@ void IntegrationTest::testUnregisteredOperatorLossIsCountedAsSaveLoss()
                                  "round2Sentences=%4 round2Delta=%5/%6/%7 firstRound=%8")
                                  .arg(int(reuseNotes1.size())).arg(int(reuseLoss1.size()))
                                  .arg(int(reuseNotes2.size())).arg(int(reuseLoss2.size()))
-                                 .arg(rd.typeIdLost).arg(rd.typeIdChanged).arg(rd.edgesLost).arg(measured);
+                                 .arg(rd.typeIdLost).arg(rd.typeIdChanged).arg(rd.edgesLost)
+                                 .arg(reuseMeasured);
         for (const QString &n : reuseNotes1)
             qInfo().noquote() << QStringLiteral("[U38-F1-NOTE] %1").arg(n);
         for (const QString &n : reuseNotes2)
             qInfo().noquote() << QStringLiteral("[U38-F2-NOTE] %1").arg(n);
         // 第一轮那句必须正好一条（带第一轮实测那个数），第二轮一条都不许有。
         if (reuseLoss1.size() != 1)
-            problems << QStringLiteral("同一实例第一轮该有的一条合计句（共 %1 项）读到 %2 条").arg(measured)
-                            .arg(int(reuseLoss1.size()));
-        else if (!reuseLoss1.first().contains(QStringLiteral("共 %1 项").arg(measured)))
+            problems << QStringLiteral("同一实例第一轮该有的一条合计句（共 %1 项）读到 %2 条")
+                            .arg(reuseMeasured).arg(int(reuseLoss1.size()));
+        else if (!reuseLoss1.first().contains(QStringLiteral("共 %1 项").arg(reuseMeasured)))
             problems << QStringLiteral("同一实例第一轮的合计句与单实例读数的数不符（实测 %1 项）：%2")
                             .arg(measured).arg(reuseLoss1.first());
         if (!reuseLoss2.isEmpty())
@@ -5540,10 +6286,14 @@ void IntegrationTest::testWriteGateDoesNotInterruptRunningFlow()
     exec->setFlowScene(&scene);
     exec->setFlowMode(FlowMode::SoftwareTrigger);
 
-    // ① 空闲位：闸开着 ⇒ 外部触发**不受理**（那是一次新的运行发起）。
+    // ① 空闲位：闸开着 ⇒ 外部触发**不受理**（那是一次新的运行发起），原因须可诊断。
     s->setWritesBlocked(true);
-    QVERIFY2(!exec->requestExternalRound(),
+    QString gateReason;
+    QVERIFY2(!exec->requestExternalRound(&gateReason),
              "闸开启时空闲位的外部触发不得受理（那是一次新的运行发起）");
+    QCOMPARE(gateReason, QStringLiteral("写闸开启，外部触发不能发起新运行"));
+    QCOMPARE(exec->lastExternalRoundRejectionReason(), gateReason);
+    QVERIFY(!exec->isRunning());
 
     // ② 起跑（起跑入口由界面侧的 canRunFlow 管，引擎侧只管外触这一路）。
     s->setWritesBlocked(false);
@@ -5604,8 +6354,10 @@ void IntegrationTest::testResultNgRoundPublishesFreshImage()
 
     exec.setFlowScene(&scene);
     QSignalSpy imageSpy(&exec, &FlowExecutor::imageAvailable);
+    QSignalSpy readySpy(&exec, &FlowExecutor::imageReady);
     QSignalSpy executedSpy(&exec, &FlowExecutor::nodeExecuted);
     QVERIFY2(imageSpy.isValid(), "imageAvailable 信号的元类型未注册，QSignalSpy 无法工作");
+    QVERIFY2(readySpy.isValid(), "imageReady 信号的元类型未注册，QSignalSpy 无法工作");
 
     exec.startExecution();
     // 判 NG 轮会让连续模式收口（只跑一轮即可观察），故只等首轮
@@ -5637,6 +6389,21 @@ void IntegrationTest::testResultNgRoundPublishesFreshImage()
              "elapsedMs 必须从 commonFields 读到，不能报缺字段（判断与结果表同源）");
     QVERIFY2(imageSpy.count() > 0,
              "判 NG 轮也应把本轮图像推给运行界面，否则显示的是上一轮旧图");
+    QVERIFY2(readySpy.count() > 0,
+             "唯一末端节点应发出 imageReady，主画布才能显示判 NG 但有效的那一帧");
+    // 两条真实信号都必须携带非零执行代次；GUI 才能识别排队期间迟到的旧轮帧。
+    const QList<const QSignalSpy *> imageSpies{&imageSpy, &readySpy};
+    for (const QSignalSpy *spy : imageSpies) {
+        for (int i = 0; i < spy->count(); ++i) {
+            const QList<QVariant> &arguments = spy->at(i);
+            QCOMPARE(arguments.size(), 3);
+            bool converted = false;
+            const quint64 generation = arguments.at(2).toULongLong(&converted);
+            QVERIFY(converted);
+            QVERIFY(generation > 0);
+            QVERIFY(generation <= exec.executionGeneration());
+        }
+    }
 }
 
 // P0：判 NG 但结果有效的轮次，结果快照与下游数据必须是**本轮**的，不能是上一轮旧值。

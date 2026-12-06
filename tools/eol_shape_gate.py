@@ -82,7 +82,10 @@ import sys
 # tests/reliability_regression_test.cpp，由编辑工具以 LF 落盘；tracked 同步到 766。
 # Re-frozen at 2026-11-29 231 -> 230：AH6 新增的 include/ImageFileFilter.h 在工作树被归一化为 CRLF，
 # 实际 LF 文件数回到 230；冻结值跟随真实工作树形态。
-EXPECTED_TOOL_WRITTEN = 230
+# Re-frozen at 2026-12-03 230 -> 255：HEAD 5c80b03 的 M1 契约提交新增 31 个已跟踪文件，
+# 其中 25 个按仓库工具链形态以 LF 落盘（tracked 767->798, tool_written 230->255）。
+# 本轮未写任何既有文件的行尾；这是跟随新提交文件集合的重冻结，不是放宽门禁。
+EXPECTED_TOOL_WRITTEN = 255
 TAG = "EOL"
 
 

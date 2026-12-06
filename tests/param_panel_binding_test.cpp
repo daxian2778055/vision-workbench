@@ -52,6 +52,7 @@
 #include <QPlainTextEdit>
 #include <QTextEdit>
 #include <QWidget>
+#include "PortDataType.h"
 #include <QFormLayout>
 #include <QVBoxLayout>
 #include <QSet>
@@ -2204,12 +2205,20 @@ void ParamPanelBindingTest::testNodeDescriptorExposesParamsResultsPortsAndThread
 
     bool sawInput = false;
     bool sawOutput = false;
+    bool sawTypedOutput = false;
     for (const NodePortDescriptor &port : descriptor.ports) {
-        sawInput |= port.direction == NodePortDescriptor::Direction::Input;
-        sawOutput |= port.direction == NodePortDescriptor::Direction::Output;
+        sawInput |= port.direction == NodePortDescriptor::Direction::Input
+                    && port.name == QStringLiteral("输入图像")
+                    && port.type == PortDataType::Image;
+        sawOutput |= port.direction == NodePortDescriptor::Direction::Output
+                     && port.name == QStringLiteral("输出");
+        sawTypedOutput |= port.direction == NodePortDescriptor::Direction::Output
+                          && port.name == QStringLiteral("输出")
+                          && port.type == PortDataType::Image;
     }
     QVERIFY(sawInput);
     QVERIFY(sawOutput);
+    QVERIFY2(sawTypedOutput, "输出端口必须带上自身类型，不能只写主端口类型或漏写");
 
     TcpCommNode communicationNode;
     communicationNode.init();

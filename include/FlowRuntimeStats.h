@@ -2,6 +2,8 @@
 
 #include <QHash>
 #include <QString>
+#include <QVector>
+#include <QJsonObject>
 
 /// 单节点运行统计（累计值，供现场长跑诊断）
 struct NodeRuntimeStat
@@ -12,6 +14,36 @@ struct NodeRuntimeStat
     qint64  totalMs = 0;      ///< 累计执行耗时
     qint64  maxMs = 0;        ///< 单次最大耗时
 };
+
+/// OP-070：单个阶段的原始样本（微秒）。只在显式开启分段画像时记录，
+/// 默认关闭以避免 QVector 追加与计时进入生产热路径。
+struct PhaseProfile
+{
+    QString phase;
+    quint64 calls = 0;
+    QVector<qint64> samplesUs;
+    qint64 totalUs = 0;
+    qint64 maxUs = 0;
+    bool samplesTruncated = false;  ///< 达到样本上限后只继续累计 calls/total/max
+};
+
+/// 分段汇总：count/total/mean/p50/p95/p99/max；分位数使用最近秩，不插值。
+struct PhaseProfileSummary
+{
+    QString phase;
+    quint64 calls = 0;
+    qint64 totalUs = 0;
+    double meanUs = 0.0;
+    qint64 p50Us = 0;
+    qint64 p95Us = 0;
+    qint64 p99Us = 0;
+    qint64 maxUs = 0;
+    bool samplesTruncated = false;
+};
+
+/// 把一个阶段的原始样本汇总为可序列化结果；空样本返回 calls=0 的空汇总。
+PhaseProfileSummary summarizePhaseProfile(const PhaseProfile &profile);
+QJsonObject phaseProfileToJson(const PhaseProfileSummary &summary);
 
 /// 流程运行期统计：轮次 / 每节点耗时与失败 / 进程句柄与内存。
 ///
@@ -34,6 +66,9 @@ public:
     // ---- 节点级 ----
     QHash<QString, NodeRuntimeStat> nodes;  ///< 节点全名 -> 统计
 
+    // ---- OP-070 分段画像（仅显式开启时非空）----
+    QHash<QString, PhaseProfile> phases;
+
     void reset();
 
     /// 采样当前进程资源（Windows 生效；其它平台置 0）
@@ -49,6 +84,8 @@ public:
     void onNodeExecuted(const QString &nodeName, bool success, qint64 elapsedMs);
     void onNodeSkipped(const QString &nodeName);
     void onRoundFinished(qint64 roundMs, bool hadFailure);
+    /// OP-070：记录一个阶段样本（微秒）；phase 使用固定 ASCII 键，便于脚本跨版本解析。
+    void onPhaseSample(const QString &phase, qint64 elapsedUs);
 
 private:
     static QString formatBytes(quint64 bytes);

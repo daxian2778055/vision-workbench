@@ -1,0 +1,914 @@
+// OP-023：标杆六类输入的新旧差异报告与独立真值核对。
+// 旧链 = ProjectManager 真加载 + FlowExecutor + roundFinished；新链 = ExecutionPlan/ReplayChain
+// + OP-021 纯算子层 + OP-022 RoundResult。两链均只在内存/本地编码，不接设备、不双发。
+// 真值来自 tests/fixtures/w1/contract.json 与 README 的手算说明，冻结文件不改。
+#include <QtTest>
+#include <QDebug>
+#include <QFile>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QCryptographicHash>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <QObject>
+#include <QSharedPointer>
+#include <memory>
+#include <opencv2/imgcodecs.hpp>
+#include "ExecutionPlan.h"
+#include "NodeRegistry.h"
+#include "DataObject.h"
+#include "SendEvent.h"
+#include "ProjectPaths.h"
+#include "PureOperators.h"
+#include "RoundResult.h"
+#include "ProjectManager.h"
+#include "FlowExecutor.h"
+#include "FlowExecutorToken.h"
+#include "FlowScene.h"
+
+using namespace vfp::domain;
+
+namespace {
+
+/// 一行可比对结论：caseId + 链 + 期望/实际字段 + 诊断。
+struct InputCaseResult {
+    QString caseId;
+    QString chain;
+    QHash<QString, QVariant> expected;
+    QHash<QString, QVariant> actual;
+    QStringList diagnostics;
+};
+
+void printReport(const QVector<InputCaseResult> &rows)
+{
+    for (const auto &r : rows) {
+        for (auto it = r.expected.constBegin(); it != r.expected.constEnd(); ++it) {
+            const QVariant actual = r.actual.value(it.key());
+            const bool same = actual.isValid() && actual == it.value();
+            qInfo().noquote() << QStringLiteral("[OP023] case=%1 chain=%2 field=%3 expected=%4 actual=%5 verdict=%6")
+                                     .arg(r.caseId, r.chain, it.key(), it.value().toString(),
+                                          actual.isValid() ? actual.toString()
+                                                           : QStringLiteral("<missing>"),
+                                          same ? QStringLiteral("MATCH") : QStringLiteral("DIFF"));
+        }
+        for (const auto &d : r.diagnostics)
+            qInfo().noquote() << QStringLiteral("[OP023] case=%1 chain=%2 note=%3")
+                                     .arg(r.caseId, r.chain, d);
+    }
+}
+
+bool allMatch(const QVector<InputCaseResult> &rows)
+{
+    for (const auto &r : rows) {
+        for (auto it = r.expected.constBegin(); it != r.expected.constEnd(); ++it) {
+            if (!r.actual.contains(it.key()) || r.actual.value(it.key()) != it.value())
+                return false;
+        }
+    }
+    return true;
+}
+
+QByteArray packHex(const QJsonArray &fields, const QVariantMap &values)
+{
+    BytePackSendEvent event(QStringLiteral("op023-local-encode"), QStringLiteral("unused"));
+    auto json = event.toJson();
+    json[QStringLiteral("fields")] = fields;
+    event.fromJson(json);
+    return event.packData(values);
+}
+
+struct ReplayChain {
+    QObject owner;
+    QHash<NodeUid, NodeBase *> nodes;
+    QHash<NodeUid, QSharedPointer<DataObject>> outputs;
+    explicit ReplayChain(const ExecutionPlan &plan)
+    {
+        for (const auto &p : plan.nodes) {
+            NodeBase *n = NodeRegistry::instance().createById(p.typeId, &owner);
+            if (!n) continue;
+            n->init();
+            n->setProperty("vfpNodeTypeId", p.typeId);
+            for (auto it = p.params.constBegin(); it != p.params.constEnd(); ++it)
+                n->setParam(it.key(), it.value().toVariant());
+            nodes.insert(p.uid, n);
+        }
+    }
+
+    bool runRound(const ExecutionPlan &plan)
+    {
+        outputs.clear();
+        for (const auto &p : plan.nodes) {
+            NodeBase *n = nodes.value(p.uid, nullptr);
+            if (!n) return false;
+            n->setInputData(0, QSharedPointer<DataObject>());
+            for (const auto &b : plan.bindings) {
+                if (b.to != p.uid || b.logicalSlot) continue;
+                n->setInputData(b.toPort, outputs.value(b.from));
+            }
+            const QMap<int, NodeBase::InputBinding> oldBindings = n->inputBindings();
+            for (auto it = oldBindings.constBegin(); it != oldBindings.constEnd(); ++it)
+                n->clearInputBinding(it.key());
+            for (const auto &b : plan.bindings) {
+                if (b.to != p.uid || !b.logicalSlot) continue;
+                const int sourceModuleId = plan.nodes[planNodeIndex(plan, b.from)].moduleId;
+                n->setInputBinding(b.toPort, sourceModuleId, b.fromPort);
+                n->setInputData(b.toPort, outputs.value(b.from));
+            }
+            n->setEnabled(p.enabled);
+            if (!p.enabled) {
+                n->setOutputData(0, n->getInputData(0));
+                outputs.insert(p.uid, n->getOutputData(0));
+                continue;
+            }
+            if (!n->execute())
+                return false;
+            outputs.insert(p.uid, n->getOutputData(0));
+        }
+        return true;
+    }
+};
+
+}   // namespace
+
+class Op023DiffReportTest : public QObject
+{
+    Q_OBJECT
+private slots:
+    void initTestCase();
+    void cleanupTestCase();
+    void okInputMatchesTruth();
+    void workpieceNgMatchesTruth();
+    void missingInputConcluded();
+    void fieldAnomalyConcluded();
+    void midStopConcluded();
+    void saveReloadConcluded();
+    void planBackendMatchesLegacyAndCanFallback();
+    void planBackendRejectsUnsupportedLoop();
+    void planBackendMatchesSelectedConditionalBranch();
+    void roundSnapshotCarriesTypedModuleVars();
+    void roundStartFatalErrorsTerminateWorker();
+    void planBackendDisabledNodePassesImageThrough();
+
+private:
+    QString m_fixtureDir;
+    QString m_projectPath;
+    QString m_anchor;
+    QString m_previousAnchor;
+    QJsonArray m_cases;
+    QJsonArray m_fields;
+    ExecutionPlan m_plan;
+
+    QHash<QString, QVariant> truthFor(const QString &caseId);
+    QHash<QString, QVariant> newChainFields(const QString &imageFile, bool &ok);
+    QHash<QString, QVariant> oldChainFields(const QString &imageFile, bool &ok, bool *passed);
+};
+
+void Op023DiffReportTest::initTestCase()
+{
+    registerAllNodes();
+    m_projectPath = QFINDTESTDATA("fixtures/w1/project.vfp");
+    m_fixtureDir = QFileInfo(m_projectPath).absolutePath();
+    m_anchor = m_projectPath;
+    const QString contractPath = QFINDTESTDATA("fixtures/w1/contract.json");
+    QFile file(contractPath);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto contract = QJsonDocument::fromJson(file.readAll()).object();
+    QCOMPARE(contract.value(QStringLiteral("version")).toInt(), 1);
+    m_cases = contract.value(QStringLiteral("cases")).toArray();
+    m_fields = contract.value(QStringLiteral("fields")).toArray();
+    QCOMPARE(m_cases.size(), qsizetype(3));
+    // 先核对冻结摘要，证明真值未被本轮改动
+    const QDir dir(m_fixtureDir);
+    QFile digestFile(dir.filePath(QStringLiteral("sha256.json")));
+    QVERIFY(digestFile.open(QIODevice::ReadOnly));
+    const auto digests = QJsonDocument::fromJson(digestFile.readAll()).object();
+    QCOMPARE(digests.size(), 5);
+    for (auto it = digests.constBegin(); it != digests.constEnd(); ++it) {
+        QFile input(dir.filePath(it.key()));
+        QVERIFY(input.open(QIODevice::ReadOnly));
+        QCOMPARE(QCryptographicHash::hash(input.readAll(), QCryptographicHash::Sha256).toHex(),
+                 it.value().toString().toLatin1());
+    }
+
+    QFile projectFile(m_projectPath);
+    QVERIFY(projectFile.open(QIODevice::ReadOnly));
+    const auto scene = QJsonDocument::fromJson(projectFile.readAll()).object()
+                           .value(QStringLiteral("scenes")).toArray().at(0).toObject();
+    ValidateConfig cfg;
+    cfg.isKnownTypeId = [](const QString &id) { return !id.isEmpty(); };
+    m_plan = compilePlan(fromLegacySceneJson(scene), cfg);
+    QVERIFY(validatePlan(m_plan));
+
+    m_previousAnchor = ProjectPaths::currentSchemeFilePath();
+    ProjectPaths::setCurrentSchemeFilePath(m_anchor);
+}
+
+void Op023DiffReportTest::cleanupTestCase()
+{
+    ProjectPaths::setCurrentSchemeFilePath(m_previousAnchor);
+}
+
+QHash<QString, QVariant> Op023DiffReportTest::truthFor(const QString &caseId)
+{
+    QHash<QString, QVariant> truth;
+    for (const auto &value : m_cases) {
+        const auto row = value.toObject();
+        if (row.value(QStringLiteral("id")).toString() != caseId)
+            continue;
+        // README 手算：至多一个 Blob，故 area == maxBlobArea
+        truth.insert(QStringLiteral("foregroundPixels"), row.value(QStringLiteral("area")).toInt());
+        truth.insert(QStringLiteral("maxBlobArea"), row.value(QStringLiteral("area")).toInt());
+        truth.insert(QStringLiteral("blobCount"), row.value(QStringLiteral("count")).toInt());
+        truth.insert(QStringLiteral("category"), row.value(QStringLiteral("category")).toString());
+        truth.insert(QStringLiteral("expectedHex"), row.value(QStringLiteral("expectedHex")).toString());
+        return truth;
+    }
+    return truth;
+}
+
+QHash<QString, QVariant> Op023DiffReportTest::newChainFields(const QString &imageFile, bool &ok)
+{
+    ok = false;
+    ReplayChain chain(m_plan);
+    NodeBase *source = chain.nodes.value(m_plan.nodes.first().uid);
+    if (!source) return {};
+    source->setParam(QStringLiteral("filePath"), imageFile);
+    if (!chain.runRound(m_plan))
+        return {};
+    NodeBase *threshold = chain.nodes.value(m_plan.nodes[1].uid);
+    NodeBase *blob = chain.nodes.value(m_plan.nodes[2].uid);
+    NodeBase *cls = chain.nodes.value(m_plan.nodes[3].uid);
+    auto clsOut = cls ? cls->getOutputData(0) : QSharedPointer<DataObject>();
+
+    QHash<int, QVariantMap> modules;
+    for (const auto &p : m_plan.nodes) {
+        NodeBase *node = chain.nodes.value(p.uid);
+        if (!node) continue;
+        QVariantMap vars;
+        for (const QString &key : node->getAllParamNames()) {
+            const QVariant value = node->getParam(key);
+            if (value.isValid() && !value.isNull()) vars.insert(key, value);
+        }
+        modules.insert(p.moduleId, vars);
+    }
+    const auto round = makeRoundResult(QStringLiteral("W1-RUN"), 1, QStringLiteral("W1"),
+                                       true, false, QVariantMap(), modules);
+
+    QHash<QString, QVariant> out;
+    out.insert(QStringLiteral("foregroundPixels"), threshold->getParam(QStringLiteral("foregroundPixels")).toInt());
+    out.insert(QStringLiteral("maxBlobArea"), blob->getParam(QStringLiteral("maxBlobArea")).toDouble());
+    out.insert(QStringLiteral("blobCount"), blob->getParam(QStringLiteral("blobCount")).toInt());
+    out.insert(QStringLiteral("category"), clsOut ? clsOut->getData().toString() : QVariant());
+    out.insert(QStringLiteral("expectedHex"),
+               QString::fromLatin1(packHex(m_fields, machineValues(round)).toHex()));
+    out.insert(QStringLiteral("runtimePassed"), round.passed);
+    ok = true;
+    return out;
+}
+
+QHash<QString, QVariant> Op023DiffReportTest::oldChainFields(const QString &imageFile, bool &ok,
+                                                             bool *passed)
+{
+    ok = false;
+    QTemporaryDir workspace;
+    if (!workspace.isValid()) return {};
+    const QString project = workspace.filePath(QStringLiteral("project.vfp"));
+    if (!QFile::copy(m_projectPath, project)) return {};
+
+    const QString prevAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restore = qScopeGuard([prevAnchor] { ProjectPaths::setCurrentSchemeFilePath(prevAnchor); });
+    ProjectPaths::setCurrentSchemeFilePath(project);
+
+    ProjectManager manager;
+    QList<FlowScene *> loaded;
+    if (!manager.loadProject(project, loaded) || loaded.size() != 1) return {};
+    std::unique_ptr<FlowScene> scene(loaded.first());
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *executor = token->executor();
+    executor->setFlowScene(scene.get());
+    executor->setFlowName(QStringLiteral("W1-v1"));
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+
+    QList<FlowRoundSnapshot> snapshots;
+    QObject receiver;
+    QObject::connect(executor, &FlowExecutor::roundFinished, &receiver,
+                     [&snapshots](const FlowRoundSnapshot &s) { snapshots.append(s); });
+
+    QMap<int, NodeBase *> nodes;
+    for (auto *node : scene->nodes()) nodes.insert(node->moduleId(), node);
+    // 旧链工程在临时工作区，图片用绝对路径，避免相对路径解析到空目录
+    nodes.value(1)->setParam(QStringLiteral("filePath"),
+                             QFileInfo(m_fixtureDir, imageFile).absoluteFilePath());
+    const bool started = executor->startExecution() == FlowExecutor::StartOutcome::Started;
+    if (started && !executor->wait(10000)) {
+        executor->stopExecution();
+        executor->wait(5000);
+    }
+    for (int waited = 0; waited < 5000 && snapshots.isEmpty(); waited += 20) {
+        QCoreApplication::processEvents();
+        QTest::qWait(20);
+    }
+    if (snapshots.isEmpty()) {
+        executor->setFlowScene(nullptr);
+        return {};
+    }
+    const auto snap = snapshots.last();
+    if (passed) *passed = snap.passed;
+
+    QHash<QString, QVariant> out;
+    out.insert(QStringLiteral("foregroundPixels"), nodes.value(2)->getParam(QStringLiteral("foregroundPixels")).toInt());
+    out.insert(QStringLiteral("maxBlobArea"), snap.payload.value(QStringLiteral("3.maxBlobArea")).toDouble());
+    out.insert(QStringLiteral("blobCount"), snap.payload.value(QStringLiteral("3.blobCount")).toInt());
+    auto clsOut = nodes.value(4)->getOutputData(0);
+    out.insert(QStringLiteral("category"), clsOut ? clsOut->getData().toString() : QVariant());
+    out.insert(QStringLiteral("expectedHex"), QString::fromLatin1(packHex(m_fields, snap.payload).toHex()));
+    out.insert(QStringLiteral("runtimePassed"), snap.passed);
+    executor->setFlowScene(nullptr);
+    ok = true;
+    return out;
+}
+
+void Op023DiffReportTest::okInputMatchesTruth()
+{
+    const auto truth = truthFor(QStringLiteral("ok"));
+    QVERIFY(!truth.isEmpty());
+    bool newOk = false;
+    bool oldOk = false;
+    const auto newActual = newChainFields(QStringLiteral("input-ok.pgm"), newOk);
+    bool oldPassed = false;
+    const auto oldActual = oldChainFields(QStringLiteral("input-ok.pgm"), oldOk, &oldPassed);
+    QVERIFY(newOk);
+    QVERIFY(oldOk);
+
+    const QVector<InputCaseResult> rows{
+        {QStringLiteral("ok"), QStringLiteral("new"), truth, newActual,
+         {QStringLiteral("new=ExecutionPlan+ReplayChain+pure operators")}},
+        {QStringLiteral("ok"), QStringLiteral("old"), truth, oldActual,
+         {QStringLiteral("old=ProjectManager+FlowExecutor+roundFinished")}}};
+    printReport(rows);
+    QVERIFY(allMatch(rows));
+    QVERIFY(oldPassed);
+}
+
+void Op023DiffReportTest::workpieceNgMatchesTruth()
+{
+    QVector<InputCaseResult> rows;
+    for (const auto &caseId : {QStringLiteral("ng-small"), QStringLiteral("ng-empty")}) {
+        const auto truth = truthFor(caseId);
+        QVERIFY(!truth.isEmpty());
+        QCOMPARE(truth.value(QStringLiteral("category")).toString(), QStringLiteral("NG"));
+        bool newOk = false;
+        bool oldOk = false;
+        const auto image = caseId == QStringLiteral("ng-small")
+                               ? QStringLiteral("input-ng.pgm")
+                               : QStringLiteral("input-empty.pgm");
+        const auto newActual = newChainFields(image, newOk);
+        bool oldPassed = false;
+        const auto oldActual = oldChainFields(image, oldOk, &oldPassed);
+        QVERIFY(newOk);
+        QVERIFY(oldOk);
+        QVERIFY(oldPassed);   // 工件 NG 不是运行失败
+        QStringList notes{QStringLiteral("workpiece NG is not a runtime fault")};
+        rows.append({caseId, QStringLiteral("new"), truth, newActual, notes});
+        rows.append({caseId, QStringLiteral("old"), truth, oldActual, notes});
+    }
+    printReport(rows);
+    QVERIFY(allMatch(rows));
+}
+
+void Op023DiffReportTest::missingInputConcluded()
+{
+    bool chainOk = true;
+    const auto actual = newChainFields(QStringLiteral("no-such-image.pgm"), chainOk);
+    QVERIFY(!chainOk);   // 本轮必须判红，不能沿用上轮值
+
+    QHash<QString, QVariant> expected;
+    expected.insert(QStringLiteral("roundFailed"), true);
+    const QVector<InputCaseResult> rows{
+        {QStringLiteral("missing-input"), QStringLiteral("new"), expected,
+         {{QStringLiteral("roundFailed"), !chainOk}},
+         {QStringLiteral("missing image must fail the round with non-empty lastError")}}};
+    printReport(rows);
+    QVERIFY(allMatch(rows));
+
+    ReplayChain chain(m_plan);
+    NodeBase *source = chain.nodes.value(m_plan.nodes.first().uid);
+    source->setParam(QStringLiteral("filePath"), QStringLiteral("no-such-image.pgm"));
+    QVERIFY(!chain.runRound(m_plan));
+    QVERIFY(!source->getParam(QStringLiteral("lastError")).toString().isEmpty());
+}
+
+void Op023DiffReportTest::fieldAnomalyConcluded()
+{
+    // 字段异常：缺键 / null 值都不能被编码成 0 字节；缺值不插键、不使用上一轮值。
+    QHash<int, QVariantMap> modules;
+    modules.insert(3, QVariantMap());   // 本轮无 maxBlobArea
+    const auto round = makeRoundResult(QStringLiteral("R1"), 1, QStringLiteral("W1"),
+                                       true, false, QVariantMap(), modules);
+    QVERIFY(!machineValues(round).contains(QStringLiteral("3.maxBlobArea")));
+
+    BytePackSendEvent event(QStringLiteral("op023-anomaly"), QStringLiteral("unused"));
+    auto json = event.toJson();
+    json[QStringLiteral("fields")] = m_fields;
+    event.fromJson(json);
+    const QByteArray missingKeyPacket = event.packData(machineValues(round));
+    const QVariantMap nullValue{{QStringLiteral("3.maxBlobArea"), QVariant()}};
+    const QByteArray nullPacket = event.packData(nullValue);
+
+    QHash<QString, QVariant> expected;
+    expected.insert(QStringLiteral("missingKeyBytes"), 0);
+    expected.insert(QStringLiteral("nullValueBytes"), 0);
+    const QVector<InputCaseResult> rows{
+        {QStringLiteral("field-anomaly"), QStringLiteral("new"), expected,
+         {{QStringLiteral("missingKeyBytes"), missingKeyPacket.size()},
+          {QStringLiteral("nullValueBytes"), nullPacket.size()}},
+         {QStringLiteral("missing key and null value must not be encoded as zero bytes")}}};
+    printReport(rows);
+    QVERIFY(allMatch(rows));
+    QVERIFY(missingKeyPacket.isEmpty());
+    QVERIFY(nullPacket.isEmpty());
+}
+
+void Op023DiffReportTest::midStopConcluded()
+{
+    // 中途停止：真正启动延时流程，在运行中停止并等待 worker 排空；
+    // 必须收到 aborted 快照且 passed=false，而不是只验证“停止前状态”和手工构造的契约。
+    const QString path = QFINDTESTDATA("fixtures/lifecycle/stop-v1.json");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto scenarios = QJsonDocument::fromJson(file.readAll()).object()
+                               .value(QStringLiteral("scenarios")).toArray();
+    QCOMPARE(scenarios.size(), qsizetype(3));
+
+    FlowScene scene;
+    auto *delay = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Delay"));
+    QVERIFY(delay);
+    delay->setParam(QStringLiteral("delayMs"), 3000);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *exec = token->executor();
+    exec->setFlowName(QStringLiteral("op023-mid-stop"));
+    exec->setFlowScene(&scene);
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    QList<FlowRoundSnapshot> snapshots;
+    QObject receiver;
+    QObject::connect(exec, &FlowExecutor::roundFinished, &receiver,
+                     [&snapshots](const FlowRoundSnapshot &s) { snapshots.append(s); });
+
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(exec->getState() == ExecutionState::Running, 2000);
+    exec->stopExecution();
+    QVERIFY(exec->wait(5000));
+    exec->setFlowScene(nullptr);
+    QCoreApplication::processEvents();
+
+    // 生命周期契约：Stopped 是停止请求已生效的瞬时态，worker 排空后回到 Idle。
+    QCOMPARE(exec->getState(), ExecutionState::Idle);
+    // 早退的中止轮可能根本不发 roundFinished；若发出，则必须是 aborted 且 passed=false。
+    // 两种形状都满足“不得产生 passed 汇总”，不能强求一定存在快照。
+    const bool passedRoundEmitted =
+        !snapshots.isEmpty() && snapshots.last().passed && !snapshots.last().aborted;
+    const bool abortedSnapshotValid = snapshots.isEmpty()
+        || (snapshots.last().aborted && !snapshots.last().passed);
+    QVERIFY(abortedSnapshotValid);
+    QVERIFY(!passedRoundEmitted);
+
+    if (!snapshots.isEmpty()) {
+        const FlowRoundSnapshot stopped = snapshots.last();
+        RoundResult result = makeRoundResultFromPayload(
+            QStringLiteral("old"), stopped.sequence, stopped.flowName, stopped.passed,
+            stopped.aborted, stopped.payload);
+        QVERIFY(result.aborted);
+        QVERIFY(!result.passed);
+    }
+
+    QHash<QString, QVariant> expected;
+    expected.insert(QStringLiteral("fixtureScenarios"), 3);
+    expected.insert(QStringLiteral("terminalIdle"), true);
+    expected.insert(QStringLiteral("noPassedRound"), true);
+    const QVector<InputCaseResult> rows{
+        {QStringLiteral("mid-stop"), QStringLiteral("old->RoundResult"), expected,
+         {{QStringLiteral("fixtureScenarios"), scenarios.size()},
+          {QStringLiteral("terminalIdle"), exec->getState() == ExecutionState::Idle},
+          {QStringLiteral("noPassedRound"), abortedSnapshotValid && !passedRoundEmitted}},
+         {QStringLiteral("real stop-during-delay round must not be passed")}}};
+    printReport(rows);
+    QVERIFY(allMatch(rows));
+}
+
+void Op023DiffReportTest::saveReloadConcluded()
+{
+    // 保存重载：真加载→保存→重开→从重开工程重编译→重放，与首轮逐字段一致。
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+    // 工程与图片必须在同一个方案目录：否则重开时相对路径会被目录外门禁拒载。
+    const QString sourceProject = workspace.filePath(QStringLiteral("project.vfp"));
+    const QString project = workspace.filePath(QStringLiteral("saved.vfp"));
+    const QDir dir(m_fixtureDir);
+    QVERIFY(QFile::copy(m_projectPath, sourceProject));
+    for (const auto &entry : m_cases) {
+        const QString image = entry.toObject().value(QStringLiteral("image")).toString();
+        QVERIFY(QFile::copy(dir.filePath(image), workspace.filePath(image)));
+    }
+
+    ProjectManager manager;
+    QList<FlowScene *> loaded;
+    const bool sourceLoaded = manager.loadProject(sourceProject, loaded);
+    if (!sourceLoaded) {
+        const auto st = manager.snapshotLoadState();
+        qInfo().noquote() << QStringLiteral("[OP023-DIAG] outside=%1 integrity=%2 note=%3 anchor=%4")
+                                 .arg(st.refusedForOutsidePaths).arg(st.refusedForIntegrity)
+                                 .arg(st.integrityNote).arg(st.schemeAnchorPath);
+    }
+    QVERIFY(sourceLoaded);
+    QCOMPARE(loaded.size(), 1);
+    std::unique_ptr<FlowScene> scene(loaded.first());
+    QCOMPARE(scene->nodes().size(), 4);
+    QCOMPARE(scene->connections().size(), 3);
+    QVERIFY(manager.saveProject(project, {scene.get()}));
+
+    QList<FlowScene *> reopened;
+    QVERIFY(manager.loadProject(project, reopened));
+    QCOMPARE(reopened.size(), 1);
+    std::unique_ptr<FlowScene> again(reopened.first());
+    QCOMPARE(again->nodes().size(), 4);
+    QCOMPARE(again->connections().size(), 3);
+
+    QFile file(project);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto sceneObj = QJsonDocument::fromJson(file.readAll()).object()
+                              .value(QStringLiteral("scenes")).toArray().at(0).toObject();
+    ValidateConfig cfg;
+    cfg.isKnownTypeId = [](const QString &id) { return !id.isEmpty(); };
+    const ExecutionPlan reloaded = compilePlan(fromLegacySceneJson(sceneObj), cfg);
+    QVERIFY(validatePlan(reloaded));
+
+    ReplayChain chain(reloaded);
+    NodeBase *source = chain.nodes.value(reloaded.nodes.first().uid);
+    source->setParam(QStringLiteral("filePath"), workspace.filePath(QStringLiteral("input-ok.pgm")));
+    QVERIFY(chain.runRound(reloaded));
+    NodeBase *threshold = nullptr;
+    NodeBase *blob = nullptr;
+    for (const auto &p : reloaded.nodes) {
+        if (p.typeId == QStringLiteral("OpencvThresholdNode"))
+            threshold = chain.nodes.value(p.uid);
+        else if (p.typeId == QStringLiteral("OpencvBlobNode"))
+            blob = chain.nodes.value(p.uid);
+    }
+    QVERIFY(threshold);
+    QVERIFY(blob);
+
+    const auto truth = truthFor(QStringLiteral("ok"));
+    QHash<QString, QVariant> expected;
+    expected.insert(QStringLiteral("nodes"), 4);
+    expected.insert(QStringLiteral("connections"), 3);
+    expected.insert(QStringLiteral("foregroundPixels"), truth.value(QStringLiteral("foregroundPixels")));
+    expected.insert(QStringLiteral("blobCount"), truth.value(QStringLiteral("blobCount")));
+    const QVector<InputCaseResult> rows{
+        {QStringLiteral("save-reload"), QStringLiteral("new"), expected,
+         {{QStringLiteral("nodes"), again->nodes().size()},
+          {QStringLiteral("connections"), again->connections().size()},
+          {QStringLiteral("foregroundPixels"), threshold->getParam(QStringLiteral("foregroundPixels")).toInt()},
+          {QStringLiteral("blobCount"), blob->getParam(QStringLiteral("blobCount")).toInt()}},
+         {QStringLiteral("recompiled plan from reopened project matches frozen truth")}}};
+    printReport(rows);
+    QVERIFY(allMatch(rows));
+}
+
+namespace {
+
+struct ExecutedRound {
+    bool started = false;
+    bool passed = false;
+    bool algorithmPassed = false;
+    bool aborted = false;
+    quint64 sequence = 0;
+    QVariantMap payload;
+    QHash<int, QVariantMap> moduleVars;
+    RoundResult roundResult;
+};
+
+ExecutedRound runOnceWithBackend(const QString &projectPath, const QString &imagePath,
+                                 bool planDriven, QString *error)
+{
+    ExecutedRound result;
+    QTemporaryDir workspace;
+    if (!workspace.isValid()) return result;
+    const QString project = workspace.filePath(QStringLiteral("project.vfp"));
+    if (!QFile::copy(projectPath, project)) return result;
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restore = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+    ProjectPaths::setCurrentSchemeFilePath(project);
+
+    ProjectManager manager;
+    QList<FlowScene *> loaded;
+    if (!manager.loadProject(project, loaded) || loaded.size() != 1) return result;
+    std::unique_ptr<FlowScene> scene(loaded.first());
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowScene(scene.get());
+    exec->setFlowName(QStringLiteral("OP024"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setPlanDrivenEnabled(planDriven);
+    for (NodeBase *node : scene->nodes())
+        if (node->moduleId() == 1) node->setParam(QStringLiteral("filePath"), imagePath);
+
+    QObject receiver;
+    QObject::connect(exec, &FlowExecutor::roundFinished, &receiver,
+                     [&result](const FlowRoundSnapshot &snapshot) {
+        result.started = true;
+        result.passed = snapshot.passed;
+        result.algorithmPassed = snapshot.algorithmPassed;
+        result.aborted = snapshot.aborted;
+        result.sequence = snapshot.sequence;
+        result.payload = snapshot.payload;
+        result.moduleVars = snapshot.moduleVars;
+        result.roundResult = snapshot.roundResult;
+    });
+    QObject::connect(exec, &FlowExecutor::executionError, &receiver,
+                     [error](const QString &message) { if (error) *error = message; });
+    if (exec->startExecution() != FlowExecutor::StartOutcome::Started) return result;
+    if (!exec->wait(10000)) {
+        exec->stopExecution();
+        exec->wait(5000);
+        return result;
+    }
+    for (int i = 0; i < 250 && !result.started; ++i) {
+        QCoreApplication::processEvents();
+        QTest::qWait(10);
+    }
+    exec->setFlowScene(nullptr);
+    return result;
+}
+
+} // namespace
+
+void Op023DiffReportTest::planBackendMatchesLegacyAndCanFallback()
+{
+    const QString image = QFileInfo(m_fixtureDir, QStringLiteral("input-ok.pgm")).absoluteFilePath();
+    QString oldError;
+    const ExecutedRound oldRound = runOnceWithBackend(m_projectPath, image, false, &oldError);
+    QVERIFY2(oldRound.started, qPrintable(oldError));
+    QVERIFY(oldRound.passed);
+    QCOMPARE(oldRound.payload.value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
+
+    QString planError;
+    const ExecutedRound planRound = runOnceWithBackend(m_projectPath, image, true, &planError);
+    QVERIFY2(planRound.started, qPrintable(planError));
+    QVERIFY(planRound.passed);
+    QCOMPARE(planRound.payload.value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
+    QCOMPARE(planRound.payload.value(QStringLiteral("3.blobCount")).toInt(), 1);
+    QCOMPARE(planRound.moduleVars.value(3).value(QStringLiteral("blobCount")).toInt(), 1);
+    QVERIFY(planRound.sequence > 0);
+}
+
+void Op023DiffReportTest::planBackendRejectsUnsupportedLoop()
+{
+    FlowScene scene;
+    auto *loop = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Loop"));
+    QVERIFY(loop);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowScene(&scene);
+    exec->setFlowName(QStringLiteral("OP024-loop-reject"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setPlanDrivenEnabled(true);
+    QString error;
+    QObject receiver;
+    QObject::connect(exec, &FlowExecutor::executionError, &receiver,
+                     [&error](const QString &message) { error = message; });
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec->wait(5000));
+    QCoreApplication::processEvents();
+    QVERIFY2(error.contains(QStringLiteral("循环")), qPrintable(error));
+    QVERIFY(exec->lastPlanDiagnostic().contains(QStringLiteral("循环")));
+    exec->setFlowScene(nullptr);
+
+    // 关闭开关即回退旧链：同一 Loop 不再被“计划不支持”拒绝。
+    exec->setPlanDrivenEnabled(false);
+    QVERIFY(!exec->planDrivenEnabled());
+}
+
+void Op023DiffReportTest::planBackendMatchesSelectedConditionalBranch()
+{
+    // OP-032：计划模式不再把所有拓扑节点无条件激活；条件节点执行后只激活其选中端口。
+    // 两条支路都用 FormulaNode，避免依赖图像；未选支路必须被跳过且不产生本轮结果键。
+    for (bool condition : {true, false}) {
+        FlowScene scene;
+        auto *conditionNode = scene.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                               QStringLiteral("If-Else"));
+        auto *trueNode = scene.createNode(NodeBase::LOGIC, QPointF(240, -100),
+                                          QStringLiteral("Formula"));
+        auto *falseNode = scene.createNode(NodeBase::LOGIC, QPointF(240, 100),
+                                           QStringLiteral("Formula"));
+        QVERIFY(conditionNode && trueNode && falseNode);
+        conditionNode->setParam(QStringLiteral("condition"), condition);
+        trueNode->setParam(QStringLiteral("expression"), QStringLiteral("11"));
+        falseNode->setParam(QStringLiteral("expression"), QStringLiteral("22"));
+        QVERIFY(scene.createConnection(conditionNode->outputPorts().value(1),
+                                       trueNode->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(conditionNode->outputPorts().value(2),
+                                       falseNode->inputPorts().first(), true));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowScene(&scene);
+        exec->setFlowName(QStringLiteral("OP032-conditional"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(true);
+        exec->setStatsLogIntervalMs(0);
+        QSignalSpy skipped(exec, &FlowExecutor::nodeSkipped);
+        QList<FlowRoundSnapshot> rounds;
+        QObject receiver;
+        QObject::connect(exec, &FlowExecutor::roundFinished, &receiver,
+                         [&rounds](const FlowRoundSnapshot &s) { rounds.append(s); });
+        QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(exec->wait(10000));
+        QTRY_VERIFY(!rounds.isEmpty());
+        const FlowRoundSnapshot &round = rounds.last();
+        QVERIFY2(round.algorithmPassed, qPrintable(exec->lastPlanDiagnostic()));
+
+        NodeBase *selected = condition ? trueNode : falseNode;
+        NodeBase *rejected = condition ? falseNode : trueNode;
+        const QString selectedKey = QStringLiteral("%1.value").arg(selected->moduleId());
+        const QString rejectedKey = QStringLiteral("%1.value").arg(rejected->moduleId());
+        QVERIFY2(round.payload.contains(selectedKey), "选中支路没有产生结果");
+        QVERIFY2(!round.payload.contains(rejectedKey), "未选支路的旧/新结果混入本轮");
+        bool rejectedSkipped = false;
+        for (int i = 0; i < skipped.count(); ++i) {
+            const auto node = skipped.at(i).at(0).value<QPointer<NodeBase>>();
+            if (node.data() == rejected)
+                rejectedSkipped = true;
+        }
+        QVERIFY2(rejectedSkipped, "未选支路应明确记录跳过");
+        exec->setFlowScene(nullptr);
+    }
+
+    // 两轮切换条件：第二轮改走另一支路时，上一轮支路的变量必须从本轮结果中消失。
+    {
+        FlowScene scene;
+        auto *conditionNode = scene.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                               QStringLiteral("If-Else"));
+        auto *trueNode = scene.createNode(NodeBase::LOGIC, QPointF(240, -100),
+                                          QStringLiteral("Formula"));
+        auto *falseNode = scene.createNode(NodeBase::LOGIC, QPointF(240, 100),
+                                           QStringLiteral("Formula"));
+        QVERIFY(conditionNode && trueNode && falseNode);
+        conditionNode->setParam(QStringLiteral("condition"), true);
+        trueNode->setParam(QStringLiteral("expression"), QStringLiteral("11"));
+        falseNode->setParam(QStringLiteral("expression"), QStringLiteral("22"));
+        QVERIFY(scene.createConnection(conditionNode->outputPorts().value(1),
+                                       trueNode->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(conditionNode->outputPorts().value(2),
+                                       falseNode->inputPorts().first(), true));
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowScene(&scene);
+        exec->setFlowName(QStringLiteral("OP032-branch-switch"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(true);
+        exec->setStatsLogIntervalMs(0);
+        QList<FlowRoundSnapshot> rounds;
+        QObject receiver;
+        QObject::connect(exec, &FlowExecutor::roundFinished, &receiver,
+                         [&rounds](const FlowRoundSnapshot &s) { rounds.append(s); });
+        for (int round = 0; round < 2; ++round) {
+            conditionNode->setParam(QStringLiteral("condition"), round == 0);
+            const int before = rounds.size();
+            QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+            QVERIFY(exec->wait(10000));
+            QTRY_COMPARE(rounds.size(), before + 1);
+            const auto &snapshot = rounds.last();
+            QVERIFY(snapshot.algorithmPassed);
+            NodeBase *selected = round == 0 ? trueNode : falseNode;
+            NodeBase *rejected = round == 0 ? falseNode : trueNode;
+            QVERIFY(snapshot.payload.contains(QStringLiteral("%1.value").arg(selected->moduleId())));
+            QVERIFY(!snapshot.payload.contains(QStringLiteral("%1.value").arg(rejected->moduleId())));
+        }
+        exec->setFlowScene(nullptr);
+    }
+}
+
+void Op023DiffReportTest::roundSnapshotCarriesTypedModuleVars()
+{
+    const QString image = QFileInfo(m_fixtureDir, QStringLiteral("input-ng.pgm")).absoluteFilePath();
+    QString error;
+    const ExecutedRound snapshot = runOnceWithBackend(m_projectPath, image, true, &error);
+    QVERIFY2(snapshot.started, qPrintable(error));
+    const RoundResult round = makeRoundResultFromPayload(
+        QStringLiteral("run"), snapshot.sequence, QStringLiteral("W1"), snapshot.algorithmPassed,
+        snapshot.aborted, snapshot.payload, {}, snapshot.moduleVars);
+    QCOMPARE(round.moduleVars.value(3).value(QStringLiteral("blobCount")).toInt(), 1);
+    QCOMPARE(round.values.value(QStringLiteral("3.maxBlobArea")).toInt(), 6);
+    QVERIFY(round.passed);
+    QCOMPARE(snapshot.roundResult.runId,
+             QStringLiteral("%1#%2").arg(snapshot.payload.value(QStringLiteral("flow.name")).toString())
+                 .arg(snapshot.sequence));
+    QCOMPARE(snapshot.roundResult.values, round.values);
+    QCOMPARE(snapshot.roundResult.passed, snapshot.algorithmPassed);
+    QCOMPARE(snapshot.payload.value(QStringLiteral("round.algorithmPassed")).toBool(),
+             snapshot.algorithmPassed);
+}
+
+void Op023DiffReportTest::roundStartFatalErrorsTerminateWorker()
+{
+    // 回归：轮首致命错误只 break 主循环时，状态仍是 Running，收尾会误判为“刚被重新启动”
+    // 并立即重入，导致 wait() 永不返回、错误信号重复刷屏。无场景与空场景都必须真正终止。
+    {
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowName(QStringLiteral("OP024-no-scene"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        int errors = 0;
+        QObject receiver;
+        QObject::connect(exec, &FlowExecutor::executionError, &receiver,
+                         [&errors](const QString &) { ++errors; });
+        QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY2(exec->wait(5000), "无场景轮首错误后工作线程未退出（疑似重入空转）");
+        QCoreApplication::processEvents();
+        QCOMPARE(errors, 1);
+    }
+    {
+        FlowScene scene;
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowScene(&scene);
+        exec->setFlowName(QStringLiteral("OP024-empty-scene"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY2(exec->wait(5000), "空场景轮首错误后工作线程未退出（疑似重入空转）");
+        exec->setFlowScene(nullptr);
+    }
+}
+
+void Op023DiffReportTest::planBackendDisabledNodePassesImageThrough()
+{
+    // 计划后端的最小禁用语义：跳过算法，0 号输入透传到 0 号输出，后继仍能消费图像。
+    // 这里禁用阈值节点；Blob 必须因此收到原图并得到与直连相同的面积 12。
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+    const QString project = workspace.filePath(QStringLiteral("project.vfp"));
+    QVERIFY(QFile::copy(m_projectPath, project));
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restore = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+    ProjectPaths::setCurrentSchemeFilePath(project);
+
+    ProjectManager manager;
+    QList<FlowScene *> loaded;
+    QVERIFY2(manager.loadProject(project, loaded) && loaded.size() == 1, "加载 W1 工程失败");
+    std::unique_ptr<FlowScene> scene(loaded.first());
+    NodeBase *threshold = nullptr;
+    NodeBase *imageSource = nullptr;
+    for (NodeBase *node : scene->nodes()) {
+        if (node->moduleId() == 1) {
+            imageSource = node;
+            node->setParam(QStringLiteral("filePath"),
+                           QFileInfo(m_fixtureDir, QStringLiteral("input-ok.pgm")).absoluteFilePath());
+        }
+        if (node->property("vfpNodeTypeId").toString() == QStringLiteral("OpencvThresholdNode"))
+            threshold = node;
+    }
+    if (!threshold) {
+        for (NodeBase *node : scene->nodes())
+            if (node->moduleId() == 2) threshold = node;
+    }
+    QVERIFY(imageSource);
+    QVERIFY(threshold);
+    threshold->setEnabled(false);
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowScene(scene.get());
+    exec->setFlowName(QStringLiteral("OP024-disabled-pass-through"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setPlanDrivenEnabled(true);
+    // 模块4 在本场景因订阅空值失败；关闭失败即停，确保拓扑序靠后的模块3 仍执行并可核对。
+    exec->setStopOnFailure(false);
+    QList<FlowRoundSnapshot> snapshots;
+    QObject receiver;
+    QObject::connect(exec, &FlowExecutor::roundFinished, &receiver,
+                      [&snapshots](const FlowRoundSnapshot &snapshot) { snapshots.append(snapshot); });
+    QString error;
+    QObject::connect(exec, &FlowExecutor::executionError, &receiver,
+                     [&error](const QString &message) { error = message; });
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec->wait(10000));
+    for (int i = 0; i < 100 && snapshots.isEmpty(); ++i) {
+        QCoreApplication::processEvents();
+        QTest::qWait(10);
+    }
+    exec->setFlowScene(nullptr);
+    QVERIFY2(!snapshots.isEmpty(), qPrintable(error));
+    // 模块4 仍订阅被禁用阈值的逻辑槽；首片不重写订阅，显式空输入应失败而不是读旧值。
+    // 本用例只验证模块3 已从阈值的 0 号透传端口拿到原图并算出 12/1。
+    QCOMPARE(snapshots.first().moduleVars.value(3).value(QStringLiteral("maxBlobArea")).toInt(), 12);
+    QCOMPARE(snapshots.first().moduleVars.value(3).value(QStringLiteral("blobCount")).toInt(), 1);
+}
+
+QTEST_MAIN(Op023DiffReportTest)
+#include "op023_diff_report_test.moc"

@@ -745,7 +745,9 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
         const auto info = m_deviceInfos.constFind(deviceName);
         QPointer<CommunicationNodeBase> node = m_devices.value(deviceName);
         if (info != m_deviceInfos.cend() && node) {
-            connected = info->isConnected;
+            // 缓存旗用于界面/诊断；发送前再读节点实时连接态（atomic），
+            // 避免断线事件排队期间把请求投给已断开的链路。
+            connected = info->isConnected && node->isConnected();
             if (connected && node->supportsRawSend()) {
                 supported = true;
                 // Keep removal from scheduling destruction until requestSend has posted

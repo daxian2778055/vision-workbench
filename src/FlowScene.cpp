@@ -11,6 +11,7 @@
 #include "ConnectionGraphicsItem.h"
 #include "ConnectionDragHelper.h"
 #include "ProjectManager.h"
+#include "PlanNodeFactory.h"
 #include "CommentGraphicsItem.h"
 #include "NodeGroupItem.h"
 #include "AppLog.h"
@@ -257,6 +258,9 @@ void FlowScene::adoptNode(NodeBase *node, const QPointF &pos)
     if (!node) return;
     if (node->property("vfpNodeUid").toString().isEmpty())
         node->setProperty("vfpNodeUid", vfp::domain::makeNodeUid());
+    // 与 createNode 同口径：归属必须绑定，否则载入/复制出的节点 flowSceneRef() 为空，
+    // 订阅下拉、变量引用菜单、ROI 撤销与运行期场景夹具都会静默失效。
+    node->setFlowSceneRef(this);
     node->setPosition(pos);
 
     // 创建图形项并加入场景
@@ -1567,12 +1571,11 @@ bool FlowScene::applyGraphDocument(const vfp::domain::GraphDocument &document,
                                   QString *error)
 {
     if (error) error->clear();
-    vfp::domain::ValidateConfig config;
-    config.isKnownTypeId = [](const QString &typeId) {
-        return NodeRegistry::instance().findById(typeId) != nullptr;
-    };
+    const vfp::domain::ValidateConfig config =
+        vfp::domain::makeRegistryValidateConfig(document);
     const auto issues = vfp::domain::validate(document, config);
     if (!issues.isEmpty()) {
+        // 端口查询失败（未知类型/描述为空）已由类型检查覆盖；这里不做静默降级。
         if (error) *error = issues.first().message;
         return false;
     }
@@ -1610,6 +1613,8 @@ bool FlowScene::applyGraphDocument(const vfp::domain::GraphDocument &document,
         }
     }
 
+    // 所有前置校验通过后才记一次撤销点：失败的投影不应污染撤销栈。
+    recordUndo();
     projectManager.sceneFromJson(sceneJson, this);
     return true;
 }

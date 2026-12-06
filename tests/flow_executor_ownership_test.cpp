@@ -42,6 +42,7 @@ private slots:
     void testAliveBlockPerSceneBindingServe();  // ⑧ 段二：每场景自代各自的块（在世服务面，死亡面由⑦照管）
 void testAliveBlockBoundViaProductionSetFlowScene();  // ⑨ 段三：生产 setFlowScene 自带 bind（发布合同语义半边；红臂靶）
     void testSameSceneRebindSkipsCacheChurn();  // ⑩ 段四·U-217：同场景重绑不走慢路径（切页对运行中执行器的竞态源）
+    void testRepeatedStopAndRestartStayTerminalConsistent();  // OP-030：重复停止/再启动状态机
 };
 
 void FlowExecutorOwnershipTest::testCurrentSingletonLifecycle()
@@ -292,18 +293,60 @@ void FlowExecutorOwnershipTest::testSameSceneRebindSkipsCacheChurn()
     QCOMPARE(late->ownerToken(), token);
     QCOMPARE(FlowExecutor::current(), exec);   // 最近激活执行器登记照旧
 
-    // 跨场景换绑与解绑仍走慢路径（清空语义属它们）：计数继续自增。
+    // 跨场景换绑与解绑仍走慢路径（清空语义属它们）：计数继续自增，绑定代次同样递增；
+    // 同场景重绑不递增，防止把仍在队列里的同场景轮次误判为陈旧。
+    const quint64 firstGeneration = exec->sceneBindingGeneration();
     FlowScene other;
     exec->setFlowScene(&other);
     QCOMPARE(exec->graphCacheClearCount(), afterFirst + 1);
+    QCOMPARE(exec->sceneBindingGeneration(), firstGeneration + 1);
     exec->setFlowScene(nullptr);
     QCOMPARE(exec->graphCacheClearCount(), afterFirst + 2);
+    QCOMPARE(exec->sceneBindingGeneration(), firstGeneration + 2);
 
     // 复绑任意新场景后，同场景幂等再走快速路（换场景后的第一次重绑必须先慢一次）：
     exec->setFlowScene(&scene);
     QCOMPARE(exec->graphCacheClearCount(), afterFirst + 3);
+    QCOMPARE(exec->sceneBindingGeneration(), firstGeneration + 3);
     exec->setFlowScene(&scene);
     QCOMPARE(exec->graphCacheClearCount(), afterFirst + 3);
+    QCOMPARE(exec->sceneBindingGeneration(), firstGeneration + 3);
+}
+
+void FlowExecutorOwnershipTest::testRepeatedStopAndRestartStayTerminalConsistent()
+{
+    // OP-030：重复停止必须幂等且不破坏后续再启动；停止后的终态由 worker 收口为 Idle，
+    // Stopped 只是请求后的瞬时态。用单节点 0ms 延时跑两轮，避免依赖固定 sleep 窗口。
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("stop_repeat"));
+    QVERIFY(node);
+    node->setParam(QStringLiteral("delayMs"), 0);
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowScene(&scene);
+    exec->setFlowName(QStringLiteral("stop_repeat_flow"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setStatsLogIntervalMs(0);
+
+    for (int round = 0; round < 2; ++round) {
+        QSignalSpy finished(exec, &FlowExecutor::executionFinished);
+        QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(exec->wait(10000));
+        QTRY_VERIFY(finished.count() >= 1);
+        QCOMPARE(exec->getState(), ExecutionState::Idle);
+
+        // 已停止/空闲后重复停止不得让状态卡死或阻止下一轮启动。
+        exec->stopExecution();
+        exec->stopExecution();
+        exec->stopExecution();
+        QVERIFY(exec->allowsGraphEditing());
+        QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(exec->wait(10000));
+        QTRY_VERIFY(finished.count() >= 2);
+        QCOMPARE(exec->getState(), ExecutionState::Idle);
+    }
+    exec->setFlowScene(nullptr);
 }
 
 QTEST_MAIN(FlowExecutorOwnershipTest)

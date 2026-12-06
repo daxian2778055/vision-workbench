@@ -28,6 +28,7 @@
 #include "CommunicationManager.h"
 #include "DataObject.h"
 #include "FlowExecutor.h"
+#include "RoundResult.h"
 #include "FlowExecutorToken.h"
 #include "FlowScene.h"
 #include "ProjectManager.h"
@@ -101,7 +102,8 @@ void installRoundReporting(FlowExecutor *ex, CommunicationManager *cm)
 {
     ex->setRoundReportHandler([cm](const FlowRoundSnapshot &snapshot,
                                    const std::shared_ptr<FlowRunContext> &flow) {
-        return cm->postEnabledSendEvents(snapshot.payload, snapshot.flowName, flow);
+        return cm->postEnabledSendEvents(vfp::domain::machineValues(snapshot.roundResult),
+                                         snapshot.flowName, flow);
     });
 }
 }
@@ -115,6 +117,7 @@ private slots:
         SessionManager::instance()->setWritesBlocked(false);
     }
     void cleanupTestCase() { AppDatabase::instance()->initialize(QString()); }
+    void roundSummaryGoesThroughInjectedStoragePort();
     void queuedRoundsKeepTheirOwnValues();
     void concurrentFlowsKeepTheirOwnVariables();
     void failedRoundDoesNotReportUnexecutedNodes();
@@ -170,6 +173,66 @@ private slots:
 private:
     QTemporaryDir m_tempDir;
 };
+
+void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
+{
+    // OP-022：轮末批次必须经唯一存储端口投递；汇总行来自同一份冻结 RoundResult，
+    // 且发送/上报失败只影响 finalPassed，不改写 algorithmPassed/passed。
+    class CaptureSink final : public vfp::ports::IRoundInspectionSink {
+    public:
+        bool flushRoundRecords(const vfp::domain::RoundResult &round, const QString &path,
+                               const QList<InspectionRecord> &records, QString *) override
+        {
+            dbPath = path;
+            batches.append(records);
+            rounds.append(round);
+            return true;
+        }
+        QString dbPath;
+        QList<QList<InspectionRecord>> batches;
+        QList<vfp::domain::RoundResult> rounds;
+    } sink;
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("storage-port"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    // 模拟自动上报未入队：algorithmPassed 仍为 true，最终汇总必须为 NG。
+    ex->setRoundReportHandler([](const FlowRoundSnapshot &,
+                                 const std::shared_ptr<FlowRunContext> &) { return false; });
+
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCOMPARE(sink.batches.size(), 1);
+    const QList<InspectionRecord> &batch = sink.batches.first();
+    QVERIFY(batch.size() >= 2);   // 节点记录 + 整轮汇总
+    const InspectionRecord &summary = batch.last();
+    QCOMPARE(summary.nodeName, kRoundSummaryNodeName);
+    QCOMPARE(summary.flowName, QStringLiteral("storage-port"));
+    QVERIFY(!summary.passed);
+    QCOMPARE(summary.value, QStringLiteral("NG"));
+    QVERIFY(!sink.dbPath.isEmpty());   // 端口收到既有 DB 路径，不新增协议/配置
+    // 端口收到的轮次身份与快照同源：同一个 runId/roundId，缺值不回退。
+    QCOMPARE(sink.rounds.size(), 1);
+    QCOMPARE(sink.rounds.first().flowName, QStringLiteral("storage-port"));
+    QVERIFY(!sink.rounds.first().runId.isEmpty());
+    QCOMPARE(sink.rounds.first().roundId, quint64(1));
+
+    const auto snapshot = rounds.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(snapshot.algorithmPassed);
+    QVERIFY(!snapshot.passed);
+    QVERIFY(snapshot.roundResult.passed);
+    QVERIFY(!snapshot.roundResult.finalPassed);
+    ex->setInspectionSink(nullptr);
+    ex->setFlowScene(nullptr);
+}
 
 void ReliabilityRegressionTest::queuedRoundsKeepTheirOwnValues()
 {
@@ -260,6 +323,10 @@ void ReliabilityRegressionTest::concurrentFlowsKeepTheirOwnVariables()
     for (const auto &s : received) {
         const int offset = s.flowName == QStringLiteral("A") ? 100 : 200;
         QCOMPARE(s.payload.value(QStringLiteral("7.result")).toInt(), offset + int(s.sequence));
+        QCOMPARE(s.sceneBindingGeneration,
+                 s.flowName == QStringLiteral("A")
+                     ? ta->executor()->sceneBindingGeneration()
+                     : tb->executor()->sceneBindingGeneration());
     }
 }
 
@@ -431,7 +498,9 @@ void ReliabilityRegressionTest::reportingAndSdkWiringGuards()
     QVERIFY(main.open(QIODevice::ReadOnly));
     const auto mainSource = main.readAll();
     QVERIFY(mainSource.contains("setRoundReportHandler("));
-    QVERIFY(mainSource.contains("postEnabledSendEvents(snapshot.payload, snapshot.flowName, flow)"));
+    // OP-022：自动上报从同一份冻结 RoundResult 重建机器键，仍是唯一 postEnabledSendEvents 入口。
+    QVERIFY(mainSource.contains("postEnabledSendEvents("));
+    QVERIFY(mainSource.contains("machineValues(snapshot.roundResult)"));
     QVERIFY(mainSource.contains("renameSendEventFlow(oldName, name)"));
     QVERIFY(!mainSource.contains("m_sendEventFirePending"));
     QFile executor(QStringLiteral(SRC_DIR "/src/FlowExecutor.cpp"));
@@ -640,7 +709,9 @@ void ReliabilityRegressionTest::reportHandlerRejectionIsNg()
     ex->startExecution();
     QVERIFY(ex->wait(5000));
     QTRY_COMPARE(rounds.size(), 1);
-    QVERIFY(!qvariant_cast<FlowRoundSnapshot>(rounds[0][0]).passed);
+    const FlowRoundSnapshot snapshot = qvariant_cast<FlowRoundSnapshot>(rounds[0][0]);
+    QVERIFY(!snapshot.passed);                 // 上报未入队：最终轮次 NG
+    QVERIFY(snapshot.algorithmPassed);         // 但纯算法结果仍为 OK（OP-022 分离口径）
     QCOMPARE(ex->runtimeStats().failedRounds, quint64(1));
 }
 
@@ -1119,7 +1190,9 @@ void ReliabilityRegressionTest::bytePackEditorValidatesPacketExtent()
     // 已被 Strict 拒绝的配置，onAddField 会先撞同一处布局判据，只弹一次；
     // 未被拒绝但超上限的配置才走固定值/范围弹窗。
     if (!uiValid) {
-        QVERIFY(warnings >= warningsBefore);   // 布局判据与固定值校验都可能给出提示
+        // 必须是严格增加：非法配置在 onAddField 至少要弹一次布局/固定值提示，
+        // 原来写成 >= warningsBefore 是恒真，等于没有断言。
+        QVERIFY2(warnings > warningsBefore, "non-ui-valid row produced no warning");
     } else {
         QCOMPARE(warnings, warningsBefore + (canAdd ? 0 : 1));
     }
@@ -1216,6 +1289,8 @@ void ReliabilityRegressionTest::bytePackLayoutSurvivesEditorAndReload()
     QVERIFY(checkReload(event));
     // 本用例钉的是"旧方案无定位标志"的兼容行为，显式标记事件为 Legacy，
     // 避免 Strict 新配置口径把顺序模式下的 offset 判为无效而弹出模态框。
+    // 新事件（默认 v2/Strict）的编辑器确认路径由 bytePackNumericTypes 与
+    // bytePackEditorValidatesPacketExtent 的 uiValid=true 行覆盖，不靠这里。
     event.setProperty("vfpLayoutVersion", 1);
     SendEventEditDialog dialog(&event);
     QVERIFY(QMetaObject::invokeMethod(&dialog, "onAccept", Qt::DirectConnection));
@@ -1958,6 +2033,13 @@ void ReliabilityRegressionTest::bytePackSharedValidation()
         }
     }
     QVERIFY(shortWidth > 0 && overlap > 0 && implicit > 0);
+
+    // 旧语义兼容：顺序模式下负 offset 被忽略，按高水位落位，不能让整包失败
+    qsizetype legacyPos = -1, legacyWidth = 0;
+    QVERIFY(BytePack::resolvePosition(-5, 0, QStringLiteral("byte"), false, 0,
+                                      legacyPos, legacyWidth, legacy));
+    QCOMPARE(legacyPos, qsizetype(0));
+    QCOMPARE(legacyWidth, qsizetype(1));
 
     // 版本标记成对：程序化新建写 2；无版本的历史 JSON 读回 Legacy
     BytePackSendEvent event(QStringLiteral("LAYOUT_V2"), QStringLiteral("unused"));

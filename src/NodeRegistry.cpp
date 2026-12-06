@@ -1,4 +1,6 @@
 #include "NodeRegistry.h"
+#include <exception>
+#include "AppLog.h"
 #include "MvsImageSourceNode.h"
 #include "HalconImageSourceNode.h"
 #include "ColorConversionNode.h"
@@ -746,21 +748,28 @@ NodeDescriptor NodeRegistry::describeById(const QString &id) const
     if (!reg || !reg->factory)
         return {};
 
-    NodeBase *node = reg->factory(nullptr);
+    // init() 是生产初始化入口（可能建端口/资源）；临时节点用 QScopedPointer 管理，
+    // 异常时也绝不泄漏，并保留失败可观测（返回空描述而非吞异常）。
+    QScopedPointer<NodeBase> node(reg->factory(nullptr));
     if (!node)
         return {};
 
     node->setProperty("vfpNodeTypeId", reg->id);
     if (node->name().isEmpty())
         node->setName(reg->displayName);
-    node->init();
-
-    NodeDescriptor descriptor = node->descriptor();
-    descriptor.id = reg->id;
-    descriptor.displayName = reg->displayName;
-    descriptor.category = static_cast<int>(reg->category);
-    delete node;
-    return descriptor;
+    try {
+        node->init();
+        NodeDescriptor descriptor = node->descriptor();
+        descriptor.id = reg->id;
+        descriptor.displayName = reg->displayName;
+        descriptor.category = static_cast<int>(reg->category);
+        return descriptor;
+    } catch (const std::exception &e) {
+        VFP_DEBUG << "describeById: init/descriptor failed:" << reg->id << e.what();
+    } catch (...) {
+        VFP_DEBUG << "describeById: unknown init/descriptor failure:" << reg->id;
+    }
+    return {};
 }
 
 bool NodeRegistry::matchesSearchKeyword(const NodeRegistration &reg, const QString &keyword)

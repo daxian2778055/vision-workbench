@@ -14,7 +14,7 @@
   INV3 相机线程池任务的生命周期（2026-10-25 复核 P2-3：关相机与在飞任务抢句柄）
        CameraOperationTask 必须进出 CameraTaskLedger，且 closeCamera 拆句柄前必须
        waitDrained（先关闸再排空；超时跳过关闭），否则就是 use-after-free。
-  INV4 M1 接口前置（OP-007/ADR-001/002/003/004）：候选 domain 头不得依赖 GUI；
+  INV6 M1 接口前置（OP-007/ADR-001/002/003/004）：候选 domain 头不得依赖 GUI；
        注册表稳定类型 ID 必须非空且唯一；schema 版本不得低于冻结的 W1 夹具；
        FlowRoundSnapshot 只带值字段，不得携带 NodeBase/QWidget 指针。
 
@@ -250,6 +250,40 @@ void YyyNode::run(bool)
             problems.append("arm7_dead")
             out("[ELW] selftest_arm7=FAIL(未注册的局部 spec 仍判绿：判据被放得太宽)")
 
+    def make_m1_repo(root, header_text, schema):
+        os.makedirs(os.path.join(root, "include"), exist_ok=True)
+        os.makedirs(os.path.join(root, "src"), exist_ok=True)
+        os.makedirs(os.path.join(root, "tests", "fixtures", "w1"), exist_ok=True)
+        with open(os.path.join(root, "include", "BytePackLayout.h"), "w", encoding="utf-8") as fh:
+            fh.write(header_text)
+        with open(os.path.join(root, "src", "NodeRegistry.cpp"), "w", encoding="utf-8") as fh:
+            fh.write('VFP_REG(AlphaNode, "AlphaNode", "a", "A", 1, "g")\n')
+        with open(os.path.join(root, "src", "ProjectManager.cpp"), "w", encoding="utf-8") as fh:
+            fh.write("constexpr int kProjectSchemaVersion = %d;\n" % schema)
+        with open(os.path.join(root, "tests", "fixtures", "w1", "project.vfp"), "w",
+                  encoding="utf-8") as fh:
+            fh.write('{"schemaVersion": 2}')
+        with open(os.path.join(root, "include", "FlowExecutor.h"), "w", encoding="utf-8") as fh:
+            fh.write("struct FlowRoundSnapshot { QString flowName; };\n")
+
+    with tempfile.TemporaryDirectory(prefix="vfp_elw_st8_") as tmp:
+        make_m1_repo(tmp, "#include <QtWidgets/QWidget>\n", 2)
+        f8 = check_m1_contract(tmp)
+        if any("m1_domain_gui_dependency" in x for x in f8):
+            out("[ELW] selftest_arm8=ok(带命名空间前缀的 GUI include 判红)")
+        else:
+            problems.append("arm8_dead")
+            out("[ELW] selftest_arm8=FAIL(带命名空间前缀的 GUI include 仍判绿)")
+
+    with tempfile.TemporaryDirectory(prefix="vfp_elw_st9_") as tmp:
+        make_m1_repo(tmp, "#pragma once\n", 1)
+        f9 = check_m1_contract(tmp)
+        if any("m1_schema_regressed" in x for x in f9):
+            out("[ELW] selftest_arm9=ok(schema 版本回退判红)")
+        else:
+            problems.append("arm9_dead")
+            out("[ELW] selftest_arm9=FAIL(schema 版本回退仍判绿)")
+
     return problems
 
 
@@ -482,17 +516,21 @@ M1_DOMAIN_HEADERS = [
     os.path.join("include", "ProjectPaths.h"),
     os.path.join("include", "BytePackLayout.h"),
     os.path.join("include", "GraphDocument.h"),
+    os.path.join("include", "ExecutionPlan.h"),
+    os.path.join("include", "RoundResult.h"),
+    os.path.join("include", "RoundSummaryRecord.h"),
 ]
 M1_GUI_INCLUDE_RX = re.compile(
-    r'^\s*#include\s*[<"](?:QWidget|QGraphicsScene|QGraphicsView|QGraphicsItem|'
-    r'MainWindow|HalconWindow|NodeBase)[>"]', re.M)
+    r'^\s*#include\s*[<"](?:[A-Za-z_][\w]*/)*(?:QWidget|QGraphicsScene|QGraphicsView|'
+    r'QGraphicsItem|QGraphicsScene|MainWindow|HalconWindow|NodeBase)[>"]', re.M)
 M1_VFP_REG_RX = re.compile(r'^\s*VFP_REG\(\s*\w+\s*,\s*"([^"]+)"', re.M)
 M1_SCHEMA_RX = re.compile(r'kProjectSchemaVersion\s*=\s*(\d+)')
+M1_FROZEN_SCHEMA_FIXTURE = os.path.join("tests", "fixtures", "w1", "project.vfp")
 M1_SNAPSHOT_RX = re.compile(r'struct\s+FlowRoundSnapshot\s*\{(.*?)\};', re.S)
 
 
 def check_m1_contract(repo):
-    """OP-007：把 ADR 的方向变成可执行的依赖/身份/版本/快照形状检查。"""
+    """INV6（OP-007）：把 ADR 的方向变成可执行的依赖/身份/版本/快照形状检查。"""
     findings = []
 
     def read_rel(rel):
@@ -528,10 +566,12 @@ def check_m1_contract(repo):
     else:
         schema = int(match.group(1))
         try:
-            contract = json.loads(read_rel(
-                os.path.join("tests", "fixtures", "w1", "contract.json")))
-            frozen = int(contract.get("version", 0))
-            if schema < frozen:
+            # 版本域必须同源：对比工程 schema 版本，不能拿 W1 夹具合同版本（1）比。
+            fixture = json.loads(read_rel(M1_FROZEN_SCHEMA_FIXTURE))
+            frozen = int(fixture.get("schemaVersion", 0))
+            if frozen <= 0:
+                findings.append("m1_frozen_schema_unreadable")
+            elif schema < frozen:
                 findings.append("m1_schema_regressed: code=%d frozen_fixture=%d"
                                 % (schema, frozen))
         except (ValueError, TypeError):

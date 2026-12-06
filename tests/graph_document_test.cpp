@@ -17,6 +17,8 @@ private slots:
     void missingTypeId();
     void cycleRejected();
     void portBounds();
+    void duplicateTopologyAndBindings();
+    void digestStableAcrossLegacyHashOrder();
     void badVersionRejected();
     void legacyIdMapping();
     void legacyReferenceMigration();
@@ -187,6 +189,61 @@ void GraphDocumentTest::portBounds()
     for (const auto &i : validate(other, cfg))
         if (i.code == IssueCode::InvalidPortIndex) outOfRange = true;
     QVERIFY(outOfRange);
+}
+
+void GraphDocumentTest::duplicateTopologyAndBindings()
+{
+    GraphDocument doc;
+    const auto a = addNode(doc, QStringLiteral("A"), 1, QStringLiteral("A"));
+    const auto b = addNode(doc, QStringLiteral("B"), 2, QStringLiteral("B"));
+    addEdge(doc, a, 0, b, 0);
+    addEdge(doc, a, 0, b, 0);
+    bool duplicateEdge = false;
+    for (const auto &issue : validate(doc))
+        duplicateEdge |= issue.code == IssueCode::DuplicateEdge;
+    QVERIFY(duplicateEdge);
+
+    GraphDocument bindingDoc;
+    const auto source = addNode(bindingDoc, QStringLiteral("A"), 1, QStringLiteral("A"));
+    const auto target = addNode(bindingDoc, QStringLiteral("B"), 2, QStringLiteral("B"));
+    QJsonObject binding{{QStringLiteral("slot"), 1},
+                        {QStringLiteral("sourceModuleId"), 1},
+                        {QStringLiteral("sourcePort"), 0}};
+    QJsonObject otherBinding = binding;
+    otherBinding.insert(QStringLiteral("slot"), 2);
+    node(bindingDoc, target)->inputBindings = QJsonArray{binding, otherBinding};
+    bool validBindings = true;
+    for (const auto &issue : validate(bindingDoc))
+        validBindings &= issue.code != IssueCode::InvalidBinding;
+    QVERIFY(validBindings);
+
+    otherBinding.insert(QStringLiteral("slot"), 1);   // 同槽重复订阅必须拒绝
+    node(bindingDoc, target)->inputBindings = QJsonArray{binding, otherBinding};
+    bool duplicateBinding = false;
+    for (const auto &issue : validate(bindingDoc))
+        duplicateBinding |= issue.code == IssueCode::InvalidBinding;
+    QVERIFY(duplicateBinding);
+    QVERIFY(uidForModuleId(bindingDoc, 1) == source);
+}
+
+void GraphDocumentTest::digestStableAcrossLegacyHashOrder()
+{
+    // QHash 的迭代序由进程级随机 seed 决定：同一进程内重复序列化永远得到同一顺序，
+    // 无法暴露“toJson 忘了排序 legacyUids”的缺陷。这里用固定 UID 手工构造文档并钉住
+    // golden 摘要：若排序被移除，换一个进程（不同 seed）跑本测试大概率给出不同摘要而判红。
+    GraphDocument doc;
+    for (int moduleId = 1; moduleId <= 20; ++moduleId) {
+        GraphNode n;
+        n.uid = QStringLiteral("node-%1").arg(moduleId, 2, 10, QLatin1Char('0'));
+        n.typeId = QStringLiteral("A");
+        n.moduleId = moduleId;
+        n.name = QString::number(moduleId);
+        doc.nodes.append(n);
+        doc.legacyModuleIds.insert(n.uid, moduleId);
+    }
+    const QByteArray digest = QCryptographicHash::hash(
+        QJsonDocument(toJson(doc)).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex();
+    QCOMPARE(digest, QByteArrayLiteral("29f47c36ea7b48c1c6e62ab48feb02e40490c8765fa0e4b8f1042140db23a86f"));
 }
 
 void GraphDocumentTest::badVersionRejected()

@@ -1,0 +1,136 @@
+#pragma once
+
+#include <QDateTime>
+#include <QHash>
+#include <QString>
+#include <QStringList>
+#include <QVariant>
+#include <QVariantMap>
+#include <QVector>
+#include <memory>
+
+/// OP-022：类型化轮末结果。纯 QtCore 值类型，不持有 NodeBase/QWidget/FlowExecutor 指针。
+/// 缺值用"键不存在"表达，不能插入 QVariant()——既有 BytePack 编码器会把无效值当成整包失败。
+namespace vfp::domain {
+
+struct RoundResult {
+    QString runId;
+    quint64 roundId = 0;
+    QString flowName;
+    QDateTime finishedAt;
+    bool passed = false;      ///< 仅算法/工件结果，不含发送回执
+    bool aborted = false;
+    QHash<QString, QVariant> values;   ///< "模块号.参数名" / "global.名" 机器键
+    /// 本轮实际执行的模块值表（模块号→参数键值），供需要按模块消费的输出/存储适配器使用。
+    QHash<int, QVariantMap> moduleVars;
+    QStringList diagnostics;           ///< 原因/排空提示；不写 lastError，避免原因键计数漂移
+    /// 非中止轮的最终运行判定（可能含上报入队/异步发送失败）。passed 本身仍只表示工件/算法。
+    /// 该字段只供轮末输出/存储适配，不允许反向改写已冻结的 passed。
+    bool finalPassed = false;
+};
+
+struct RoundDelivery {
+    bool accepted = false;
+    bool sendFailed = false;   ///< 与 RoundResult::passed 完全独立
+    QString diagnostic;
+    QString runId;
+    quint64 roundId = 0;
+};
+
+class IRoundOutputPort
+{
+public:
+    virtual ~IRoundOutputPort() = default;
+    virtual RoundDelivery deliver(const RoundResult &result) = 0;
+};
+
+struct RoundDispatchSummary {
+    bool passed = false;       ///< 只来自入参 result.passed
+    bool sendFailed = false;   ///< 只来自回执 sendFailed
+    QStringList diagnostics;
+};
+
+/// globals 为 "变量名→值"，moduleVars 为 "模块号→(参数名→值)"；保持 RoundVariableFeed 的键法。
+inline RoundResult makeRoundResult(const QString &runId, quint64 roundId,
+                                   const QString &flowName, bool algorithmPassed,
+                                   bool aborted, const QVariantMap &globals,
+                                   const QHash<int, QVariantMap> &moduleVars)
+{
+    RoundResult result;
+    result.runId = runId;
+    result.roundId = roundId;
+    result.flowName = flowName;
+    result.finishedAt = QDateTime::currentDateTimeUtc();
+    result.passed = algorithmPassed;
+    result.aborted = aborted;
+    result.moduleVars = moduleVars;
+    for (auto it = globals.constBegin(); it != globals.constEnd(); ++it)
+        result.values.insert(QStringLiteral("global.%1").arg(it.key()), it.value());
+    for (auto it = moduleVars.constBegin(); it != moduleVars.constEnd(); ++it) {
+        for (auto jt = it.value().constBegin(); jt != it.value().constEnd(); ++jt) {
+            if (!jt.value().isValid() || jt.value().isNull())
+                continue;   // 缺值不插键，不回退上轮、不补 0
+            result.values.insert(QStringLiteral("%1.%2").arg(it.key()).arg(jt.key()), jt.value());
+        }
+    }
+    return result;
+}
+
+/// 从已冻结的机器键（RoundVariableFeed/roundPayload 的产物）构造轮结果。
+/// 只搬运本轮实际存在的键；不读取节点、不补默认值，避免测试或适配器手工拼模块值。
+inline RoundResult makeRoundResultFromPayload(const QString &runId, quint64 roundId,
+                                              const QString &flowName, bool algorithmPassed,
+                                              bool aborted, const QVariantMap &payload,
+                                              const QStringList &diagnostics = {},
+                                              const QHash<int, QVariantMap> &moduleVars = {})
+{
+    RoundResult result;
+    result.runId = runId;
+    result.roundId = roundId;
+    result.flowName = flowName;
+    result.finishedAt = QDateTime::currentDateTimeUtc();
+    result.passed = algorithmPassed;
+    result.aborted = aborted;
+    result.diagnostics = diagnostics;
+    result.moduleVars = moduleVars;
+    for (auto it = payload.constBegin(); it != payload.constEnd(); ++it) {
+        if (!it.value().isValid() || it.value().isNull())
+            continue;
+        if (it.key() == QStringLiteral("flow.name")
+            || it.key() == QStringLiteral("round.sequence")
+            || it.key() == QStringLiteral("round.algorithmPassed"))
+            continue;   // 由 machineValues 统一生成，不允许 payload 覆盖轮次元数据
+        result.values.insert(it.key(), it.value());
+    }
+    return result;
+}
+
+inline QVariantMap machineValues(const RoundResult &result)
+{
+    QVariantMap values;
+    for (auto it = result.values.constBegin(); it != result.values.constEnd(); ++it)
+        values.insert(it.key(), it.value());
+    values.insert(QStringLiteral("flow.name"), result.flowName);
+    values.insert(QStringLiteral("round.sequence"), QVariant::fromValue(result.roundId));
+    values.insert(QStringLiteral("round.algorithmPassed"), result.passed);
+    return values;
+}
+
+/// 端口只消费冻结的 RoundResult；回执带回 runId/roundId，便于按轮归属发送失败。
+inline RoundDispatchSummary dispatchRound(
+    const RoundResult &result, const QVector<std::shared_ptr<IRoundOutputPort>> &ports)
+{
+    RoundDispatchSummary summary;
+    summary.passed = result.passed;   // 发送失败不得改写工件/算法判定
+    for (const auto &port : ports) {
+        if (!port) continue;
+        const RoundDelivery delivery = port->deliver(result);
+        if (delivery.sendFailed)
+            summary.sendFailed = true;
+        if (!delivery.accepted || !delivery.diagnostic.isEmpty())
+            summary.diagnostics.append(delivery.diagnostic);
+    }
+    return summary;
+}
+
+}   // namespace vfp::domain

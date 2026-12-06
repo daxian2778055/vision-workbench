@@ -103,6 +103,14 @@ $psi.UseShellExecute = $false
 # Pass it explicitly to the child: $env: only changes the parent, and
 # ProcessStartInfo does not reliably inherit it in this host.
 $psi.EnvironmentVariables["QTEST_FUNCTION_TIMEOUT"] = [string](($seconds + 1800) * 1000)
+# EXEC-19: make the test's duration/progress/report contract explicit for the child
+# instead of relying on host-specific environment inheritance.
+$psi.EnvironmentVariables["VFP_SOAK_SECONDS"] = "$seconds"
+$psi.EnvironmentVariables["VFP_SOAK_PROGRESS"] = $ProgressPath
+$psi.EnvironmentVariables["VFP_SOAK_REPORT"] = $ReportPath
+if ($env:VFP_SOAK_INTERVAL_MS) {
+    $psi.EnvironmentVariables["VFP_SOAK_INTERVAL_MS"] = $env:VFP_SOAK_INTERVAL_MS
+}
 $p = [System.Diagnostics.Process]::Start($psi)
 
 $timeoutMs = [int][math]::Min(($seconds + 1800) * 1000, [int]::MaxValue)   # +30 min tail allowance

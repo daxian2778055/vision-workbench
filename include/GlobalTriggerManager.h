@@ -51,6 +51,15 @@ public:
     /// 接收事件被重命名时跟随映射（条目 id 与目标流程不变，仅触发源换名）；无映射则无操作。
     void renameEventTrigger(const QString &oldEventId, const QString &newEventId);
 
+    struct TriggerRejection {
+        QString flowName;
+        QString triggerSource;
+        QString reason;
+        qint64 timestampMs = 0;
+    };
+    /// 最近一次执行器拒绝的只读副本（字符串/事件两类共用）；仅诊断，不持久化。
+    TriggerRejection lastTriggerRejection() const;
+
     // ---- 触发执行 ----
     /// 通信数据到达时调用：依次尝试匹配字符串触发和接收事件触发
     void onDataReceived(const QString &deviceName, const QByteArray &data);
@@ -92,6 +101,9 @@ public:
 
 signals:
     void triggerFired(const QString &flowName, const QString &triggerSource);
+    /// 仅在执行器明确不受理时发出；不改变既有 triggerFired/计数口径。
+    void triggerRejected(const QString &flowName, const QString &triggerSource,
+                         const QString &reason);
     void triggerAdded(const QString &id);
     void triggerRemoved(const QString &id);
     /// 流程名同名覆盖时告警（S2）：说明触发路由可能被重定向到新流程。
@@ -105,6 +117,8 @@ private:
 
     /// 调用者必须已持有 m_mutex（供 onDataReceived/onEventTriggered 在持锁并发起查找时复用，避免嵌套加锁）
     std::shared_ptr<FlowExecutorToken> tokenForFlowLocked(const QString &name) const;
+    void recordTriggerRejection(const QString &flowName, const QString &triggerSource,
+                                const QString &reason);
 
     int m_nextId = 1;
     QMap<QString, TriggerEntry> m_stringTriggers;
@@ -121,6 +135,7 @@ private:
     };
     QMap<QString, FlowBinding> m_flowBindings;
 
-    /// 保护 m_nextId 及以上所有表的并发读写
+    TriggerRejection m_lastTriggerRejection;
+    /// 保护 m_nextId、触发表与最近拒绝记录的并发读写。
     mutable QMutex m_mutex;
 };

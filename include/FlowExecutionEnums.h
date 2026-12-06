@@ -11,6 +11,13 @@ enum class ExecutionState {
     Error
 };
 
+/// 已停止或已放弃：两者都必须唤醒可取消等待，并阻止执行器继续调度后续节点。
+/// Error 当前只由 abandoned 终局路径写入；不能把它当成可恢复的普通运行错误。
+inline bool isHaltedExecutionState(ExecutionState state)
+{
+    return state == ExecutionState::Stopped || state == ExecutionState::Error;
+}
+
 /// 流程运行模式
 enum class FlowMode {
     Continuous      = 0,  /// 连续模式：自动周期循环执行

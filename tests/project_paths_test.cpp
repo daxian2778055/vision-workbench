@@ -29,6 +29,7 @@
 #include "RuntimeInterface.h"
 #include "SchemePackage.h"
 #include "CommunicationManager.h"
+#include "MvsImageSourceNode.h"
 
 class ProjectPathsTest : public QObject
 {
@@ -51,6 +52,7 @@ private slots:
     void testInSchemeJunctionEscapeNeedsConfirmation();
     // U-214 失败回滚腿
     void testFailedLoadRestoresSnapshotAndReadonly();      // r11 P2-9：失败支回滚三件套（成功才提交）
+    void testCopiedProjectRelativePathUsesNewAnchor();     // 明文载入与信封一致：建场景前切新锚
     // U-215 相对逃逸腿
     void testEscapedRelativeClassifiedAndGated();          // r11 P1-1②：相对 `..` 解析后分类并入确认闸
     // U-218 写侧同族腿
@@ -477,6 +479,49 @@ void ProjectPathsTest::testFailedLoadRestoresSnapshotAndReadonly()
     opened.clear();
 
     ProjectPaths::setCurrentSchemeFilePath(QString());   // 腿尾净态（cleanupTestCase 兜底再清一次）
+}
+
+void ProjectPathsTest::testCopiedProjectRelativePathUsesNewAnchor()
+{
+    // 复现 OP-023 saveReload：旧锚指向 m_tmp，工程复制到子目录且图片随迁。
+    // 若明文分支建场景前不切锚，MVS fromJson 会把相对路径解析成 m_tmp 下的绝对路径，
+    // 随后按新目录审查即被判为“目录外绝对路径”，无确认器时直接拒载。
+    QVERIFY2(writeSchemeWithFilePath(QStringLiteral("images/rel.png")), "源工程写入失败");
+    const QString copiedDir = m_tmp.filePath(QStringLiteral("copied"));
+    QVERIFY(QDir().mkpath(copiedDir));
+    const QString copied = QDir(copiedDir).filePath(QStringLiteral("copied.vfp"));
+    QVERIFY(QFile::copy(m_scheme, copied));
+    QVERIFY(QDir().mkpath(QDir(copiedDir).filePath(QStringLiteral("images"))));
+    QFile image(QDir(copiedDir).filePath(QStringLiteral("images/rel.png")));
+    QVERIFY(image.open(QIODevice::WriteOnly));
+    const QByteArray png1x1 = QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+    QCOMPARE(image.write(png1x1), png1x1.size());
+    image.close();
+
+    // 模拟“当前仍打开源工程”；用例结束恢复，避免依赖下一条腿的兜底清理。
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restoreAnchor = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+    ProjectPaths::setCurrentSchemeFilePath(m_scheme);
+    ProjectManager loader;
+    int confirmations = 0;
+    loader.setOutsidePathConfirmer([&confirmations](const ProjectPaths::PathReview &) {
+        ++confirmations;
+        return false;   // 本用例期望根本不需要外部路径确认
+    });
+    QList<FlowScene *> opened;
+    QVERIFY2(loader.loadProject(copied, opened), qPrintable(loader.lastIntegrityNote()));
+    QCOMPARE(confirmations, 0);
+    QCOMPARE(ProjectPaths::currentSchemeFilePath(), copied);
+    QCOMPARE(opened.size(), 1);
+    auto *mvs = dynamic_cast<MvsImageSourceNode *>(opened.first()->nodes().first());
+    QVERIFY(mvs);
+    QCOMPARE(mvs->localImageFiles().size(), 1);
+    QCOMPARE(mvs->localImageFiles().first(),
+             QDir(copiedDir).filePath(QStringLiteral("images/rel.png")));
+    qDeleteAll(opened);
 }
 
 void ProjectPathsTest::testEscapedRelativeClassifiedAndGated()

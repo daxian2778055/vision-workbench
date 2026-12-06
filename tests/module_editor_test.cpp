@@ -23,6 +23,7 @@
 #include <QListWidget>
 #include <QRadioButton>
 #include <QSignalSpy>
+#include <QPointer>
 #include <QComboBox>
 #include <QGroupBox>
 #include <QTemporaryDir>
@@ -50,6 +51,7 @@ class ModuleEditorTest : public QObject
 
 private slots:
     void testParamEditTriggersDebouncedRecompute();
+    void testCancelStopsPendingNodePreview();
     void testPlainTextEditAlsoTriggersRecompute();   // P3：多行文本改动也要标脏+重算
     void testVariableReferenceInsert();
     void testTeachingButtonLeavesMatchMode();
@@ -126,6 +128,29 @@ void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
     spin->setValue(7);
     QTest::qWait(700);
     QCOMPARE(autoRequests, 2);
+}
+
+void ModuleEditorTest::testCancelStopsPendingNodePreview()
+{
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(120, 120),
+                                      QStringLiteral("OpenCV二值化"));
+    QVERIFY(node);
+    auto *halcon = qobject_cast<HalconNode *>(node);
+    QVERIFY(halcon);
+    halcon->setAutoPreviewEnabled(true);
+    QSignalSpy previewSpy(halcon, &HalconNode::previewCompleted);
+
+    auto *dlg = new ModuleEditorDialog(node);
+    QPointer<ModuleEditorDialog> guard(dlg);
+    auto *previewTimer = halcon->findChild<QTimer *>();
+    QVERIFY2(previewTimer, "预览防抖定时器应是节点子对象");
+    halcon->setParam(QStringLiteral("lowThreshold"), 42);   // 声明参数才会触发延时预览
+    QTRY_VERIFY_WITH_TIMEOUT(previewTimer->isActive(), 200);  // 先证明确有排队预览，远小于 300ms 延迟
+    dlg->reject();      // WA_DeleteOnClose：不得再 delete 栈对象
+    QTest::qWait(500);
+    QVERIFY(guard.isNull());
+    QCOMPARE(previewSpy.count(), 0);
 }
 
 void ModuleEditorTest::testPlainTextEditAlsoTriggersRecompute()

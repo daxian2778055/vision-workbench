@@ -6,8 +6,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QStringList>
+#include <QSet>
 #include <QIODevice>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QWidget>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -225,6 +227,10 @@ NodeDescriptor HalconNode::descriptor() const
     NodeDescriptor descriptor = NodeBase::descriptor();
     descriptor.params = m_paramSpecs;
     descriptor.results = resultDisplayFields();
+    descriptor.inputPortCount = m_inputPorts.size();
+    // 订阅源端口可以是聚合节点的逻辑子结果（1..N），上界必须用逻辑输出数而非画布点数。
+    descriptor.outputPortCount = logicalOutputPortCount();
+    descriptor.inputSlotCount = m_inputSlots.size();
     descriptor.executionThread = NodeExecutionThread::WorkerThread;
     for (Port *port : m_inputPorts) {
         if (!port)
@@ -235,22 +241,28 @@ NodeDescriptor HalconNode::descriptor() const
         item.direction = NodePortDescriptor::Direction::Input;
         descriptor.ports.append(item);
     }
+    QSet<QString> outputNames;
     for (Port *port : m_outputPorts) {
         if (!port)
             continue;
         NodePortDescriptor item;
         item.name = port->name();
-        item.type = m_declaredMainPortType;
+        // 聚合端口对连接器暴露 Any，但对外契约仍要带声明的图像类型；其余端口用自身类型。
+        item.type = (port->name() == m_mainPortName && m_declaredMainPortType != PortDataType::Any)
+                        ? m_declaredMainPortType : port->dataType();
         item.direction = NodePortDescriptor::Direction::Output;
         descriptor.ports.append(item);
-        break;
+        outputNames.insert(item.name);
     }
     for (const auto &logical : m_logicalOutputs) {
+        if (outputNames.contains(logical.first))
+            continue;   // 真实端口已描述同一输出，避免重复
         NodePortDescriptor item;
         item.name = logical.first;
         item.type = logical.second;
         item.direction = NodePortDescriptor::Direction::Output;
         descriptor.ports.append(item);
+        outputNames.insert(item.name);
     }
     return descriptor;
 }
@@ -264,6 +276,10 @@ void HalconNode::run(bool autoSwitch)
 void HalconNode::setParam(const QString &name, const QVariant &value)
 {
     QVariant normalized = value;
+    // OP-033：声明参数、公式表达式和订阅原文属于配置；moduleStatus/测量结果等
+    // 运行期写回不推进配置版本。归一化与配置判定共用同一次声明查找，避免热路径重复扫描。
+    bool isConfiguration = name == QStringLiteral("expression")
+        || name.startsWith(QStringLiteral("__sub__"));
 
     // 数值类型统一归一化：显式范围负责钳制，未声明范围的数值仍需保证类型与有限性。
     // 程序化写入（参数面板、通讯下发、节点内部写参）不能让无效数值绕过文件载入校验。
@@ -271,13 +287,22 @@ void HalconNode::setParam(const QString &name, const QVariant &value)
         if (spec.name != name)
             continue;
         normalized = normalizeParamValue(spec, value);
+        isConfiguration = true;
         break;
     }
+    if (isConfiguration) {
+        // 始终更新正式配置。OP-033 的轮次冻结由执行器的本轮快照保证：
+        // 已复制快照的后级节点不会因这里的正式表写入而改变；下一轮会重新读取。
+        // 不能把执行线程内的显式 setParam 当成“结果写回”吞进局部视图，
+        // 否则既有连续运行中修改参数的测试与兼容路径会永久看不到新值。
+        m_params.insertConfiguration(name, normalized);
+    } else {
+        m_params.insert(name, normalized);
+    }
 
-    m_params.insert(name, normalized);   // 参数表自带读写锁，与执行线程互斥
-
-    // 参数变化时触发延迟预览
-    if (m_autoPreviewEnabled) {
+    // 参数变化时触发延迟预览。执行器内的结果/状态写回不应反复启动预览：
+    // 那不是用户编辑，而且会在连续运行时制造过时预览任务。
+    if (m_autoPreviewEnabled && !ThreadSafeParams::hasExecutionView(m_params.core())) {
         triggerDelayedPreview();
     }
 }
@@ -294,7 +319,18 @@ bool HalconNode::hasParam(const QString &name) const
 
 void HalconNode::setParamDirect(const QString &name, const QVariant &value)
 {
-    m_params.insert(name, value);
+    bool isConfiguration = name == QStringLiteral("expression")
+        || name.startsWith(QStringLiteral("__sub__"));
+    for (const ParamSpec &spec : m_paramSpecs) {
+        if (spec.name == name) {
+            isConfiguration = true;
+            break;
+        }
+    }
+    if (isConfiguration)
+        m_params.insertConfiguration(name, value);
+    else
+        m_params.insert(name, value);
 }
 
 int HalconNode::restoreDefaultParams()
@@ -305,7 +341,7 @@ int HalconNode::restoreDefaultParams()
             continue;
         // 直接写参数表：恢复默认属于"编辑中"的动作，不应立刻触发预览/重算；
         // 提交语义由模块编辑窗的「确定」统一负责。
-        m_params.insert(spec.name, spec.defaultValue);
+        m_params.insertConfiguration(spec.name, spec.defaultValue);
         ++restored;
     }
     return restored;
@@ -319,26 +355,74 @@ void HalconNode::setAutoPreviewEnabled(bool enabled)
     }
 }
 
+void HalconNode::cancelPendingPreview()
+{
+    m_previewSuppressed.store(true, std::memory_order_release);
+    m_previewGeneration.fetch_add(1, std::memory_order_acq_rel);
+    if (QThread::currentThread() == thread()) {
+        if (m_previewTimer)
+            m_previewTimer->stop();
+    } else {
+        QPointer<HalconNode> guard(this);
+        QMetaObject::invokeMethod(this, [guard]() {
+            if (guard && guard->m_previewTimer)
+                guard->m_previewTimer->stop();
+        }, Qt::QueuedConnection);
+    }
+}
+
+void HalconNode::resumePreviewForEditing()
+{
+    m_previewSuppressed.store(false, std::memory_order_release);
+}
+
 void HalconNode::triggerDelayedPreview()
 {
+    if (m_previewSuppressed.load(std::memory_order_acquire))
+        return;
+    const quint64 generation = m_previewGeneration.load(std::memory_order_acquire);
     // r19 P1-8：执行器会在工作线程 setParam → 这里可能在非节点线程被调；
     // QTimer 只能在它所属线程启动。跨线程就排队回节点线程再触发。
     if (QThread::currentThread() != thread()) {
-        QMetaObject::invokeMethod(this, &HalconNode::triggerDelayedPreview,
-                                  Qt::QueuedConnection);
+        QPointer<HalconNode> guard(this);
+        QMetaObject::invokeMethod(this, [guard, generation]() {
+            if (!guard)
+                return;
+            if (generation != guard->m_previewGeneration.load(std::memory_order_acquire))
+                return;   // 排队期间已取消，旧触发不得复活预览
+            // 代次检查与取消之间存在窗口：取消可能刚好发生在读代次之后。再查一次抑制位。
+            if (guard->m_previewSuppressed.load(std::memory_order_acquire))
+                return;
+            if (guard->m_previewTimer && guard->m_autoPreviewEnabled)
+                guard->m_previewTimer->start();
+        }, Qt::QueuedConnection);
         return;
     }
-    if (m_previewTimer && m_autoPreviewEnabled) {
+    if (generation == m_previewGeneration.load(std::memory_order_acquire)
+        && m_previewTimer && m_autoPreviewEnabled) {
         m_previewTimer->start();  // 重启定时器，实现防抖
     }
 }
 
 void HalconNode::executePreview()
 {
-    // r19 P1-8：执行器正在处理这个节点时，别在界面线程抢同一份输入/输出
+    // 取消后已投递的 timeout 事件同样不得再写结果；与排队触发同一抑制位。
+    if (m_previewSuppressed.load(std::memory_order_acquire))
+        return;
+    // r19 P1-8：执行器正在处理这个节点时，别在界面线程抢同一份输入/输出。
+    // 归属块先拷贝保活，执行器换绑/析构不会使状态检查访问已释放对象。
     if (auto ctx = ownerContext(); ctx && ctx->state() == ExecutionState::Running)
         return;
     if (!m_autoPreviewEnabled) return;
+    // 递归锁允许同一 GUI 线程在手动执行中再次进入；活动计数负责挡住这种事件重入。
+    if (isExecutionActive())
+        return;
+
+    // stop 后旧 worker 可能仍在 run()/结果收集阶段，此时上下文已不是 Running。
+    // 预览绝不能在 GUI 线程等待不可协作的第三方调用；忙则跳过本次，下次参数变更再触发。
+    if (!m_executionMutex.tryLock())
+        return;
+    const auto executionUnlock = qScopeGuard([this] { m_executionMutex.unlock(); });
 
     // 记录执行时间
     QElapsedTimer timer;
@@ -346,11 +430,14 @@ void HalconNode::executePreview()
 
     bool success = false;
     try {
-        // 检查是否有输入数据
+        // 检查是否有输入数据。端口表可能被 worker 的 propagateData() 改写，
+        // 必须经访问器取得共享指针副本，不能直接遍历 QMap。
         bool hasInput = false;
-        for (auto it = m_inputData.begin(); it != m_inputData.end(); ++it) {
+        const int inputSlotCount = qMax(m_inputPorts.size(), logicalInputPortCount());
+        for (int slot = 0; slot < inputSlotCount; ++slot) {
+            const QSharedPointer<DataObject> input = getInputData(slot);
             // r19 P2：判据取反了（原写 !IsInitialized()，会把"没有图"当成有输入）
-            if (it.value() && it.value()->getHImage().IsInitialized()) {
+            if (input && input->getHImage().IsInitialized()) {
                 hasInput = true;
                 break;
             }
@@ -402,9 +489,11 @@ QJsonObject HalconNode::toJson() const
     json["executionSuccess"] = m_executionSuccess.load(std::memory_order_relaxed);
     json["enabled"] = m_enabled.load(std::memory_order_relaxed);
     
-    // Add parameters（运行中保存方案也安全：snapshot 在锁内整体拷贝）
+    // Add parameters（运行中保存方案也安全：只取正式配置表，绝不把执行视图里的
+    // 引用解析值/本轮临时值存成常量）
     QJsonObject params;
-    const QMap<QString, QVariant> snapshot = m_params.snapshot();
+    const QMap<QString, QVariant> snapshot =
+        ThreadSafeParams::snapshotFormal(m_params.core());
     for (auto it = snapshot.constBegin(); it != snapshot.constEnd(); ++it) {
         params[it.key()] = QJsonValue::fromVariant(it.value());
     }
@@ -528,9 +617,15 @@ void HalconNode::fromJson(const QJsonObject &json)
                 VFP_DEBUG << "ParamSchemaFix:" << name() << key
                           << "raw=" << raw.toString() << "->" << fixed.toString();
             }
-            m_params[key] = fixed;
+            m_params.insertConfiguration(key, fixed);
         } else {
-            m_params[key] = it.value().toVariant();
+            const QVariant value = it.value().toVariant();
+            if (key == QStringLiteral("expression")
+                || key.startsWith(QStringLiteral("__sub__"))) {
+                m_params.insertConfiguration(key, value);
+            } else {
+                m_params.insert(key, value);
+            }
         }
     }
 
@@ -549,17 +644,35 @@ void HalconNode::fromJson(const QJsonObject &json)
 
 HObject HalconNode::getInputImage() const
 {
-    return m_inputImage;
+    // GUI 不得等待不可协作的 worker/SDK。锁可用时复制当前句柄；忙时返回
+    // 最近一次已发布的输入数据对象，绝不读取正在改写的 m_inputImage。
+    if (m_executionMutex.tryLock()) {
+        const HObject image = m_inputImage;
+        m_executionMutex.unlock();
+        return image;
+    }
+    if (const QSharedPointer<DataObject> input = getInputData(0))
+        return input->getHImage();
+    return HObject();
 }
 
 void HalconNode::setInputImage(const HObject &image)
 {
+    QMutexLocker executionLocker(&m_executionMutex);
     m_inputImage = image;
 }
 
 HObject HalconNode::getOutputImage() const
 {
-    return m_outputImage;
+    // 与输入同侧：忙时读最近一次完整输出端口快照，避免等待长推理。
+    if (m_executionMutex.tryLock()) {
+        const HObject image = m_outputImage;
+        m_executionMutex.unlock();
+        return image;
+    }
+    if (const QSharedPointer<DataObject> output = getOutputData(0))
+        return output->getHImage();
+    return HObject();
 }
 
 QVariantMap HalconNode::commonResultFields(qint64 elapsedMs) const
@@ -602,7 +715,14 @@ void HalconNode::normalizeRuntimeParams()
         const QVariant cur = m_params.value(spec.name);
         if (!cur.isValid())
             continue;   // 从未写过，交给 run() 自己的默认值回退
-        m_params.insert(spec.name, normalizeParamValue(spec, cur));
+        const QVariant normalized = normalizeParamValue(spec, cur);
+        if (ThreadSafeParams::hasExecutionView(m_params.core())) {
+            // 当前值可能来自本轮订阅/引用覆盖：只能写执行视图，绝不能把解析后的
+            // 数值写回正式配置，否则保存工程时表达式会变成常量。
+            ThreadSafeParams::setExecutionValue(m_params.core(), spec.name, normalized);
+        } else {
+            m_params.insert(spec.name, normalized);
+        }
     }
 }
 
@@ -633,6 +753,8 @@ bool HalconNode::process()
         // 声明"必须有输入图像"的节点，本轮没有可用图像 ⇒ 必须显式失败（P0-1 的另一半）。
         // 否则"成功默认值"会让 run() 里 `if (!initialized) return;` 的节点在空输入下显示绿灯。
         if (requiresInputImage() && !m_inputImage.IsInitialized()) {
+            // 真实执行路径的守卫在 run() 之前：这里必须写原因，否则现场只看到红灯没原因。
+            m_params[QStringLiteral("lastError")] = QStringLiteral("算子缺少输入图像");
             m_params[QStringLiteral("moduleStatus")] = false;
             clearAllOutputData();
             return false;

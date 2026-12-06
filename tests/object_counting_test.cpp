@@ -29,6 +29,7 @@ private slots:
     void nodeReportsDegenerateLine();
     void countingLineGeometryRoundTrips();
     void nodeResetsCounterOnRequest();
+    void concurrentRunAndResetCountingAreSerialized();
     void yoloLayoutV8AndV5BothDecode();
     void dnnParamsAreRegistered();
     void yoloBlobRejectsZeroScaleAndLettersboxes();
@@ -220,6 +221,46 @@ void ObjectCountingTest::nodeResetsCounterOnRequest()
     node.run(false);
     QVERIFY2(!node.getParam(QStringLiteral("resetCounter")).toBool(),
              "resetCounter 用完没有复位（下次运行会再次清零）");
+}
+
+void ObjectCountingTest::concurrentRunAndResetCountingAreSerialized()
+{
+    ObjectCountingNode node;
+    node.init();
+    node.setParam(QStringLiteral("modelPath"), QString());
+    node.setParam(QStringLiteral("resetOnStart"), false);
+    cv::Mat img(60, 60, CV_8UC1, cv::Scalar(0));
+    node.setInputImage(OpencvUtil::matToHimage(img));
+
+    std::atomic<bool> start{false};
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int producer = 0; producer < 4; ++producer) {
+        threads.emplace_back([&, producer] {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (int i = 0; i < 100; ++i) {
+                try {
+                    if ((producer + i) % 3 == 0)
+                        node.resetCounting();
+                    else if ((producer + i) % 7 == 0)
+                        node.onRoundStart();
+                    else
+                        node.run(false);
+                } catch (...) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto &thread : threads)
+        thread.join();
+
+    QCOMPARE(failures.load(), 0);
+    node.setParam(QStringLiteral("resetCounter"), true);
+    node.run(false);
+    QVERIFY(!node.getParam(QStringLiteral("resetCounter")).toBool());
 }
 
 void ObjectCountingTest::yoloLayoutV8AndV5BothDecode()

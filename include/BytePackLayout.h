@@ -26,8 +26,10 @@ inline DiagnosticSink &loadDiagnosticSink()
 }
 
 struct ScopedDiagnosticSink {
-    explicit ScopedDiagnosticSink(DiagnosticSink fn) { loadDiagnosticSink() = std::move(fn); }
-    ~ScopedDiagnosticSink() { loadDiagnosticSink() = DiagnosticSink(); }
+    explicit ScopedDiagnosticSink(DiagnosticSink fn)
+        : previous(loadDiagnosticSink()) { loadDiagnosticSink() = std::move(fn); }
+    ~ScopedDiagnosticSink() { loadDiagnosticSink() = previous; }   // 支持嵌套，不误清外层
+    DiagnosticSink previous;
 };
 
 enum class ErrorCode : int {
@@ -78,8 +80,8 @@ inline QString diagnosticText(ErrorCode code)
     case ErrorCode::PacketOverLimit: return QStringLiteral("报文总长超出上限");
     case ErrorCode::ImplicitModeInNewConfig: return QStringLiteral("新配置必须显式选择偏移模式");
     case ErrorCode::IgnoredOffsetInSequentialMode: return QStringLiteral("顺序模式下的偏移会被忽略，请改为绝对模式或清空偏移");
-    case ErrorCode::ShortWidthInNewConfig: return QStringLiteral("新配置不允许短于类型自然宽度的字段");
-    case ErrorCode::WidthOverNaturalInNewConfig: return QStringLiteral("新配置不允许宽于类型自然宽度的字段");
+    case ErrorCode::ShortWidthInNewConfig: return QStringLiteral("提示：字段长度短于类型自然宽度，将只保留指定的低字节");
+    case ErrorCode::WidthOverNaturalInNewConfig: return QStringLiteral("提示：字段长度宽于类型自然宽度，高位将按零补齐");
     case ErrorCode::OverlapInNewConfig: return QStringLiteral("新配置不允许字段区间重叠");
     case ErrorCode::ModeTypeInvalid: return QStringLiteral("偏移模式无效");
     case ErrorCode::Ok: break;
@@ -105,7 +107,9 @@ inline bool resolvePosition(int offset, int length, const QString &dataType,
                             const ValidateOptions &opt)
 {
     const int natural = naturalWidth(dataType);
-    if (natural == 0 || offset < 0 || length < 0)
+    // 顺序模式下 offset 本就被忽略（旧语义），负 offset 不影响落位，不能因此拒绝整包；
+    // 只有绝对定位才要求 offset 非负。长度负数始终非法。
+    if (natural == 0 || length < 0 || (absoluteOffset && offset < 0))
         return false;
     const qsizetype candidateWidth = length > 0 ? qsizetype(length) : qsizetype(natural);
     const qsizetype candidatePosition = absoluteOffset ? qsizetype(offset) : currentSize;
@@ -137,9 +141,9 @@ inline LayoutResult validateLayout(const QJsonArray &fields, const ValidateOptio
             result.ok = false;
             result.diagnostics.append(Diagnostic{code, i});
         };
-        if (offset < 0) { fail(ErrorCode::NegativeOffset); continue; }
+        if (absolute && offset < 0) { fail(ErrorCode::NegativeOffset); continue; }
         if (length < 0) { fail(ErrorCode::NegativeLength); continue; }
-        if (offset > opt.maxPacketBytes) { fail(ErrorCode::OffsetOverLimit); continue; }
+        if (absolute && offset > opt.maxPacketBytes) { fail(ErrorCode::OffsetOverLimit); continue; }
         if (length > opt.maxPacketBytes) { fail(ErrorCode::LengthOverLimit); continue; }
         if (naturalWidth(type) == 0) { fail(ErrorCode::UnknownDataType); continue; }
 

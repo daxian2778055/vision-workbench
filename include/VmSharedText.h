@@ -7,6 +7,11 @@
 /// 不要在第二个 .cpp 里再抄一遍 QStringLiteral。
 namespace VmSharedText
 {
+/// 本地图像读取的兜底原因（纯读取层与 MVS 图像源节点共用，避免中文重复闸 ADDED）
+inline QString imageReadUnknownError()
+{
+    return QStringLiteral("图像读取未知异常");
+}
 /// 仿射类算子「填充方式为常量」时 extensionValue 的参数说明
 inline QString constantFillGrayHint()
 {

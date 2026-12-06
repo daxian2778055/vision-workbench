@@ -70,6 +70,8 @@ def read_text(path):
 # 自测臂4 用假 git 路径隔离，不依赖"目录恰好不在工作树内"——受控 TEMP 常放在仓库
 # build/ 下，git 会沿父目录找到真仓库，导致臂4 假绿。生产运行时始终是 "git"。
 GIT_BIN = "git"
+# 构建期刷新脚本用的 git 可执行文件（自测臂4b 注入不存在路径以验证这条边）
+CMAKE_GIT = "git"
 
 
 def git_short(repo):
@@ -119,7 +121,7 @@ def check(repo, template, refresh_script):
                        "-DTEMPLATE=%s" % template,
                        "-DREPO=%s" % repo,
                        "-DVERSION=%s" % VERSION_CONST,
-                       "-DGIT=git",
+                       "-DGIT=%s" % CMAKE_GIT,
                        "-P", refresh_script])
         if p.returncode != 0 or not os.path.isfile(head_a):
             finding(findings, "refresh_generator_failed",
@@ -252,6 +254,19 @@ def selftest(repo, template, refresh_script):
         else:
             problems.append("arm4_dead")
             out("[VHC] selftest_arm4=FAIL（git 不可读仍判绿：unknown 哨兵让断言恒真）")
+
+        # 臂4b：构建期刷新脚本的 git 不可读也必须判红（原臂4 只覆盖 Python 侧）
+        saved_cmake_git = CMAKE_GIT
+        try:
+            globals()["CMAKE_GIT"] = os.path.join(tmp, "no_such_git_binary")
+            f4b = check(repo, template, refresh_script)
+        finally:
+            globals()["CMAKE_GIT"] = saved_cmake_git
+        if f4b:
+            out("[VHC] selftest_arm4b=ok（构建期 git 不可读时判红）")
+        else:
+            problems.append("arm4b_dead")
+            out("[VHC] selftest_arm4b=FAIL（构建期 git 不可读仍判绿）")
     return problems
 
 

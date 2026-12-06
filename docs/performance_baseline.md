@@ -49,3 +49,11 @@ These numbers are **not** acceptance targets; they are reference readings frozen
 - **Pure data plane ready**: `LatestFrameQueue` (bounded, latest-frame-wins, frame-number gaps/duplicates, local replacement separated from SDK packet loss) has its own unit test and can be wired once a camera is available.
 - **Format conversions**: OpenCV nodes still pay repeated full-frame HImage<->Mat conversions; cross-node buffer reuse is an architecture-level change and has not been attempted.
 - **Absolute acceptance targets**: require product/line inputs for target FPS, P99 frame latency and a continuous-run memory ceiling before the relative gate can be upgraded to absolute acceptance.
+
+## 7. Optional phase profiling (OP-070)
+
+- The executor has an opt-in phase profiler (`setPhaseProfilingEnabled`, default off). It records microsecond samples for `propagate`, `param_resolve`, `node_execute`, `output_collect` and `round_end`; these are wall-clock execution stages, not a split of HImage/Mat conversion or allocation counts.
+- Bench usage: `python tools/measure_pipeline_bench.py --seconds 8 --phases --log-dir build/op070-bench --json build/op070-bench.json`. Each arm writes `phase_profile_db0.json` / `phase_profile_db1.json` under the log directory and prints nearest-rank p50/p95/p99/max. The test enables sampling only after the 1 s warm-up so samples cover the same window as the round counters.
+- `total_us`, `mean_us` and `max_us` cover all calls; percentiles use the retained samples. Each phase retains at most 200000 samples and then sets `samples_truncated=true` while continuing to accumulate totals. The JSON schema is `vfp-phase-profile-v1`.
+- Profiling adds timers, mutex-protected accounting and sample allocation. A short `--phases` run can therefore move the relative gate; do not re-freeze the baseline from a profiled run. Use the normal unprofiled command for regression verdicts and phase JSON for diagnosis only.
+- Still missing before OP-070 can be called complete: separate HImage/Mat conversion and allocation/copy accounting, queue and UI-event cost, cold-vs-hot comparisons, long-run resource trends, and real-camera/device measurements.

@@ -284,7 +284,7 @@ bool ProjectManager::loadProject(const QString &filePath, QList<FlowScene *> &sc
         }
         // AH6j：节点 fromJson 会用执行锚解析相对清单，必须先把锚指向本次方案文件；
         // 失败支 rollbackSnapshot 经漏斗回灌旧锚（与 m_lastFilePath 同口径）。
-        ProjectPaths::setCurrentSchemeFilePath(filePath);
+        ProjectPaths::setCurrentSchemeFilePath(gatePath);
         if (!buildScenesFromJson(doc.object(), scenes)) {
             rollbackSnapshot();
             return false;
@@ -313,6 +313,10 @@ bool ProjectManager::loadProject(const QString &filePath, QList<FlowScene *> &sc
         return false; // 不改动 scenes，调用方可以保留当前方案
     }
 
+    // 与信封分支一致：节点 fromJson（尤其 MVS 图像源）会立即按方案锚解析相对路径。
+    // 必须先把锚切到本次待载入文件，否则“复制/另存到新目录后重开”会沿用旧锚，
+    // 把本来位于新方案目录内的相对路径解析成旧目录的绝对路径，进而被路径门禁误判为外部路径。
+    ProjectPaths::setCurrentSchemeFilePath(gatePath);
     if (!buildScenesFromJson(doc.object(), scenes)) {
         rollbackSnapshot();
         return false;
@@ -888,8 +892,23 @@ void ProjectManager::sceneFromJson(const QJsonObject &json, FlowScene *scene)
                     nodeJson["position"].toObject()["y"].toDouble());
         const QString wantTypeId = nodeJson[kTypeIdKey].toString();
         
-        // 保留现有载入语义：按文件中的节点类别/名称重建，再用 typeId 诊断实现变化。
-        NodeBase *node = scene->createNode(type, pos, nodeName);
+        // ADR-002：typeId 是序列化身份，优先按它重建；只有缺失或未注册时才回退到
+        // 旧的 nodeType+显示名路径，并由下方诊断保留"算子已下线/类型不匹配"的可见性。
+        NodeBase *node = nullptr;
+        if (!wantTypeId.isEmpty()) {
+            registerAllNodes();
+            node = NodeRegistry::instance().createById(wantTypeId, scene);
+            if (node) {
+                // 与 FlowScene::createNode 同序：先绑定归属再 init()，节点初始化期间即可查询场景。
+                node->setFlowSceneRef(scene);
+                node->init();
+                scene->adoptNode(node, pos);
+            }
+        }
+        if (!node)
+            node = scene->createNode(type, pos, nodeName);
+        if (node && !nodeName.isEmpty() && node->name() != nodeName)
+            node->setName(nodeName);   // 恢复用户改名，typeId 仍是类型身份
         if (node) {
             // 算子类型一致性校验：识别「算子已下线被降级成通用算子」与「显示名被另一实现复用」
             // 两种情况。原实现为静默降级，算法直接消失或换成另一套实现而用户毫无察觉。

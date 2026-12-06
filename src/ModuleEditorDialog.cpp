@@ -522,6 +522,8 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
 
     rebuildParamPanel();
     reloadFromNode();
+    if (auto *hn = halconNode())
+        hn->resumePreviewForEditing();
     // P1-10：记录打开时参数，作为「取消」的回滚基线
     snapshotParams();
     m_paramsDirty = false;
@@ -533,6 +535,10 @@ void ModuleEditorDialog::done(int r)
     saveGeometryNow();
     if (m_autoRecomputeTimer)
         m_autoRecomputeTimer->stop();
+    // OP-033：关闭/取消/确定都不再让关闭前排队的节点延时预览覆盖结果。
+    // 只取消尚未触发的预览；下面显式发起的一次基线/提交重算仍保留。
+    if (auto *hn = halconNode())
+        hn->cancelPendingPreview();
 
     // P1-10：取消 = 回滚到打开时快照；确定 = 保留并提交一次重算。
     // 右上角 X / Esc 与「取消」同义（不意外提交半改状态）。
@@ -2287,7 +2293,10 @@ void ModuleEditorDialog::installParamHooks(QWidget *panel)
         // P3：多行文本改动、FilePath 浏览按钮选完文件都会改参数，但既不是 editingFinished
         // 也不在白名单 ⇒ 参数已变却没标脏、不触发自动重算。补这两类（只挂 QPushButton，
         // 不挂 QAbstractButton::clicked，避免 QCheckBox 点击与 toggled 双触发）。
+        // OP-033：QTextEdit 与 QPlainTextEdit 是两个独立基类；公式面板使用前者，
+        // 漏掉它会导致表达式已写入正式表、取消时却因 m_paramsDirty=false 不回滚。
         { "QPlainTextEdit",   "textChanged()" },
+        { "QTextEdit",        "textChanged()" },
         { "QPushButton",      "clicked(bool)" },
     };
 

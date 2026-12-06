@@ -10,8 +10,10 @@
 // 本用例不需要真机：闸在"取句柄"之前执行，账目可直接验。
 #include "GlobalCameraManager.h"
 #include <QMutex>
+#include <QSet>
 #include <atomic>
 #include <thread>
+#include <vector>
 
 #include <QtTest/QtTest>
 
@@ -23,6 +25,8 @@ private slots:
     void closeRefusedWhileConsumersExist();
     void forceOverridesConsumerGate();
     void closeAllowedAfterLastConsumerLeaves();
+    void closeIfSoleConsumerRequiresExactlyOneOwner();
+    void concurrentConsumerRegistrationRemainsConsistent();
     // r19 P1-4：同一句柄的 SDK 调用必须串行（并发取图是 UB）
     void sdkMutexIsPerHandle();
     void pixelFormatCacheKeepsOtherParams();   // P5：像素格式回填不得重置曝光/增益/帧率
@@ -74,6 +78,61 @@ void GlobalCameraConsumerGateTest::closeAllowedAfterLastConsumerLeaves()
     m->markCameraUnused(kCam, QStringLiteral("consumer-A"));
     QVERIFY(m->consumersForCamera(kCam).isEmpty());
     QVERIFY2(m->closeCamera(kCam), "最后一个消费者离开后仍拒绝关闭（闸把相机永久锁死了）");
+}
+
+void GlobalCameraConsumerGateTest::closeIfSoleConsumerRequiresExactlyOneOwner()
+{
+    auto *m = GlobalCameraManager::instance();
+    const QString ownerA = QStringLiteral("flow-A/camera-source");
+    const QString ownerB = QStringLiteral("flow-B/camera-source");
+    QVERIFY(m->markCameraUsed(kCam, ownerA));
+    QVERIFY(m->markCameraUsed(kCam, ownerB));
+
+    // 两个流程共享时，任一消费者都不能以“唯一消费者”为理由强拆句柄。
+    QVERIFY(!m->closeIfSoleConsumer(kCam, ownerA));
+    QVERIFY(!m->closeIfSoleConsumer(kCam, ownerB));
+    QCOMPARE(m->consumersForCamera(kCam).size(), 2);
+
+    m->markCameraUnused(kCam, ownerB);
+    QCOMPARE(m->consumersForCamera(kCam), QStringList{ownerA});
+    // 非登记调用者不能借唯一消费者路径关闭；本人可以关闭未打开的相机（成功态）。
+    QVERIFY(!m->closeIfSoleConsumer(kCam, ownerB));
+    QVERIFY(m->closeIfSoleConsumer(kCam, ownerA));
+    // 关闭仲裁不代替节点析构/改名时的消费者注销；按既有生命周期显式离开。
+    m->markCameraUnused(kCam, ownerA);
+    QVERIFY(m->consumersForCamera(kCam).isEmpty());
+}
+
+void GlobalCameraConsumerGateTest::concurrentConsumerRegistrationRemainsConsistent()
+{
+    auto *m = GlobalCameraManager::instance();
+    constexpr int kFlowCount = 8;
+    constexpr int kIterations = 100;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kFlowCount);
+    for (int flow = 0; flow < kFlowCount; ++flow) {
+        threads.emplace_back([m, flow, &failures] {
+            const QString consumer = QStringLiteral("flow-%1").arg(flow);
+            for (int iteration = 0; iteration < kIterations; ++iteration) {
+                if (!m->markCameraUsed(kCam, consumer))
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                m->markCameraUnused(kCam, consumer);
+            }
+            if (!m->markCameraUsed(kCam, consumer))
+                failures.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    for (auto &thread : threads)
+        thread.join();
+    QCOMPARE(failures.load(std::memory_order_acquire), 0);
+
+    const QStringList consumers = m->consumersForCamera(kCam);
+    QCOMPARE(consumers.size(), kFlowCount);
+    QCOMPARE(QSet<QString>(consumers.begin(), consumers.end()).size(), kFlowCount);
+    for (int flow = 0; flow < kFlowCount; ++flow)
+        m->markCameraUnused(kCam, QStringLiteral("flow-%1").arg(flow));
+    QVERIFY(m->consumersForCamera(kCam).isEmpty());
 }
 
 void GlobalCameraConsumerGateTest::sdkMutexIsPerHandle()

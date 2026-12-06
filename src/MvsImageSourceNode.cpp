@@ -5,6 +5,8 @@
 #include "CameraTaskLedger.h"   // P2-3：相机线程池任务的在飞账
 #include "ProjectPaths.h"   // 179 行：目录快照位执行锚定方案目录
 #include "ImageFileFilter.h"
+#include "PureOperators.h"
+#include "VmSharedText.h"
 #include <QDebug>
 #include <QDir>
 #include <QThread>
@@ -724,35 +726,15 @@ bool MvsImageSourceNode::loadImageFromFile()
     const QString filePath = m_imageFiles[m_currentImageIndex];
     m_displayImageIndex = m_currentImageIndex;
     try {
-        HalconCpp::HImage image;
-        image.ReadImage(filePath.toLocal8Bit().data());
-        if (!image.IsInitialized())
-            return fail(QStringLiteral("图像解码失败：") + filePath);
-
-        if (m_mono8Mode) {
-            HTuple channels;
-            CountChannels(image, &channels);
-            if (channels.I() > 1) {
-                try {
-                    cv::Mat src = OpencvUtil::himageToMat(image);
-                    cv::Mat gray;
-                    if (src.channels() == 3)
-                        cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
-                    else
-                        gray = src;
-                    if (!gray.empty())
-                        image = OpencvUtil::matToHimage(gray);
-                } catch (...) {
-                    // 转换失败用原图，与 ImageReadNode 一致
-                }
-            }
-        }
-
-        m_outputImage = image;
-        m_outputImageWidth = image.Width();
-        m_outputImageHeight = image.Height();
+        // OP-021：文件→HImage（含 mono8 转换）下沉纯读取层；清单/索引/状态仍在本节点。
+        const auto loaded = vfp::operators::readLocalImage(filePath, m_mono8Mode);
+        if (!loaded.ok)
+            return fail(loaded.error);
+        m_outputImage = loaded.image;
+        m_outputImageWidth = m_outputImage.Width();
+        m_outputImageHeight = m_outputImage.Height();
         HTuple channels;
-        CountChannels(image, &channels);
+        CountChannels(m_outputImage, &channels);
         m_outputPixelFormat = (m_mono8Mode || channels.I() == 1)
                                   ? QStringLiteral("mono8")
                                   : (channels.I() == 3 ? QStringLiteral("RGB8") : QStringLiteral("unknown"));
@@ -782,7 +764,7 @@ bool MvsImageSourceNode::loadImageFromFile()
     } catch (const std::exception &e) {
         return fail(QStringLiteral("图像读取异常：") + QString::fromUtf8(e.what()));
     } catch (...) {
-        return fail(QStringLiteral("图像读取未知异常"));
+        return fail(VmSharedText::imageReadUnknownError());
     }
 }
 

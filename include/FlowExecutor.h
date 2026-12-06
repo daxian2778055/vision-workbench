@@ -1,6 +1,8 @@
 #pragma once
 
 #include "InspectionRecord.h"   // 待落库的结果缓冲按值存放（瘦头：不再把 QtSql 牵进执行器）
+#include "RoundResult.h"        // OP-022：轮末冻结的纯值结果（vfp_domain，仅 QtCore）
+#include "RoundResultOutput.h"  // OP-022：轮末持久化端口
 
 #include <QObject>
 #include <QThread>
@@ -44,10 +46,28 @@ using DataObjectPtr = QSharedPointer<DataObject>;
 struct FlowRoundSnapshot {
     QString flowName;
     quint64 sequence = 0;
+    /// OP-031：本轮开始时的场景绑定代次；0 表示未记录（仅供旧测试手工构造快照）。
+    quint64 sceneBindingGeneration = 0;
+    /// OP-033：轮首冻结的配置版本；0 表示旧测试手工快照未提供。
+    quint64 configurationVersion = 0;
+    /// OP-033：本轮执行代次，与本轮图像信号一致；0 表示旧测试手工快照未提供。
+    quint64 executionGeneration = 0;
+    /// OP-030：本轮所属启动会话；0 表示旧手工快照未提供。
+    quint64 sessionGeneration = 0;
+    /// 最终轮次判定：算法失败、上报未入队或发送失败都可能使其为 false。
+    /// 仅供运行统计/历史记录；需要 OP-022“纯工件结果”时用 algorithmPassed。
     bool passed = false;
+    /// OP-022：仅节点/算法与是否中止的判定，不含上报入队和异步发送回执。
+    bool algorithmPassed = false;
     bool aborted = false;
     QDateTime finishedAt;
     QVariantMap payload;
+    /// 本轮实际参与结果上报的模块键（成功或结果有效）；与 payload 同源，供 OP-022 适配，
+    /// 不含 flow.name/round.* 元数据。失败节点为空表，缺值不会回退上一轮。
+    QHash<int, QVariantMap> moduleVars;
+    /// OP-022：worker 在轮末冻结的类型化结果，与 payload/moduleVars 同源。
+    /// runId=flowName#sequence，passed=algorithmPassed，不含上报/发送回执。
+    vfp::domain::RoundResult roundResult;
 };
 Q_DECLARE_METATYPE(FlowRoundSnapshot)
 
@@ -65,6 +85,10 @@ public:
         m_roundReportHandler = std::move(handler);
     }
 
+    /// OP-022：注入轮末记录持久化端口；空指针恢复默认 AppDatabase 适配器。
+    /// 必须在 worker 启动前设置；端口实现由应用层持有，执行器不管理其生命周期。
+    void setInspectionSink(vfp::ports::IRoundInspectionSink *sink) { m_inspectionSink = sink; }
+
     /// 落库失败兜底（2026-10-30 r19 P1-1）：批次绝不静默丢——重试后仍失败就落 JSONL。
     /// 落盘路径与库同目录（inspection-spill.jsonl），现场可直接发回开发。
     static QString spillFilePath(const QString &dbPath);
@@ -81,14 +105,21 @@ public:
     void setLifetimeToken(const std::shared_ptr<class FlowExecutorToken> &token);
     /// 起轮结果：区分"已运行"与"deferred 未排空拒绝"，避免外部触发在状态回转窗口被误丢
     enum class StartOutcome { Started, AlreadyRunning, DeferredRejected };
+    /// 最近一次 DeferredRejected 的可读原因；仅 GUI 线程读取/展示，不参与执行决策。
+    QString lastStartRejectionReason() const;
     /// AH2i/AH2l：外部触发据此决定是否计数/发 triggerFired
     StartOutcome startExecution();
 
     /// S9：外部触发受理。空闲→立即起一轮；忙（运行/暂停）→有界排队补跑（上限
     /// kMaxPendingExternalRounds）；超界→丢最旧一笔并累计 droppedExternalRounds（"丢"可见，不再静默）。
-    /// 返回 true = 这一笔会被执行（已起或已排队）；false = 超界丢弃。
+    /// 返回 true = 这一笔会被执行（已起或已排队）；false = 未受理（模式不符/队列满/启动拒绝）。
+    /// rejectionReason 可选：false 时返回本次调用的具体原因，true 时清空；与“最近原因”相比，
+    /// 它不会被其他线程的后续触发覆盖，GTM 应优先使用该输出记录诊断。
     /// 说明：只用于"外部触发"（通讯事件/字符串/硬触发帧），界面按钮仍走 startExecution() 原语义。
-    bool requestExternalRound();
+    bool requestExternalRound(QString *rejectionReason = nullptr);
+    /// 最近一次外部触发未受理的可读原因；成功受理后清空。与启动拒绝原因分开保存，
+    /// 避免外部触发诊断被随后的按钮启动覆盖。仅用于日志/诊断，不参与执行决策。
+    QString lastExternalRoundRejectionReason() const;
     /// 待补跑轮数（界面/统计观测用）
     int pendingExternalRounds() const;
     /// 累计因超出排队上限而丢弃的触发数
@@ -128,6 +159,34 @@ public:
     void setFlowMode(FlowMode mode);
     FlowMode getFlowMode() const;
 
+    /// OP-024/032：可切换执行后端。默认 false=旧动态拓扑/激活集合；true=每轮先把场景编译成
+    /// ExecutionPlan，按计划 UID 顺序执行，并按条件结果激活分支。循环/子流程仍明确拒绝。
+    /// 开关在每轮轮首读取，运行中切换在下一轮生效。
+    void setPlanDrivenEnabled(bool enabled) { m_planDriven.store(enabled); }
+    bool planDrivenEnabled() const { return m_planDriven.load(); }
+    /// 最近一轮计划编译/资格诊断（worker 写、GUI 读；仅用于状态提示与测试）。
+    QString lastPlanDiagnostic() const;
+    quint64 planDrivenRounds() const { return m_planDrivenRounds.load(); }
+
+    /// OP-033：最近完成轮的配置版本（各参数内核正式修订号的稳定聚合）。
+    /// 0 表示尚未执行过轮次；该值只用于内存诊断，不写入工程或数据库。
+    quint64 lastRoundConfigurationVersion() const
+    {
+        return m_lastRoundConfigurationVersion.load(std::memory_order_acquire);
+    }
+    /// OP-033：最近一次执行代次。连续轮与每次同步局部重算都单调递增；
+    /// 图像信号携带该值，供 GUI 丢弃同一执行器上迟到的旧轮/旧重算帧。
+    quint64 executionGeneration() const
+    {
+        return m_executionGeneration.load(std::memory_order_acquire);
+    }
+    /// OP-030：一次 startExecution 受理对应一个 worker 会话；同一会话内的连续轮次、
+    /// 外部触发补跑共享该值。0 表示从未启动，也用于兼容旧的无身份控制信号。
+    quint64 sessionGeneration() const
+    {
+        return m_sessionGeneration.load(std::memory_order_acquire);
+    }
+
     /// 失败中断策略：节点执行失败时是否停止整个流程（默认 true，对标 VisionMaster）
     void setStopOnFailure(bool on) { m_stopOnFailure.store(on, std::memory_order_relaxed); }
     bool stopOnFailure() const { return m_stopOnFailure.load(std::memory_order_relaxed); }
@@ -144,8 +203,12 @@ public:
         return m_runContext->flowMode() != FlowMode::HardwareTrigger;
     }
 
-    /// 返回当前绑定的流程场景
+    /// 当前绑定场景；解绑后为空。worker 只在轮首图快照窗口内使用场景，UI 回调可据此验活。
     FlowScene *flowScene() const { return m_scene; }
+
+    /// OP-031：每次 setFlowScene 慢路径发布递增的绑定代次。
+    /// 跨线程轮末快照携带该值，UI 可拒绝“同一执行器对象已改绑新场景”的陈旧信号。
+    quint64 sceneBindingGeneration() const { return m_sceneBindingGeneration.load(std::memory_order_acquire); }
 
     /// 返回全局唯一 FlowExecutor 实例（供各算子检查运行状态）
     static FlowExecutor *current();
@@ -179,6 +242,11 @@ public:
     /// 统计日志间隔（ms），0=不输出；默认 60000（首轮立即输出一条便于确认埋点生效）
     void setStatsLogIntervalMs(int ms);
 
+    /// OP-070：分段画像开关。仅基准/诊断时开启；默认 false，避免生产热路径追加样本。
+    /// 运行中切换只影响之后的采样；resetRuntimeStats() 会清空已采集样本。
+    void setPhaseProfilingEnabled(bool enabled) { m_phaseProfiling.store(enabled); }
+    bool phaseProfilingEnabled() const { return m_phaseProfiling.load(); }
+
     /// 执行从源节点到 endNode（含）的上游链路（空闲时同步执行，供右键调试）
     void executeUpTo(NodeBase *endNode);
     /// 执行从 startNode（含）到末端的下游链路
@@ -195,14 +263,17 @@ public:
     void requestNodeCachePurge(NodeBase *node);
 
 signals:
-    void executionStarted();
-    void executionPaused();
-    void executionResumed();
+    void executionStarted(quint64 sessionGeneration = 0);
+    void executionPaused(quint64 sessionGeneration = 0);
+    void executionResumed(quint64 sessionGeneration = 0);
     /// 执行线程真正停进等待点（暂停请求已受理，且当前节点已跑完）——即"图已停稳、可安全改图"。
     /// 与 executionPaused 的区别：后者在点暂停的瞬间即发（当前节点可能仍在跑），不能作为改图依据。
-    void executionParked();
-    void executionStopped();
-    void executionError(const QString &error);
+    void executionParked(quint64 sessionGeneration = 0);
+    void executionStopped(quint64 sessionGeneration = 0);
+    void executionError(const QString &error, quint64 sessionGeneration = 0);
+    /// worker 已确认退出且不再访问节点；与每轮 executionFinished 分开，后者在连续模式每轮发送。
+    /// 主窗口只在本信号做最终按钮/超时清理，不增加轮次计数。
+    void executionSessionEnded(quint64 sessionGeneration = 0);
     /// P3d 期（终局撤除）：令牌收尾超时——已放弃强杀，执行器进入可观测终态，进程继续。
     /// **不要**用本信号替代 executionStopped：后者会解锁图，而此刻工作线程可能仍在跑。
     void executionAbandoned(const QString &reason);
@@ -216,22 +287,29 @@ signals:
     // 自动变空，订阅方拿到的裸指针为 nullptr，不会再解引用悬垂对象。
     // 现有取 NodeBase* 的槽由 QPointer 的隐式转换继续工作，无需逐个改签名。
     void nodeExecutionStarted(QPointer<NodeBase> node);
-    void nodeExecuted(QPointer<NodeBase> node, bool success);
-    void executionFinished();
+    /// executionGeneration 标识本次节点反馈所属轮次/局部重算；0 仅兼容旧手工信号。
+    void nodeExecuted(QPointer<NodeBase> node, bool success, quint64 executionGeneration = 0);
+    /// 每轮完成（含连续模式）；sessionGeneration 标识所属启动会话，0 为兼容旧手工信号。
+    void executionFinished(quint64 sessionGeneration = 0);
     void roundFinished(const FlowRoundSnapshot &snapshot);
-    void imageReady(QPointer<NodeBase> node, const HalconCpp::HImage &image);
+    void imageReady(QPointer<NodeBase> node, const HalconCpp::HImage &image,
+                    quint64 executionGeneration);
     /// 任意节点有图像输出时发出（供运行界面按节点名推送；imageReady 仍保持末端语义）
-    void imageAvailable(QPointer<NodeBase> node, const HalconCpp::HImage &image);
+    void imageAvailable(QPointer<NodeBase> node, const HalconCpp::HImage &image,
+                        quint64 executionGeneration);
     /// 流程运行模式变更（int 避免 Qt MOC 对 enum class 推导问题）
     void flowModeChanged(int mode);
     /// 单算子执行耗时信号（供性能面板接收）
     /// AH3：跨线程排队只传值，不传裸 NodeBase*；末尾 int 为模块号，供点击定位用。
     void nodeExecutionTime(const QString &nodeName, int nodeType, int moduleId, qint64 elapsedMs);
     /// 节点执行后的输出变量快照（供结果数据表；跨线程排队传递，UI 侧无需加锁读缓存）
-    void nodeOutputsUpdated(QPointer<NodeBase> node, bool success, qint64 elapsedMs, const QVariantMap &vars);
+    void nodeOutputsUpdated(QPointer<NodeBase> node, bool success, qint64 elapsedMs,
+                            const QVariantMap &vars, quint64 executionGeneration = 0);
     /// 节点被跳过（未激活分支 / 循环体由 LoopNode 调度）——三态可视化用，
-    /// 结果面板据此把该模块标为"跳过"（灰色），与"失败"区分开
-    void nodeSkipped(QPointer<NodeBase> node, const QString &reason);
+    /// 结果面板据此把该模块标为"跳过"（灰色），与"失败"区分开。
+    /// executionGeneration 与所属轮次一致；0 仅兼容旧手工信号。
+    void nodeSkipped(QPointer<NodeBase> node, const QString &reason,
+                     quint64 executionGeneration = 0);
     /// 整体流程执行耗时信号
     void flowExecutionTime(qint64 totalMs);
 
@@ -275,7 +353,11 @@ protected:
 private:
     /// 轮末按预算释放图像输出（r19 P2-3）：每节点一帧跨轮驻留会到百 MB 级
     void releaseRoundOutputsOverBudget();
-    void executeNode(NodeBase *node, bool isLastNode = false);
+    void executeNode(NodeBase *node, bool isLastNode = false, bool planBackend = false);
+    /// OP-033：轮首一次性冻结全部节点正式参数；节点执行期间不再回读用户配置。
+    void beginRoundParameterSnapshot(const QList<NodeBase *> &nodes);
+    /// 计算本轮配置版本（节点稳定模块号 + 参数原文/修订号的确定性哈希）。
+    quint64 freezeConfigurationVersion(const QList<NodeBase *> &nodes);
     /// （178 行）应用层收尾钩子的存放位（终局中止前的送别窗，见公共区注）
     static std::function<void(const QString &)> s_orderlyStopHook;
     /// 在等待点调用（须持 m_mutex）：置位并上报 executionParked 后阻塞等待恢复；恢复后清位。
@@ -301,11 +383,15 @@ private:
     void clearNodeCachesOnException(NodeBase *node);
     /// 把按轮缓冲的节点记录批量落库（单个事务）。轮末与同步局部执行都用它（P2-B）。
     void flushPendingResults();
+    /// 经 IRoundInspectionSink 交付本轮批次；失败时保留既有 JSONL 兜底与 executionError。
+    void deliverPendingResults(const vfp::domain::RoundResult &round);
     /// 线程安全地追加一条待落库记录（执行线程与局部执行都可能调用）
     void appendPendingResult(const InspectionRecord &record);
     void resetState();
     /// 记录一个节点被跳过（未激活分支 / 循环体由外层调度），并对外发 nodeSkipped
     void recordNodeSkipped(NodeBase *node, const QString &reason);
+    /// 工作线程返回当前轮所属会话；GUI 线程的局部重算/启动前错误读取最新会话。
+    quint64 controlSignalSession() const;
     /// 轮次结束：累计轮次统计，并按间隔采样进程资源 + 输出统计日志
     void recordRoundFinished(qint64 roundMs);
     void disconnectFromScene();
@@ -318,12 +404,22 @@ private:
     void activateDownstream(NodeBase *node);
     /// 在已持有 m_graphCacheMutex 时调用
     bool cacheMatchesScene(const QList<NodeBase *> &nodes) const;
+    /// OP-024：从本轮场景快照编译计划并映射回活节点；返回空表示不满足首片范围，
+    /// diagnostic 写明应切回旧链的原因。调用方必须持有图快照，节点在本轮保持存活。
+    QList<NodeBase *> compilePlanOrderedNodes(
+        const QList<NodeBase *> &nodes,
+        const QList<MyProject::Connection *> &connections,
+        QString *diagnostic);
+    /// OP-070：profiling 开启时记录一段耗时（微秒）；关闭时不读计时器、不加统计锁。
+    void recordPhaseSample(const QString &phase, qint64 elapsedUs);
     /// 拓扑排序；若存在环返回 false，`outSorted` 为空（依赖已构建的 m_incoming）
     bool topologicalSort(const QList<NodeBase *> &nodes, QList<NodeBase *> &outSorted);
     bool visit(NodeBase *node, QSet<NodeBase *> &visited, QSet<NodeBase *> &tempMarked, QList<NodeBase *> &sortedNodes);
 
 private:
     FlowScene *m_scene;
+    /// 场景慢路径绑定代次：切换/解绑递增，同场景幂等快速路不递增。
+    std::atomic<quint64> m_sceneBindingGeneration{0};
     /// 切片 C 段二（立项书 §13.1）：场景存活控制块——随 setFlowScene 取**当值场景自代**的块
     /// （每场景一块；块随执行器的 shared_ptr 拷贝活着 ⇒ 场景先亡后墓碑与运行态仍可读，
     /// 执行线程在飞快照的借面在块读锁内，析构的 markGone 写锁被其互斥）。
@@ -339,6 +435,11 @@ private:
     /// P3d 期（终局撤除）：收尾超时后的终态位。一旦置位不再清除——本体正在放弃路径上自删。
     std::atomic<bool> m_abandoned{false};
     std::atomic<bool> m_stopOnFailure { true };   /// 节点失败时停止流程（对标 VisionMaster 默认行为）
+    std::atomic<bool> m_planDriven { false };     /// OP-024 首片：计划驱动顺序执行（默认旧链）
+    std::atomic<quint64> m_planDrivenRounds { 0 };
+    std::atomic<bool> m_phaseProfiling { false }; /// OP-070：分段计时开关（默认关闭）
+    mutable QMutex m_planDiagnosticMutex;
+    QString m_lastPlanDiagnostic;
     bool m_stepMode = false;       /// 单步执行模式（每执行一个节点后暂停）
     std::atomic<int> m_loopIntervalMs { 0 };      /// 连续/硬触发循环节拍间隔（ms），0=无额外限速（E6）
     /// 运行期统计（跨轮累计）
@@ -353,10 +454,13 @@ private:
     bool m_sendFailureBaselineDeferred = false;
     /// AH2h：起轮前统一处理 deferred（有界排空 + 重取基线）；false 表示旧请求仍未排空，
     /// 调用方必须拒绝/跳过本轮，不能带着旧基线启动。
-    bool drainDeferredSendBeforeRound();
+    /// errorMessage 可选返回本函数产生的执行错误；调用方必须在释放 m_mutex 后发射，
+    /// 因为 GUI 的 executionError 槽可能回调 allowsGraphEditing() 再次取锁。
+    bool drainDeferredSendBeforeRound(QString *errorMessage = nullptr);
     /// AH2p：startExecution 的无锁包裹版本——调用方必须已持 m_mutex，供外部触发在同一把锁内
     /// 完成"状态判断 + 启动/入队"的原子决策。
-    StartOutcome startExecutionLocked();
+    /// errorMessage 同 drainDeferredSendBeforeRound：由最外层调用方在锁外发射。
+    StartOutcome startExecutionLocked(QString *errorMessage = nullptr);
 
     bool m_roundAborted = false;      /// 本轮是否被中途停止（仅执行线程访问）：半截流程不得计入整轮 OK
     /// 人为停止请求（界面线程置、执行线程读）：轮末据此判"中止"，而不是看 Stopped 状态
@@ -422,9 +526,30 @@ private:
     QHash<int, QHash<QString, QVariant>> m_nodeOutputVars;
     /// 只含本轮已执行的模块（与参数引用跨轮缓存分离）；受图缓存锁保护。
     QHash<int, QVariantMap> m_roundModuleVars;
+    /// OP-033：本轮参数原文快照，key 为参数内核地址；仅执行线程访问。
+    QHash<const ThreadSafeParams::Core *, ThreadSafeParams::ParamMap> m_roundParamSnapshots;
+    quint64 m_roundConfigurationVersion = 0;
+    std::atomic<quint64> m_lastRoundConfigurationVersion{0};
+    /// worker 轮次与 GUI 同步局部执行都会写；原子值供信号发射与诊断读取。
+    std::atomic<quint64> m_executionGeneration{0};
+    /// 启动侧在 m_mutex 内分配；worker 与 GUI 信号读取均为原子值。
+    std::atomic<quint64> m_sessionGeneration{0};
+    /// worker 已在最终退出判定中选择结束；QThread::isRunning() 仍为 true 时拒绝新启动，
+    /// 避免 start()/wakeAll 后旧线程直接返回而吞掉请求。run 返回后 isRunning=false 可正常重启。
+    std::atomic<bool> m_workerFinalizing{false};
+    /// 一轮正在执行或结算（轮首快照后到 executionFinished 前）。与 m_workerFinalizing 不同：
+    /// stop 已把状态置 Stopped、但旧节点/轮末尚未结束时也必须拒绝新会话，避免清空旧轮
+    /// aborted/failure 标志或并发复位节点。executionFinished 前清除，保留该回调内的快速重启。
+    std::atomic<bool> m_roundActive{false};
+    mutable QMutex m_startRejectionMutex;
+    QString m_lastStartRejectionReason;
+    mutable QMutex m_externalRejectionMutex;
+    QString m_lastExternalRejectionReason;
     quint64 m_roundSequence = 0;   // worker 单写，不随统计清零而复用轮次号
     QMutex m_reportHandlerMutex;
     RoundReportHandler m_roundReportHandler;
+    /// 默认空 = 使用 FlowExecutor.cpp 内的 AppDatabase 生产适配器。
+    vfp::ports::IRoundInspectionSink *m_inspectionSink = nullptr;
     /// 循环体节点集合（由 LoopNode 统一调度，主遍历跳过，P3）
     QSet<NodeBase *> m_loopBodyNodes;
     // ---- FR15.10 运行期子流程（worker 线程私有，语义同 m_loopBodyNodes）----

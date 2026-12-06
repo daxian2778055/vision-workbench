@@ -49,6 +49,9 @@ private slots:
     void testCrossThreadVisibility();  // 跨线程可见
     void testEstablishedFlag();        // 上下文存在性
     void testSleepWakesOnStop();       // 停则醒且返回假（红臂靶腿）
+    void testSleepWakesOnError();      // abandoned=Error 同样必须唤醒，不得睡满或继续执行
+    void testHaltedStatePredicate_data();  // OP-030：状态/取消谓词表
+    void testHaltedStatePredicate();
     void testPauseDoesNotConsumeBudget();  // 暂停不扣预算
     void testSleepReturnsTrueWhenElapsed();  // 正常耗时返回真
 };
@@ -118,6 +121,42 @@ void FlowRunContextTest::testSleepWakesOnStop()
     QVERIFY(finished);
     QVERIFY(!sleeper.result());       // 被取消 ⇒ 返回假
     QVERIFY(sleeper.elapsedMs() < 3000);
+}
+
+void FlowRunContextTest::testSleepWakesOnError()
+{
+    FlowRunContext ctx;
+    Sleeper sleeper(&ctx, 5000);
+    sleeper.start();
+    QTRY_VERIFY(sleeper.isRunning());
+    QTest::qWait(50);   // 让它真的进入等待
+    ctx.setState(ExecutionState::Error);
+    const bool finished = sleeper.wait(3000);
+    if (!finished)
+        sleeper.wait(8000);   // 失败时也要等线程自然结束，禁止带运行中线程析构
+    QVERIFY2(finished, "abandoned/Error 必须唤醒可取消等待，不能等节点把长延时睡满");
+    QVERIFY(!sleeper.result());
+    QVERIFY(sleeper.elapsedMs() < 3000);
+}
+
+void FlowRunContextTest::testHaltedStatePredicate_data()
+{
+    QTest::addColumn<int>("state");
+    QTest::addColumn<bool>("halted");
+    QTest::newRow("idle") << int(ExecutionState::Idle) << false;
+    QTest::newRow("running") << int(ExecutionState::Running) << false;
+    // Paused 不是取消：它必须等待恢复，且暂停期间不扣延时预算。
+    QTest::newRow("paused") << int(ExecutionState::Paused) << false;
+    QTest::newRow("stopped") << int(ExecutionState::Stopped) << true;
+    // Error 当前专指 abandoned 不可恢复终局，必须与 Stopped 一样唤醒取消等待。
+    QTest::newRow("error") << int(ExecutionState::Error) << true;
+}
+
+void FlowRunContextTest::testHaltedStatePredicate()
+{
+    QFETCH(int, state);
+    QFETCH(bool, halted);
+    QCOMPARE(isHaltedExecutionState(static_cast<ExecutionState>(state)), halted);
 }
 
 void FlowRunContextTest::testPauseDoesNotConsumeBudget()

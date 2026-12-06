@@ -11,6 +11,7 @@
 #include <QVector>
 #include <QRegularExpression>
 #include <functional>
+#include <algorithm>
 
 /// OP-011：纯 QtCore 的图文档与稳定 ID。不依赖 QObject / QWidget / NodeBase / FlowScene，
 /// 可在无界面进程里构造、修改、序列化与校验。场景只是它的编辑投影，执行链仍走既有投影。
@@ -55,7 +56,7 @@ struct GraphDocument {
 enum class IssueCode {
     DuplicateNodeUid, DuplicateEdgeUid, DuplicateModuleId, DanglingEdge,
     MissingTypeId, UnknownTypeId, InvalidPortIndex, InvalidModuleId,
-    InvalidCycle, InvalidUid, BadVersion
+    InvalidCycle, InvalidUid, BadVersion, InvalidBinding, DuplicateEdge
 };
 
 struct ValidationIssue {
@@ -65,10 +66,14 @@ struct ValidationIssue {
 };
 
 using TypeIdKnown = std::function<bool(const QString &)>;
+/// 返回节点端口数。input 计数包含画布端口与逻辑订阅槽；output 为可读取的输出端口数。
 using PortCountOf = std::function<int(const NodeUid &, bool isOutput)>;
+/// 可选：返回节点画布输入端口数，用于区分连线（只允许真实端口）与订阅（只允许逻辑槽）。
+using VisualInputCountOf = std::function<int(const NodeUid &)>;
 struct ValidateConfig {
     TypeIdKnown isKnownTypeId;
     PortCountOf portCount;
+    VisualInputCountOf visualInputCount;
     bool requireUniqueModuleId = true;
     bool allowCycle = false;
 };
@@ -99,9 +104,16 @@ inline const GraphEdge *edge(const GraphDocument &doc, const EdgeUid &uid)
 inline NodeUid uidForModuleId(const GraphDocument &doc, int moduleId)
 {
     for (const auto &n : doc.nodes) if (n.moduleId == moduleId) return n.uid;
-    for (auto it = doc.legacyModuleIds.cbegin(); it != doc.legacyModuleIds.cend(); ++it)
-        if (it.value() == moduleId) return it.key();
-    return NodeUid();
+    // 旧 moduleId 只允许解析到仍存在且唯一的节点；删除节点留下的历史 id 不能复活成依赖。
+    NodeUid legacyMatch;
+    for (auto it = doc.legacyModuleIds.cbegin(); it != doc.legacyModuleIds.cend(); ++it) {
+        if (it.value() != moduleId || !node(doc, it.key()))
+            continue;
+        if (!legacyMatch.isEmpty())
+            return NodeUid();
+        legacyMatch = it.key();
+    }
+    return legacyMatch;
 }
 inline int moduleIdForUid(const GraphDocument &doc, const NodeUid &uid)
 {
@@ -326,6 +338,7 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
     }
 
     QSet<EdgeUid> edgeUids;
+    QSet<QString> edgeTopologyKeys;
     for (const auto &e : doc.edges) {
         if (e.uid.isEmpty()) add(IssueCode::InvalidUid, e.uid, QStringLiteral("连线 uid 为空"));
         if (edgeUids.contains(e.uid)) add(IssueCode::DuplicateEdgeUid, e.uid, QStringLiteral("连线 uid 重复"));
@@ -335,15 +348,78 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
         if (e.fromPort < 0 || e.toPort < 0)
             add(IssueCode::InvalidPortIndex, e.uid, QStringLiteral("端口下标为负"));
         if (cfg.portCount) {
-            if (e.fromPort >= cfg.portCount(e.from, true) || e.toPort >= cfg.portCount(e.to, false))
+            const int outputs = cfg.portCount(e.from, true);
+            const int inputs = cfg.portCount(e.to, false);
+            if (outputs < 0 || inputs < 0
+                || e.fromPort >= outputs || e.toPort >= inputs)
                 add(IssueCode::InvalidPortIndex, e.uid, QStringLiteral("端口下标越界"));
+            // 目标端口数取不到契约（-1）时上面已报越界，不再追加误导性的“订阅槽”诊断。
+            if (cfg.visualInputCount && inputs >= 0
+                && e.toPort >= cfg.visualInputCount(e.to))
+                add(IssueCode::InvalidPortIndex, e.uid,
+                    QStringLiteral("画布连线不能接入逻辑订阅槽"));
+        }
+        // 同一对源端口→目标端口只允许一条连线；重复边会让数据传播顺序依赖边表顺序。
+        const QString topologyKey = e.from + QLatin1Char('|') + QString::number(e.fromPort)
+            + QLatin1Char('|') + e.to + QLatin1Char('|') + QString::number(e.toPort);
+        if (edgeTopologyKeys.contains(topologyKey)) {
+            add(IssueCode::DuplicateEdge, e.uid, QStringLiteral("重复连线"));
+        } else {
+            edgeTopologyKeys.insert(topologyKey);
+        }
+    }
+
+    // 逻辑订阅绑定：{slot, sourceModuleId, sourcePort}。模块号必须能解析到当前 uid，
+    // 槽位必须落在逻辑区，源端口必须存在；否则新核无法建立完整依赖图。
+    for (const auto &n : doc.nodes) {
+        const QJsonArray bindings = n.inputBindings;
+        QSet<int> boundSlots;
+        for (const auto &value : bindings) {
+            const QJsonObject binding = value.toObject();
+            const int slot = binding.value(QStringLiteral("slot")).toInt(-1);
+            const int sourceModuleId = binding.value(QStringLiteral("sourceModuleId")).toInt(-1);
+            const int sourcePort = binding.value(QStringLiteral("sourcePort")).toInt(0);
+            const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
+            if (slot < 0 || sourceUid.isEmpty() || !node(doc, sourceUid) || sourcePort < 0
+                || sourceUid == n.uid) {
+                add(IssueCode::InvalidBinding, n.uid,
+                    QStringLiteral("订阅绑定的槽位、源模块号或源端口无效"));
+                continue;
+            }
+            if (boundSlots.contains(slot)) {
+                add(IssueCode::InvalidBinding, n.uid, QStringLiteral("同一输入槽存在重复订阅"));
+                continue;
+            }
+            boundSlots.insert(slot);
+            if (cfg.portCount) {
+                const int inputCount = cfg.portCount(n.uid, false);
+                const int outputCount = cfg.portCount(sourceUid, true);
+                const int visualInputs = cfg.visualInputCount ? cfg.visualInputCount(n.uid) : 0;
+                // 0 是合法端口数；只有回调无法解析节点时才会与“越界”混淆。
+                if (inputCount < 0 || outputCount < 0
+                    || slot < visualInputs || slot >= inputCount
+                    || sourcePort >= outputCount) {
+                    add(IssueCode::InvalidBinding, n.uid,
+                        QStringLiteral("订阅槽或源输出端口越界"));
+                }
+            }
         }
     }
     if (!cfg.allowCycle) {
-        // 迭代删入度为零者；剩余节点即处于环中（自环也算）
+        // 迭代删入度为零者；剩余节点即处于环中（自环也算）。
+        // 入度同时包含画布边与逻辑订阅，避免订阅依赖形成环却未被发现。
         QHash<NodeUid, int> indegree;
         for (const auto &n : doc.nodes) indegree.insert(n.uid, 0);
         for (const auto &e : doc.edges) if (indegree.contains(e.to)) indegree[e.to] += 1;
+        for (const auto &n : doc.nodes) {
+            for (const auto &value : n.inputBindings) {
+                const auto b = value.toObject();
+                const NodeUid sourceUid =
+                    uidForModuleId(doc, b.value(QStringLiteral("sourceModuleId")).toInt(-1));
+                if (indegree.contains(n.uid) && indegree.contains(sourceUid))
+                    indegree[n.uid] += 1;
+            }
+        }
         bool progressed = true;
         while (progressed) {
             progressed = false;
@@ -351,6 +427,16 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
                 if (it.value() == 0) {
                     for (const auto &e : doc.edges)
                         if (e.from == it.key() && indegree.contains(e.to)) --indegree[e.to];
+                    // 同步删除以该节点为源的订阅入度；只减目标仍在集合中的计数。
+                    for (const auto &target : doc.nodes) {
+                        for (const auto &value : target.inputBindings) {
+                            const auto b = value.toObject();
+                            const NodeUid sourceUid = uidForModuleId(
+                                doc, b.value(QStringLiteral("sourceModuleId")).toInt(-1));
+                            if (sourceUid == it.key() && indegree.contains(target.uid))
+                                --indegree[target.uid];
+                        }
+                    }
                     it = indegree.erase(it);
                     progressed = true;
                 } else ++it;
@@ -373,10 +459,12 @@ inline QJsonObject toJson(const GraphDocument &doc)
     root[QStringLiteral("flowName")] = doc.flowName;
     root[QStringLiteral("extras")] = doc.extras;
     QJsonArray legacy;
-    for (auto it = doc.legacyModuleIds.cbegin(); it != doc.legacyModuleIds.cend(); ++it) {
+    QList<NodeUid> legacyUids = doc.legacyModuleIds.keys();
+    std::sort(legacyUids.begin(), legacyUids.end());
+    for (const NodeUid &uid : legacyUids) {
         QJsonObject one;
-        one[QStringLiteral("uid")] = it.key();
-        one[QStringLiteral("moduleId")] = it.value();
+        one[QStringLiteral("uid")] = uid;
+        one[QStringLiteral("moduleId")] = doc.legacyModuleIds.value(uid);
         legacy.append(one);
     }
     root[QStringLiteral("legacyIds")] = legacy;

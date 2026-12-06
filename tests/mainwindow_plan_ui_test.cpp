@@ -1,0 +1,1640 @@
+// OP-024：MainWindow 真实菜单动作、多流程执行器开关与单次发起的 UI 冒烟。
+// 使用专用 uiSmoke 构造分支建立 Engineer 内存会话，不读用户表、不弹登录/改密框；
+// 不加载真实方案、不连接设备、不写业务 DB，仅创建空场景与执行器。
+#include <QtTest>
+#include <QAction>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSettings>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QPointF>
+#include <QScopeGuard>
+#include <QTextEdit>
+#include <QTimer>
+#include <QThread>
+#include <QMutex>
+#include <QWaitCondition>
+#include <atomic>
+#include <thread>
+
+#include "MainWindow.h"
+#include "FlowExecutor.h"
+#include "FlowExecutorToken.h"
+#include "FlowScene.h"
+#include "FormulaNode.h"
+#include "GlobalVariableManager.h"
+#include "GlobalTriggerManager.h"
+#include "CommunicationNodeBase.h"
+#include "HalconWindow.h"
+#include "ModuleEditorDialog.h"
+#include "ExecutionStatusController.h"
+#include "ProjectManager.h"
+#include "ProjectPaths.h"
+#include "SessionManager.h"
+
+namespace {
+
+/// 让真实公式算子在求值前停在测试门内：界面可在同一轮执行中改参，
+/// 从而确定性验证“本轮冻结、下一轮生效”，不靠固定 sleep 猜时序。
+class BlockingFormulaNode final : public FormulaNode
+{
+public:
+    std::atomic<bool> blockArmed{false};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> releaseRequested{false};
+    QMutex gateMutex;
+    QWaitCondition gateCondition;
+    QString expressionBeforeGate;
+    QString expressionAfterGate;
+    int previewGateBefore = -1;
+    int previewGateAfter = -1;
+    std::atomic<bool> gateTimedOut{false};
+
+    void run(bool autoSwitch = true) override
+    {
+        if (blockArmed.load(std::memory_order_acquire)) {
+            expressionBeforeGate = getParam(QStringLiteral("expression")).toString();
+            previewGateBefore = getParam(QStringLiteral("previewGate")).toInt();
+            entered.store(true, std::memory_order_release);
+            QMutexLocker locker(&gateMutex);
+            if (!releaseRequested.load(std::memory_order_acquire)) {
+                if (!gateCondition.wait(&gateMutex, 15000))
+                    gateTimedOut.store(true, std::memory_order_release);
+            }
+            expressionAfterGate = getParam(QStringLiteral("expression")).toString();
+            previewGateAfter = getParam(QStringLiteral("previewGate")).toInt();
+        }
+        FormulaNode::run(autoSwitch);
+    }
+
+    void releaseGate()
+    {
+        releaseRequested.store(true, std::memory_order_release);
+        QMutexLocker locker(&gateMutex);
+        gateCondition.wakeAll();
+    }
+};
+
+BlockingFormulaNode *adoptBlockingFormula(FlowScene *scene, int moduleId, const QString &expression)
+{
+    if (!scene)
+        return nullptr;
+    auto *node = new BlockingFormulaNode;
+    node->setModuleId(moduleId);
+    node->setName(QStringLiteral("同步取消%1").arg(moduleId));
+    node->init();
+    node->setProperty("vfpNodeTypeId", QStringLiteral("FormulaNode"));
+    node->setParam(QStringLiteral("expression"), expression);
+    scene->adoptNode(node, QPointF(moduleId % 10 * 160, 80));
+    return node;
+}
+
+} // namespace
+
+class MainWindowPlanUiTest : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+    void cleanup();
+    void cleanupTestCase();
+    void menuActionTogglesAllExecutorsAndNewFlows();
+    void realProjectPlanAndLegacyRoundsProduceSameValues();
+    void staleRoundFromPreviousSceneBindingIsRejected();
+    void lateRoundFromPreviousGenerationCannotOverwriteNewestRound();
+    void lateNodeOutputFromPreviousGenerationCannotOverwriteNewestRound();
+    void lateControlStopCannotOverrideNewRun();
+    void restartDuringRoundFinalizationStartsNewSessionWithoutIdleTakeover();
+    void finalizingRejectsStartWithVisibleReason();
+    void startWithPendingSendDoesNotDeadlockOnError();
+    void externalTriggerRejectionIsLoggedOnce();
+    void backgroundRoundUpdatesSceneResultAndSwitchingRestoresIt();
+    void nodeLivenessRequiresExecutorsOwnScene();
+    void switchingTabsRestoresEachFlowsLastRound();
+    void staleQueuedImagesCannotOverwriteNewerGeneration();
+    void continuousEditSavePreviewInterleaveKeepsFrozenRoundAndOriginalText();
+    void synchronousUpToCancellationSkipsTargetAndDownstream();
+    void synchronousFromCancellationSkipsDownstreamAndNextRoundRecovers();
+    void queuedSignalsAfterExecutorDestructionDoNotTouchUi();
+    void queuedNodeDestructionIsRejectedBeforeDereference();
+    void queuedImageSignalsAfterNodeDestructionCannotTouchNodeOrReplaceFrame();
+    void concurrentOutOfOrderImageGenerationsAreFiltered();
+    void realProjectSwitchRejectsStaleRoundAndKeepsNewFlowResult();
+    void projectSwitchWithMultipleExecutorsDiscardsAllOldRounds();
+
+private:
+    // 构造函数是测试私有权限；直接在本友元测试类里 new/delete，避免 make_unique
+    // 的 default_delete 不是友元导致访问失败。
+    MainWindow *m_window = nullptr;
+    std::unique_ptr<QTemporaryDir> m_settingsDir;
+};
+
+void MainWindowPlanUiTest::initTestCase()
+{
+    QCoreApplication::setOrganizationName(QStringLiteral("VisionFlowPlatform-Test"));
+    QCoreApplication::setApplicationName(QStringLiteral("MainWindowPlanUiTest"));
+    m_settingsDir = std::make_unique<QTemporaryDir>();
+    QVERIFY(m_settingsDir->isValid());
+    // 所有 QSettings 落到临时 INI，避免污染操作者本机菜单/布局/恢复提示。
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_settingsDir->path());
+    QSettings().setValue(QStringLiteral("flow/planDriven"), false);
+    // 测试结束关闭窗口时不得弹“未保存修改”模态框。
+    QSettings().setValue(QStringLiteral("recovery/promptOnClose"), false);
+    QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), false);
+    QSettings().setValue(QStringLiteral("recovery/autoSaveIntervalSec"), 0);
+    QSettings().sync();
+}
+
+void MainWindowPlanUiTest::cleanup()
+{
+    if (m_window) {
+        m_window->close();
+        delete m_window;
+        m_window = nullptr;
+    }
+    SessionManager::instance()->logout();
+}
+
+void MainWindowPlanUiTest::cleanupTestCase()
+{
+    // 配置目录必须活到所有用例结束：若在 cleanup() 里删除，QSettings 会丢失已写开关，
+    // 下一用例重新使用“启动/关窗提示默认开启”，一旦存在恢复文件就会弹出模态框挂死。
+    m_settingsDir.reset();
+}
+
+void MainWindowPlanUiTest::menuActionTogglesAllExecutorsAndNewFlows()
+{
+    QSettings().setValue(QStringLiteral("flow/planDriven"), false);
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
+    QVERIFY(m_window->planDrivenActionEnabledForDiagnostics());
+    QVERIFY(!m_window->planDrivenActionCheckedForDiagnostics());
+
+    // 首个执行器（可能是占位复用令牌）与新增的第二个流程都必须被菜单覆盖。
+    QVERIFY(m_window->addFlowForUiSmoke());
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 2);
+    const QVector<FlowExecutor *> before = m_window->registeredExecutorsForDiagnostics();
+    QVERIFY(before.size() >= 2);
+    for (FlowExecutor *executor : before)
+        QVERIFY(!executor->planDrivenEnabled());
+
+    QVERIFY(m_window->togglePlanDrivenActionForUiSmoke());
+    QVERIFY(m_window->planDrivenActionCheckedForDiagnostics());
+    QCOMPARE(QSettings().value(QStringLiteral("flow/planDriven")).toBool(), true);
+    const QVector<FlowExecutor *> enabled = m_window->registeredExecutorsForDiagnostics();
+    for (FlowExecutor *executor : enabled)
+        QVERIFY2(executor->planDrivenEnabled(), "菜单开启后仍有执行器未应用计划内核");
+
+    // 新建第三个流程：必须继承当前菜单状态，不能只在 executorForScene 的新令牌分支读取，
+    // 也要覆盖“复用占位令牌”的路径（此处至少验证新流程后的全部已登记执行器）。
+    QVERIFY(m_window->addFlowForUiSmoke());
+    const QVector<FlowExecutor *> afterAdd = m_window->registeredExecutorsForDiagnostics();
+    QVERIFY(afterAdd.size() >= 2);
+    for (FlowExecutor *executor : afterAdd)
+        QVERIFY(executor->planDrivenEnabled());
+
+    QVERIFY(!m_window->togglePlanDrivenActionForUiSmoke());
+    QCOMPARE(QSettings().value(QStringLiteral("flow/planDriven")).toBool(), false);
+    const QVector<FlowExecutor *> disabled = m_window->registeredExecutorsForDiagnostics();
+    for (FlowExecutor *executor : disabled)
+        QVERIFY2(!executor->planDrivenEnabled(), "菜单关闭后仍有执行器停留在计划模式");
+}
+
+void MainWindowPlanUiTest::realProjectPlanAndLegacyRoundsProduceSameValues()
+{
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+    const QString sourceProject = QFileInfo(QStringLiteral(SRC_DIR),
+        QStringLiteral("tests/fixtures/w1/project.vfp")).absoluteFilePath();
+    const QString sourceImage = QFileInfo(QStringLiteral(SRC_DIR),
+        QStringLiteral("tests/fixtures/w1/input-ok.pgm")).absoluteFilePath();
+    const QString project = workspace.filePath(QStringLiteral("project.vfp"));
+    const QString image = workspace.filePath(QStringLiteral("input-ok.pgm"));
+    QVERIFY(QFile::copy(sourceProject, project));
+    QVERIFY(QFile::copy(sourceImage, image));
+
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restoreAnchor = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+    ProjectPaths::setCurrentSchemeFilePath(project);
+
+    // 设置项在用例结束后恢复：否则后续用例隐式继承计划内核，单独运行与整套运行语义不同。
+    const QVariant previousPlanDriven = QSettings().value(QStringLiteral("flow/planDriven"));
+    const QVariant previousRecoveryPrompt =
+        QSettings().value(QStringLiteral("recovery/promptOnStartup"));
+    const auto restoreSettings = qScopeGuard([previousPlanDriven, previousRecoveryPrompt] {
+        QSettings().setValue(QStringLiteral("flow/planDriven"), previousPlanDriven);
+        QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), previousRecoveryPrompt);
+    });
+    QSettings().setValue(QStringLiteral("flow/planDriven"), true);
+    QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), false);
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    // showEvent 的首次启动检查排在事件队列里；先排空，避免恢复模态框与本轮执行交错。
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QVERIFY2(m_window->loadProjectForUiSmoke(project), "UI 加载 W1 工程失败");
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    QVERIFY(executor->planDrivenEnabled());
+
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_VERIFY(!rounds.isEmpty());
+    // roundFinished 到 MainWindow 的排队回调可能晚于 QSignalSpy 被观察到，轮询最终值。
+    QTRY_COMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                     .value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("3.blobCount")).toInt(), 1);
+    QVERIFY(m_window->lastTypedRoundAlgorithmPassedForDiagnostics());
+    QVERIFY2(m_window->activePlanDiagnosticForDiagnostics()
+                 .startsWith(QStringLiteral("planVersion=1")),
+             qPrintable(m_window->activePlanDiagnosticForDiagnostics()));
+
+    // 同一真实 UI 动作关闭计划内核，再跑一轮；值必须一致且诊断不再冒充计划编译。
+    QVERIFY(!m_window->togglePlanDrivenActionForUiSmoke());
+    QVERIFY(!executor->planDrivenEnabled());
+    QSignalSpy legacyRounds(executor, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_VERIFY(!legacyRounds.isEmpty());
+    QTRY_COMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                     .value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("3.blobCount")).toInt(), 1);
+    QVERIFY(m_window->lastTypedRoundAlgorithmPassedForDiagnostics());
+}
+
+void MainWindowPlanUiTest::staleRoundFromPreviousSceneBindingIsRejected()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *firstScene = executor->flowScene();
+    QVERIFY(firstScene);
+    const quint64 firstGeneration = executor->sceneBindingGeneration();
+    QVERIFY(firstGeneration > 0);
+
+    FlowRoundSnapshot stale;
+    stale.flowName = QStringLiteral("old-project");
+    stale.sequence = 41;
+    stale.sceneBindingGeneration = firstGeneration;
+    stale.algorithmPassed = true;
+    stale.passed = true;
+    stale.roundResult = vfp::domain::makeRoundResultFromPayload(
+        QStringLiteral("old-project#41"), 41, stale.flowName, true, false,
+        {{QStringLiteral("3.maxBlobArea"), 999}});
+    stale.roundResult.finalPassed = true;
+
+    // 模拟“事件已从 worker 发出，但 GUI 尚未消费；此时已切换/加载另一工程”。
+    // 同一场景的重复绑定不递增代次，只有真正改绑才使旧快照失效。
+    QCOMPARE(executor->sceneBindingGeneration(), firstGeneration);
+    m_window->injectQueuedRoundForUiSmoke(stale);
+    QCoreApplication::processEvents();
+    QTRY_COMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(41));
+
+    m_window->clearTypedRoundForUiSmoke();
+    FlowScene secondScene;
+    executor->setFlowScene(&secondScene);
+    const quint64 secondGeneration = executor->sceneBindingGeneration();
+    QVERIFY(secondGeneration > firstGeneration);
+    m_window->injectQueuedRoundForUiSmoke(stale);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+    QVERIFY(m_window->lastTypedRoundValuesForDiagnostics().isEmpty());
+
+    FlowRoundSnapshot current = stale;
+    current.sequence = 42;
+    current.sceneBindingGeneration = secondGeneration;
+    current.roundResult = vfp::domain::makeRoundResultFromPayload(
+        QStringLiteral("new-project#42"), 42, QStringLiteral("new-project"), true, false,
+        {{QStringLiteral("3.maxBlobArea"), 12}});
+    m_window->injectQueuedRoundForUiSmoke(current);
+    QTRY_COMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(42));
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
+
+    executor->setFlowScene(nullptr);
+    m_window->clearTypedRoundForUiSmoke();
+    FlowRoundSnapshot unbound = current;
+    unbound.sequence = 43;
+    unbound.sceneBindingGeneration = executor->sceneBindingGeneration();
+    m_window->injectQueuedRoundForUiSmoke(unbound);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+}
+
+void MainWindowPlanUiTest::lateRoundFromPreviousGenerationCannotOverwriteNewestRound()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    auto *node = adoptBlockingFormula(scene, 7641, QStringLiteral("51"));
+    QVERIFY(node);
+
+    // 两次同步局部重算推进真实执行代次；这里不启动 worker，避免真实轮末事件干扰
+    // “新轮已消费、旧轮后到”的确定性顺序。
+    executor->executeUpTo(node);
+    const quint64 oldGeneration = executor->executionGeneration();
+    QVERIFY(oldGeneration > 0);
+    executor->executeUpTo(node);
+    const quint64 newGeneration = executor->executionGeneration();
+    QVERIFY(newGeneration > oldGeneration);
+
+    const auto makeSnapshot = [executor](quint64 generation, quint64 sequence, double value) {
+        FlowRoundSnapshot snapshot;
+        snapshot.flowName = QStringLiteral("cross-round");
+        snapshot.sequence = sequence;
+        snapshot.sceneBindingGeneration = executor->sceneBindingGeneration();
+        snapshot.executionGeneration = generation;
+        snapshot.passed = true;
+        snapshot.algorithmPassed = true;
+        snapshot.roundResult = vfp::domain::makeRoundResultFromPayload(
+            QStringLiteral("cross-round#%1").arg(sequence), sequence, snapshot.flowName,
+            true, false, {{QStringLiteral("7641.value"), value}});
+        return snapshot;
+    };
+
+    // 按序到达的旧轮可以先显示，随后由新轮覆盖；不能因为 worker 已前进就丢弃
+    // 全部积压轮次，否则连续运行时结果面板可能长期不更新。
+    m_window->injectQueuedRoundForUiSmoke(makeSnapshot(oldGeneration, 7641, 101.0));
+    QTRY_COMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7641));
+    m_window->injectQueuedRoundForUiSmoke(makeSnapshot(newGeneration, 7642, 202.0));
+    QTRY_COMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7642));
+
+    // 同一场景、同一执行代次也不能让上一会话的轮末混入新会话。
+    FlowRoundSnapshot oldSession = makeSnapshot(newGeneration, 7646, 206.0);
+    oldSession.sessionGeneration = executor->sessionGeneration() + 100;
+    m_window->injectQueuedRoundForUiSmoke(oldSession);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7642));
+
+    // 新轮已被 UI 接受后，旧轮才到达：连接水位必须拒绝，不能覆盖最近结果。
+    const quint64 dropsBefore = m_window->staleRoundEventDroppedForDiagnostics();
+    m_window->injectQueuedRoundForUiSmoke(makeSnapshot(oldGeneration, 7644, 104.0));
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7642));
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("7641.value")).toDouble(), 202.0);
+    QCOMPARE(m_window->staleRoundEventDroppedForDiagnostics(), dropsBefore + 1);
+
+    // 同一代次可能有多个来源的手工/兼容事件，不能被“已接受代次”误杀；
+    // sequence 仅作诊断，不替代执行代次。
+    m_window->injectQueuedRoundForUiSmoke(makeSnapshot(newGeneration, 7643, 203.0));
+    QTRY_COMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7643));
+    // 0 代次只是旧手工快照的兼容例外，且仅在水位为空时成立：
+    // 已接受真实代次后，0 无法证明更新，必须拒绝而不是回盖最新轮。
+    const quint64 legacyDropsBefore = m_window->staleRoundEventDroppedForDiagnostics();
+    FlowRoundSnapshot legacyZero = makeSnapshot(0, 7640, 100.0);
+    m_window->injectQueuedRoundForUiSmoke(legacyZero);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7643));
+    QCOMPARE(m_window->staleRoundEventDroppedForDiagnostics(), legacyDropsBefore + 1);
+}
+
+void MainWindowPlanUiTest::lateNodeOutputFromPreviousGenerationCannotOverwriteNewestRound()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    auto *node = adoptBlockingFormula(scene, 7651, QStringLiteral("61"));
+    QVERIFY(node);
+
+    executor->executeUpTo(node);
+    const quint64 oldGeneration = executor->executionGeneration();
+    QSignalSpy outputSpy(executor, &FlowExecutor::nodeOutputsUpdated);
+    QSignalSpy executedSpy(executor, &FlowExecutor::nodeExecuted);
+    executor->executeUpTo(node);
+    const quint64 newGeneration = executor->executionGeneration();
+    QVERIFY(oldGeneration > 0);
+    QVERIFY(newGeneration > oldGeneration);
+    QCOMPARE(outputSpy.size(), 1);
+    QCOMPARE(outputSpy.at(0).at(4).toULongLong(), newGeneration);
+    QCOMPARE(executedSpy.size(), 1);
+    QCOMPARE(executedSpy.at(0).at(2).toULongLong(), newGeneration);
+
+    const auto emitQueuedOutput = [executor, node](quint64 generation, double value) {
+        QVariantMap vars;
+        vars.insert(QStringLiteral("value"), value);
+        return QMetaObject::invokeMethod(
+            executor, "nodeOutputsUpdated", Qt::QueuedConnection,
+            Q_ARG(QPointer<NodeBase>, QPointer<NodeBase>(node)), Q_ARG(bool, true),
+            Q_ARG(qint64, 1), Q_ARG(QVariantMap, vars), Q_ARG(quint64, generation));
+    };
+
+    // executeUpTo 在 GUI 线程同步执行，真实新代次反馈已经进入并更新模块变量；
+    // 此后旧代次事件才到，必须由连接水位拒绝，不能覆盖新模块变量。
+    QCOMPARE(m_window->m_lastModuleVars.value(7651)
+                 .value(QStringLiteral("value")).toDouble(), 61.0);
+    const quint64 dropsBefore = m_window->staleNodeEventDroppedForDiagnostics();
+    QVERIFY(emitQueuedOutput(oldGeneration, 101.0));
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->m_lastModuleVars.value(7651)
+                 .value(QStringLiteral("value")).toDouble(), 61.0);
+    QCOMPARE(m_window->staleNodeEventDroppedForDiagnostics(), dropsBefore + 1);
+
+    QVERIFY(emitQueuedOutput(newGeneration, 202.0));
+    QTRY_COMPARE(m_window->m_lastModuleVars.value(7651)
+                     .value(QStringLiteral("value")).toDouble(), 202.0);
+    QVERIFY(emitQueuedOutput(oldGeneration, 101.0));
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->m_lastModuleVars.value(7651)
+                 .value(QStringLiteral("value")).toDouble(), 202.0);
+    QCOMPARE(m_window->staleNodeEventDroppedForDiagnostics(), dropsBefore + 2);
+}
+
+void MainWindowPlanUiTest::lateControlStopCannotOverrideNewRun()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    auto *node = adoptBlockingFormula(scene, 7671, QStringLiteral("71"));
+    QVERIFY(node);
+    QVERIFY(m_window->m_execStatus);
+
+    QSignalSpy sessionEnded(executor, &FlowExecutor::executionSessionEnded);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_COMPARE(sessionEnded.size(), 1);
+    const quint64 currentSession = executor->sessionGeneration();
+    QVERIFY(currentSession > 0);
+    QCOMPARE(sessionEnded.at(0).at(0).toULongLong(), currentSession);
+    // 排空首轮所有 GUI 事件，避免上一轮 finished/sessionEnded 与第二轮启动交错。
+    QCoreApplication::processEvents();
+    QTest::qWait(30);
+    QCoreApplication::processEvents();
+    QCOMPARE(m_window->m_execStatus->stateText(), QStringLiteral("状态: 空闲"));
+
+    // 启动第二个真实会话并阻塞在节点内；第一会话的 stopped 此时才排队到达。
+    node->blockArmed.store(true, std::memory_order_release);
+    // 断言失败时也必须放行 worker，否则析构关闭窗口/场景会与阻塞线程竞态。
+    auto releaseGuard = qScopeGuard([node] { node->releaseGate(); });
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QTRY_VERIFY(node->entered.load(std::memory_order_acquire));
+    const quint64 secondSession = executor->sessionGeneration();
+    QVERIFY(secondSession > currentSession);
+    QCOMPARE(m_window->m_execStatus->stateText(), QStringLiteral("状态: 运行中"));
+    QMetaObject::invokeMethod(executor, "executionStopped", Qt::QueuedConnection,
+                               Q_ARG(quint64, currentSession));
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->m_execStatus->stateText(), QStringLiteral("状态: 运行中"));
+    node->releaseGate();
+    releaseGuard.dismiss();
+    QVERIFY(executor->wait(15000));
+}
+
+void MainWindowPlanUiTest::restartDuringRoundFinalizationStartsNewSessionWithoutIdleTakeover()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    auto *node = adoptBlockingFormula(scene, 7681, QStringLiteral("81"));
+    QVERIFY(node);
+
+    QMutex gateMutex;
+    QWaitCondition gateCondition;
+    bool gateReleased = false;
+    std::atomic<bool> restartScheduled{false};
+    std::atomic<bool> restartAttempted{false};
+    std::atomic<bool> restartAccepted{false};
+    std::atomic<quint64> secondSession{0};
+    quint64 firstSession = 0;
+    QSignalSpy roundSpy(executor, &FlowExecutor::roundFinished);
+
+    const auto finishHandle = connect(
+        executor, &FlowExecutor::executionFinished, this,
+        [&](quint64 session) {
+            if (restartScheduled.exchange(true))
+                return;
+            firstSession = session;
+            // worker 停在轮末信号返回后；GUI 事件循环执行 stop+start，再释放此门。
+            QTimer::singleShot(0, m_window, [&] {
+                executor->stopExecution();
+                restartAttempted.store(true);
+                restartAccepted.store(m_window->triggerStartActionAndCheckStartedForUiSmoke(),
+                                      std::memory_order_release);
+                QMutexLocker locker(&gateMutex);
+                gateReleased = true;
+                gateCondition.wakeAll();
+            });
+            QMutexLocker locker(&gateMutex);
+            if (!gateReleased)
+                gateCondition.wait(&gateMutex, 15000);
+        }, Qt::DirectConnection);
+    const auto releaseFinishGate = qScopeGuard([&] {
+        {
+            QMutexLocker locker(&gateMutex);
+            gateReleased = true;
+        }
+        gateCondition.wakeAll();
+    });
+
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QTRY_VERIFY_WITH_TIMEOUT(restartAttempted.load(std::memory_order_acquire), 5000);
+    QVERIFY(restartAccepted.load(std::memory_order_acquire));
+    QVERIFY(executor->wait(15000));
+    QCoreApplication::processEvents();
+    QTest::qWait(30);
+    QCoreApplication::processEvents();
+
+    QVERIFY(firstSession > 0);
+    QVERIFY(executor->sessionGeneration() > firstSession);
+    QTRY_VERIFY_WITH_TIMEOUT(roundSpy.count() >= 2, 5000);
+    const auto firstRound = qvariant_cast<FlowRoundSnapshot>(roundSpy.at(0).at(0));
+    const auto secondRound = qvariant_cast<FlowRoundSnapshot>(roundSpy.at(1).at(0));
+    QCOMPARE(firstRound.sessionGeneration, firstSession);
+    QVERIFY(secondRound.sessionGeneration > firstSession);
+    QCOMPARE(secondRound.sessionGeneration, executor->sessionGeneration());
+    secondSession.store(secondRound.sessionGeneration, std::memory_order_release);
+    QVERIFY(secondSession.load() > firstSession);
+    QCOMPARE(m_window->m_execStatus->stateText(), QStringLiteral("状态: 空闲"));
+    QVERIFY2(!m_window->logTextForUiSmoke().contains(QStringLiteral("流程尚未启动")),
+             qPrintable(m_window->logTextForUiSmoke()));
+    QObject::disconnect(finishHandle);
+}
+
+void MainWindowPlanUiTest::finalizingRejectsStartWithVisibleReason()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    QVERIFY(adoptBlockingFormula(scene, 7691, QStringLiteral("91")));
+
+    std::atomic<bool> finalizingEntered{false};
+    std::atomic<bool> releaseFinalizing{false};
+    QMutex finalizingMutex;
+    QWaitCondition finalizingCondition;
+    const auto endedHandle = connect(
+        executor, &FlowExecutor::executionSessionEnded, this,
+        [&](quint64) {
+            finalizingEntered.store(true, std::memory_order_release);
+            QMutexLocker locker(&finalizingMutex);
+            if (!releaseFinalizing.load(std::memory_order_acquire))
+                finalizingCondition.wait(&finalizingMutex, 5000);
+        }, Qt::DirectConnection);
+    const auto releaseGate = qScopeGuard([&] {
+        {
+            QMutexLocker locker(&finalizingMutex);
+            releaseFinalizing.store(true, std::memory_order_release);
+        }
+        finalizingCondition.wakeAll();
+    });
+
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QTRY_VERIFY_WITH_TIMEOUT(finalizingEntered.load(std::memory_order_acquire), 15000);
+
+    // worker 已选择退出但尚未返回：此时启动必须明确拒绝，不能只写内部错误或静默无反应。
+    const quint64 before = executor->sessionGeneration();
+    m_window->triggerStartActionForUiSmoke();
+    QCOMPARE(executor->sessionGeneration(), before);
+    QCOMPARE(executor->lastStartRejectionReason(),
+             QStringLiteral("worker 正在完成最终退出，请在退出后重新启动"));
+    QVERIFY(m_window->logTextForUiSmoke().contains(QStringLiteral("流程尚未启动")));
+    QVERIFY(m_window->logTextForUiSmoke().contains(QStringLiteral("最终退出")));
+
+    // 同一 finalizing 窗口的外部触发也必须拿到本次调用的具体原因，不得排队或推进会话。
+    QString externalReason;
+    QVERIFY(!executor->requestExternalRound(&externalReason));
+    QCOMPARE(externalReason, QStringLiteral("worker 正在完成最终退出，请在退出后重新启动"));
+    QCOMPARE(executor->lastExternalRoundRejectionReason(), externalReason);
+    QCOMPARE(executor->sessionGeneration(), before);
+
+    {
+        QMutexLocker locker(&finalizingMutex);
+        releaseFinalizing.store(true, std::memory_order_release);
+        finalizingCondition.wakeAll();
+    }
+    QVERIFY(executor->wait(15000));
+    QObject::disconnect(endedHandle);
+
+    // run() 返回后必须允许正常重启，不能让 finalizing 标志把后续启动永久拒绝。
+    QVERIFY(m_window->triggerStartActionAndCheckStartedForUiSmoke());
+    executor->stopExecution();
+    QVERIFY(executor->wait(15000));
+}
+
+void MainWindowPlanUiTest::startWithPendingSendDoesNotDeadlockOnError()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    NodeBase *delay = scene->createNode(NodeBase::LOGIC, QPointF(80, 80),
+                                        QStringLiteral("Delay"));
+    QVERIFY(delay);
+    delay->setParam(QStringLiteral("delayMs"), 10);
+    // 同场景幂等重绑会刷新节点归属；不会重置图或启动执行。
+    executor->setFlowScene(scene);
+    const auto runContext = delay->ownerContext();
+    QVERIFY(runContext);
+
+    // 不经过真实通信设备，只占用本执行器上下文的发送排空计数。
+    // guard 必须在执行器/场景销毁前释放，且中途不能用 QVERIFY 直接跳过清理。
+    auto pendingSend = CommunicationNodeBase::reserveSend(runContext);
+    QVERIFY(pendingSend);
+    const auto releaseSend = qScopeGuard([&pendingSend] { pendingSend.reset(); });
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(runContext.get()), 1);
+
+    QSignalSpy finishedSpy(executor, &FlowExecutor::executionFinished);
+    const quint64 sessionBefore = executor->sessionGeneration();
+    QElapsedTimer startTimer;
+    startTimer.start();
+    m_window->triggerStartActionForUiSmoke();
+    QVERIFY2(startTimer.elapsed() < 1000,
+             "GUI 启动在轮首排空错误信号中发生锁重入/阻塞");
+    // 不假设单节点此刻仍在运行：只判别启动已受理，且超时错误对操作员可见。
+    QVERIFY(executor->sessionGeneration() > sessionBefore);
+    QVERIFY(m_window->logTextForUiSmoke().contains(QStringLiteral("轮首发送排空超时")));
+
+    // 继续占住发送到轮末：worker 的 2000ms 排空超时会留下 deferred 标记。
+    // 此时 GUI 外部触发必须走“拒绝但不得持锁发错误”的同一安全路径。
+    QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(executor->getState() == ExecutionState::Idle, 5000);
+
+    QElapsedTimer deferredStartTimer;
+    deferredStartTimer.start();
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::DeferredRejected);
+    QVERIFY2(deferredStartTimer.elapsed() < 1000,
+             "GUI 手动启动在 deferred 排空错误信号中发生锁重入/阻塞");
+    QVERIFY(executor->lastStartRejectionReason().contains(
+        QStringLiteral("上一轮通信发送仍未排空")));
+
+    QString externalReason;
+    QElapsedTimer externalTimer;
+    externalTimer.start();
+    QVERIFY(!executor->requestExternalRound(&externalReason));
+    QVERIFY2(externalTimer.elapsed() < 1000,
+             "GUI 外部触发在 deferred 排空错误信号中发生锁重入/阻塞");
+    QVERIFY(externalReason.contains(QStringLiteral("上一轮通信发送仍未排空")));
+
+    pendingSend->complete();
+    pendingSend.reset();
+    executor->stopExecution();
+    QVERIFY(executor->wait(10000));
+}
+
+void MainWindowPlanUiTest::externalTriggerRejectionIsLoggedOnce()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QVERIFY(m_window->addFlowForUiSmoke());   // 第二个执行器不得造成重复日志连接。
+    auto *gtm = GlobalTriggerManager::instance();
+    QSignalSpy rejectedSpy(gtm, &GlobalTriggerManager::triggerRejected);
+
+    emit gtm->triggerRejected(QStringLiteral("流程A"), QStringLiteral("GO_X"),
+                              QStringLiteral("待补跑队列已满"));
+    QTRY_COMPARE(rejectedSpy.count(), 1);
+    const QString log = m_window->logTextForUiSmoke();
+    QCOMPARE(log.count(QStringLiteral("外部触发未受理")), 1);
+    QVERIFY(log.contains(QStringLiteral("GO_X")));
+    QVERIFY(log.contains(QStringLiteral("流程A")));
+    QVERIFY(log.contains(QStringLiteral("待补跑队列已满")));
+}
+
+void MainWindowPlanUiTest::backgroundRoundUpdatesSceneResultAndSwitchingRestoresIt()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QVERIFY(m_window->addFlowForUiSmoke());
+    QVERIFY(m_window->selectFlowForUiSmoke(0));
+    FlowExecutor *first = m_window->activeExecutorForDiagnostics();
+    QVERIFY(first);
+    FlowScene *firstScene = first->flowScene();
+    QVERIFY(firstScene);
+
+    QVERIFY(m_window->selectFlowForUiSmoke(1));
+    QCOMPARE(m_window->activeExecutorForDiagnostics() != first, true);
+    FlowExecutor *second = m_window->activeExecutorForDiagnostics();
+    QVERIFY(second);
+
+    FlowRoundSnapshot background;
+    background.flowName = QStringLiteral("background");
+    background.sequence = 766;
+    background.sceneBindingGeneration = first->sceneBindingGeneration();
+    background.executionGeneration = qMax<quint64>(1, first->executionGeneration());
+    background.roundResult = vfp::domain::makeRoundResultFromPayload(
+        QStringLiteral("background#766"), 766, background.flowName, true, false,
+        {{QStringLiteral("7661.value"), 66.0}});
+    QMetaObject::invokeMethod(first, "roundFinished", Qt::QueuedConnection,
+                              Q_ARG(FlowRoundSnapshot, background));
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+    QVERIFY(m_window->selectFlowForUiSmoke(0));
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(766));
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("7661.value")).toDouble(), 66.0);
+    QCOMPARE(m_window->activeExecutorForDiagnostics(), first);
+}
+
+void MainWindowPlanUiTest::nodeLivenessRequiresExecutorsOwnScene()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *first = executor->flowScene();
+    QVERIFY(first);
+    NodeBase *oldNode = first->createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                          QStringLiteral("old-scene-node"));
+    QVERIFY(oldNode);
+    QVERIFY(m_window->isNodeLiveForDiagnostics(oldNode, first));
+
+    // 旧场景仍存活、且可能仍在窗口页签中，但执行器已改绑别的场景：旧节点回调必须失效。
+    FlowScene second;
+    NodeBase *otherNode = second.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                            QStringLiteral("other-scene-node"));
+    QVERIFY(otherNode);
+    executor->setFlowScene(&second);
+    QVERIFY(!m_window->isNodeLiveForDiagnostics(oldNode, &second));
+    QVERIFY(m_window->isNodeLiveForDiagnostics(otherNode, &second));
+    QVERIFY(!m_window->isNodeLiveForDiagnostics(nullptr, &second));
+    QVERIFY(!m_window->isNodeLiveForDiagnostics(otherNode, nullptr));
+    executor->setFlowScene(nullptr);
+    QVERIFY(!m_window->isNodeLiveForDiagnostics(otherNode, nullptr));
+}
+
+void MainWindowPlanUiTest::switchingTabsRestoresEachFlowsLastRound()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QVERIFY(m_window->addFlowForUiSmoke());
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 2);
+    QVERIFY(m_window->selectFlowForUiSmoke(0));
+    FlowExecutor *first = m_window->activeExecutorForDiagnostics();
+    QVERIFY(first);
+    const quint64 firstGeneration = first->sceneBindingGeneration();
+
+    FlowRoundSnapshot firstRound;
+    firstRound.flowName = QStringLiteral("flow-a");
+    firstRound.sceneBindingGeneration = firstGeneration;
+    firstRound.roundResult = vfp::domain::makeRoundResultFromPayload(
+        QStringLiteral("flow-a#7"), 7, firstRound.flowName, true, false,
+        {{QStringLiteral("3.maxBlobArea"), 12}});
+    m_window->injectQueuedRoundForUiSmoke(firstRound);
+    QTRY_COMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7));
+
+    QVERIFY(m_window->selectFlowForUiSmoke(1));
+    // 第二个流程从未产生结果：不能继承 A 的 roundId/数值。
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+    QVERIFY(m_window->lastTypedRoundValuesForDiagnostics().isEmpty());
+
+    FlowExecutor *second = m_window->activeExecutorForDiagnostics();
+    QVERIFY(second);
+    FlowRoundSnapshot secondRound;
+    secondRound.flowName = QStringLiteral("flow-b");
+    secondRound.sceneBindingGeneration = second->sceneBindingGeneration();
+    secondRound.roundResult = vfp::domain::makeRoundResultFromPayload(
+        QStringLiteral("flow-b#9"), 9, secondRound.flowName, false, false,
+        {{QStringLiteral("3.maxBlobArea"), 34}});
+    m_window->injectQueuedRoundForUiSmoke(secondRound);
+    QTRY_COMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(9));
+
+    QVERIFY(m_window->selectFlowForUiSmoke(0));
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(7));
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
+    QVERIFY(m_window->lastTypedRoundAlgorithmPassedForDiagnostics());
+    QVERIFY(m_window->selectFlowForUiSmoke(1));
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(9));
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("3.maxBlobArea")).toInt(), 34);
+    QVERIFY(!m_window->lastTypedRoundAlgorithmPassedForDiagnostics());
+}
+
+void MainWindowPlanUiTest::staleQueuedImagesCannotOverwriteNewerGeneration()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    NodeBase *node = scene->createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                       QStringLiteral("Formula"));
+    QVERIFY(node);
+
+    // 两次局部重算均推进执行代次；无需运行真实算子，直接验证代次本身单调。
+    executor->executeUpTo(node);
+    const quint64 firstGeneration = executor->executionGeneration();
+    QVERIFY(firstGeneration > 0);
+    executor->executeUpTo(node);
+    const quint64 secondGeneration = executor->executionGeneration();
+    QVERIFY(secondGeneration > firstGeneration);
+
+    QVERIFY(m_window->m_imageView != nullptr);
+    m_window->injectQueuedImageForUiSmoke(secondGeneration, 80, true);
+    QCoreApplication::processEvents();
+    QTRY_VERIFY(m_window->m_imageView->currentQImage().width() == 80);
+
+    // 旧代次的末端图像与任意节点图像都必须在广播/显示前丢弃。
+    m_window->injectQueuedImageForUiSmoke(firstGeneration, 40, true);
+    m_window->injectQueuedImageForUiSmoke(firstGeneration, 40, false);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->m_imageView->currentQImage().width(), 80);
+    QCOMPARE(m_window->staleImageDroppedForDiagnostics(), quint64(2));
+
+    // 同代次的另一帧仍允许显示（同轮可有多个图像出口）。
+    m_window->injectQueuedImageForUiSmoke(secondGeneration, 96, false);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    // imageAvailable 只广播运行界面，不直接替换主画布；因此主画面仍应是 80。
+    QCOMPARE(m_window->m_imageView->currentQImage().width(), 80);
+    QCOMPARE(m_window->staleImageDroppedForDiagnostics(), quint64(2));
+    m_window->injectQueuedImageForUiSmoke(secondGeneration, 96, true);
+    QCoreApplication::processEvents();
+    QTRY_VERIFY(m_window->m_imageView->currentQImage().width() == 96);
+
+    // 即使新一代图像尚未到达，执行器当前代次已推进，也不能让上一代迟到帧回盖画面。
+    executor->executeUpTo(node);
+    const quint64 thirdGeneration = executor->executionGeneration();
+    QVERIFY(thirdGeneration > secondGeneration);
+    m_window->injectQueuedImageForUiSmoke(secondGeneration, 48, true);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->m_imageView->currentQImage().width(), 96);
+    QCOMPARE(m_window->staleImageDroppedForDiagnostics(), quint64(3));
+
+    // 下游重算入口使用同一代次口径，避免两条同步执行路径对旧帧判断不一致。
+    executor->executeFrom(node);
+    QVERIFY(executor->executionGeneration() > thirdGeneration);
+}
+
+void MainWindowPlanUiTest::continuousEditSavePreviewInterleaveKeepsFrozenRoundAndOriginalText()
+{
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+
+    auto *globals = GlobalVariableManager::instance();
+    const QString variableName = QStringLiteral("op033UiFrozenValue");
+    const bool variableExisted = globals->variableExists(variableName);
+    const auto previousVariable = globals->variables().value(variableName);
+    if (variableExisted) {
+        QVERIFY(globals->setVariable(variableName, 11));
+    } else {
+        QVERIFY(globals->addVariable(variableName, GlobalVariableManager::IntType, 11,
+                                     QStringLiteral("OP-033 UI 回归临时变量")));
+    }
+    const auto restoreGlobals = qScopeGuard([&] {
+        if (variableExisted)
+            globals->setVariable(variableName, previousVariable.value);
+        else
+            globals->removeVariable(variableName);
+    });
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restoreAnchor = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    executor->setPlanDrivenEnabled(false);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+
+    auto *node = new BlockingFormulaNode;
+    node->setModuleId(7301);
+    node->setName(QStringLiteral("OP033冻结公式"));
+    node->init();
+    node->setProperty("vfpNodeTypeId", QStringLiteral("FormulaNode"));
+    scene->adoptNode(node, QPointF(40, 40));
+    QPointer<BlockingFormulaNode> nodeGuard(node);
+    node->registerParam(makeIntParam(QStringLiteral("previewGate"), 0, 0, 100,
+                                     QStringLiteral("订阅诊断值")));
+    node->setParam(QStringLiteral("expression"), QStringLiteral("{global.op033UiFrozenValue} + 1"));
+    node->setParam(QStringLiteral("__sub__previewGate"),
+                   QStringLiteral("{global.op033UiFrozenValue}"));
+    node->setAutoPreviewEnabled(true);
+
+    const quint64 initialRevision =
+        ThreadSafeParams::configurationRevision(node->paramCore());
+    QVERIFY(initialRevision > 0);
+    node->setParam(QStringLiteral("expression"), QStringLiteral("{global.op033UiFrozenValue} + 1"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(node->paramCore()), initialRevision);
+
+    m_window->openModuleEditor(node);
+    auto *editor = qobject_cast<ModuleEditorDialog *>(m_window->m_editors.lookup(node));
+    QVERIFY(editor);
+    QPointer<ModuleEditorDialog> editorGuard(editor);
+    auto *expressionEdit = editor->findChild<QTextEdit *>(QStringLiteral("formulaExpression"));
+    QVERIFY(expressionEdit);
+    QCOMPARE(expressionEdit->toPlainText(),
+             QStringLiteral("{global.op033UiFrozenValue} + 1"));
+
+    // 先跑一轮无阻塞基线：表达式与订阅都能解析，且保存仍保留两处原文。
+    QSignalSpy baselineRounds(executor, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_COMPARE(baselineRounds.size(), 1);
+    FlowRoundSnapshot baseline = qvariant_cast<FlowRoundSnapshot>(baselineRounds.at(0).at(0));
+    QVERIFY2(baseline.passed, "基线公式轮应成功；请检查全局变量订阅与表达式夹具");
+    QCOMPARE(baseline.configurationVersion, executor->lastRoundConfigurationVersion());
+    QVERIFY(baseline.configurationVersion != 0);
+    QCOMPARE(baseline.roundResult.values.value(QStringLiteral("7301.value")).toDouble(), 12.0);
+
+    ProjectManager projectManager;
+    const auto readSavedExpression = [&](const QString &path) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            return QJsonObject();
+        const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+        const QJsonArray scenes = document.object().value(QStringLiteral("scenes")).toArray();
+        if (scenes.isEmpty())
+            return QJsonObject();
+        const QJsonArray nodes = scenes.at(0).toObject().value(QStringLiteral("nodes")).toArray();
+        for (const QJsonValue &value : nodes) {
+            const QJsonObject object = value.toObject();
+            if (object.value(QStringLiteral("moduleId")).toInt() == 7301)
+                return object;
+        }
+        return QJsonObject();
+    };
+
+    node->blockArmed.store(true, std::memory_order_release);
+    const auto releaseNode = qScopeGuard([&] {
+        if (nodeGuard)
+            nodeGuard->releaseGate();
+    });
+
+    QSignalSpy interleavedRounds(executor, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QTRY_VERIFY_WITH_TIMEOUT(node->entered.load(std::memory_order_acquire), 5000);
+
+    // worker 已完成本轮订阅/引用解析并停在 run()：界面连续改参与保存不得改变本轮视图。
+    QCoreApplication::processEvents();
+    QCOMPARE(node->expressionBeforeGate, QStringLiteral("11 + 1"));
+    const QString firstUserText = QStringLiteral("{global.op033UiFrozenValue} + 2");
+    expressionEdit->setPlainText(firstUserText);
+    QCoreApplication::processEvents();
+    QCOMPARE(node->getParam(QStringLiteral("expression")), firstUserText);
+
+    const QString firstProject = workspace.filePath(QStringLiteral("interleave-a.vfp"));
+    QVERIFY(projectManager.saveProject(firstProject, {scene}));
+    QJsonObject savedNode = readSavedExpression(firstProject);
+    QCOMPARE(savedNode.value(QStringLiteral("expression")).toString(), firstUserText);
+    QCOMPARE(savedNode.value(QStringLiteral("params")).toObject()
+                 .value(QStringLiteral("expression")).toString(), firstUserText);
+    QCOMPARE(savedNode.value(QStringLiteral("params")).toObject()
+                 .value(QStringLiteral("__sub__previewGate")).toString(),
+             QStringLiteral("{global.op033UiFrozenValue}"));
+
+    const QString secondUserText = QStringLiteral("{global.op033UiFrozenValue} + 30");
+    expressionEdit->setPlainText(secondUserText);
+    QCoreApplication::processEvents();
+    const QString secondProject = workspace.filePath(QStringLiteral("interleave-b.vfp"));
+    QVERIFY(projectManager.saveProject(secondProject, {scene}));
+    savedNode = readSavedExpression(secondProject);
+    QCOMPARE(savedNode.value(QStringLiteral("expression")).toString(), secondUserText);
+    QCOMPARE(savedNode.value(QStringLiteral("params")).toObject()
+                 .value(QStringLiteral("expression")).toString(), secondUserText);
+
+    // 关闭前排队的预览不得在取消/回滚后重新执行；重新打开编辑会话才允许再次触发。
+    QSignalSpy previewSpy(node, &HalconNode::previewCompleted);
+    auto *previewTimer = node->findChild<QTimer *>();
+    QVERIFY(previewTimer);
+    node->triggerDelayedPreview();
+    QVERIFY(previewTimer->isActive());
+    editor->reject();
+    QTest::qWait(450);
+    QVERIFY(editorGuard.isNull());
+    QVERIFY(!previewTimer->isActive());
+    QCOMPARE(previewSpy.count(), 0);
+    QCOMPARE(node->getParam(QStringLiteral("expression")),
+             QStringLiteral("{global.op033UiFrozenValue} + 1"));
+    QCOMPARE(node->getParam(QStringLiteral("__sub__previewGate")),
+             QStringLiteral("{global.op033UiFrozenValue}"));
+
+    node->releaseGate();
+    QVERIFY(executor->wait(15000));
+    QTRY_COMPARE(interleavedRounds.size(), 1);
+    QVERIFY(!node->gateTimedOut.load(std::memory_order_acquire));
+    QCOMPARE(node->expressionAfterGate, QStringLiteral("11 + 1"));
+    QCOMPARE(node->previewGateBefore, 11);
+    QCOMPARE(node->previewGateAfter, 11);
+    QCOMPARE(node->getParam(QStringLiteral("previewGate")).toInt(), 0);
+    FlowRoundSnapshot interleaved = qvariant_cast<FlowRoundSnapshot>(interleavedRounds.at(0).at(0));
+    QVERIFY2(interleaved.passed, "冻结轮应按进入节点时的表达式成功完成");
+    QCOMPARE(interleaved.configurationVersion, baseline.configurationVersion);
+    QCOMPARE(interleaved.roundResult.values.value(QStringLiteral("7301.value")).toDouble(), 12.0);
+
+    // 取消后的回滚是一次真实配置写入；下一轮必须读到回滚原文及对应新版本。
+    QSignalSpy thirdRounds(executor, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_COMPARE(thirdRounds.size(), 1);
+    FlowRoundSnapshot third = qvariant_cast<FlowRoundSnapshot>(thirdRounds.at(0).at(0));
+    QVERIFY(third.passed);
+    QVERIFY(third.configurationVersion != interleaved.configurationVersion);
+    QCOMPARE(third.configurationVersion, executor->lastRoundConfigurationVersion());
+    QCOMPARE(third.roundResult.values.value(QStringLiteral("7301.value")).toDouble(), 12.0);
+
+    // 重新打开后恢复编辑能力；确定保留新原文，而不是被取消抑制永久挡住。
+    m_window->openModuleEditor(node);
+    editor = qobject_cast<ModuleEditorDialog *>(m_window->m_editors.lookup(node));
+    QVERIFY(editor);
+    editorGuard = editor;
+    expressionEdit = editor->findChild<QTextEdit *>(QStringLiteral("formulaExpression"));
+    QVERIFY(expressionEdit);
+    // 重开后、再次关闭前先验证新会话确实解除了旧取消抑制。
+    node->triggerDelayedPreview();
+    QVERIFY(previewTimer->isActive());
+    previewTimer->stop();
+    expressionEdit->setPlainText(QStringLiteral("{global.op033UiFrozenValue} + 4"));
+    editor->accept();
+    QTest::qWait(50);
+    QVERIFY(editorGuard.isNull());
+    QCOMPARE(node->getParam(QStringLiteral("expression")),
+             QStringLiteral("{global.op033UiFrozenValue} + 4"));
+
+    // accept() 与 reject() 一样会取消关闭前预览；关闭后的显式重算不属于延时预览。
+    // 因此这里只核对取消计数，不把“确定”误当成恢复编辑会话。
+    QCOMPARE(previewSpy.count(), 0);
+
+    // 运行期结果/状态写回不得伪装成用户配置修订。
+    const quint64 revisionBeforeResultWrites =
+        ThreadSafeParams::configurationRevision(node->paramCore());
+    node->setParam(QStringLiteral("moduleStatus"), true);
+    node->setParam(QStringLiteral("lastError"), QString());
+    QCOMPARE(ThreadSafeParams::configurationRevision(node->paramCore()),
+             revisionBeforeResultWrites);
+}
+
+void MainWindowPlanUiTest::synchronousUpToCancellationSkipsTargetAndDownstream()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+
+    auto *upstream = adoptBlockingFormula(scene, 7401, QStringLiteral("7"));
+    auto *target = adoptBlockingFormula(scene, 7402, QStringLiteral("8"));
+    auto *downstream = adoptBlockingFormula(scene, 7403, QStringLiteral("9"));
+    QVERIFY(upstream && target && downstream);
+    QVERIFY(scene->createConnection(upstream->outputPorts().first(),
+                                    target->inputPorts().first(), true));
+    QVERIFY(scene->createConnection(target->outputPorts().first(),
+                                    downstream->inputPorts().first(), true));
+
+    std::atomic<int> targetStarts{0};
+    std::atomic<int> downstreamStarts{0};
+    const auto connections = qScopeGuard([&] {
+        QObject::disconnect(executor, &FlowExecutor::nodeExecutionStarted, this, nullptr);
+    });
+    connect(executor, &FlowExecutor::nodeExecutionStarted, this,
+            [&](NodeBase *node) {
+                if (node == target)
+                    ++targetStarts;
+                else if (node == downstream)
+                    ++downstreamStarts;
+            }, Qt::DirectConnection);
+
+    upstream->blockArmed.store(true, std::memory_order_release);
+    const auto releaseUpstream = qScopeGuard([&] { upstream->releaseGate(); });
+    std::atomic<bool> enteredObserved{false};
+    std::thread stopper([executor, upstream, &enteredObserved] {
+        for (int waitedMs = 0;
+             waitedMs < 5000 && !upstream->entered.load(std::memory_order_acquire);
+             ++waitedMs) {
+            QThread::msleep(1);
+        }
+        enteredObserved.store(upstream->entered.load(std::memory_order_acquire),
+                              std::memory_order_release);
+        if (enteredObserved.load(std::memory_order_acquire))
+            executor->stopExecution();
+        upstream->releaseGate();
+    });
+
+    executor->executeUpTo(target);
+    if (stopper.joinable())
+        stopper.join();
+
+    QVERIFY(enteredObserved.load(std::memory_order_acquire));
+    QVERIFY(!upstream->gateTimedOut.load(std::memory_order_acquire));
+    QCOMPARE(targetStarts.load(std::memory_order_acquire), 0);
+    QCOMPARE(downstreamStarts.load(std::memory_order_acquire), 0);
+    QVERIFY(upstream->executionAborted());
+    QVERIFY(!upstream->getOutputData(0));
+    QCOMPARE(executor->getState(), ExecutionState::Stopped);
+
+    // 停止只中止本次局部执行，不应使执行器永久不可启动。
+    upstream->blockArmed.store(false, std::memory_order_release);
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(15000));
+    QTRY_COMPARE(rounds.size(), 1);
+    const FlowRoundSnapshot recovered = qvariant_cast<FlowRoundSnapshot>(rounds.at(0).at(0));
+    QVERIFY2(recovered.passed && !recovered.aborted, "取消后的下一轮应正常完成");
+    QCOMPARE(recovered.roundResult.values.value(QStringLiteral("7401.value")).toDouble(), 7.0);
+    QCOMPARE(recovered.roundResult.values.value(QStringLiteral("7402.value")).toDouble(), 8.0);
+    QCOMPARE(recovered.roundResult.values.value(QStringLiteral("7403.value")).toDouble(), 9.0);
+}
+
+void MainWindowPlanUiTest::synchronousFromCancellationSkipsDownstreamAndNextRoundRecovers()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+
+    auto *start = adoptBlockingFormula(scene, 7411, QStringLiteral("11"));
+    auto *downstream = adoptBlockingFormula(scene, 7412, QStringLiteral("12"));
+    QVERIFY(start && downstream);
+    QVERIFY(scene->createConnection(start->outputPorts().first(),
+                                    downstream->inputPorts().first(), true));
+
+    std::atomic<int> downstreamStarts{0};
+    const auto disconnectStarted = qScopeGuard([&] {
+        QObject::disconnect(executor, &FlowExecutor::nodeExecutionStarted, this, nullptr);
+    });
+    connect(executor, &FlowExecutor::nodeExecutionStarted, this,
+            [&](NodeBase *node) {
+                if (node == downstream)
+                    ++downstreamStarts;
+            }, Qt::DirectConnection);
+
+    start->blockArmed.store(true, std::memory_order_release);
+    const auto releaseStart = qScopeGuard([&] { start->releaseGate(); });
+    std::thread stopper([executor, start] {
+        for (int waitedMs = 0;
+             waitedMs < 5000 && !start->entered.load(std::memory_order_acquire);
+             ++waitedMs) {
+            QThread::msleep(1);
+        }
+        if (start->entered.load(std::memory_order_acquire))
+            executor->stopExecution();
+        start->releaseGate();
+    });
+
+    executor->executeFrom(start);
+    if (stopper.joinable())
+        stopper.join();
+
+    QVERIFY(!start->gateTimedOut.load(std::memory_order_acquire));
+    QCOMPARE(downstreamStarts.load(std::memory_order_acquire), 0);
+    QVERIFY(start->executionAborted());
+    QVERIFY(!start->getOutputData(0));
+    QVERIFY(!downstream->getOutputData(0));
+
+    start->blockArmed.store(false, std::memory_order_release);
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(15000));
+    QTRY_COMPARE(rounds.size(), 1);
+    const FlowRoundSnapshot recovered = qvariant_cast<FlowRoundSnapshot>(rounds.at(0).at(0));
+    QVERIFY(recovered.passed && !recovered.aborted);
+    QCOMPARE(recovered.roundResult.values.value(QStringLiteral("7411.value")).toDouble(), 11.0);
+    QCOMPARE(recovered.roundResult.values.value(QStringLiteral("7412.value")).toDouble(), 12.0);
+}
+
+void MainWindowPlanUiTest::queuedSignalsAfterExecutorDestructionDoNotTouchUi()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    auto *node = adoptBlockingFormula(scene, 7501, QStringLiteral("41"));
+    QVERIFY(node);
+    QPointer<FlowExecutor> executorGuard(executor);
+    QPointer<NodeBase> nodeGuard(node);
+
+    FlowRoundSnapshot snapshot;
+    snapshot.flowName = QStringLiteral("destroyed-executor");
+    snapshot.sequence = 75;
+    snapshot.sceneBindingGeneration = executor->sceneBindingGeneration();
+    snapshot.executionGeneration = executor->executionGeneration() + 100;
+    snapshot.passed = true;
+    snapshot.algorithmPassed = true;
+    snapshot.roundResult = vfp::domain::makeRoundResultFromPayload(
+        QStringLiteral("destroyed-executor#75"), 75, snapshot.flowName, true, false,
+        {{QStringLiteral("7501.value"), 41.0}});
+
+    // 当前线程在忙等期间不处理 GUI 事件，因此这些信号只会排队，不会提前派发。
+    std::atomic<bool> emitted{false};
+    std::atomic<bool> invokeFailed{false};
+    std::thread producer([executor, node, &snapshot, &emitted, &invokeFailed] {
+        const QPointer<NodeBase> nodeGuard(node);
+        if (!QMetaObject::invokeMethod(executor, "nodeExecuted", Qt::DirectConnection,
+                                       Q_ARG(QPointer<NodeBase>, nodeGuard),
+                                       Q_ARG(bool, true), Q_ARG(quint64, 0))) {
+            invokeFailed.store(true, std::memory_order_release);
+        }
+        if (!QMetaObject::invokeMethod(executor, "roundFinished", Qt::DirectConnection,
+                                       Q_ARG(FlowRoundSnapshot, snapshot))) {
+            invokeFailed.store(true, std::memory_order_release);
+        }
+        if (!QMetaObject::invokeMethod(executor, "executionFinished", Qt::DirectConnection)) {
+            invokeFailed.store(true, std::memory_order_release);
+        }
+        emitted.store(true, std::memory_order_release);
+    });
+    while (!emitted.load(std::memory_order_acquire))
+        QThread::msleep(1);
+    if (producer.joinable())
+        producer.join();
+    QVERIFY(!invokeFailed.load(std::memory_order_acquire));
+
+    // 已排队的信号尚未派发；销毁执行器后再处理事件，验证 functor 的弱引用守卫。
+    QVERIFY(m_window->releaseExecutorForSceneForUiSmoke(scene));
+    QVERIFY(executorGuard.isNull());
+    QCoreApplication::processEvents();
+    QTest::qWait(30);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+    QVERIFY(m_window->lastTypedRoundValuesForDiagnostics().isEmpty());
+    QCOMPARE(m_window->discardedDestroyedExecutorEventsForDiagnostics(), quint64(1));
+    QVERIFY(nodeGuard); // 场景仍由窗口持有；这里只销毁执行器，不删节点。
+}
+
+void MainWindowPlanUiTest::queuedNodeDestructionIsRejectedBeforeDereference()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    NodeBase *node = adoptBlockingFormula(scene, 7511, QStringLiteral("42"));
+    QVERIFY(node);
+    QPointer<NodeBase> nodeGuard(node);
+
+    QMetaObject::invokeMethod(executor, "nodeExecuted", Qt::QueuedConnection,
+                              Q_ARG(QPointer<NodeBase>, nodeGuard), Q_ARG(bool, true),
+                              Q_ARG(quint64, 0));
+    QMetaObject::invokeMethod(executor, "nodeOutputsUpdated", Qt::QueuedConnection,
+                              Q_ARG(QPointer<NodeBase>, nodeGuard), Q_ARG(bool, true),
+                              Q_ARG(qint64, 1), Q_ARG(QVariantMap, QVariantMap()),
+                              Q_ARG(quint64, 0));
+    scene->removeNode(node);
+    QVERIFY(nodeGuard.isNull());
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    // 空节点在任何 moduleId/fullName/结果表访问之前被验活拒绝；没有崩溃即通过。
+    QVERIFY(nodeGuard.isNull());
+}
+
+void MainWindowPlanUiTest::queuedImageSignalsAfterNodeDestructionCannotTouchNodeOrReplaceFrame()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+
+    BlockingFormulaNode *liveNode = adoptBlockingFormula(scene, 7521, QStringLiteral("80"));
+    BlockingFormulaNode *removedNode = adoptBlockingFormula(scene, 7522, QStringLiteral("40"));
+    BlockingFormulaNode *retiredNode = adoptBlockingFormula(scene, 7523, QStringLiteral("44"));
+    QVERIFY(liveNode);
+    QVERIFY(removedNode);
+    QVERIFY(retiredNode);
+    QPointer<NodeBase> liveGuard(liveNode);
+    QPointer<NodeBase> removedGuard(removedNode);
+    QPointer<NodeBase> retiredGuard(retiredNode);
+
+    executor->executeUpTo(liveNode);
+    const quint64 generation = executor->executionGeneration();
+    QVERIFY(generation > 0);
+
+    HalconCpp::HImage validImage;
+    HalconCpp::GenImageConst(&validImage, "byte", 80, 24);
+    QVERIFY(QMetaObject::invokeMethod(
+        executor, "imageReady", Qt::QueuedConnection,
+        Q_ARG(QPointer<NodeBase>, liveGuard), Q_ARG(HalconCpp::HImage, validImage),
+        Q_ARG(quint64, generation)));
+    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_imageView
+                             && m_window->m_imageView->currentQImage().width() == 80, 2000);
+
+    // 先把两条图像信号排入执行器事件队列，再在 GUI 线程删除节点；期间不处理事件。
+    // QPointer 在信号派发时应为空，且节点已不属于执行器场景。连接必须先验活，
+    // 不能进入 fullName()/叠加图元/运行界面广播等解引用路径。
+    const quint64 staleDropsBefore = m_window->staleImageDroppedForDiagnostics();
+    HalconCpp::HImage lateImage;
+    HalconCpp::GenImageConst(&lateImage, "byte", 200, 24);
+    for (const char *signal : {"imageReady", "imageAvailable"}) {
+        QVERIFY(QMetaObject::invokeMethod(
+            executor, signal, Qt::QueuedConnection,
+            Q_ARG(QPointer<NodeBase>, removedGuard), Q_ARG(HalconCpp::HImage, lateImage),
+            Q_ARG(quint64, generation)));
+    }
+    scene->removeNode(removedNode);
+    QVERIFY(removedGuard.isNull());
+
+    // 第二个节点用执行图快照保留为“已移出场景但尚未析构”的墓碑，
+    // 专门验证 QPointer 非空也不能替代场景成员验活。
+    auto retiredSnapshot = scene->captureGraphSnapshot();
+    QVERIFY(retiredSnapshot.isHeld());
+    for (const char *signal : {"imageReady", "imageAvailable"}) {
+        QVERIFY(QMetaObject::invokeMethod(
+            executor, signal, Qt::QueuedConnection,
+            Q_ARG(QPointer<NodeBase>, retiredGuard), Q_ARG(HalconCpp::HImage, lateImage),
+            Q_ARG(quint64, generation)));
+    }
+    scene->removeNode(retiredNode);
+    QVERIFY(retiredGuard); // 快照仍持有墓碑，不能把“未析构”误当“仍在线”。
+    QVERIFY(!scene->nodes().contains(retiredNode));
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QVERIFY(liveGuard);
+    QVERIFY(removedGuard.isNull());
+    QVERIFY(retiredGuard);
+    QCOMPARE(m_window->m_imageView->currentQImage().width(), 80);
+    // 同代次本应通过图像代次闸；这里计数不变可证明确实由节点验活提前丢弃。
+    QCOMPARE(m_window->staleImageDroppedForDiagnostics(), staleDropsBefore);
+
+    retiredSnapshot = FlowScene::GraphSnapshotGuard();
+    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(retiredGuard.isNull(), 2000);
+}
+
+void MainWindowPlanUiTest::concurrentOutOfOrderImageGenerationsAreFiltered()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    NodeBase *node = scene->createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                       QStringLiteral("乱序图像"));
+    QVERIFY(node);
+    executor->executeUpTo(node);
+    executor->executeUpTo(node);
+    const quint64 currentGeneration = executor->executionGeneration();
+    QVERIFY(currentGeneration >= 2);
+    const quint64 staleGeneration = currentGeneration - 1;
+    QVERIFY(staleGeneration > 0);
+
+    constexpr int kProducerCount = 4;
+    constexpr int kFramesPerProducer = 20;
+    std::atomic<int> invokeFailures{0};
+    std::vector<std::thread> producers;
+    producers.reserve(kProducerCount);
+    for (int producerIndex = 0; producerIndex < kProducerCount; ++producerIndex) {
+        producers.emplace_back([executor, node, currentGeneration, staleGeneration,
+                                &invokeFailures] {
+            for (int frame = 0; frame < kFramesPerProducer; ++frame) {
+                // 每个生产者都覆盖旧代次与当前代次；图像宽度编码代次，便于确认最终画面。
+                const quint64 generation = (frame % 3 == 0)
+                    ? staleGeneration : currentGeneration;
+                const int width = generation == currentGeneration ? 120 : 60;
+                HalconCpp::HImage image;
+                HalconCpp::GenImageConst(&image, "byte", width, 24);
+                if (!QMetaObject::invokeMethod(
+                        executor, "imageReady", Qt::QueuedConnection,
+                        Q_ARG(QPointer<NodeBase>, QPointer<NodeBase>(node)),
+                        Q_ARG(HalconCpp::HImage, image),
+                        Q_ARG(quint64, generation))) {
+                    invokeFailures.fetch_add(1, std::memory_order_relaxed);
+                }
+                QThread::yieldCurrentThread();
+            }
+        });
+    }
+    for (auto &producer : producers)
+        producer.join();
+    QCOMPARE(invokeFailures.load(std::memory_order_acquire), 0);
+
+    QCoreApplication::processEvents();
+    QTest::qWait(50);
+    QCoreApplication::processEvents();
+
+    // 当前代次的帧全部可接受，旧代次在到达时因低于 currentGeneration 被丢弃。
+    QCOMPARE(m_window->m_imageView->currentQImage().width(), 120);
+    QVERIFY(m_window->staleImageDroppedForDiagnostics() > 0);
+
+    // 再推进一代后，并发队列中残留的上一代帧即使晚到也不能回盖。
+    executor->executeUpTo(node);
+    QVERIFY(executor->executionGeneration() > currentGeneration);
+    m_window->injectQueuedImageForUiSmoke(currentGeneration, 72, true);
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(m_window->m_imageView->currentQImage().width(), 120);
+}
+
+void MainWindowPlanUiTest::realProjectSwitchRejectsStaleRoundAndKeepsNewFlowResult()
+{
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+    const auto writeFormulaProject = [&](const QString &fileName, int moduleId,
+                                         const QString &flowName, int expectedValue) {
+        QJsonObject params{{QStringLiteral("expression"), QString::number(expectedValue)}};
+        QJsonObject node{
+            {QStringLiteral("id"), 0}, {QStringLiteral("moduleId"), moduleId},
+            {QStringLiteral("nodeType"), NodeBase::LOGIC},
+            {QStringLiteral("nodeName"), flowName},
+            {QStringLiteral("typeId"), QStringLiteral("FormulaNode")},
+            {QStringLiteral("enabled"), true},
+            {QStringLiteral("position"), QJsonObject{{QStringLiteral("x"), 40},
+                                                     {QStringLiteral("y"), 40}}},
+            {QStringLiteral("params"), params}};
+        QJsonObject scene{{QStringLiteral("nodes"), QJsonArray{node}},
+                           {QStringLiteral("connections"), QJsonArray{}},
+                           {QStringLiteral("flowName"), flowName}};
+        QJsonObject root{{QStringLiteral("schemaVersion"), 2},
+                         {QStringLiteral("scenes"), QJsonArray{scene}}};
+        QFile file(fileName);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return false;
+        file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        file.close();
+        return file.error() == QFileDevice::NoError;
+    };
+
+    const QString projectA = workspace.filePath(QStringLiteral("flow-a.vfp"));
+    const QString projectB = workspace.filePath(QStringLiteral("flow-b.vfp"));
+    QVERIFY(writeFormulaProject(projectA, 7601, QStringLiteral("切换A"), 101));
+    QVERIFY(writeFormulaProject(projectB, 7611, QStringLiteral("切换B"), 202));
+
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restoreAnchor = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+
+    QSettings().setValue(QStringLiteral("flow/planDriven"), false);
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QCoreApplication::processEvents();
+    QVERIFY(m_window->loadProjectForUiSmoke(projectA));
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
+    FlowExecutor *executorA = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executorA);
+    QPointer<FlowExecutor> executorAGuard(executorA);
+    const quint64 generationA = executorA->sceneBindingGeneration();
+    QSignalSpy roundsA(executorA, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executorA->wait(15000));
+    QTRY_COMPARE(roundsA.size(), 1);
+    QTRY_COMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                     .value(QStringLiteral("7601.value")).toDouble(), 101.0);
+
+    // 事件已从 worker 发出但 GUI 尚未消费时切换工程：旧代次/旧场景必须被拒绝。
+    FlowRoundSnapshot staleA = qvariant_cast<FlowRoundSnapshot>(roundsA.at(0).at(0));
+    staleA.sequence = 7601;
+    staleA.roundResult = vfp::domain::makeRoundResultFromPayload(
+        QStringLiteral("stale-a#7601"), 7601, QStringLiteral("切换A"), true, false,
+        {{QStringLiteral("7601.value"), 999.0}});
+    m_window->injectQueuedRoundForUiSmoke(staleA);
+
+    QVERIFY(m_window->loadProjectForUiSmoke(projectB));
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+    QVERIFY(m_window->lastTypedRoundValuesForDiagnostics().isEmpty());
+    QCoreApplication::processEvents();
+    QTest::qWait(30);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+    QVERIFY(m_window->lastTypedRoundValuesForDiagnostics().isEmpty());
+
+    FlowExecutor *executorB = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executorB);
+    if (executorB == executorA) {
+        QVERIFY(executorB->sceneBindingGeneration() > generationA);
+    } else {
+        QVERIFY(executorAGuard.isNull());
+    }
+    QSignalSpy roundsB(executorB, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executorB->wait(15000));
+    QTRY_COMPARE(roundsB.size(), 1);
+    QTRY_COMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                     .value(QStringLiteral("7611.value")).toDouble(), 202.0);
+    QVERIFY(!m_window->lastTypedRoundValuesForDiagnostics().contains(QStringLiteral("7601.value")));
+}
+
+void MainWindowPlanUiTest::projectSwitchWithMultipleExecutorsDiscardsAllOldRounds()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QVERIFY(m_window->addFlowForUiSmoke());
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 2);
+    QVERIFY(m_window->selectFlowForUiSmoke(0));
+    FlowExecutor *first = m_window->activeExecutorForDiagnostics();
+    QVERIFY(first);
+    FlowScene *firstScene = first->flowScene();
+    QVERIFY(firstScene);
+    auto *firstNode = adoptBlockingFormula(firstScene, 7621, QStringLiteral("21"));
+    QVERIFY(firstNode);
+
+    QVERIFY(m_window->selectFlowForUiSmoke(1));
+    FlowExecutor *second = m_window->activeExecutorForDiagnostics();
+    QVERIFY(second);
+    QVERIFY(second != first);
+    FlowScene *secondScene = second->flowScene();
+    QVERIFY(secondScene);
+    auto *secondNode = adoptBlockingFormula(secondScene, 7631, QStringLiteral("31"));
+    QVERIFY(secondNode);
+    QPointer<FlowExecutor> firstGuard(first);
+    QPointer<FlowExecutor> secondGuard(second);
+
+    const auto makeStale = [](FlowExecutor *executor, int sequence, int moduleId,
+                              double value) {
+        FlowRoundSnapshot snapshot;
+        snapshot.flowName = QStringLiteral("old-%1").arg(sequence);
+        snapshot.sequence = sequence;
+        snapshot.sceneBindingGeneration = executor->sceneBindingGeneration();
+        snapshot.executionGeneration = executor->executionGeneration();
+        snapshot.passed = true;
+        snapshot.algorithmPassed = true;
+        snapshot.roundResult = vfp::domain::makeRoundResultFromPayload(
+            QStringLiteral("old#%1").arg(sequence), sequence, snapshot.flowName,
+            true, false, {{QStringLiteral("%1.value").arg(moduleId), value}});
+        return snapshot;
+    };
+    // 当前激活的是 second：两条事件都先排队，加载工程时的同步解绑/清表先于 GUI 派发。
+    m_window->injectQueuedRoundForUiSmoke(makeStale(first, 762, 7621, 21.0));
+    m_window->injectQueuedRoundForUiSmoke(makeStale(second, 763, 7631, 31.0));
+
+    // 不加载文件，直接走与“新建方案”相同的解绑/令牌释放核心需要真实文件路径；
+    // 因此这里使用已验证的 W1 工程作为切换目标，只关心旧两流程结果是否被清空。
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+    const QString target = workspace.filePath(QStringLiteral("target.vfp"));
+    QVERIFY(QFile::copy(QFileInfo(QStringLiteral(SRC_DIR),
+                                  QStringLiteral("tests/fixtures/w1/project.vfp")).absoluteFilePath(),
+                        target));
+    const QString image = workspace.filePath(QStringLiteral("input-ok.pgm"));
+    QVERIFY(QFile::copy(QFileInfo(QStringLiteral(SRC_DIR),
+                                  QStringLiteral("tests/fixtures/w1/input-ok.pgm")).absoluteFilePath(),
+                        image));
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restoreAnchor = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+
+    QVERIFY(m_window->loadProjectForUiSmoke(target));
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
+    QCOMPARE(m_window->lastTypedRoundIdForDiagnostics(), quint64(0));
+    QVERIFY(m_window->lastTypedRoundValuesForDiagnostics().isEmpty());
+    QCoreApplication::processEvents();
+    QTest::qWait(30);
+    QVERIFY(m_window->lastTypedRoundValuesForDiagnostics().isEmpty());
+
+    // 哈希遍历决定哪个令牌留作占位，不能指定 first/second；恰好一个旧本体可被复用，
+    // 且复用者必须已绑定到新场景，另一个专属执行器必须销毁。
+    const int survivingOldExecutors = (firstGuard.isNull() ? 0 : 1)
+        + (secondGuard.isNull() ? 0 : 1);
+    QCOMPARE(survivingOldExecutors, 1);
+    FlowExecutor *newExecutor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(newExecutor);
+    QVERIFY(newExecutor->flowScene());
+    if (!firstGuard.isNull())
+        QCOMPARE(firstGuard.data(), newExecutor);
+    if (!secondGuard.isNull())
+        QCOMPARE(secondGuard.data(), newExecutor);
+}
+
+QTEST_MAIN(MainWindowPlanUiTest)
+#include "mainwindow_plan_ui_test.moc"

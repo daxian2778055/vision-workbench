@@ -259,5 +259,5 @@ void CommunicationNodeBase::run(bool /*autoSwitch*/)
         outObj->setHImage(output);
         setOutputData(0, outObj);
     }
-    m_params["moduleStatus"] = m_connected;
+    m_params["moduleStatus"] = m_connected.load();
 }

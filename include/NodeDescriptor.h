@@ -31,5 +31,9 @@ struct NodeDescriptor {
     ParamSpecList params;
     QVector<NodeResultField> results;
     QVector<NodePortDescriptor> ports;
+    /// 画布输入端口数 / 输出端口数（不含聚合的逻辑子输出）/ 逻辑输入槽数。
+    int inputPortCount = 0;
+    int outputPortCount = 0;
+    int inputSlotCount = 0;
     NodeExecutionThread executionThread = NodeExecutionThread::Unspecified;
 };

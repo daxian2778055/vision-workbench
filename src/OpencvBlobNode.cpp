@@ -1,4 +1,5 @@
 #include "OpencvBlobNode.h"
+#include "PureOperators.h"
 #include "NodeResultFields.h"
 #include "VmSharedText.h"
 #include "OpencvUtil.h"
@@ -849,35 +850,29 @@ void OpencvBlobNode::run(bool /*autoSwitch*/)
         }
         m_params[QStringLiteral("inscribedRects")] = inscribedText;
 
-        // 结果字段（全部按**最终保留集**统计，findNum 截断后不会自相矛盾）
-        double totalArea = 0.0;
-        double minBlobArea = 0.0;
-        double maxBlobArea = 0.0;
-        double maxRow = 0.0, maxCol = 0.0, maxW = 0.0, maxH = 0.0;
+        // OP-021：最终保留集的数值统计下沉纯算子层；节点只做参数快照与结果写回。
+        QVector<vfp::operators::BlobCandidateView> views;
+        views.reserve(candidates.size());
         for (const Candidate &c : candidates) {
-            totalArea += c.area;
-            if (maxBlobArea <= 0.0 || c.area > maxBlobArea) {
-                maxBlobArea = c.area;
-                maxRow = c.cy;
-                maxCol = c.cx;
-                maxW = c.w;
-                maxH = c.h;
-            }
-            if (minBlobArea <= 0.0 || c.area < minBlobArea)
-                minBlobArea = c.area;
+            vfp::operators::BlobCandidateView view;
+            view.area = c.area; view.cx = c.cx; view.cy = c.cy;
+            view.w = c.w; view.h = c.h;
+            views.append(view);
         }
-        const int validCount = static_cast<int>(candidates.size());
-        const double meanArea = validCount > 0 ? totalArea / validCount : 0.0;
+        const vfp::operators::BlobSummary summary = vfp::operators::summarizeBlobs(views);
+        const int validCount = summary.count;
+        const double totalArea = summary.totalArea;
+        const double maxBlobArea = summary.maxArea;
 
         m_params[QStringLiteral("blobCount")] = validCount;
-        m_params[QStringLiteral("totalBlobArea")] = totalArea;
-        m_params[QStringLiteral("minBlobArea")] = minBlobArea;
-        m_params[QStringLiteral("maxBlobArea")] = maxBlobArea;
-        m_params[QStringLiteral("meanBlobArea")] = meanArea;
-        m_params[QStringLiteral("maxBlobCentroidRow")] = maxRow;
-        m_params[QStringLiteral("maxBlobCentroidCol")] = maxCol;
-        m_params[QStringLiteral("maxBlobWidth")] = maxW;
-        m_params[QStringLiteral("maxBlobHeight")] = maxH;
+        m_params[QStringLiteral("totalBlobArea")] = summary.totalArea;
+        m_params[QStringLiteral("minBlobArea")] = summary.minArea;
+        m_params[QStringLiteral("maxBlobArea")] = summary.maxArea;
+        m_params[QStringLiteral("meanBlobArea")] = summary.meanArea;
+        m_params[QStringLiteral("maxBlobCentroidRow")] = summary.maxRow;
+        m_params[QStringLiteral("maxBlobCentroidCol")] = summary.maxCol;
+        m_params[QStringLiteral("maxBlobWidth")] = summary.maxW;
+        m_params[QStringLiteral("maxBlobHeight")] = summary.maxH;
 
         // VM「模块结果」逐斑点字段：按最终保留集（排序 + findNum 截断后）逐项对齐输出，
         // 与「斑点%1」分组一一对应；只写结果字段，不参与筛选/判断。

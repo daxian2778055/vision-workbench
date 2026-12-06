@@ -33,6 +33,7 @@ class QTabWidget;
 #include <halconcpp/HalconCpp.h>
 #include "HalconWindow.h"
 #include "NodeBase.h"
+#include "RoundResult.h"
 #include "RecoveryStore.h"   // 自动保存/崩溃恢复（值成员，需要完整类型）
 #include "YieldMonitor.h"    // 良率目标监控（QHash 值类型，需要完整类型）
 #include "I18n.h"            // 国际化（G-P1-5）
@@ -102,6 +103,44 @@ public:
     /// P2-1：启动时按设置决定是否弹欢迎页（main 在窗口 show 之后调用，避免测试/无界面场景被打断）
     void maybeShowWelcomeOnStartup();
 
+private:
+    /// 自动化 UI 冒烟专用：跳过登录/改密模态框并建立 Engineer 内存会话。
+    /// 正式入口只走两参构造，uiSmoke 恒 false。
+    MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke);
+    friend class MainWindowPlanUiTest;
+    // 下列访问器仅供 MainWindowPlanUiTest 断言真实菜单/执行器/轮末结果，不转移所有权。
+    QVector<FlowExecutor *> registeredExecutorsForDiagnostics() const;
+    int flowSceneCountForDiagnostics() const;
+    bool addFlowForUiSmoke();
+    bool selectFlowForUiSmoke(int index);
+    bool triggerSingleShotForUiSmoke();
+    void triggerStartActionForUiSmoke() { onStartExecution(); }
+    QString logTextForUiSmoke() const;
+    bool triggerStartActionAndCheckStartedForUiSmoke();
+    QString activeFlowNameForDiagnostics() const;
+    QString activePlanDiagnosticForDiagnostics() const;
+    FlowExecutor *activeExecutorForDiagnostics() const { return m_executor; }
+    QHash<QString, QVariant> lastTypedRoundValuesForDiagnostics() const { return m_lastTypedRound.values; }
+    bool lastTypedRoundAlgorithmPassedForDiagnostics() const { return m_lastTypedRound.passed; }
+    quint64 lastTypedRoundIdForDiagnostics() const { return m_lastTypedRound.roundId; }
+    void injectQueuedRoundForUiSmoke(const FlowRoundSnapshot &snapshot);
+    void injectQueuedImageForUiSmoke(quint64 generation, int imageWidth, bool readySignal);
+    quint64 staleImageDroppedForDiagnostics() const { return m_staleImageDropCount; }
+    quint64 staleRoundEventDroppedForDiagnostics() const { return m_staleRoundEventDropCount; }
+    quint64 staleNodeEventDroppedForDiagnostics() const { return m_staleNodeEventDropCount; }
+    /// 已销毁执行器的排队节点反馈被丢弃的次数（仅测试/诊断，不参与业务判定）。
+    quint64 discardedDestroyedExecutorEventsForDiagnostics() const
+    { return m_discardedDestroyedExecutorEvents; }
+    void clearTypedRoundForUiSmoke() { m_lastTypedRound = vfp::domain::RoundResult{}; }
+    bool isNodeLiveForDiagnostics(NodeBase *node, FlowScene *executorScene) const
+    { return isNodeLive(node, executorScene); }
+    bool loadProjectForUiSmoke(const QString &fileName);
+    /// 生命周期专项：释放指定场景的执行器令牌；返回时由调用方的 QPointer 核对本体是否回收。
+    bool releaseExecutorForSceneForUiSmoke(FlowScene *scene);
+    bool planDrivenActionCheckedForDiagnostics() const;
+    bool planDrivenActionEnabledForDiagnostics() const;
+    bool togglePlanDrivenActionForUiSmoke();
+
 private slots:
     /// 打开「结果表」面板（视图菜单）
     void onOpenResultTable();
@@ -116,12 +155,13 @@ private slots:
     void onPauseResumeExecution();  // 暂停/继续（连续模式下即"启动后的暂停切换"）
     void onStopExecution();    // 停止执行
     void onSingleShotExecution(); // 单次执行（不改变流程模式）
-    void onExecutionStarted();
-    void onExecutionStopped();
-    void onExecutionFinished();
+    void onExecutionStarted(quint64 sessionGeneration = 0);
+    void onExecutionStopped(quint64 sessionGeneration = 0);
+    void onExecutionFinished(quint64 sessionGeneration = 0);
+    void onExecutionSessionEnded(quint64 sessionGeneration = 0);
     /// 连续/硬触发模式每轮结束后重启「单轮超时」计时（单发定时器只在 onExecutionStarted 起一次）
     void restartFlowTimeoutForCurrentRound();
-    void onExecutionError(const QString &error);
+    void onExecutionError(const QString &error, quint64 sessionGeneration = 0);
     void onNodeExecuted(NodeBase *node, bool success);
     void onCurrentTabChanged(int index);
     void onNodeAdded(NodeBase *node);
@@ -188,9 +228,6 @@ private:
     /// 参数改动后只重算该算子及其下游：先作废缓存，再执行这一段链路
     /// quiet=true 表示自动重算（不写日志、流程忙时静默跳过）
     void recomputeDownstream(NodeBase *node, bool quiet = false);
-    /// P2-8：执行前把各节点的「参数订阅」表达式解析为实际值
-    ///（支持 {global.变量名} / {模块号.参数名}；解析失败保持原值）
-    void applyParamSubscriptions(FlowScene *scene);
     /// 构造可引用变量清单（{模块号.参数名} / {global.名称}），供模块编辑窗「变量引用」菜单
     QStringList buildVariableReferences() const;
     /// 结果区「帮助信息」页：选中模块的说明/端口/参数（随选中联动）
@@ -478,6 +515,8 @@ protected:
     bool m_loginAccepted = false;
     /// 界面预览模式（--preview-ui）：跳过登录、只读会话；正常启动为 false
     bool m_previewOnly = false;
+    /// 仅自动化 UI 冒烟：跳过登录/改密模态框；正式启动恒 false。
+    bool m_uiSmoke = false;
     /// 预览模式下的菜单快照（VFP_MENU_SNAPSHOT_DIR）；供无人值守核对菜单结构
     void captureMenuSnapshots(const QString &dirPath);
 
@@ -502,6 +541,32 @@ protected:
     QMenu *m_editMenu = nullptr;
     /// 设置 → 采集策略（大文件存图配置写入），随 canEditScheme 收口
     QAction *m_actionAcquisitionStrategy = nullptr;
+    /// OP-024：设置→运行→计划内核（首片可切换；默认关闭，不改变既有生产路径）
+    QAction *m_planDrivenAction = nullptr;
+    /// 最近一轮类型化结果（GUI 线程副本；仅观测，不参与再次发送/写库）
+    vfp::domain::RoundResult m_lastTypedRound;
+    /// OP-031：每个流程场景保存自己的最近轮结果；切页时恢复，避免 A 流程的结果
+    /// 显示在 B 流程的诊断/运行界面。仅 GUI 线程访问。
+    QHash<FlowScene *, vfp::domain::RoundResult> m_typedRoundsByScene;
+    /// OP-033：同一执行器两条图像连接共享的接受水位。状态由连接函子持有，
+    /// 不使用执行器裸指针作键，避免销毁/地址复用与排队事件清理之间的竞态。
+    struct ExecutionGenerationGate {
+        quint64 acceptedGeneration = 0;
+    };
+    quint64 m_staleImageDropCount = 0;
+    /// 跨轮迟到的轮末/节点反馈丢弃数；仅 GUI 线程递增，供专项测试与诊断。
+    quint64 m_staleRoundEventDropCount = 0;
+    quint64 m_staleNodeEventDropCount = 0;
+    /// 执行器销毁后才被 GUI 消费的排队节点反馈数；只在 GUI 线程递增。
+    quint64 m_discardedDestroyedExecutorEvents = 0;
+    /// 图像代次闸门：返回 false 表示迟到旧帧，不得广播或覆盖画面。
+    bool acceptImageGeneration(FlowExecutor *executor, ExecutionGenerationGate &gate,
+                               quint64 generation);
+    /// 轮末/节点反馈按 UI 已接受水位去旧：按序到达的旧轮可以先显示，随后由新轮覆盖；
+    /// 只有更新代次已被 UI 接受后，迟到旧事件才丢弃。不能比较 worker 当前代次，
+    /// 否则连续运行且 GUI 积压时可能饿死全部节点/轮末更新。各类事件独立记账。
+    bool acceptOrderedExecutionGeneration(FlowExecutor *executor, ExecutionGenerationGate &gate,
+                                          quint64 generation, quint64 *dropCounter = nullptr);
 
     // ---- P2-2/P2-3 顶栏信息与日志栏 ----
     QLabel *m_schemeLabel = nullptr;             ///< 顶栏「方案：xxx」

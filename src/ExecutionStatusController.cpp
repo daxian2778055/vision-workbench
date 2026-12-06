@@ -47,7 +47,21 @@ void ExecutionStatusController::setPauseIcons(const QIcon &pauseIcon, const QIco
 void ExecutionStatusController::updateButtons(ExecutionState state)
 {
     FlowExecutor *ex = m_executorProvider ? m_executorProvider() : nullptr;
+    if (ex != m_observedExecutor) {
+        // 切换流程/工程是新的控制上下文：旧执行器的 abandoned 不能永久禁用新流程。
+        m_observedExecutor = ex;
+        m_abandoned = ex && ex->isAbandoned();
+    } else if (ex && ex->isAbandoned()) {
+        m_abandoned = true;
+    }
     const FlowMode mode = ex ? ex->getFlowMode() : FlowMode::SoftwareTrigger;
+    if (m_abandoned) {
+        if (m_startAction) m_startAction->setEnabled(false);
+        if (m_singleShotBtn) m_singleShotBtn->setEnabled(false);
+        if (m_stopAction) m_stopAction->setEnabled(false);
+        if (m_pauseBtn) m_pauseBtn->setEnabled(false);
+        return;
+    }
     const bool running = (state == ExecutionState::Running);
     const bool paused = (state == ExecutionState::Paused);
 
@@ -74,8 +88,22 @@ void ExecutionStatusController::updateButtons(ExecutionState state)
     }
 }
 
-void ExecutionStatusController::onStarted()
+bool ExecutionStatusController::acceptsSession(quint64 sessionGeneration) const
 {
+    if (sessionGeneration == 0)
+        return true;   // 旧手工信号/未接入会话的测试调用保持原行为。
+    FlowExecutor *ex = m_executorProvider ? m_executorProvider() : nullptr;
+    return ex && ex->sessionGeneration() == sessionGeneration;
+}
+
+void ExecutionStatusController::onStarted(quint64 sessionGeneration)
+{
+    if (!acceptsSession(sessionGeneration))
+        return;
+    if (m_abandoned) {
+        updateButtons(ExecutionState::Error);
+        return;   // 晚到/伪造的启动信号不得清除放弃终态
+    }
     m_errorPending = false;   // 新的一轮开始，清掉上一轮的粘滞错误
     if (m_statusBar) m_statusBar->showMessage(tr("执行开始"));
     m_runTimer.start();
@@ -83,8 +111,12 @@ void ExecutionStatusController::onStarted()
     updateButtons(ExecutionState::Running);
 }
 
-void ExecutionStatusController::onStopped()
+void ExecutionStatusController::onStopped(quint64 sessionGeneration)
 {
+    if (!acceptsSession(sessionGeneration))
+        return;
+    if (m_abandoned)
+        return;   // 晚到的普通停止信号不得覆盖不可恢复终态
     if (m_statusBar) m_statusBar->showMessage(tr("执行停止"));
     if (m_stateLabel) m_stateLabel->setText(QStringLiteral("状态: 已停止"));
     if (m_timeLabel && m_runTimer.isValid()) {
@@ -94,8 +126,15 @@ void ExecutionStatusController::onStopped()
     updateButtons(ExecutionState::Stopped);
 }
 
-void ExecutionStatusController::onFinished()
+void ExecutionStatusController::onFinished(quint64 sessionGeneration)
 {
+    if (!acceptsSession(sessionGeneration))
+        return;
+    if (m_abandoned) {
+        // abandoned 后 worker 仍会发 executionFinished；不得按普通完成恢复按钮或覆盖状态。
+        updateButtons(ExecutionState::Error);
+        return;
+    }
     // 连续模式下，执行完毕会自动继续循环，这里仅刷新 UI；软触发/硬触发模式下执行结束
     FlowExecutor *ex = m_executorProvider ? m_executorProvider() : nullptr;
     const FlowMode currentMode = ex ? ex->getFlowMode() : FlowMode::SoftwareTrigger;
@@ -121,8 +160,25 @@ void ExecutionStatusController::onFinished()
     }
 }
 
-void ExecutionStatusController::onError(const QString &error)
+void ExecutionStatusController::onSessionEnded(quint64 sessionGeneration)
 {
+    if (!acceptsSession(sessionGeneration))
+        return;
+    // worker 已退出：只兜底刷新按钮，不增加轮次计数，也不覆盖最近一次 finished/error
+    // 已给出的“空闲/错误”文案。手动停止路径的 executionStopped 已负责“已停止”和耗时结算。
+    if (m_abandoned) {
+        updateButtons(ExecutionState::Error);
+        return;
+    }
+    updateButtons(ExecutionState::Stopped);
+}
+
+void ExecutionStatusController::onError(const QString &error, quint64 sessionGeneration)
+{
+    if (!acceptsSession(sessionGeneration))
+        return;
+    if (m_abandoned)
+        return;   // abandoned 后轮末发送/落库错误仍可能到达，状态行保持“已放弃”
     m_errorPending = true;
     if (m_stateLabel) m_stateLabel->setText(QStringLiteral("状态: 错误"));
     if (m_statusBar) m_statusBar->showMessage(tr("执行错误: %1").arg(error));
@@ -132,6 +188,7 @@ void ExecutionStatusController::onError(const QString &error)
 
 void ExecutionStatusController::onAbandoned(const QString &reason)
 {
+    m_abandoned = true;
     if (m_stateLabel) m_stateLabel->setText(QStringLiteral("状态: 已放弃（线程未退出）"));
     if (m_statusBar) m_statusBar->showMessage(tr("执行器已放弃强杀: %1").arg(reason));
     // 终态：运行控制全部禁用（不再给出「可开始」的误导）；图编辑锁由窗口侧按
@@ -142,22 +199,34 @@ void ExecutionStatusController::onAbandoned(const QString &reason)
     if (m_pauseBtn) m_pauseBtn->setEnabled(false);
 }
 
-void ExecutionStatusController::onPaused()
+void ExecutionStatusController::onPaused(quint64 sessionGeneration)
 {
+    if (!acceptsSession(sessionGeneration))
+        return;
+    if (m_abandoned)
+        return;
     // 暂停请求已受理：当前节点可能仍在跑（"已暂停"由 onParked 在 worker 真停稳后给出）
     if (m_statusBar) m_statusBar->showMessage(tr("已请求暂停（等当前节点跑完）"));
     if (m_stateLabel) m_stateLabel->setText(QStringLiteral("状态: 暂停中…"));
     updateButtons(ExecutionState::Paused);
 }
 
-void ExecutionStatusController::onParked()
+void ExecutionStatusController::onParked(quint64 sessionGeneration)
 {
+    if (!acceptsSession(sessionGeneration))
+        return;
+    if (m_abandoned)
+        return;
     if (m_stateLabel) m_stateLabel->setText(QStringLiteral("状态: 已暂停"));
     if (m_statusBar) m_statusBar->showMessage(tr("已暂停"));
 }
 
-void ExecutionStatusController::onResumed()
+void ExecutionStatusController::onResumed(quint64 sessionGeneration)
 {
+    if (!acceptsSession(sessionGeneration))
+        return;
+    if (m_abandoned)
+        return;
     if (m_stateLabel) m_stateLabel->setText(QStringLiteral("状态: 运行中"));
     if (m_statusBar) m_statusBar->showMessage(tr("已继续"));
     updateButtons(ExecutionState::Running);

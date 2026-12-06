@@ -30,6 +30,7 @@
 #include "HelpDialog.h"
 #include "ManualPathResolver.h"   // 切片 B 手册解析族首抽：手册候选链与首读者胜出（判据见头件）
 #include "RoundVariableFeed.h"    // 切片 B 变量族首抽：变量域两出口装配（判据见头件）
+#include "RoundResult.h"
 #include "NodeIconPalette.h"      // 切片 B 图标族首抽：类别色语义表与圆标合成（判据见头件）
 #include "CalibrationBoard.h"     // P2 工具菜单：标定板图案渲染与保存（纯数据面）
 #include "DiagnosticsCollector.h" // P2 工具菜单：异常信息收集报告生成与导出（纯数据面）
@@ -89,6 +90,7 @@
 #include <QJsonDocument>
 #include <QTabBar>
 #include <QSignalBlocker>
+#include <QScopeGuard>
 #include <QActionGroup>   // 系统菜单「脚本安全：执行前确认」开关
 #include "FactoryPasswordGuard.h"
 #include "DprIcon.h"
@@ -646,7 +648,12 @@ QIcon toolbarGlyph(ToolGlyph glyph, const QColor &ink = QColor(0xc8, 0xc8, 0xc8)
 
 }   // namespace
 
-MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
+MainWindow::MainWindow(QWidget *parent, bool previewOnly)
+    : MainWindow(parent, previewOnly, false)
+{
+}
+
+MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
     QMainWindow(parent),
     ui(nullptr),
     m_executor(nullptr),
@@ -655,7 +662,8 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
     m_flowModeCombo(nullptr),
     m_selectedNode(nullptr),
     m_currentLanguage(Language::Chinese),
-    m_previewOnly(previewOnly)
+    m_previewOnly(previewOnly),
+    m_uiSmoke(uiSmoke)
 {
     VFP_DEBUG << "MainWindow constructor started";
     
@@ -1500,8 +1508,8 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
             m_stepBtn->setToolTip(tr("逐节点执行：每运行一个算子后暂停（可配合单次执行排查流程）"));
             mainToolBar->addWidget(m_stepBtn);
             connect(m_stepBtn, &QToolButton::clicked, this, [this]() {
-                if (!m_executor)
-                    return;
+                if (!m_executor || m_executor->isAbandoned())
+                    return;   // 不可恢复终局：不得从单步入口重新起轮
                 // 173 行拍板：闸开不发新跑——空闲/停止态的步进会从首个节点新起一轮，随闸收；
                 // 运行中/暂停下的步进是运行态控制（标记节点断点、继续），不在闸内。
                 const ExecutionState estate = m_executor->getState();
@@ -1701,6 +1709,13 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
         m_execStatus->setPauseIcons(toolbarGlyph(ToolGlyph::Pause), toolbarGlyph(ToolGlyph::Start));
         m_execStatus->setExecutorProvider([this]() { return m_executor; });
 
+        // 外部触发拒绝原因全窗口只订阅一次；多流程执行器重复注册不得重复刷日志。
+        connect(GlobalTriggerManager::instance(), &GlobalTriggerManager::triggerRejected,
+                this, [this](const QString &flowName, const QString &source,
+                             const QString &reason) {
+            logMessage(tr("外部触发未受理：%1 → %2（%3）").arg(source, flowName, reason));
+        });
+
         // VM 5.2.5 响应配置：发送结果要在主窗口日志栏可见。此前 responseSent 全仓只有
         // emit 没有接收者，发送失败仅 VFP_DEBUG，现场完全看不出来（2026-11-10 审核）。
         // 只记失败，避免每轮成功响应刷屏；同样走 logMessage 以同步到运行界面「界面日志」。
@@ -1857,7 +1872,15 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly) :
         connect(m_flowTimeoutTimer, &QTimer::timeout, this, &MainWindow::onFlowTimeout);
         
         // Phase 4: 登录 / 界面预览（--preview-ui）
-        if (m_previewOnly) {
+        if (m_uiSmoke) {
+            // 无人值守 UI 冒烟：只建立内存会话，不读用户表、不弹任何模态框。
+            // 正式程序入口不会传 uiSmoke=true，登录与出厂口令策略保持原样。
+            m_loginAccepted = true;
+            SessionManager *session = SessionManager::instance();
+            session->login(QStringLiteral("ui-smoke"), QStringLiteral("Engineer"));
+            session->setWritesBlocked(false);
+            applyPermissionRestrictions();
+        } else if (m_previewOnly) {
             // 预览模式跳过模态登录，但会话固定为**只读**：Viewer 角色（roleLevel 0）+ 写闸开启
             // ⇒ 方案编辑/保存、用户管理、通信配置、发起运行在权限层全部被拒；
             // 再显式禁用「打开方案 / 最近打开 / 开始 / 停止」，防止未登录读取本机方案。
@@ -2105,6 +2128,8 @@ FlowExecutor *MainWindow::executorForScene(FlowScene *scene)
     // P3c 期起经 create 建——它同时把弱引用挂到本体（节点归属与触发路由据此取用）。
     std::shared_ptr<FlowExecutorToken> token = FlowExecutorToken::create(new FlowExecutor());
     FlowExecutor *ex = token->executor();
+    if (m_planDrivenAction)
+        ex->setPlanDrivenEnabled(m_planDrivenAction->isChecked());
     connectExecutorSignals(ex);
     m_flowExecutors.insert(scene, token);
     return ex;
@@ -2125,9 +2150,60 @@ void MainWindow::releaseExecutorToken(std::shared_ptr<FlowExecutorToken> &token)
 //    只接受"当前激活执行器"（ex == m_executor）的推送——否则后台跑首流程会污染状态栏与结果表；
 //  · 流程域反馈（日志 + 节点着色）不设门槛，按执行器自身场景（ex->flowScene()）更新，
 //    保证后台流程也有逐节点反馈（旧实现后台执行器完全没有逐节点反馈）。
+bool MainWindow::acceptOrderedExecutionGeneration(FlowExecutor *executor,
+                                                  ExecutionGenerationGate &gate,
+                                                  quint64 generation, quint64 *dropCounter)
+{
+    if (!executor)
+        return false;
+    if (generation == 0) {
+        // 兼容旧测试/手工构造信号，但只在水位为空时成立：一旦接受过真实代次，
+        // 0 无法证明比已显示轮更新（默认值就是 0），必须拒绝，避免漏填代次的生产者回盖新轮。
+        if (gate.acceptedGeneration == 0)
+            return true;
+        if (dropCounter)
+            ++*dropCounter;
+        return false;
+    }
+    if (generation < gate.acceptedGeneration) {
+        if (dropCounter)
+            ++*dropCounter;
+        return false;
+    }
+    gate.acceptedGeneration = qMax(gate.acceptedGeneration, generation);
+    return true;
+}
+
+bool MainWindow::acceptImageGeneration(FlowExecutor *executor, ExecutionGenerationGate &gate,
+                                       quint64 generation)
+{
+    // 图像仍需要 worker 当前代次检查：采集/预览只显示最新帧，允许在 UI 积压时直接丢旧帧。
+    if (!executor)
+        return false;
+    if (generation == 0) {
+        // 同轮末闸：水位非零后，0 代次图像不得覆盖最新帧。
+        if (gate.acceptedGeneration == 0)
+            return true;
+        ++m_staleImageDropCount;
+        return false;
+    }
+    if (generation < gate.acceptedGeneration
+        || generation < executor->executionGeneration()) {
+        ++m_staleImageDropCount;
+        return false;
+    }
+    gate.acceptedGeneration = qMax(gate.acceptedGeneration, generation);
+    return true;
+}
+
 void MainWindow::connectExecutorSignals(FlowExecutor *ex)
 {
     if (!ex) return;
+    // 两条图像信号共用同一水位；shared_ptr 随连接和已排队 functor 存活，
+    // 不依赖执行器地址，也不需要 destroyed 回调按裸指针清理哈希项。
+    auto imageGate = std::make_shared<ExecutionGenerationGate>();
+    auto roundGate = std::make_shared<ExecutionGenerationGate>();
+    auto nodeGate = std::make_shared<ExecutionGenerationGate>();
 
     // U-20（2026-11-10）：执行器由 FlowExecutorToken（shared_ptr）持有，终局撤除路径下
     // 可能先于本函数注册的排队回调销毁（信号已 post、对象已回收）。sender 销毁会断开连接，
@@ -2140,7 +2216,11 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     auto *commManager = CommunicationManager::instance();
     ex->setRoundReportHandler([commManager](const FlowRoundSnapshot &snapshot,
                                             const std::shared_ptr<FlowRunContext> &flow) {
-        return commManager->postEnabledSendEvents(snapshot.payload, snapshot.flowName, flow);
+        // OP-022：消费同一份 worker 冻结结果；当前通信模板仍使用机器键 payload，
+        // 因此这里用 RoundResult 重建 machineValues，键集合必须与既有报文完全一致。
+        // 这不是第二份输出：仍是唯一 reportHandler、唯一入队点。
+        return commManager->postEnabledSendEvents(
+            vfp::domain::machineValues(snapshot.roundResult), snapshot.flowName, flow);
     });
 
     // I 复核：编辑锁必须按**执行器自身场景**更新，后台流程同样要锁/解。
@@ -2156,9 +2236,12 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     };
 
     // ── 全局 UI：运行状态 → 状态栏（状态/耗时/触发计数） ──
-    connect(ex, &FlowExecutor::executionStarted, this, [this, exGuard, refreshEditLockForExecutor]() {
+    connect(ex, &FlowExecutor::executionStarted, this,
+            [this, exGuard, refreshEditLockForExecutor](quint64 session) {
         if (!exGuard) return;
-        if (exGuard.data() == m_executor) onExecutionStarted();
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
+        if (exGuard.data() == m_executor) onExecutionStarted(session);
         refreshEditLockForExecutor();
     });
     // VM 5.2.5 流程控制响应：忙碌=开始、空闲=结束（不按当前激活流程过滤：后台流程状态同样要上报）。
@@ -2181,30 +2264,55 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             return;
         reportIdle();
     };
-    connect(ex, &FlowExecutor::executionStarted, this, [exGuard, busyFlowName]() {
+    connect(ex, &FlowExecutor::executionStarted, this,
+            [exGuard, busyFlowName](quint64 session) {
         if (!exGuard) return;
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
         FlowScene *s = exGuard->flowScene();
         *busyFlowName = s ? s->flowName() : QString();
         CommResponseManager::instance()->handleFlowState(*busyFlowName, true);
     });
-    connect(ex, &FlowExecutor::executionFinished, this, [reportIdleForRound]() {
+    connect(ex, &FlowExecutor::executionFinished, this,
+            [exGuard, reportIdleForRound](quint64 session) {
+        if (!exGuard) return;
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
         reportIdleForRound();
     });
-    connect(ex, &FlowExecutor::executionStopped, this, [this, exGuard, reportIdle, refreshEditLockForExecutor]() {
+    connect(ex, &FlowExecutor::executionStopped, this,
+            [this, exGuard, reportIdle, refreshEditLockForExecutor](quint64 session) {
         if (!exGuard) return;
-        if (exGuard.data() == m_executor) onExecutionStopped();
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
+        if (exGuard.data() == m_executor) onExecutionStopped(session);
         reportIdle();
         refreshEditLockForExecutor();
     });
-    connect(ex, &FlowExecutor::executionFinished, this, [this, exGuard, refreshEditLockForExecutor]() {
+    connect(ex, &FlowExecutor::executionFinished, this,
+            [this, exGuard, refreshEditLockForExecutor](quint64 session) {
         if (!exGuard) return;
-        if (exGuard.data() == m_executor) onExecutionFinished();
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
+        if (exGuard.data() == m_executor) onExecutionFinished(session);
+        refreshEditLockForExecutor();
+    });
+    connect(ex, &FlowExecutor::executionSessionEnded, this,
+            [this, exGuard, reportIdle, refreshEditLockForExecutor](quint64 session) {
+        if (!exGuard) return;
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
+        if (exGuard.data() == m_executor) onExecutionSessionEnded(session);
+        reportIdle();
         refreshEditLockForExecutor();
     });
     // 良率目标报警：**不按"当前激活流程"过滤**——后台流程的轮次同样要参与判定，
     // 否则多流程并发时报警会漏（哪条流程超差都得报）。节流在 checkYieldTarget 内部。
-    connect(ex, &FlowExecutor::executionFinished, this, [this, exGuard]() {
+    connect(ex, &FlowExecutor::executionFinished, this,
+            [this, exGuard](quint64 session) {
         if (!exGuard) return;
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
         checkYieldTarget(exGuard.data());
     });
 
@@ -2212,16 +2320,22 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     //    后台流程暂停停稳/恢复时若漏更新，就会出现"后台正在跑却可编辑"的漏洞。
     //    · executionParked：worker 真停进等待点（当前节点已跑完）→ 解锁，可安全改图
     //    · executionResumed：恢复执行 → 立即加锁（否则暂停中改完图点继续，运行中仍是可编辑）
-    connect(ex, &FlowExecutor::executionParked, this, [this, exGuard]() {
+    connect(ex, &FlowExecutor::executionParked, this,
+            [this, exGuard](quint64 session) {
         if (!exGuard) return;
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
         if (FlowScene *s = exGuard->flowScene())
             s->setEditLocked(SessionManager::instance()->canvasEditShouldBeLocked(
                 !exGuard->allowsGraphEditing()));
         // 停稳暂停已允许改图（2026-10-29 r16 P2-13）：菜单要跟着解锁
         applyPermissionRestrictions();
     });
-    connect(ex, &FlowExecutor::executionResumed, this, [this, exGuard]() {
+    connect(ex, &FlowExecutor::executionResumed, this,
+            [this, exGuard](quint64 session) {
         if (!exGuard) return;
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
         if (FlowScene *s = exGuard->flowScene())
             s->setEditLocked(SessionManager::instance()->canvasEditShouldBeLocked(
                 !exGuard->allowsGraphEditing()));
@@ -2230,22 +2344,27 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     });
     // 运行控制的状态反馈：暂停请求已受理 / 真停稳 / 已继续（ex == m_executor 门槛，避免后台流程
     // 污染当前状态栏与按钮态）
-    connect(ex, &FlowExecutor::executionPaused, this, [this, exGuard]() {
+    connect(ex, &FlowExecutor::executionPaused, this,
+            [this, exGuard](quint64 session) {
         if (!exGuard) return;
-        if (exGuard.data() == m_executor && m_execStatus) m_execStatus->onPaused();
+        if (exGuard.data() == m_executor && m_execStatus) m_execStatus->onPaused(session);
     });
-    connect(ex, &FlowExecutor::executionParked, this, [this, exGuard]() {
+    connect(ex, &FlowExecutor::executionParked, this,
+            [this, exGuard](quint64 session) {
         if (!exGuard) return;
-        if (exGuard.data() == m_executor && m_execStatus) m_execStatus->onParked();
+        if (exGuard.data() == m_executor && m_execStatus) m_execStatus->onParked(session);
     });
-    connect(ex, &FlowExecutor::executionResumed, this, [this, exGuard]() {
+    connect(ex, &FlowExecutor::executionResumed, this,
+            [this, exGuard](quint64 session) {
         if (!exGuard) return;
-        if (exGuard.data() == m_executor && m_execStatus) m_execStatus->onResumed();
+        if (exGuard.data() == m_executor && m_execStatus) m_execStatus->onResumed(session);
     });
     connect(ex, &FlowExecutor::executionError, this,
-            [this, exGuard, reportIdle](const QString &err) {
+            [this, exGuard, reportIdle](const QString &err, quint64 session) {
         if (!exGuard) return;
-        if (exGuard.data() == m_executor) onExecutionError(err);
+        if (session != 0 && session != exGuard->sessionGeneration())
+            return;
+        if (exGuard.data() == m_executor) onExecutionError(err, session);
         else logMessage(QStringLiteral("流程错误: %1").arg(err));
         reportIdle();   // 错误也是终态：不能让 PLC 卡在 BUSY
     });
@@ -2279,9 +2398,13 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
 
     // ── 全局 UI：跳过三态（未激活分支 / 循环体调度的节点标"跳过"） ──
     connect(ex, &FlowExecutor::nodeSkipped, this,
-            [this, exGuard](NodeBase *node, const QString &reason) {
+            [this, exGuard, nodeGate](NodeBase *node, const QString &reason,
+                                      quint64 generation) {
         Q_UNUSED(reason)
         if (!exGuard) return;
+        if (!acceptOrderedExecutionGeneration(exGuard.data(), *nodeGate, generation,
+                                       &m_staleNodeEventDropCount))
+            return;
         if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
             return;
         // 立刻重绘（2026-10-28 复核 P3）：第三态只置了节点标志，画布要等下次重绘才变色
@@ -2293,10 +2416,49 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             rt->setModuleSkipped(node->moduleId(), node->fullName());
     });
 
+    connect(ex, &FlowExecutor::roundFinished, this,
+            [this, exGuard, roundGate](const FlowRoundSnapshot &snapshot) {
+        if (!exGuard)
+            return;
+        // OP-031：新建/切换工程可能复用同一个执行器对象；旧场景的轮末信号已排队时，
+        // 仅比较 ex 指针无法识别“同一对象已改绑新场景”。代次不符必须丢弃，避免旧轮值
+        // 覆盖新工程的最近结果。0 仅用于兼容不经过 worker 的手工快照。
+        const quint64 currentGeneration = exGuard->sceneBindingGeneration();
+        if (snapshot.sceneBindingGeneration != 0
+            && snapshot.sceneBindingGeneration != currentGeneration)
+            return;
+        if (exGuard->flowScene() == nullptr)
+            return;   // 已解绑、等待删除场景的迟到轮次不得写入新工程结果
+        if (snapshot.sessionGeneration != 0
+            && snapshot.sessionGeneration != exGuard->sessionGeneration())
+            return;   // 停止后立即重启：旧会话轮末不得写入新会话的最近结果。
+        // 后台流程也推进自己的接受水位，但不写当前页结果；否则切回该流程后，
+        // 更早的排队轮次可能因水位仍为 0 而被误当新轮接受。
+        if (!acceptOrderedExecutionGeneration(exGuard.data(), *roundGate,
+                                              snapshot.executionGeneration,
+                                              &m_staleRoundEventDropCount))
+            return;
+        const auto round = snapshot.roundResult;
+        FlowScene *scene = exGuard->flowScene();
+        if (!scene)
+            return;
+        // 每个流程保存自己的最新轮，即使它在后台运行；切回该页时由 onCurrentTabChanged 恢复。
+        m_typedRoundsByScene.insert(scene, round);
+        if (exGuard.data() != m_executor)
+            return;   // 后台流程不能覆盖当前激活流程的显示副本。
+        // 本地可观测出口：只保存最近一轮冻结值，供运行界面/诊断核对；不在这里写 DB 或再次发送，
+        // 自动组包仍由 FlowExecutor 的唯一 reportHandler 执行，避免副作用双发。
+        m_lastTypedRound = round;
+    });
+
     // ── 全局 UI：结果数据表 / 变量面板（节点执行后把该模块输出推到面板） ──
     connect(ex, &FlowExecutor::nodeOutputsUpdated, this,
-            [this, exGuard](NodeBase *node, bool ok, qint64 elapsedMs, const QVariantMap &vars) {
+            [this, exGuard, nodeGate](NodeBase *node, bool ok, qint64 elapsedMs,
+                                      const QVariantMap &vars, quint64 generation) {
         if (!exGuard) return;
+        if (!acceptOrderedExecutionGeneration(exGuard.data(), *nodeGate, generation,
+                                       &m_staleNodeEventDropCount))
+            return;
         if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
             return;
         for (ResultTablePanel *rt : resultPanels()) {
@@ -2327,9 +2489,12 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
 
     // ── 全局 UI：末端图像 → 运行界面 + 图像显示 ──
     connect(ex, &FlowExecutor::imageReady, this,
-            [this, exGuard](NodeBase *node, const HalconCpp::HImage &image) {
+            [this, exGuard, imageGate](NodeBase *node, const HalconCpp::HImage &image,
+                                       quint64 generation) {
         if (!exGuard) return;
         if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
+            return;
+        if (!acceptImageGeneration(exGuard.data(), *imageGate, generation))
             return;
         // 运行界面图像控件转发（不受用户显示选择影响）
         if (m_runtimeView)
@@ -2347,20 +2512,32 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
 
     // ── 全局 UI：任意节点图像 → 运行界面按节点名推送（绑定中间节点控件可实时显示） ──
     connect(ex, &FlowExecutor::imageAvailable, this,
-            [this, exGuard](NodeBase *node, const HalconCpp::HImage &image) {
+            [this, exGuard, imageGate](NodeBase *node, const HalconCpp::HImage &image,
+                                       quint64 generation) {
         if (!exGuard) return;
         if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
+            return;
+        if (!acceptImageGeneration(exGuard.data(), *imageGate, generation))
             return;
         if (m_runtimeView)
             RuntimeInterfaceView::broadcastImage(node->fullName(), image);
     });
 
     // ── 逐节点反馈 ──
-    connect(ex, &FlowExecutor::nodeExecuted, this, [this, exGuard](NodeBase *node, bool success) {
+    connect(ex, &FlowExecutor::nodeExecuted, this,
+            [this, exGuard, nodeGate](NodeBase *node, bool success, quint64 generation) {
+        // 执行器可能已先于已排队信号销毁：此时不能再经 exGuard 取场景或把节点当作在线。
+        // 直接丢弃整条迟到反馈；日志也不再为无法归属的执行器制造一条“当前流程”记录。
+        if (!exGuard) {
+            ++m_discardedDestroyedExecutorEvents;
+            return;
+        }
+        if (!acceptOrderedExecutionGeneration(exGuard.data(), *nodeGate, generation,
+                                       &m_staleNodeEventDropCount))
+            return;
         // 流程域：日志（后台流程同样输出）
         logMessage(QStringLiteral("节点执行结果: %1").arg(success ? QStringLiteral("成功")
                                                                  : QStringLiteral("失败")));
-        if (!exGuard) return;
         if (!isNodeLive(node, exGuard->flowScene()))
             return;
         // 流程域：节点着色按执行器自身场景（旧实现只看当前标签页场景 → 后台流程无反馈/串场景）
@@ -3734,50 +3911,6 @@ bool MainWindow::runWithBusyFeedback(const QString &what, bool quiet,
     return true;
 }
 
-void MainWindow::applyParamSubscriptions(FlowScene *scene)
-{
-    if (!scene)
-        return;
-    const QMap<QString, GlobalVariableManager::Variable> vars =
-        GlobalVariableManager::instance()->variables();
-    QVariantMap globals;
-    for (auto it = vars.constBegin(); it != vars.constEnd(); ++it)
-        globals.insert(it.key(), it.value().value);
-    const QString prefix = QStringLiteral("__sub__");
-
-    for (NodeBase *node : scene->nodes()) {
-        if (!node)
-            continue;
-        for (const QString &key : node->getAllParamNames()) {
-            if (!key.startsWith(prefix))
-                continue;
-            const QString target = key.mid(prefix.size());
-            QString expression = node->getParam(key).toString().trimmed();
-            if (expression.isEmpty())
-                continue;
-
-            // 允许省略花括号；解析失败保持原值（不把参数写成空）
-            if (expression.startsWith(QLatin1Char('{')) && expression.endsWith(QLatin1Char('}')))
-                expression = expression.mid(1, expression.size() - 2).trimmed();
-
-            QVariant value;
-            if (expression.startsWith(QStringLiteral("global."))) {
-                value = globals.value(expression.mid(7));
-            } else if (expression.contains(QLatin1Char('.'))) {
-                bool ok = false;
-                const int sourceId = expression.section(QLatin1Char('.'), 0, 0).toInt(&ok);
-                if (ok)
-                    value = m_lastModuleVars.value(sourceId)
-                                .value(expression.section(QLatin1Char('.'), 1));
-            } else {
-                value = globals.value(expression);
-            }
-            if (value.isValid() && !value.isNull())
-                node->setParam(target, value);
-        }
-    }
-}
-
 void MainWindow::recomputeDownstream(NodeBase *node, bool quiet)
 {
     if (!node)
@@ -3846,6 +3979,16 @@ void MainWindow::executeNodeOnce(NodeBase *node)
             }
         }
     }
+    // stop 后旧 worker 可能仍在同一节点收尾。GUI 不能无限等待不可协作的 SDK，
+    // 因此手动单节点执行也采用尝试锁：忙时明确拒绝，而不是与旧轮共享输入/输出。
+    if (!node->executionMutex().tryLock()) {
+        logMessage(tr("上一轮仍在收尾，请等待当前节点退出后再执行单算子"));
+        return;
+    }
+    const auto nodeExecutionUnlock = qScopeGuard([node] { node->executionMutex().unlock(); });
+    node->beginExecutionActivity();
+    const auto nodeActivityGuard = qScopeGuard([node] { node->endExecutionActivity(); });
+
     bool success = false;
     if (!runWithBusyFeedback(QStringLiteral("正在执行 %1…").arg(node->fullName()), false,
                              [this, node, &success]() {
@@ -4073,6 +4216,8 @@ void MainWindow::onNewProject()
             m_moduleResultPanel->clearResults();
     }
     m_lastModuleVars.clear();
+    m_lastTypedRound = vfp::domain::RoundResult();
+    m_typedRoundsByScene.clear();
     // X1: clear calibration singleton on new empty project
     CalibrationManager::instance()->clear();
 
@@ -4909,9 +5054,14 @@ void MainWindow::onStartExecution()
     // 明确点"开始执行"= 正常跑一遍，退出上次遗留的单步模式
     // （历史缺陷：单步模式粘住，之后每次"开始执行"仍在每个节点后暂停）
     m_executor->exitStepMode();
-    // P2-8：每轮开始前解析参数订阅（全局变量 / 上游模块输出）
-    applyParamSubscriptions(currentFlowScene());
-    m_executor->startExecution();
+    // OP-033：参数订阅由 FlowExecutor 在每个节点执行前解析到本轮视图；
+    // 不再在启动前直接覆盖节点目标参数（会把表达式永久写成数值）。
+    const FlowExecutor::StartOutcome outcome = m_executor->startExecution();
+    if (outcome == FlowExecutor::StartOutcome::DeferredRejected) {
+        const QString reason = m_executor->lastStartRejectionReason();
+        logMessage(tr("流程尚未启动：%1").arg(
+            reason.isEmpty() ? tr("执行器当前不可受理新运行") : reason));
+    }
 }
 
 void MainWindow::onPauseResumeExecution()
@@ -4930,6 +5080,156 @@ void MainWindow::onPauseResumeExecution()
     }
 }
 
+QVector<FlowExecutor *> MainWindow::registeredExecutorsForDiagnostics() const
+{
+    QVector<FlowExecutor *> executors;
+    executors.reserve(m_flowExecutors.size());
+    for (const auto &token : m_flowExecutors) {
+        if (token && token->executor())
+            executors.append(token->executor());
+    }
+    return executors;
+}
+
+int MainWindow::flowSceneCountForDiagnostics() const
+{
+    return m_flowScenes.size();
+}
+
+bool MainWindow::addFlowForUiSmoke()
+{
+    const int before = m_flowScenes.size();
+    onAddFlowTab();
+    return m_flowScenes.size() == before + 1;
+}
+
+bool MainWindow::selectFlowForUiSmoke(int index)
+{
+    if (!ui || !ui->flowTabs || index < 0 || index >= m_flowScenes.size())
+        return false;
+    ui->flowTabs->setCurrentIndex(index);
+    QCoreApplication::processEvents();
+    return m_executor == executorForScene(m_flowScenes.at(index));
+}
+
+bool MainWindow::triggerSingleShotForUiSmoke()
+{
+    if (!m_executor)
+        return false;
+    const ExecutionState stateBefore = m_executor->getState();
+    const FlowMode modeBefore = m_executor->getFlowMode();
+    const bool expectedStart =
+        stateBefore != ExecutionState::Running
+        && modeBefore == FlowMode::SoftwareTrigger
+        && SessionManager::instance()->canRunFlow();
+    onSingleShotExecution();
+    return expectedStart;
+}
+
+QString MainWindow::logTextForUiSmoke() const
+{
+    return ui->logTextEdit ? ui->logTextEdit->toPlainText() : QString();
+}
+
+bool MainWindow::triggerStartActionAndCheckStartedForUiSmoke()
+{
+    if (!m_executor)
+        return false;
+    const quint64 before = m_executor->sessionGeneration();
+    onStartExecution();
+    return m_executor->sessionGeneration() > before;
+}
+
+QString MainWindow::activeFlowNameForDiagnostics() const
+{
+    return m_executor ? m_executor->flowName() : QString();
+}
+
+QString MainWindow::activePlanDiagnosticForDiagnostics() const
+{
+    return m_executor ? m_executor->lastPlanDiagnostic() : QString();
+}
+
+void MainWindow::injectQueuedImageForUiSmoke(quint64 generation, int imageWidth, bool readySignal)
+{
+    if (!m_executor || !m_imageView || !currentFlowScene())
+        return;
+    FlowScene *scene = currentFlowScene();
+    const QList<NodeBase *> nodes = scene->nodes();
+    NodeBase *node = nodes.isEmpty()
+        ? scene->createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Formula"))
+        : nodes.first();
+    if (!node)
+        return;
+    HalconCpp::HImage image;
+    HalconCpp::GenImageConst(&image, "byte", qMax(8, imageWidth), 24);
+    if (readySignal) {
+        QMetaObject::invokeMethod(m_executor, "imageReady", Qt::QueuedConnection,
+                                  Q_ARG(QPointer<NodeBase>, QPointer<NodeBase>(node)),
+                                  Q_ARG(HalconCpp::HImage, image),
+                                  Q_ARG(quint64, generation));
+    } else {
+        QMetaObject::invokeMethod(m_executor, "imageAvailable", Qt::QueuedConnection,
+                                  Q_ARG(QPointer<NodeBase>, QPointer<NodeBase>(node)),
+                                  Q_ARG(HalconCpp::HImage, image),
+                                  Q_ARG(quint64, generation));
+    }
+}
+
+void MainWindow::injectQueuedRoundForUiSmoke(const FlowRoundSnapshot &snapshot)
+{
+    // 直接投递到与真实 roundFinished 相同的排队连接；测试先于投递完成改绑场景，
+    // 用来确定性复现“旧工程轮末事件在新工程激活后才被 GUI 消费”。
+    if (!m_executor)
+        return;
+    QMetaObject::invokeMethod(m_executor, "roundFinished", Qt::QueuedConnection,
+                              Q_ARG(FlowRoundSnapshot, snapshot));
+}
+
+bool MainWindow::loadProjectForUiSmoke(const QString &fileName)
+{
+    return loadProjectFile(fileName);
+}
+
+bool MainWindow::releaseExecutorForSceneForUiSmoke(FlowScene *scene)
+{
+    const auto it = m_flowExecutors.find(scene);
+    if (it == m_flowExecutors.end() || !it.value())
+        return false;
+    std::shared_ptr<FlowExecutorToken> token = it.value();
+    FlowExecutor *executor = token->executor();
+    if (!executor)
+        return false;
+    GlobalTriggerManager::instance()->unregisterExecutor(executor);
+    executor->setFlowScene(nullptr);
+    executor->stopExecution();
+    if (!token->waitForFinish(5000))
+        return false;
+    if (m_executor == executor)
+        m_executor = nullptr;
+    m_flowExecutors.erase(it);
+    token.reset();
+    return true;
+}
+
+bool MainWindow::planDrivenActionCheckedForDiagnostics() const
+{
+    return m_planDrivenAction && m_planDrivenAction->isChecked();
+}
+
+bool MainWindow::planDrivenActionEnabledForDiagnostics() const
+{
+    return m_planDrivenAction && m_planDrivenAction->isEnabled();
+}
+
+bool MainWindow::togglePlanDrivenActionForUiSmoke()
+{
+    if (!m_planDrivenAction || !m_planDrivenAction->isEnabled())
+        return false;
+    m_planDrivenAction->trigger();
+    return m_planDrivenAction->isChecked();
+}
+
 void MainWindow::onSingleShotExecution()
 {
     // 单次执行：仅在软触发模式可用（按钮在连续/硬触发模式下已禁用），运行一次当前流程。
@@ -4942,11 +5242,16 @@ void MainWindow::onSingleShotExecution()
         // 173 行拍板：闸开不发新跑（单次执行也是一次新发起）
         logMessage(tr("写闸开启期间不受理单次执行：出厂默认口令仍在使用（改密后恢复）"));
         return;
-    case ExecutionControlPolicy::Intent::StartOnce:
-        // P2-8：单次执行同样先解析参数订阅
-        applyParamSubscriptions(currentFlowScene());
-        m_executor->startExecution();
+    case ExecutionControlPolicy::Intent::StartOnce: {
+        // OP-033：与“开始”共用执行器内的本轮订阅解析，不在 UI 线程改写目标参数。
+        const FlowExecutor::StartOutcome outcome = m_executor->startExecution();
+        if (outcome == FlowExecutor::StartOutcome::DeferredRejected) {
+            const QString reason = m_executor->lastStartRejectionReason();
+            logMessage(tr("单次执行未启动：%1").arg(
+                reason.isEmpty() ? tr("执行器当前不可受理新运行") : reason));
+        }
         return;
+    }
     case ExecutionControlPolicy::Intent::None:
     default:
         return;
@@ -5125,8 +5430,8 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
             m_moduleResultPanel->clearResults();
     }
     m_lastModuleVars.clear();
-
-    // 清空现有的流程场景
+    m_lastTypedRound = vfp::domain::RoundResult();
+    m_typedRoundsByScene.clear();
     qDeleteAll(m_flowScenes);
     m_flowScenes.clear();
 
@@ -5402,6 +5707,7 @@ void MainWindow::onCloseFlowTab(int index)
             m_flowTimeoutTimer->stop();
     }
     m_flowModes.remove(scene);
+    m_typedRoundsByScene.remove(scene);   // 关闭流程后不得让旧 roundId/数值被其它页签继承
     m_imageDisplay->removeScene(scene);   // 清掉已删场景的显式显示源键，避免悬垂指针
     // 如果执行器正运行此场景，先停止；未确认退出前不得继续（后面会删除场景，
     // 执行线程仍在跑就是 use-after-free）。历史实现只等 1 秒且不检查返回值。
@@ -6709,16 +7015,12 @@ bool MainWindow::isTextEditingFocus()
 
 bool MainWindow::isNodeLive(NodeBase *node, FlowScene *executorScene) const
 {
-    if (!node)
-        return false;
-    for (FlowScene *scene : m_flowScenes) {
-        if (scene && scene->nodes().contains(node))
-            return true;
-    }
-    // 后台流程的执行器场景可能不在页签列表里，别误杀它的正常反馈
-    if (executorScene && executorScene->nodes().contains(node))
-        return true;
-    return false;
+    Q_UNUSED(this);
+    // OP-031：只认“回调执行器当前绑定场景”里的节点。不能因为节点还存在于任意另一个
+    // 流程页签就放行——同一执行器改绑/解绑后，旧场景的晚到回调仍可能携带存活节点，
+    // 那种事件必须丢弃。后台流程的场景可能不在当前页签列表中，但 executorScene 本身
+    // 就是它自己的场景，因此这里不需要再遍历 m_flowScenes。
+    return node && executorScene && executorScene->nodes().contains(node);
 }
 
 void MainWindow::onNodeExecuted(NodeBase *executedNode, bool success)
@@ -6767,13 +7069,15 @@ void MainWindow::onNodeExecuted(NodeBase *executedNode, bool success)
     }
 }
 
-void MainWindow::onExecutionStarted()
+void MainWindow::onExecutionStarted(quint64 sessionGeneration)
 {
+    if (m_execStatus && !m_execStatus->acceptsSession(sessionGeneration))
+        return;
     // 项目/流程载入后再体检一次（2026-10-27 P3-6）：启动期节点名单未知，
     // 只在载入后才有意义
     if (m_runtimeView)
         m_runtimeView->setKnownNodeNames(allNodeFullNames());
-    m_execStatus->onStarted();   // 状态栏 + 计时开始 + 按钮态
+    m_execStatus->onStarted(sessionGeneration);   // 状态栏 + 计时开始 + 按钮态
     refreshAllMvsPixelFormats();
     updateEditLockForCurrentScene();
     // 流程超时：从本次运行开始计时（0 = 不限）
@@ -6799,8 +7103,10 @@ void MainWindow::onExecutionStarted()
     applyPermissionRestrictions();
 }
 
-void MainWindow::onExecutionStopped()
+void MainWindow::onExecutionStopped(quint64 sessionGeneration)
 {
+    if (m_execStatus && !m_execStatus->acceptsSession(sessionGeneration))
+        return;
     if (m_flowTimeoutTimer)
         m_flowTimeoutTimer->stop();
     m_timeoutScene = nullptr;
@@ -6811,7 +7117,7 @@ void MainWindow::onExecutionStopped()
                 == LargeFileImageStore::FlushResult::Failed)
             logMessage(tr("大文件存图落盘失败：%1").arg(flushErr));
     }
-    m_execStatus->onStopped();   // 状态栏 + 耗时结算 + 按钮态
+    m_execStatus->onStopped(sessionGeneration);   // 状态栏 + 耗时结算 + 按钮态
     refreshAllMvsPixelFormats();
     updateEditLockForCurrentScene();
     // 运行态变化要重算菜单可用性（2026-10-29 r15 P2-13）：打包会改活方案路径
@@ -6833,9 +7139,11 @@ void MainWindow::restartFlowTimeoutForCurrentRound()
     }
 }
 
-void MainWindow::onExecutionFinished()
+void MainWindow::onExecutionFinished(quint64 sessionGeneration)
 {
-    m_execStatus->onFinished();   // 状态栏 + 触发计数 + 耗时 + 按钮态（连续/触发模式判定在控制器内）
+    if (m_execStatus && !m_execStatus->acceptsSession(sessionGeneration))
+        return;
+    m_execStatus->onFinished(sessionGeneration);   // 每轮完成：触发计数 + 耗时 + 按钮态
     // J 复核：连续/硬触发模式不会重发 executionStarted，单发超时计时器若只在
     // onExecutionStarted 起一次，就变成"从开始执行起的绝对时间"而非单轮耗时。
     if (m_executor && m_executor->getState() == ExecutionState::Running)
@@ -6903,9 +7211,27 @@ void MainWindow::checkYieldTarget(FlowExecutor *executor)
     }
 }
 
-void MainWindow::onExecutionError(const QString &error)
+void MainWindow::onExecutionSessionEnded(quint64 sessionGeneration)
 {
-    m_execStatus->onError(error);   // 状态栏留痕（不弹模态框，理由见控制器注释）
+    if (m_execStatus && !m_execStatus->acceptsSession(sessionGeneration))
+        return;
+    if (m_flowTimeoutTimer)
+        m_flowTimeoutTimer->stop();
+    if (m_timeoutScene == currentFlowScene())
+        m_timeoutScene = nullptr;
+    m_execStatus->onSessionEnded(sessionGeneration);
+    refreshAllMvsPixelFormats();
+    updateEditLockForCurrentScene();
+    applyPermissionRestrictions();
+    if (FlowCanvasView *view = canvasViewForScene(currentFlowScene()))
+        view->setFlowElapsedMs(m_execStatus->lastRunMs());
+}
+
+void MainWindow::onExecutionError(const QString &error, quint64 sessionGeneration)
+{
+    if (m_execStatus && !m_execStatus->acceptsSession(sessionGeneration))
+        return;
+    m_execStatus->onError(error, sessionGeneration);   // 状态栏留痕（不弹模态框，理由见控制器注释）
     logMessage(QStringLiteral("执行错误: %1").arg(error));
     // 画布锁必须在这里也重算：onExecutionStopped / onExecutionFinished 都会算，但错误路径
     // 不一定走到 executionFinished（例如执行器内部提前停）。漏了这一行，画布会永久停在锁定态
@@ -7187,6 +7513,9 @@ void MainWindow::onCurrentTabChanged(int index)
     m_lastModuleVars.clear();
 
     FlowScene *scene = m_flowScenes[index];
+    // OP-031：结果快照按流程隔离。切页只恢复目标流程自己的最近一轮；从未跑过的流程为空，
+    // 不能把上一个页签的 roundId/数值留作“当前流程结果”。
+    m_lastTypedRound = m_typedRoundsByScene.value(scene);
     // 一场景一执行器：切 tab 直接切换到该场景专属执行器（executorForScene 保证存在/自动创建），
     // 不再把同一个全局执行器重绑到新场景——这正是「两 tab 来回切 + 右键执行 → 两执行器并发
     // 跑同批节点」的根因（executorForScene 拉取策略与全局重绑互相打架）。
@@ -8273,6 +8602,27 @@ void MainWindow::reorganizeMenuBar()
     QAction *strategyAct =
         runPolicyMenu->addAction(tr("策略模式：耗时稳定（每流程单线程串行执行）"));
     strategyAct->setEnabled(false);
+    runPolicyMenu->addSeparator();
+    m_planDrivenAction = runPolicyMenu->addAction(tr("计划内核（直线/条件分支；暂不支持循环/子流程）"));
+    m_planDrivenAction->setObjectName(QStringLiteral("actionPlanDrivenExecution"));
+    m_planDrivenAction->setCheckable(true);
+    m_planDrivenAction->setChecked(QSettings().value(QStringLiteral("flow/planDriven"), false).toBool());
+    m_planDrivenAction->setToolTip(tr("开启后按 ExecutionPlan 校验并排序；不支持的图会明确报错。"
+                                      "关闭即恢复原动态拓扑执行链。运行中不切换。"));
+    const auto applyPlanDrivenToExecutors = [this](bool enabled) {
+        if (m_executor)
+            m_executor->setPlanDrivenEnabled(enabled);
+        for (const auto &token : m_flowExecutors) {
+            if (token && token->executor())
+                token->executor()->setPlanDrivenEnabled(enabled);
+        }
+    };
+    applyPlanDrivenToExecutors(m_planDrivenAction->isChecked());
+    connect(m_planDrivenAction, &QAction::toggled, this,
+            [applyPlanDrivenToExecutors](bool on) {
+        QSettings().setValue(QStringLiteral("flow/planDriven"), on);
+        applyPlanDrivenToExecutors(on);
+    });
 
     // ── 工具（官方：标定配置引导 / 标定板生成 / 异常信息收集 / 参数查找工具）──
     QAction *wizardAct = toolsMenu->addAction(tr("标定配置引导…"));
@@ -8878,6 +9228,9 @@ void MainWindow::applyPermissionRestrictions()
 
 void MainWindow::enforceFactoryPasswordPolicy()
 {
+    // UI 冒烟会话不接触用户表，也不弹改密框。
+    if (m_uiSmoke)
+        return;
     // 预览（只读）会话不能借"修改管理员口令"入口解除写闸——即使库里口令已退役，
     // refreshWritesLock() 的重算也必须被预览决策拦住。
     if (m_previewOnly) {

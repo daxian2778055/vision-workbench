@@ -307,10 +307,11 @@ void BytePackSendEvent::fromJson(const QJsonObject &json)
     const BytePack::LayoutResult checked = BytePack::validateLayout(fieldsArr, opt);
     // OP-010：把布局诊断交给载入期接收器（ProjectManager 转成 loadNote）。
     // 仍不在加载期丢字段：旧夹具与负向运行时用例依赖"坏字段到 packData 才失败"。
-    if (BytePack::loadDiagnosticSink()) {
-        for (const BytePack::Diagnostic &d : checked.diagnostics) {
-            BytePack::loadDiagnosticSink()(static_cast<int>(d.code), d.fieldIndex);
-        }
+    // 单次查表后调用：避免 check-then-invoke 之间作用域退出导致空 std::function 调用
+    const BytePack::DiagnosticSink sink = BytePack::loadDiagnosticSink();
+    if (sink) {
+        for (const BytePack::Diagnostic &d : checked.diagnostics)
+            sink(static_cast<int>(d.code), d.fieldIndex);
     }
     for (const auto &v : fieldsArr) {
         const QJsonObject fObj = v.toObject(); // const 读取不插入缺失键，兼容无 offset 的顺序字段

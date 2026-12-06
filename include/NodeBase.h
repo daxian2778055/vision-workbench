@@ -26,6 +26,8 @@
 #include "NodeResultFields.h"   // 结果字段展示口径（VM「模块结果」）
 #include "NodeDescriptor.h"
 
+#include <QRecursiveMutex>
+
 #include <QSet>
 
 class Port;
@@ -249,8 +251,26 @@ public:
     FlowScene *flowSceneRef() const { return m_flowSceneRef; }
 
     /// 所属执行器（多流程隔离：节点查询运行状态应走 owner，而非全局 current()）
-    void setOwnerContext(std::shared_ptr<FlowRunContext> ctx) { m_ownerContext = std::move(ctx); }
-    std::shared_ptr<FlowRunContext> ownerContext() const { return m_ownerContext; }
+    void setOwnerContext(std::shared_ptr<FlowRunContext> ctx);
+    std::shared_ptr<FlowRunContext> ownerContext() const;
+
+    /// 节点级执行串行化：worker 的传播/执行/结果收集与 GUI 同步执行共用。
+    /// 递归锁允许 executeNode() 持锁后进入 execute()，以及节点内部复用执行入口。
+    QRecursiveMutex &executionMutex() const { return m_executionMutex; }
+    /// 已有 execute()/executeNode()/手动外层执行时非零。递归锁允许同线程重入，
+    /// 预览必须另查活动计数，避免 GUI 事件回调在手动执行期间再次进入。
+    bool isExecutionActive() const
+    {
+        return m_executionActive.load(std::memory_order_acquire) != 0;
+    }
+    void beginExecutionActivity()
+    {
+        m_executionActive.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void endExecutionActivity()
+    {
+        m_executionActive.fetch_sub(1, std::memory_order_acq_rel);
+    }
     /// 生命周期令牌（词条切片 C P3c 期：残余面收口）——节点持**弱令牌**而不是执行器裸指针：
     /// 借本体前先 lock（拿到的强引用在调用期间保证本体存活），令牌已收则借不到 ⇒ 不可能摸到
     /// 已死的本体。为什么不是强令牌（实测依据）：场景拥有节点，而界面侧的释放点之后才删场景；
@@ -281,8 +301,13 @@ public:
 protected:
     FlowScene *m_flowSceneRef = nullptr;
     /// 所属执行器（多流程隔离：节点查询运行状态应走 owner，而非全局 current()）
-    /// 归属上下文（切片 C 立项书 P2c 期：算子侧改持运行上下文块，不再持执行器裸指针）
+    /// 归属上下文（切片 C 立项书 P2c 期：算子侧改持运行上下文块，不再持执行器裸指针）。
+    /// shared_ptr 对象自身可能被 worker/GUI 并发赋值或拷贝，必须由 m_ownerContextMutex 保护。
     std::shared_ptr<FlowRunContext> m_ownerContext;
+    mutable QMutex m_ownerContextMutex;
+    /// 串行化同一节点的执行入口；声明在数据成员之前，析构期间仍由 QObject/派生类生命周期保证。
+    mutable QRecursiveMutex m_executionMutex;
+    std::atomic<int> m_executionActive{0};
     /// 残余面（切片 C P3c 期）：改持生命周期令牌的**弱**引用（理由见上：强持有会把执行器
     /// 的收尾推迟到场景析构，而收尾要回调场景清归属 ⇒ 悬垂）。
     std::weak_ptr<FlowExecutorToken> m_ownerToken;

@@ -3916,7 +3916,8 @@ void NodeCoreTest::algorithmContractFixture()
         applyParams(node, row.value(QStringLiteral("params")).toObject());
         if (row.value(QStringLiteral("setInput")).toBool())
             node.setInputImage(OpencvUtil::matToHimage(img));
-        node.run(false);
+        // 缺输入必须走真实执行路径 process()，不能只测裸 run()
+        node.process();
         QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool()
                  == row.value(QStringLiteral("expectModuleStatus")).toBool(),
                  qPrintable(row.value(QStringLiteral("id")).toString()

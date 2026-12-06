@@ -127,15 +127,15 @@ def make_package(root, commit, tag, dirty="0", md5_override=None, bytes_override
     return pkg
 
 
-def run_checker(repo, extra=None):
+def run_checker(repo, extra=None, env=None):
     args = [sys.executable, CHECKER, "--repo", repo] + (extra or [])
-    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     text = p.stdout.decode("utf-8", "replace")
     return p.returncode, text
 
 
-def expect(case, repo, extra, want_rc, want_verdict, want_findings):
-    rc, text = run_checker(repo, extra)
+def expect(case, repo, extra, want_rc, want_verdict, want_findings, env=None):
+    rc, text = run_checker(repo, extra, env)
     ok = (rc == want_rc) and ("[RM-VERDICT] %s" % want_verdict) in text
     missing = [f for f in want_findings if ("[RM] finding=%s:" % f) not in text]
     if missing:
@@ -171,16 +171,10 @@ def main():
         make_package(repo_nogit, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "none")
         # 不能靠"目录里没有 .git"模拟 git 不可读：受控 TEMP 在仓库工作树内时，git -C
         # 会沿父目录命中真 HEAD。让子进程使用不存在的 git 可执行文件，稳定触发判红。
-        saved_git = os.environ.get("VFP_RM_GIT_BIN")
-        os.environ["VFP_RM_GIT_BIN"] = os.path.join(tmp, "no_such_git_binary")
-        try:
-            results.append(expect("git_unreadable_auto_red", repo_nogit, [], 1, "RED",
-                                  ["git_head_unreadable"]))
-        finally:
-            if saved_git is None:
-                os.environ.pop("VFP_RM_GIT_BIN", None)
-            else:
-                os.environ["VFP_RM_GIT_BIN"] = saved_git
+        env_no_git = dict(os.environ)
+        env_no_git["VFP_RM_GIT_BIN"] = os.path.join(tmp, "no_such_git_binary")
+        results.append(expect("git_unreadable_auto_red", repo_nogit, [], 1, "RED",
+                              ["git_head_unreadable"], env=env_no_git))
 
         # 2) 无 tag + require → RED no_release_tag
         results.append(expect("no_tag_require_red", repo_plain, ["--mode", "require"], 1, "RED",

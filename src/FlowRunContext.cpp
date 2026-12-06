@@ -52,11 +52,13 @@ bool FlowRunContext::interruptibleSleep(int ms)
 {
     if (ms <= 0) return true;
     QMutexLocker locker(&m_mutex);
-    if (m_state.load(std::memory_order_relaxed) == ExecutionState::Stopped) return false;
+    if (isHaltedExecutionState(m_state.load(std::memory_order_relaxed)))
+        return false;
     // 可取消等待：维护剩余时间，暂停期间不消耗延时预算，避免恢复时提前结束（E4/P5）
     qint64 remaining = ms;
     while (remaining > 0) {
-        if (m_state.load(std::memory_order_relaxed) == ExecutionState::Stopped) return false;
+        if (isHaltedExecutionState(m_state.load(std::memory_order_relaxed)))
+            return false;
         if (m_state.load(std::memory_order_relaxed) == ExecutionState::Paused) {
             m_waitCondition.wait(&m_mutex);  // 暂停时一直等待，直到恢复唤醒
             continue;                        // 不扣减 remaining（暂停时间不计入延时）

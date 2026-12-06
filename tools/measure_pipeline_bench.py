@@ -67,13 +67,26 @@ def parse_reading(text):
     return kv
 
 
-def run_arm(exe, seconds, with_db, log_dir):
+def run_arm(exe, seconds, with_db, log_dir, phases=False):
     os.makedirs(log_dir, exist_ok=True)
     report = os.path.join(log_dir, "pipeline_bench_db%d.txt" % with_db)
     env = os.environ.copy()
     env["VFP_BENCH_SECONDS"] = str(seconds)
     env["VFP_BENCH_DB"] = "1" if with_db else "0"
     env["VFP_BENCH_REPORT"] = report
+    phase_json = os.path.join(log_dir, "phase_profile_db%d.json" % with_db)
+    if phases:
+        # 旧画像文件必须先删：被测二进制若不认识 VFP_BENCH_PHASE_JSON 却仍退出 0，
+        # 读取会命中上一次的 JSON，把旧画像记到本次臂上。
+        try:
+            os.remove(phase_json)
+        except FileNotFoundError:
+            pass
+        env["VFP_BENCH_PHASES"] = "1"
+        env["VFP_BENCH_PHASE_JSON"] = phase_json
+    else:
+        env.pop("VFP_BENCH_PHASES", None)
+        env.pop("VFP_BENCH_PHASE_JSON", None)
     env["QT_ASSUME_STDERR_HAS_CONSOLE"] = "1"
     deploy = os.path.join(REPO, "dist", "VisionFlowPlatform")
     opencv = os.path.join(REPO, "thirdparty", "opencv", "build", "x64", "vc16", "bin")
@@ -98,6 +111,14 @@ def run_arm(exe, seconds, with_db, log_dir):
     row = parse_reading(text)
     if row is None:
         return None, "BENCH-RESULT missing/incomplete (db=%d)" % with_db
+    if phases:
+        if not os.path.isfile(phase_json):
+            return None, "phase profile JSON missing (db=%d)" % with_db
+        try:
+            with open(phase_json, "r", encoding="utf-8") as fh:
+                row["phase_profile"] = json.load(fh)
+        except (OSError, ValueError) as exc:
+            return None, "phase profile unreadable (db=%d): %r" % (with_db, exc)
     return row, ""
 
 
@@ -155,6 +176,8 @@ def main():
     ap.add_argument("--json", default="")
     ap.add_argument("--selfcheck", action="store_true")
     ap.add_argument("--emit-baseline", action="store_true")
+    ap.add_argument("--phases", action="store_true",
+                    help="采集 OP-070 分段耗时并写入每臂 phase_profile_db*.json")
     args = ap.parse_args()
 
     if args.selfcheck:
@@ -166,7 +189,7 @@ def main():
     all_findings = []
     rows = {}
     for arm in ("0", "1"):
-        row, err = run_arm(args.exe, args.seconds, arm == "1", args.log_dir)
+        row, err = run_arm(args.exe, args.seconds, arm == "1", args.log_dir, phases=args.phases)
         if err:
             say("[PB] arm=%s error=%s" % (arm, err))
         if row:
@@ -175,6 +198,13 @@ def main():
                 "cpu_ms_per_round=%.3f" % (arm, row["db"], row["rounds"],
                                            row["rounds_per_s"], row["ms_per_round"],
                                            row["cpu_ms_per_round"]))
+            if args.phases and row.get("phase_profile"):
+                for phase in row["phase_profile"].get("phases", []):
+                    say("[PHASE] db=%s %-14s calls=%d mean=%.0fus p50=%dus p95=%dus "
+                        "p99=%dus max=%dus truncated=%s"
+                        % (arm, phase["phase"], phase["calls"], phase["mean_us"],
+                           phase["p50_us"], phase["p95_us"], phase["p99_us"],
+                           phase["max_us"], phase["samples_truncated"]))
         findings = check(row, BASELINE["arms"].get(arm))
         for f in findings:
             all_findings.append("db%s:%s" % (arm, f))

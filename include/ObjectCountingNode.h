@@ -4,6 +4,8 @@
 #include "ObjectTracking.h"
 
 #include <QHash>
+#include <QMutex>
+#include <QRecursiveMutex>
 #include <QStringList>
 
 /// 流水线目标计数（2026-10-28）：YOLO 检测 → IOU 跟踪给稳定 ID → 过线判定 → 累计计数。
@@ -36,6 +38,10 @@ public:
     void onRoundStart() override;
 
 private:
+    /// GUI 自动预览与 worker 都可经 HalconNode::process() 进入 run()；
+    /// 轮首 onRoundStart 也会清零。递归锁允许 run() 内再调 resetCounting()，
+    /// 保护 tracker、过线器和累计表不被并发重置/更新。
+    QRecursiveMutex m_countingMutex;
     ObjectTracker m_tracker;
     LineCounter m_lineCounter;
     int m_totalCount = 0;

@@ -1,0 +1,31 @@
+#pragma once
+
+#include "InspectionRecord.h"
+#include "RoundResult.h"
+
+#include <QString>
+
+namespace vfp::domain {
+
+/// 轮次汇总记录的唯一映射规则。
+/// 仍然使用既有 inspection_results 表与“(整轮汇总)”节点名，不新增 schema；
+/// runId/roundId 目前只进入可选诊断，不伪装成数据库已有轮次列。
+/// 前置条件：只用于**非中止**轮（调用方在 aborted 分支跳过；半截流程不得写成 NG/OK 汇总）。
+/// timestamp 由调用方保证是轮末结算后的 UTC 时间。
+inline InspectionRecord roundSummaryRecord(const RoundResult &result)
+{
+    const bool finalPassed = result.finalPassed;
+    InspectionRecord record;
+    record.flowName = result.flowName.isEmpty()
+        ? QStringLiteral("(未命名流程)") : result.flowName;
+    record.nodeName = kRoundSummaryNodeName;
+    // finalPassed 可以包含上报入队/异步发送失败；result.passed 只是工件/算法判定。
+    record.passed = finalPassed;
+    record.value = finalPassed ? QStringLiteral("OK") : QStringLiteral("NG");
+    // 旧 AppDatabase 插入语句不写 timestamp，实际时间仍由 SQLite 默认值生成；
+    // 这里保留轮末 UTC 时间供内存端口/测试使用，不声称已经落库。
+    record.timestamp = result.finishedAt;
+    return record;
+}
+
+} // namespace vfp::domain
