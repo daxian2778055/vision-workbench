@@ -34,6 +34,7 @@ private slots:
     void testSubFlowWithNestedLoopPropagates(); // 子流程成员含循环时数值是否传播
     void testSubFlowInsideLoopRunsPerIteration();
     void testLocalExecutionCollectsSubFlowDefinitions();
+    void testIncrementalExecutionInsideSubFlowUsesInternalTopology();
     void testTwoCallersIsolation();
     void testRecursionRejected();
     void testUndefinedRejected();
@@ -96,6 +97,8 @@ struct RoundResult {
     int okRuns = 0;
     QHash<QString, bool> lastByNode;   // fullName → 最近一次成功与否
     QHash<QString, int> runCounts;     // fullName → 成功执行次数
+    QHash<QString, int> skippedCounts; // fullName → 本轮跳过信号次数
+    QHash<QString, int> subflowSchedulingSkips; // 子流程内联阶段的错误补标
     QStringList errors;
 };
 
@@ -120,6 +123,18 @@ RoundResult runOneRound(FlowScene *scene, bool planDriven = false)
     const auto c2 = QObject::connect(exec, &FlowExecutor::executionError, exec,
                                      [&](const QString &msg) { r.errors << msg; },
                                      Qt::DirectConnection);
+    const auto c3 = QObject::connect(exec, &FlowExecutor::nodeSkipped, exec,
+                                      [&](NodeBase *n, const QString &) {
+                                          if (!n)
+                                              return;
+                                          ++r.skippedCounts[n->fullName()];
+                                          // 主遍历在 LoopNode 执行前的“由循环调度”是既有正常信号；
+                                          // 本次缺陷是子流程在真实执行后又补一次同名跳过。
+                                          // 这里用执行计数区分：已有成功执行后的跳过才是错误补标。
+                                          if (r.runCounts.value(n->fullName()) > 0)
+                                              ++r.subflowSchedulingSkips[n->fullName()];
+                                      },
+                                      Qt::DirectConnection);
     exec->setFlowName(QStringLiteral("SubFlowTest"));
     exec->setFlowMode(FlowMode::SoftwareTrigger);
     exec->setPlanDrivenEnabled(planDriven);
@@ -134,6 +149,7 @@ RoundResult runOneRound(FlowScene *scene, bool planDriven = false)
     QCoreApplication::processEvents();
     QObject::disconnect(c1);
     QObject::disconnect(c2);
+    QObject::disconnect(c3);
     return r;
 }
 
@@ -343,6 +359,9 @@ void SubFlowTest::testSubFlowWithNestedLoopPropagates()
         // EXEC-20261207-07：循环体节点同时是子流程成员时，必须只由内层 LoopNode 调度
         // 恰好 2 次（旧实现还会被子流程成员遍历直调一次 ⇒ 3 次）
         QCOMPARE(r.runCounts.value(body->fullName()), 2);
+        // 正常调度不是“执行后跳过”：成功执行后不得再发 skipped、清空结果态或置 aborted。
+        QCOMPARE(r.subflowSchedulingSkips.value(body->fullName()), 0);
+        QVERIFY2(!body->executionAborted(), "循环体成功执行后不得被补标为中止/跳过");
         QVERIFY2(r.lastByNode.value(m1->fullName(), false), "入口成员 m1 未执行");
         QVERIFY2(qAbs(readOutNumber(m1) - 14.0) < 1e-9, "入口成员数值传播应为 14");
     }
@@ -408,6 +427,72 @@ void SubFlowTest::testLocalExecutionCollectsSubFlowDefinitions()
     QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("\n"))));
     QVERIFY2(qAbs(readOutNumber(caller) - 42.0) < 1e-9,
              "局部执行必须能调用子流程并拿到出口结果");
+    exec->setFlowScene(nullptr);
+}
+
+void SubFlowTest::testIncrementalExecutionInsideSubFlowUsesInternalTopology()
+{
+    FlowScene scene;
+    NodeBase *gen = addFormula(&scene, QStringLiteral("10"), QPointF(0, 0));
+    NodeBase *caller = addCaller(&scene, QStringLiteral("增量成员"), QPointF(220, 0));
+    NodeBase *sink = addDelay(&scene, QPointF(440, 0));
+    NodeBase *m1 = addFormula(&scene, QStringLiteral("p0 * 2"), QPointF(0, 220));
+    NodeBase *m2 = addFormula(&scene, QStringLiteral("p0 + 1"), QPointF(220, 220));
+    QVERIFY(gen && caller && sink && m1 && m2);
+    connectNodes(&scene, gen, caller);
+    connectNodes(&scene, caller, sink);
+    QVERIFY(scene.createConnection(m1->outputPorts().first(), m2->inputPorts().first(), true));
+    selectOnly(&scene, {m1, m2});
+    QString error;
+    QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("增量成员"), &error),
+             qPrintable(error));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    QHash<NodeBase *, int> localRuns;
+    QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                         [&localRuns](QPointer<NodeBase> node, bool ok, quint64) {
+                             if (ok && node)
+                                 ++localRuns[node.data()];
+                         }, Qt::DirectConnection);
+    exec->setFlowName(QStringLiteral("SubFlowIncrementalTest"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setFlowScene(&scene);
+
+    const RoundResult initial = runOneRound(&scene);
+    QVERIFY(initial.errors.isEmpty());
+    QCOMPARE(readOutNumber(m1), 20.0);
+    QCOMPARE(readOutNumber(m2), 21.0);
+
+    // 模拟入口已有本轮输入；局部重算 m2 时必须带上游 m1，而不是只跑 m2。
+    m1->setInputData(0, gen->getOutputData(0));
+    m1->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 3"));
+    localRuns.clear();
+    exec->executeUpTo(m2);
+    QCOMPARE(readOutNumber(m1), 30.0);
+    QCOMPARE(readOutNumber(m2), 31.0);
+    QCOMPARE(localRuns.value(m1), 1);
+    QCOMPARE(localRuns.value(m2), 1);
+    QCOMPARE(localRuns.value(caller), 0);
+
+    // 从 m1 重算下游必须沿子流程内部边包含 m2；主图调用点不被当作成员下游执行。
+    m1->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 4"));
+    localRuns.clear();
+    exec->executeFrom(m1);
+    QCOMPARE(readOutNumber(m1), 40.0);
+    QCOMPARE(readOutNumber(m2), 41.0);
+    QCOMPARE(localRuns.value(m1), 1);
+    QCOMPARE(localRuns.value(m2), 1);
+    QCOMPARE(localRuns.value(caller), 0);
+
+    // 对外部调用点“执行到此”仍执行调用点本身，并由它内联完整子流程一次。
+    localRuns.clear();
+    exec->executeUpTo(caller);
+    QCOMPARE(localRuns.value(caller), 1);
+    QCOMPARE(localRuns.value(m1), 1);
+    QCOMPARE(localRuns.value(m2), 1);
+    QCOMPARE(localRuns.value(sink), 0);
+
     exec->setFlowScene(nullptr);
 }
 

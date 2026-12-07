@@ -12,6 +12,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QPointF>
+#include <QPushButton>
+#include <QImage>
 #include <QScopeGuard>
 #include <QTextEdit>
 #include <QTimer>
@@ -22,6 +24,7 @@
 #include <thread>
 
 #include "MainWindow.h"
+#include "MvsImageSourceNode.h"
 #include "FlowExecutor.h"
 #include "FlowExecutorToken.h"
 #include "FlowScene.h"
@@ -123,6 +126,7 @@ private slots:
     void queuedSignalsAfterExecutorDestructionDoNotTouchUi();
     void queuedNodeDestructionIsRejectedBeforeDereference();
     void queuedImageSignalsAfterNodeDestructionCannotTouchNodeOrReplaceFrame();
+    void localRunAllImagesHoldsExecutionGate();
     void concurrentOutOfOrderImageGenerationsAreFiltered();
     void realProjectSwitchRejectsStaleRoundAndKeepsNewFlowResult();
     void projectSwitchWithMultipleExecutorsDiscardsAllOldRounds();
@@ -1398,6 +1402,58 @@ void MainWindowPlanUiTest::queuedImageSignalsAfterNodeDestructionCannotTouchNode
     retiredSnapshot = FlowScene::GraphSnapshotGuard();
     QCoreApplication::processEvents();
     QTRY_VERIFY_WITH_TIMEOUT(retiredGuard.isNull(), 2000);
+}
+
+void MainWindowPlanUiTest::localRunAllImagesHoldsExecutionGate()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+
+    auto *source = scene->createNodeByTypeIdOrName(
+        QStringLiteral("MvsImageSourceNode"), NodeBase::IMAGE_ACQUISITION,
+        QStringLiteral("MVS图像源"));
+    QVERIFY(source);
+    scene->adoptNode(source, QPointF(0, 0));
+    auto *imageSource = dynamic_cast<MvsImageSourceNode *>(source);
+    QVERIFY(imageSource);
+
+    QTemporaryDir images;
+    QVERIFY(images.isValid());
+    QStringList files;
+    for (int index = 0; index < 3; ++index) {
+        const QString file = images.filePath(QStringLiteral("frame-%1.png").arg(index));
+        QImage image(40 + index, 24, QImage::Format_Grayscale8);
+        image.fill(30 + index * 40);
+        QVERIFY(image.save(file));
+        files.append(file);
+    }
+    QVERIFY(imageSource->addLocalImageFiles(files));
+    m_window->refreshLocalImagePanel(imageSource);
+    auto *runAll = m_window->findChild<QPushButton *>(QStringLiteral("localRunAllBtn"));
+    QVERIFY(runAll);
+    QVERIFY(runAll->isVisible());
+
+    // 批量循环每张图后都 processEvents。把启动尝试排在按钮点击之后，
+    // 它会在第一张图后的事件处理中执行，从而确定性落在批量执行窗口内。
+    FlowExecutor::StartOutcome duringBatch = FlowExecutor::StartOutcome::AlreadyRunning;
+    QMetaObject::invokeMethod(runAll, [executor, &duringBatch]() {
+        duringBatch = executor->startExecution();
+        if (duringBatch == FlowExecutor::StartOutcome::Started) {
+            executor->stopExecution();
+            executor->wait(5000);
+        }
+    }, Qt::QueuedConnection);
+    runAll->click();
+
+    QCOMPARE(duringBatch, FlowExecutor::StartOutcome::DeferredRejected);
+    QCOMPARE(executor->getState(), ExecutionState::Idle);
+    QCoreApplication::processEvents();
+    QVERIFY(executor->beginLocalExecution());
+    executor->endLocalExecution();
 }
 
 void MainWindowPlanUiTest::concurrentOutOfOrderImageGenerationsAreFiltered()

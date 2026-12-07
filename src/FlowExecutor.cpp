@@ -970,6 +970,7 @@ void FlowExecutor::run()
         for (NodeBase *n : nodes)
             if (n) n->resetRoundState();
 
+        m_dispatchedNodes.clear();
         QList<NodeBase *> sortedNodes;
         const bool planDriven = m_planDriven.load(std::memory_order_relaxed);
         if (planDriven) {
@@ -1072,14 +1073,16 @@ void FlowExecutor::run()
             NodeBase *node = sortedNodes[i];
             // 循环体节点由所属 LoopNode 统一调度执行，主遍历不再重复执行（P3）
             if (m_loopBodyNodes.contains(node)) {
-                VFP_EXEC_DEBUG << "Node skipped (loop body, scheduled by LoopNode):" << node->fullName();
-                recordNodeSkipped(node, QStringLiteral("循环体由循环节点统一调度"));
+                // 内联 LoopNode 可能已经执行过该成员。此时外层遍历只能排除重复调度，
+                // 不能再发 skipped，否则会把成功结果覆盖为“未执行/中止”。
+                if (!m_dispatchedNodes.contains(node))
+                    recordNodeSkipped(node, QStringLiteral("循环体由循环节点统一调度"));
                 continue;
             }
             // 子流程体节点由调用点（SubFlowNode）内联调度执行，主遍历不再重复执行（FR15.10）
             if (m_subFlowBodyNodes.contains(node)) {
-                VFP_EXEC_DEBUG << "Node skipped (subflow body, scheduled by SubFlowNode):" << node->fullName();
-                recordNodeSkipped(node, QStringLiteral("子流程体由调用点统一调度"));
+                if (!m_dispatchedNodes.contains(node))
+                    recordNodeSkipped(node, QStringLiteral("子流程体由调用点统一调度"));
                 continue;
             }
             VFP_EXEC_DEBUG << "Executing node:" << node->fullName();
@@ -1789,6 +1792,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
     // 从输入传播到输出变量/缓存收集结束，禁止 GUI 预览或同步执行插入同一节点。
     // NodeBase::execute() 内的递归锁与本锁配套；函数所有正常/异常出口均由 RAII 释放。
     QMutexLocker nodeExecutionLocker(&node->executionMutex());
+    m_dispatchedNodes.insert(node);
     node->beginExecutionActivity();
     const auto nodeActivityGuard = qScopeGuard([node] { node->endExecutionActivity(); });
 
@@ -2681,7 +2685,8 @@ void FlowExecutor::executeLoop(NodeBase *loopNode, int loopCount)
             }
             // 内层循环的循环体由内层 LoopNode 调度，外层跳过（嵌套循环）
             if (nestedBodyNodes.contains(bn)) {
-                recordNodeSkipped(bn, QStringLiteral("嵌套循环体由内层循环节点调度"));
+                if (!m_dispatchedNodes.contains(bn))
+                    recordNodeSkipped(bn, QStringLiteral("嵌套循环体由内层循环节点调度"));
                 continue;
             }
 
@@ -2972,8 +2977,9 @@ bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
     bool aborted = false;
     for (NodeBase *bn : memIt.value()) {
         if (innerLoopBodies.contains(bn)) {
-            // 由成员内的 LoopNode 调度；子流程直接调度会重复执行
-            recordNodeSkipped(bn, QStringLiteral("成员内循环体由 LoopNode 调度"));
+            // 已由上面的 LoopNode::executeLoop 逐次执行。这里只排除成员遍历的第二次直调，
+            // 不能再记一次 nodeSkipped：那会在成功结果之后把 runAborted/结果状态改回“跳过”，
+            // 并虚增 skipped 统计、把结果表和画布从成功覆盖成跳过。
             continue;
         }
         // 成员边界处理暂停/停止（P5 同循环体；真停稳才上报 executionParked）
@@ -3310,6 +3316,7 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
     if (!graphSnapshot.isHeld())
         return;
     const QList<NodeBase *> nodes = graphSnapshot.snapshot().nodes;
+    m_dispatchedNodes.clear();
     beginRoundParameterSnapshot(nodes);
     m_executionGeneration.fetch_add(1, std::memory_order_acq_rel);
     QList<NodeBase *> sorted;
@@ -3350,9 +3357,9 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
     for (NodeBase *node : sorted) {
         if (!keep.contains(node))
             continue;
-        // 与 run() 同口径：子流程体由调用点内联调度；用户显式选中的那个节点仍允许单独执行
-        if (node != endNode && m_subFlowBodyNodes.contains(node))
-            continue;
+        // keep 已沿画布连线和逻辑订阅展开：若终点是子流程成员，其内部上游也在集合中，
+        // 必须按拓扑序一起执行，不能再按“由调用点内联调度”跳过。对外部调用点执行
+        // executeUpTo(caller) 时，成员不在 keep 中，仍只执行 caller 并由它内联整段定义。
         // OP-033：停止请求可能在局部执行入口前或上一节点返回后到达。
         // 不能只看 m_lastNodeSuccess——中止时它有意为 true（避免被记成节点失败），
         // 若不单独检查中止位，executeUpTo 会继续执行目标之后的节点。
@@ -3406,6 +3413,7 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     if (!graphSnapshot.isHeld())
         return;
     const QList<NodeBase *> nodes = graphSnapshot.snapshot().nodes;
+    m_dispatchedNodes.clear();
     beginRoundParameterSnapshot(nodes);
     m_executionGeneration.fetch_add(1, std::memory_order_acq_rel);
     QList<NodeBase *> sorted;
@@ -3460,9 +3468,8 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     for (NodeBase *node : sorted) {
         if (!keep.contains(node))
             continue;
-        // 与 run() 同口径：子流程体由调用点内联调度；显式起点仍允许单独执行
-        if (node != startNode && m_subFlowBodyNodes.contains(node))
-            continue;
+        // 与 executeUpTo 同口径：startNode 是成员时，keep 已沿内部边/订阅包含其下游，
+        // 不能把这些成员留给并不会在本次局部遍历中出现的调用点调度。
         // OP-033：与 executeUpTo 同一中止边界。停止发生在起点或上游节点时，
         // 不得继续把下游节点跑完，更不能把清空的输出重新计算成“本轮结果”。
         if (m_userStopRequested.load(std::memory_order_acquire)

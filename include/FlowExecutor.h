@@ -529,6 +529,9 @@ private:
     /// 与 m_incoming 同批重建，只在本轮快照的活节点表内解析。
     QHash<int, NodeBase *> m_nodesByModuleId;
     QSet<NodeBase *> m_activeNodes;                                /// 本轮执行激活集合（条件分支）
+    /// 本次遍历已进入 executeNode 的节点（worker 轮或 GUI 局部执行私有）。
+    /// 用于避免外层拓扑遍历把已由循环/子流程内联执行过的节点再次标记为“跳过”。
+    QSet<NodeBase *> m_dispatchedNodes;
     /// 模块号 -> 输出变量表（供后级参数引用 {模块号.参数名}，跨轮保留最近值）
     QHash<int, QHash<QString, QVariant>> m_nodeOutputVars;
     /// 只含本轮已执行的模块（与参数引用跨轮缓存分离）；受图缓存锁保护。

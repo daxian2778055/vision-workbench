@@ -1254,6 +1254,23 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                                                      .arg(count))
                                != QMessageBox::Yes)
                         return;
+                    // 与单次执行/预览/增量重算使用同一道轮次互斥闸：批量读图期间不得启动
+                    // worker 轮。节点自身的递归锁只保护算法，不能替代轮级缓存与状态互斥。
+                    FlowExecutor *batchExecutor = m_executor;
+                    if (const int tabIndex = ui->flowTabs->currentIndex();
+                        tabIndex >= 0 && tabIndex < m_flowScenes.size()) {
+                        if (FlowExecutor *sceneExec = executorForScene(m_flowScenes[tabIndex]))
+                            batchExecutor = sceneExec;
+                    }
+                    QPointer<FlowExecutor> batchExecutorGuard(batchExecutor);
+                    if (!batchExecutorGuard || !batchExecutorGuard->beginLocalExecution()) {
+                        logMessage(tr("上一轮仍在收尾或其它执行未结束，请等待后再运行全部本地图"));
+                        return;
+                    }
+                    const auto batchExecutionGate = qScopeGuard([batchExecutorGuard] {
+                        if (batchExecutorGuard)
+                            batchExecutorGuard->endLocalExecution();
+                    });
                     // AH7j：processEvents 可能让别的节点 thumbnailUpdated 改写 m_localImageNode，
                     // 用上面固定的局部 QPointer 跑完整轮，节点被删自动置空而非悬垂。
                     bool allOk = true;
