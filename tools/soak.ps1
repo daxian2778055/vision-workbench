@@ -111,6 +111,13 @@ $psi.EnvironmentVariables["VFP_SOAK_REPORT"] = $ReportPath
 if ($env:VFP_SOAK_INTERVAL_MS) {
     $psi.EnvironmentVariables["VFP_SOAK_INTERVAL_MS"] = $env:VFP_SOAK_INTERVAL_MS
 }
+# OP-070: the soak binary also reads the benchmark phase switches; forward them
+# explicitly when the host sets them (same reason as the soak contract above).
+foreach ($name in @('VFP_BENCH_SECONDS', 'VFP_BENCH_DB', 'VFP_BENCH_REPORT',
+                    'VFP_BENCH_PHASES', 'VFP_BENCH_PHASE_JSON')) {
+    $value = [System.Environment]::GetEnvironmentVariable($name)
+    if ($value) { $psi.EnvironmentVariables[$name] = $value }
+}
 $p = [System.Diagnostics.Process]::Start($psi)
 
 $timeoutMs = [int][math]::Min(($seconds + 1800) * 1000, [int]::MaxValue)   # +30 min tail allowance
@@ -155,7 +162,10 @@ if (Test-Path $ReportPath) {
     Write-Host "----------------------------------------" -ForegroundColor Cyan
     Write-Host ("full report: {0}" -f $ReportPath) -ForegroundColor Green
 } else {
-    Write-Host ("report file not produced: {0}" -f $ReportPath) -ForegroundColor Yellow
+    # A soak that exits 0 without producing its report has not fulfilled its
+    # contract: do not report success on a missing artifact.
+    Write-Host ("report file not produced: {0}" -f $ReportPath) -ForegroundColor Red
+    if ($p.ExitCode -eq 0) { exit 3 }
 }
 
 if ($CsvPath -and $csvRows.Count -gt 1) {

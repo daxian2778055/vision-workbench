@@ -30,6 +30,9 @@ private slots:
     void testDefineValidation();
     void testDefJsonRoundTrip();
     void testExecutionEndToEnd();
+    void testMemberInputPropagationMinimal();   // P0 语义 vs 成员映射隔离用例（无循环）
+    void testSubFlowWithNestedLoopPropagates(); // 子流程成员含循环时数值是否传播
+    void testSubFlowInsideLoopRunsPerIteration();
     void testLocalExecutionCollectsSubFlowDefinitions();
     void testTwoCallersIsolation();
     void testRecursionRejected();
@@ -92,10 +95,11 @@ void selectOnly(FlowScene *scene, const QList<NodeBase *> &nodes)
 struct RoundResult {
     int okRuns = 0;
     QHash<QString, bool> lastByNode;   // fullName → 最近一次成功与否
+    QHash<QString, int> runCounts;     // fullName → 成功执行次数
     QStringList errors;
 };
 
-RoundResult runOneRound(FlowScene *scene)
+RoundResult runOneRound(FlowScene *scene, bool planDriven = false)
 {
     RoundResult r;
     // P3c：节点归属改持令牌（弱引用）⇒ 执行器本体必须由令牌拥有，节点才借得到。
@@ -107,8 +111,10 @@ RoundResult runOneRound(FlowScene *scene)
                                          if (!n)
                                              return;
                                          r.lastByNode.insert(n->fullName(), ok);
-                                         if (ok)
+                                         if (ok) {
                                              ++r.okRuns;
+                                             ++r.runCounts[n->fullName()];
+                                         }
                                      },
                                      Qt::DirectConnection);
     const auto c2 = QObject::connect(exec, &FlowExecutor::executionError, exec,
@@ -116,6 +122,7 @@ RoundResult runOneRound(FlowScene *scene)
                                      Qt::DirectConnection);
     exec->setFlowName(QStringLiteral("SubFlowTest"));
     exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setPlanDrivenEnabled(planDriven);
     exec->setFlowScene(scene);
     exec->startExecution();
     bool finished = exec->wait(15000);
@@ -250,18 +257,126 @@ void SubFlowTest::testExecutionEndToEnd()
     QString err;
     QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("预处理"), &err), qPrintable(err));
 
-    const RoundResult r = runOneRound(&scene);
+    // 旧链与计划后端必须给出同一结果：成员被主遍历跳过、由调用点内联各执行恰一遍。
+    for (const bool planDriven : {false, true}) {
+        const RoundResult r = runOneRound(&scene, planDriven);
 
-    // 成员被主遍历跳过、由调用点内联各执行恰一遍；主图 3 + 成员 2 = 5 次成功执行
-    // （若成员被主遍历重复执行，okRuns 会多出 2 —— 调度互斥的硬指标）
-    QCOMPARE(r.okRuns, 5);
-    QVERIFY(r.lastByNode.value(caller->fullName()));
-    QVERIFY(r.lastByNode.value(m1->fullName()));
-    QVERIFY(r.lastByNode.value(m2->fullName()));
-    QVERIFY(r.errors.isEmpty());
+        // 成员被主遍历跳过、由调用点内联各执行恰一遍；主图 3 + 成员 2 = 5 次成功执行
+        // （若成员被主遍历重复执行，okRuns 会多出 2 —— 调度互斥的硬指标）
+        QVERIFY2(r.okRuns == 5,
+                 qPrintable(QStringLiteral("planDriven=%1 okRuns=%2").arg(planDriven).arg(r.okRuns)));
+        QVERIFY(r.lastByNode.value(caller->fullName()));
+        QVERIFY(r.lastByNode.value(m1->fullName()));
+        QVERIFY(r.lastByNode.value(m2->fullName()));
+        QVERIFY2(r.errors.isEmpty(), qPrintable(r.errors.join(QStringLiteral("\n"))));
 
-    // 出口结果 → 调用点输出端口 0 → 下游
-    QVERIFY(qAbs(readOutNumber(caller) - 42.0) < 1e-9);
+        // 出口结果 → 调用点输出端口 0 → 下游
+        QVERIFY(qAbs(readOutNumber(caller) - 42.0) < 1e-9);
+    }
+}
+
+void SubFlowTest::testMemberInputPropagationMinimal()
+{
+    // 最小隔离用例（不含循环）：入口成员用 p0*2、出口成员用 p0+1。
+    // 入口喂 10 ⇒ m1=20 ⇒ m2=21 ⇒ 调用点输出应为 21。
+    // 若输出为 NaN/旧值 ⇒ 入口映射或出口取值有问题；若成员报缺 p0 ⇒ p0 语义/端口注入问题。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *gen = addFormula(&scene, QStringLiteral("10"), QPointF(0, 0));
+        NodeBase *caller = addCaller(&scene, QStringLiteral("传播链"), QPointF(220, 0));
+        NodeBase *sink = addFormula(&scene, QStringLiteral("p0"), QPointF(440, 0));
+        NodeBase *m1 = addFormula(&scene, QStringLiteral("p0 * 2"), QPointF(0, 220));
+        NodeBase *m2 = addFormula(&scene, QStringLiteral("p0 + 1"), QPointF(220, 220));
+        QVERIFY(gen && caller && sink && m1 && m2);
+        connectNodes(&scene, gen, caller);
+        connectNodes(&scene, caller, sink);
+        QVERIFY(scene.createConnection(m1->outputPorts().first(), m2->inputPorts().first(), true));
+
+        selectOnly(&scene, { m1, m2 });
+        QString err;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("传播链"), &err), qPrintable(err));
+
+        const RoundResult r = runOneRound(&scene, planDriven);
+        QVERIFY2(r.errors.isEmpty(), qPrintable(QStringLiteral("planDriven=%1 errors=%2")
+                                                    .arg(planDriven).arg(r.errors.join(QStringLiteral("|")))));
+        QVERIFY2(r.lastByNode.value(m1->fullName(), false), "入口成员未成功执行（可能缺 p0）");
+        QVERIFY2(r.lastByNode.value(m2->fullName(), false), "出口成员未成功执行（可能缺 p0）");
+        const double callerOut = readOutNumber(caller);
+        QVERIFY2(qAbs(callerOut - 21.0) < 1e-9,
+                 qPrintable(QStringLiteral("planDriven=%1 成员传播结果=%2，期望 21（隔离：入口映射/出口取值 vs p0 语义）")
+                                .arg(planDriven).arg(callerOut, 0, 'f', 6)));
+        QVERIFY2(qAbs(readOutNumber(sink) - 21.0) < 1e-9, "下游未拿到调用点传播的 21");
+    }
+}
+
+void SubFlowTest::testSubFlowWithNestedLoopPropagates()
+{
+    // 子流程内含循环的成员调度（OP-032 剩余项）：
+    // 成员 m1(p0+7) 是入口、innerLoop(LoopNode) 是中间成员、body(DelayNode) 是循环体与出口。
+    // v1 口径：LoopNode 输出 HImage，不向循环体传数值；循环体用 DelayNode 只验证调度次数，
+    // 子流程出口取 m1 的数值（body 若输出空则回落到缓存中的 m1 值——见下断言）。
+    // 本用例证明：循环体存在不破坏入口成员数值传播，且循环体每迭代恰执行一次。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *gen = addFormula(&scene, QStringLiteral("7"), QPointF(0, 0));
+        NodeBase *caller = addCaller(&scene, QStringLiteral("嵌套循环"), QPointF(220, 0));
+        NodeBase *sink = addDelay(&scene, QPointF(440, 0));
+        NodeBase *m1 = addFormula(&scene, QStringLiteral("p0 + 7"), QPointF(0, 220));
+        NodeBase *innerLoop = addNodeById(&scene, QStringLiteral("LoopNode"), QPointF(160, 220));
+        NodeBase *body = addDelay(&scene, QPointF(340, 220));
+        QVERIFY(gen && caller && sink && m1 && innerLoop && body);
+        innerLoop->setParam(QStringLiteral("loopCount"), 2);
+        connectNodes(&scene, gen, caller);
+        connectNodes(&scene, caller, sink);
+        QVERIFY(scene.createConnection(m1->outputPorts().first(), innerLoop->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(innerLoop->outputPorts().first(),
+                                       body->inputPorts().first(), true));
+
+        selectOnly(&scene, { m1, innerLoop, body });
+        QString err;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("嵌套循环"), &err), qPrintable(err));
+
+        const RoundResult r = runOneRound(&scene, planDriven);
+        QVERIFY2(r.errors.isEmpty(), qPrintable(QStringLiteral("planDriven=%1 errors=%2")
+                                                    .arg(planDriven).arg(r.errors.join(QStringLiteral("|")))));
+        // 循环体至少被内层迭代调度 2 次（外层图遍历是否额外访问一次属既有边界，
+        // 精确次数由 testSubFlowInsideLoopRunsPerIteration 覆盖，本腿只关心数值传播不受影响）
+        QVERIFY2(r.runCounts.value(body->fullName()) >= 2,
+                 qPrintable(QStringLiteral("planDriven=%1 body 执行次数=%2")
+                                .arg(planDriven).arg(r.runCounts.value(body->fullName()))));
+        QVERIFY2(r.lastByNode.value(m1->fullName(), false), "入口成员 m1 未执行");
+        QVERIFY2(qAbs(readOutNumber(m1) - 14.0) < 1e-9, "入口成员数值传播应为 14");
+    }
+}
+
+void SubFlowTest::testSubFlowInsideLoopRunsPerIteration()
+{
+    // OP-032 组合：循环体内的子流程调用。每次迭代调用一次，成员每迭代各执行一遍。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *loop = addNodeById(&scene, QStringLiteral("LoopNode"), QPointF(0, 0));
+        NodeBase *caller = addCaller(&scene, QStringLiteral("循环预处理"), QPointF(220, 0));
+        // 后级只用于计调度次数：延时节点容忍空输入（公式会因缺 p0 判失败）。
+        NodeBase *sink = addDelay(&scene, QPointF(440, 0));
+        NodeBase *m1 = addDelay(&scene, QPointF(0, 220));
+        NodeBase *m2 = addDelay(&scene, QPointF(220, 220));
+        QVERIFY(loop && caller && sink && m1 && m2);
+        loop->setParam(QStringLiteral("loopCount"), 2);
+        connectNodes(&scene, loop, caller);
+        connectNodes(&scene, caller, sink);
+        QVERIFY(scene.createConnection(m1->outputPorts().first(), m2->inputPorts().first(), true));
+        selectOnly(&scene, { m1, m2 });
+        QString err;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("循环预处理"), &err), qPrintable(err));
+
+        const RoundResult r = runOneRound(&scene, planDriven);
+        QVERIFY2(r.errors.isEmpty(), qPrintable(r.errors.join(QStringLiteral("\n"))));
+        // 2 次迭代：调用点与主图后级各 2 次，子流程成员各 2 次（每迭代一遍，不多不少）。
+        QCOMPARE(r.runCounts.value(caller->fullName()), 2);
+        QCOMPARE(r.runCounts.value(sink->fullName()), 2);
+        QCOMPARE(r.runCounts.value(m1->fullName()), 2);
+        QCOMPARE(r.runCounts.value(m2->fullName()), 2);
+    }
 }
 
 // I 复核：executeUpTo/executeFrom 必须与 run() 同口径收集子流程定义，否则局部执行

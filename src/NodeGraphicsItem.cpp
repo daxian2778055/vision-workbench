@@ -3,6 +3,7 @@
 #include "Port.h"
 #include "PortGraphicsItem.h"
 #include "FlowScene.h"
+#include "FlowExecutor.h"
 #include "NodeGroupItem.h"
 #include "NodeTemplateStore.h"
 #include "Connection.h"
@@ -22,6 +23,7 @@
 #include <QStyle>
 #include <QJsonObject>
 #include <QSet>
+#include <QScopeGuard>
 #include <functional>
 
 using MyConnection = MyProject::Connection;
@@ -413,6 +415,13 @@ void NodeGraphicsItem::contextMenuEvent(QGraphicsSceneContextMenuEvent *event)
     } else if (selectedAction == executeFromHereAction && !locked) {
         scene->requestExecuteFromHere(m_node);
     } else if (selectedAction == executeSingleNodeAction && !locked) {
+        // 与 worker 轮/本地执行统一闸门；无归属执行器（独立场景/测试）时保持原行为。
+        FlowExecutor *exec = m_node->ownerExecutor();
+        if (exec && !exec->beginLocalExecution())
+            return;
+        const auto localExecutionGate = qScopeGuard([exec] {
+            if (exec) exec->endLocalExecution();
+        });
         m_node->execute();
     } else if (selectedAction == recomputeDownstreamAction && !locked) {
         scene->requestRecomputeFrom(m_node);

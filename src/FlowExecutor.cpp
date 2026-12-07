@@ -506,6 +506,11 @@ FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked(QString *errorMess
         // 并与旧 worker 的输出/节点状态读写竞争。必须等本轮结算并发完 executionFinished。
         return reject(QStringLiteral("上一轮仍在执行或结算，请等待轮次结束后再启动"));
     }
+    if (m_localExecutionCount > 0) {
+        // 本地同步/手工单节点/预览执行持有节点执行锁并会写轮级状态：
+        // 与轮并发既会竞态，也会在 resetState 取执行锁时形成 ABBA。必须整体互斥。
+        return reject(QStringLiteral("本地或手工执行仍在进行，请等待结束后再启动"));
+    }
     if (m_workerFinalizing.load(std::memory_order_acquire) && isRunning()) {
         // 最终退出已选择返回，不能再靠 wakeAll 把启动请求交给即将结束的 run()。
         // run() 返回后 isRunning=false，允许正常 start() 新线程，不能让标志永久粘住。
@@ -730,6 +735,11 @@ bool FlowExecutor::requestExternalRound(QString *rejectionReason)
     // 出厂态的安全由闸本身与 UI 侧的 canRunFlow 分层承担（173 行登记）。
     // AH2p：状态判断、启动与入队全部在同一把锁内完成，不再依赖有限次重试处理状态回转。
     QMutexLocker locker(&m_mutex);
+    // 模式可能在两次加锁之间被切换：入队/起轮前按当前值复核一次。
+    if (m_runContext->flowMode() != FlowMode::SoftwareTrigger) {
+        locker.unlock();
+        return rejectExternal(QStringLiteral("流程不是软触发模式，外部触发不受理"));
+    }
     if (SessionManager::instance()->writesBlocked()) {
         VFP_RUNTIME_INFO.noquote()
             << QStringLiteral("写闸开启期间不受理外部触发的新运行（出厂口令未改，改密后恢复）");
@@ -747,9 +757,9 @@ bool FlowExecutor::requestExternalRound(QString *rejectionReason)
         const quint64 dropped = m_droppedExternalRounds;
         locker.unlock();
         VFP_RUNTIME_INFO.noquote()
-            << QStringLiteral("警告：外部触发超出排队上限(%1)，丢弃最旧一笔；累计丢弃=%2")
+            << QStringLiteral("警告：外部触发超出排队上限(%1)，已拒绝本笔；累计拒绝=%2")
                    .arg(kMaxPendingExternalRounds).arg(dropped);
-        return rejectExternal(QStringLiteral("待补跑队列已满，丢弃最旧触发（上限 %1）")
+        return rejectExternal(QStringLiteral("待补跑队列已满，已拒绝本笔触发（上限 %1）")
                                   .arg(kMaxPendingExternalRounds));
     }
     // Idle：在同一个临界区内起轮；成功才受理，deferred 未排空则拒绝（不排队、不计数）。
@@ -893,6 +903,14 @@ void FlowExecutor::run()
         if (m_runContext->state() != ExecutionState::Running) {
             break;
         }
+
+        // 轮体从此刻起受 m_roundActive 保护（含快照窗口）：startExecutionLocked 在
+        // 同一把 m_mutex 下检查，因此 stop+start 落在快照期间也不会吞掉停止或多起一轮。
+        // 正常轮末会在 executionFinished 前提前清除；其余 break/continue/异常出口由守卫兜底。
+        m_roundActive.store(true, std::memory_order_release);
+        const auto roundActiveGuard = qScopeGuard([this] {
+            m_roundActive.store(false, std::memory_order_release);
+        });
         
         // 段三（P1-6，r11 复核）：轮首仍在 m_mutex 持握内抄块副本——与 setFlowScene 的同锁发布
         // 成对；解锁后 helper 只吃副本（shared_ptr 对象自身的读写在锁内完成，票口锁不管这层）。
@@ -942,12 +960,6 @@ void FlowExecutor::run()
         // OP-033：在任何节点执行/广播前冻结本轮正式配置。运行中改参数只改正式表，
         // 本轮后续节点仍从这份快照取；下一轮在这里重新冻结并计算新版本。
         beginRoundParameterSnapshot(nodes);
-        m_roundActive.store(true, std::memory_order_release);
-        // 正常轮末会在 executionFinished 前提前清除；其余 break/continue/异常出口由守卫兜底，
-        // 不能让 deferred 跳过或场景无效等路径把后续启动永久挡住。
-        const auto roundActiveGuard = qScopeGuard([this] {
-            m_roundActive.store(false, std::memory_order_release);
-        });
         const quint64 configurationVersion = freezeConfigurationVersion(nodes);
         const quint64 executionGeneration =
             m_executionGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -993,6 +1005,10 @@ void FlowExecutor::run()
                 rebuildIncomingIndex(nodes, graphSnapshot.snapshot().connections);
                 if (planDriven) {
                     // 计划已在进入图锁前编译完成；激活集合在下面按源节点/条件结果重建。
+                    // 计划序同时作为缓存拓扑序：collectLoopBody 按它给循环体排序，
+                    // 不写会让计划模式下的循环体执行顺序退化为 BFS 顺序。
+                    m_cachedSortedNodes = sortedNodes;
+                    m_graphStructureDirty = false;
                     ++m_planDrivenRounds;
                 } else {
                     QList<NodeBase *> topoOut;
@@ -1433,16 +1449,9 @@ QList<NodeBase *> FlowExecutor::compilePlanOrderedNodes(
     // 计划模式已支持“直线 DAG + 条件分支的运行时激活”：拓扑仍由计划冻结，
     // 条件节点执行后按选中端口激活下游。循环体和子流程有额外调度语义，继续明确拒绝，
     // 不能用普通拓扑顺序替代。
-    for (NodeBase *node : nodes) {
-        if (qobject_cast<LoopNode *>(node)) {
-            if (diagnostic) *diagnostic = QStringLiteral("计划执行首片尚不支持循环节点，请关闭“计划内核”后运行");
-            return {};
-        }
-        if (qobject_cast<SubFlowNode *>(node)) {
-            if (diagnostic) *diagnostic = QStringLiteral("计划执行首片尚不支持子流程节点，请关闭“计划内核”后运行");
-            return {};
-        }
-    }
+    // 循环体/子流程体都由各自的调用节点统一调度，主遍历按 m_loopBodyNodes /
+    // m_subFlowBodyNodes 跳过：计划只需冻结拓扑，迭代与内联语义仍走既有
+    // executeLoop / executeSubFlow（与旧链同一实现）。
 
     vfp::domain::GraphDocument document;
     document.flowName = flowName();
@@ -2828,6 +2837,53 @@ void FlowExecutor::collectSubFlowBodies(const QList<SubFlowDef> &defs, const QLi
             if (!externalLoopBody.contains(m))
                 usable.append(m);
         }
+        // P0（子流程成员数值传播）：members 的次序来自保存时的选区顺序，不保证拓扑序。
+        // 计划模式下集合顺序一经变化，下游成员先执行就会读到入口残留值（m2 拿 p0=入口10，
+        // 而不是 m1 的输出20）。按成员间的实际连线做稳定拓扑排序，入口在前、出口在后。
+        {
+            QSet<NodeBase *> usableSet(usable.begin(), usable.end());
+            QHash<NodeBase *, int> indeg;
+            QHash<NodeBase *, QList<NodeBase *>> adj;
+            for (NodeBase *m : usable) {
+                indeg[m] = 0;
+                adj[m];
+            }
+            const auto outIt = m_outgoing.constBegin();
+            for (auto it = outIt; it != m_outgoing.constEnd(); ++it) {
+                if (!usableSet.contains(it.key()))
+                    continue;
+                for (MyProject::Connection *c : it.value()) {
+                    NodeBase *dst = c ? c->getDestinationNode() : nullptr;
+                    if (dst && usableSet.contains(dst) && dst != it.key()) {
+                        adj[it.key()].append(dst);
+                        ++indeg[dst];
+                    }
+                }
+            }
+            QList<NodeBase *> ordered;
+            QSet<NodeBase *> emitted;
+            while (ordered.size() < usable.size()) {
+                NodeBase *pick = nullptr;
+                for (NodeBase *m : usable) {
+                    if (!emitted.contains(m) && indeg.value(m, 0) == 0) {
+                        pick = m;
+                        break;
+                    }
+                }
+                if (!pick) {
+                    // 成员成环（定义期应禁止）：保持原序，由后续执行契约报错处理，不无限循环
+                    for (NodeBase *m : usable)
+                        if (!emitted.contains(m))
+                            ordered.append(m);
+                    break;
+                }
+                emitted.insert(pick);
+                ordered.append(pick);
+                for (NodeBase *dst : adj.value(pick))
+                    --indeg[dst];
+            }
+            usable = ordered;
+        }
         // 任何成员被循环体过滤掉都要判坏（2026-10-25 复核 P3-8 + 残留）：
         // 入口/出口被过滤时会拿错数据；**内部成员**被过滤同样是半截子流程——主遍历跳过它、
         // 调用点又没调度它，它根本不会执行，下游读到的还是上一轮的旧值。v1 不支持成员与
@@ -3189,6 +3245,25 @@ bool FlowExecutor::interruptibleSleep(int ms)
     return m_runContext->interruptibleSleep(ms);
 }
 
+bool FlowExecutor::beginLocalExecution()
+{
+    QMutexLocker locker(&m_mutex);
+    // 与 startExecutionLocked 的判据对称：任一侧先登记，另一侧随后必然看见。
+    if (m_roundActive.load(std::memory_order_acquire)
+        || m_runContext->state() == ExecutionState::Running
+        || m_runContext->state() == ExecutionState::Paused)
+        return false;
+    ++m_localExecutionCount;
+    return true;
+}
+
+void FlowExecutor::endLocalExecution()
+{
+    QMutexLocker locker(&m_mutex);
+    if (m_localExecutionCount > 0)
+        --m_localExecutionCount;
+}
+
 void FlowExecutor::executeUpTo(NodeBase *endNode)
 {
     if (!endNode)
@@ -3197,6 +3272,10 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
     const ExecutionState st = getState();
     if (st == ExecutionState::Running || st == ExecutionState::Paused)
         return;
+    // 与 worker 轮/手工执行/预览统一闸门：本地执行期间不得再起轮，反之亦然。
+    if (!beginLocalExecution())
+        return;
+    const auto localExecutionGuard = qScopeGuard([this] { endLocalExecution(); });
 
     // S1：同步执行同样走快照（UI 线程单发；持快照期间删除走墓碑，函数返回即释放）。
     // 段二：借面改走存活控制块（同族同面）；未借到（亡/未绑）＝与「无起点」同形：静默返回。
@@ -3289,6 +3368,10 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     const ExecutionState st = getState();
     if (st == ExecutionState::Running || st == ExecutionState::Paused)
         return;
+    // 与 executeUpTo 同一闸门。
+    if (!beginLocalExecution())
+        return;
+    const auto localExecutionGuard = qScopeGuard([this] { endLocalExecution(); });
 
     // S1：同步执行同样走快照（UI 线程单发；持快照期间删除走墓碑，函数返回即释放）。
     // 段二：借面改走存活控制块（同族同面）；未借到（亡/未绑）＝与「无起点」同形：静默返回。
@@ -3407,6 +3490,14 @@ void FlowExecutor::invalidateDownstreamOf(NodeBase *startNode)
     // S1：本次索引重建 + 下游遍历期间持一份拓扑快照（函数返回即释放），
     // 避免遍历 m_outgoing 时节点/连边被并发析构（删除会走墓碑延迟到快照释放）。
     FlowScene::GraphSnapshotGuard graphSnapshot;
+    // 段三（P1-6）：副本在 m_mutex 内抄；但必须在取图缓存锁**之前**抄完。
+    // resetState 的既有次序是 m_mutex→m_graphCacheMutex，若这里持图锁再取 m_mutex
+    // 会与该次序成 ABBA（启动线程持 m_mutex 等图锁，本线程持图锁等 m_mutex）。
+    std::shared_ptr<FlowSceneAliveBlock> blockCopy;
+    {
+        QMutexLocker sceneLock(&m_mutex);
+        blockCopy = m_aliveBlock;
+    }
     {
         QMutexLocker graphLocker(&m_graphCacheMutex);
         // 图结构有变更（撤销/删除节点等）时 m_outgoing 可能仍指向已释放的连接/节点，
@@ -3414,13 +3505,6 @@ void FlowExecutor::invalidateDownstreamOf(NodeBase *startNode)
         if (m_graphStructureDirty) {
             // 段二：借面改走存活控制块（同族同面）；未借到走 else 分支＝旧"无场景"行为原样保留
             //（清缓存并标清洁；场景亡后不再重建、留给下次在世重建）。
-            // 段三（P1-6）：副本在 m_mutex 内抄后喂票口（持图缓存锁再取 m_mutex＝既有同向次序；
-            // 发布/拷贝同锁，与 setFlowScene 成对）。
-            std::shared_ptr<FlowSceneAliveBlock> blockCopy;
-            {
-                QMutexLocker sceneLock(&m_mutex);
-                blockCopy = m_aliveBlock;
-            }
             graphSnapshot = captureViaAliveBlock(blockCopy);
             if (graphSnapshot.isHeld()) {
                 const QList<NodeBase *> &snapNodes = graphSnapshot.snapshot().nodes;

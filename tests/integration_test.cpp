@@ -171,6 +171,10 @@ private slots:
     // 回归测试（复审 P1/P2）
     void testLoopIterationOrder();
     void testDelayStopCancellable();
+    void testLocalExecutionGateExcludesRound();
+    void testSubscriptionSemanticsInPlanMode();
+    void testPlanModeIncrementalExecutionKeepsRoundState();
+    void testNestedLoopInPlanMode();
     void testLifecycleStopFixture();   // OP-005：停止/暂停行为夹具（独立手工终态）
     void testDelayPauseResumeKeepsRemaining();
     void testContinuousSecondRoundClearsStaleData();
@@ -390,54 +394,60 @@ void IntegrationTest::testExecutionTime()
 
 void IntegrationTest::testLoopIterationOrder()
 {
-    // 循环体应完整执行 loopCount 次，且迭代号为 1,2,3（而非旧实现的 2,3,3）
-    // 使用本测试私有的场景与执行器，避免与其它用例共享状态
-    FlowScene scene;
-    auto execToken = FlowExecutorToken::create(new FlowExecutor());
-    FlowExecutor &exec = *execToken->executor();
-    exec.setFlowName(QStringLiteral("RegressionLoopIteration"));
+    // 循环体应完整执行 loopCount 次，且迭代号为 1,2,3（而非旧实现的 2,3,3）。
+    // 计划后端与旧链共用循环调度，必须给出同一结果；计划序同时用于循环体排序。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        auto execToken = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor &exec = *execToken->executor();
+        exec.setFlowName(QStringLiteral("RegressionLoopIteration"));
+        exec.setPlanDrivenEnabled(planDriven);
 
-    NodeBase *loop = scene.createNode(NodeBase::LOGIC, QPointF(100, 200), QStringLiteral("Loop"));
-    NodeBase *body = scene.createNode(NodeBase::LOGIC, QPointF(320, 200), QStringLiteral("Delay"));
-    QVERIFY2(loop != nullptr, "无法创建循环节点");
-    QVERIFY2(body != nullptr, "无法创建延时节点（循环体）");
-    loop->setParam(QStringLiteral("loopCount"), 3);
-    body->setParam(QStringLiteral("delayMs"), 0);
+        NodeBase *loop = scene.createNode(NodeBase::LOGIC, QPointF(100, 200), QStringLiteral("Loop"));
+        NodeBase *body = scene.createNode(NodeBase::LOGIC, QPointF(320, 200), QStringLiteral("Delay"));
+        QVERIFY2(loop != nullptr, "无法创建循环节点");
+        QVERIFY2(body != nullptr, "无法创建延时节点（循环体）");
+        loop->setParam(QStringLiteral("loopCount"), 3);
+        body->setParam(QStringLiteral("delayMs"), 0);
 
-    QVERIFY2(!loop->outputPorts().isEmpty(), "循环节点无输出端口");
-    QVERIFY2(!body->inputPorts().isEmpty(), "循环体节点无输入端口");
-    MyProject::Connection *conn = scene.createConnection(loop->outputPorts().first(),
-                                                         body->inputPorts().first(), true);
-    QVERIFY2(conn != nullptr, "无法建立 循环->循环体 连线");
+        QVERIFY2(!loop->outputPorts().isEmpty(), "循环节点无输出端口");
+        QVERIFY2(!body->inputPorts().isEmpty(), "循环体节点无输入端口");
+        MyProject::Connection *conn = scene.createConnection(loop->outputPorts().first(),
+                                                             body->inputPorts().first(), true);
+        QVERIFY2(conn != nullptr, "无法建立 循环->循环体 连线");
 
-    QList<int> seenIterations;
-    QList<NodeBase *> bodyRuns;
-    const auto connHandle = QObject::connect(
-        &exec, &FlowExecutor::nodeExecuted, &exec,
-        [&](NodeBase *n, bool ok) {
-            if (ok && n == body) {
-                bodyRuns.append(n);
-                seenIterations.append(loop->getParam(QStringLiteral("iteration")).toInt());
-            }
-        }, Qt::DirectConnection);
+        QList<int> seenIterations;
+        QList<NodeBase *> bodyRuns;
+        const auto connHandle = QObject::connect(
+            &exec, &FlowExecutor::nodeExecuted, &exec,
+            [&](NodeBase *n, bool ok) {
+                if (ok && n == body) {
+                    bodyRuns.append(n);
+                    seenIterations.append(loop->getParam(QStringLiteral("iteration")).toInt());
+                }
+            }, Qt::DirectConnection);
 
-    exec.setFlowScene(&scene);
-    exec.setFlowMode(FlowMode::SoftwareTrigger);
-    exec.startExecution();
-    bool finished = exec.wait(10000);
-    if (!finished) {
-        exec.stopExecution();
-        finished = exec.wait(3000);
+        exec.setFlowScene(&scene);
+        exec.setFlowMode(FlowMode::SoftwareTrigger);
+        exec.startExecution();
+        bool finished = exec.wait(10000);
+        if (!finished) {
+            exec.stopExecution();
+            finished = exec.wait(3000);
+        }
+        QObject::disconnect(connHandle);
+        // 先解绑并投递挂起信号，确保节点析构前不再被访问
+        exec.setFlowScene(nullptr);
+        QCoreApplication::processEvents();
+
+        QVERIFY2(finished, qPrintable(QStringLiteral("planDriven=%1 循环流程未在 10 秒内结束").arg(planDriven)));
+        QVERIFY2(bodyRuns.size() == 3,
+                 qPrintable(QStringLiteral("planDriven=%1 bodyRuns=%2").arg(planDriven).arg(bodyRuns.size())));
+        const QList<int> expectedIterations{1, 2, 3};
+        QVERIFY2(seenIterations == expectedIterations,
+                 qPrintable(QStringLiteral("planDriven=%1 iterations=%2")
+                                .arg(planDriven).arg(QString::number(seenIterations.size()))));
     }
-    QObject::disconnect(connHandle);
-    // 先解绑并投递挂起信号，确保节点析构前不再被访问
-    exec.setFlowScene(nullptr);
-    QCoreApplication::processEvents();
-
-    QVERIFY2(finished, "循环流程未在 10 秒内结束");
-    QCOMPARE(bodyRuns.size(), qsizetype(3));
-    const QList<int> expectedIterations{1, 2, 3};
-    QCOMPARE(seenIterations, expectedIterations);
 }
 
 void IntegrationTest::testDelayStopCancellable()
@@ -468,6 +478,191 @@ void IntegrationTest::testDelayStopCancellable()
     QVERIFY2(finished, "停止后执行器线程未在 3 秒内退出");
     QVERIFY2(elapsed < 2500,
              qPrintable(QStringLiteral("延时 5000ms 被停止后仍耗时 %1ms，取消等待未生效").arg(elapsed)));
+}
+
+void IntegrationTest::testSubscriptionSemanticsInPlanMode()
+{
+    // OP-032：订阅只覆盖本轮执行视图，正式参数保持原文；旧链与计划后端必须同值。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("RegressionSubscriptionPlan"));
+    NodeBase *source = scene.createNode(NodeBase::LOGIC, QPointF(120, 200), QStringLiteral("Formula"));
+    NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(340, 200), QStringLiteral("Formula"));
+    QVERIFY(source != nullptr);
+    QVERIFY(consumer != nullptr);
+    source->setParam(QStringLiteral("expression"), QStringLiteral("21"));
+    const QString original = QStringLiteral("{%1} + 1").arg(source->moduleId());
+    const QString subscription = QStringLiteral("{%1.value}").arg(source->moduleId());
+    consumer->setParam(QStringLiteral("expression"), original);
+    consumer->setParam(QStringLiteral("__sub__expression"), subscription);
+    QVERIFY(scene.createConnection(source->outputPorts().first(),
+                                    consumer->inputPorts().first(), true));
+    exec.setFlowScene(&scene);
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+
+    for (const bool planDriven : {false, true}) {
+        exec.setPlanDrivenEnabled(planDriven);
+        QList<double> values;
+        const auto conn = QObject::connect(
+            &exec, &FlowExecutor::nodeOutputsUpdated, this,
+            [&](NodeBase *node, bool ok, qint64, const QVariantMap &vars) {
+                if (ok && node == consumer)
+                    values.append(vars.value(QStringLiteral("value")).toDouble());
+            }, Qt::QueuedConnection);
+        QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(exec.wait(10000));
+        QCoreApplication::processEvents();
+        QObject::disconnect(conn);
+        QVERIFY2(values.size() == 1,
+                 qPrintable(QStringLiteral("planDriven=%1 values=%2").arg(planDriven).arg(values.size())));
+        // 订阅覆盖目标表达式：取到源节点值 21，而不是原文 {1} + 1 = 22。
+        QVERIFY2(qFuzzyCompare(values.first(), 21.0),
+                 qPrintable(QStringLiteral("planDriven=%1 value=%2").arg(planDriven).arg(values.first())));
+        // 执行期解析不得写回正式参数。
+        QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(), original);
+        QCOMPARE(consumer->getParam(QStringLiteral("__sub__expression")).toString(), subscription);
+    }
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testNestedLoopInPlanMode()
+{
+    // OP-032：嵌套循环在计划后端与旧链同结果（外层 2 × 内层 2 = 循环体 4 次）。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        auto execToken = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor &exec = *execToken->executor();
+        exec.setFlowName(QStringLiteral("RegressionNestedLoop"));
+        exec.setPlanDrivenEnabled(planDriven);
+
+        NodeBase *outer = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Loop"));
+        NodeBase *inner = scene.createNode(NodeBase::LOGIC, QPointF(180, 0), QStringLiteral("Loop"));
+        NodeBase *body = scene.createNode(NodeBase::LOGIC, QPointF(360, 0), QStringLiteral("Delay"));
+        QVERIFY(outer != nullptr);
+        QVERIFY(inner != nullptr);
+        QVERIFY(body != nullptr);
+        outer->setParam(QStringLiteral("loopCount"), 2);
+        inner->setParam(QStringLiteral("loopCount"), 2);
+        body->setParam(QStringLiteral("delayMs"), 0);
+        QVERIFY(scene.createConnection(outer->outputPorts().first(), inner->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(inner->outputPorts().first(), body->inputPorts().first(), true));
+
+        int bodyRuns = 0;
+        const auto conn = QObject::connect(
+            &exec, &FlowExecutor::nodeExecuted, &exec,
+            [&](NodeBase *n, bool ok) {
+                if (ok && n == body)
+                    ++bodyRuns;
+            }, Qt::DirectConnection);
+        exec.setFlowScene(&scene);
+        exec.setFlowMode(FlowMode::SoftwareTrigger);
+        exec.startExecution();
+        bool finished = exec.wait(10000);
+        if (!finished) {
+            exec.stopExecution();
+            finished = exec.wait(3000);
+        }
+        QObject::disconnect(conn);
+        exec.setFlowScene(nullptr);
+        QCoreApplication::processEvents();
+
+        QVERIFY2(finished, qPrintable(QStringLiteral("planDriven=%1 嵌套循环未结束").arg(planDriven)));
+        QVERIFY2(bodyRuns == 4,
+                 qPrintable(QStringLiteral("planDriven=%1 bodyRuns=%2").arg(planDriven).arg(bodyRuns)));
+    }
+}
+
+void IntegrationTest::testPlanModeIncrementalExecutionKeepsRoundState()
+{
+    // OP-032：计划模式下开启增量执行（executeFrom/executeUpTo）后，下一轮不受本地执行污染。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("RegressionPlanIncremental"));
+    exec.setPlanDrivenEnabled(true);
+
+    NodeBase *source = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Formula"));
+    NodeBase *mid = scene.createNode(NodeBase::LOGIC, QPointF(180, 0), QStringLiteral("Formula"));
+    NodeBase *sink = scene.createNode(NodeBase::LOGIC, QPointF(360, 0), QStringLiteral("Formula"));
+    QVERIFY(source != nullptr);
+    QVERIFY(mid != nullptr);
+    QVERIFY(sink != nullptr);
+    source->setParam(QStringLiteral("expression"), QStringLiteral("5"));
+    mid->setParam(QStringLiteral("expression"), QStringLiteral("{%1} + 1").arg(source->moduleId()));
+    sink->setParam(QStringLiteral("expression"), QStringLiteral("{%1} * 2").arg(mid->moduleId()));
+    QVERIFY(scene.createConnection(source->outputPorts().first(), mid->inputPorts().first(), true));
+    QVERIFY(scene.createConnection(mid->outputPorts().first(), sink->inputPorts().first(), true));
+    exec.setFlowScene(&scene);
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+
+    auto runWorkerRound = [&]() -> QList<double> {
+        QList<double> values;
+        const auto conn = QObject::connect(
+            &exec, &FlowExecutor::nodeOutputsUpdated, this,
+            [&](NodeBase *node, bool ok, qint64, const QVariantMap &vars) {
+                if (ok && node == sink)
+                    values.append(vars.value(QStringLiteral("value")).toDouble());
+            }, Qt::QueuedConnection);
+        exec.startExecution();
+        exec.wait(10000);
+        QCoreApplication::processEvents();
+        QObject::disconnect(conn);
+        return values;
+    };
+
+    auto first = runWorkerRound();
+    QCOMPARE(first.size(), qsizetype(1));
+    QCOMPARE(first.first(), 12.0);   // (5 + 1) * 2
+
+    // 本地增量：先改 mid 参数，再从 mid 起重算；结果必须变（证明真的执行了，而不是空转）：
+    // mid = 5 + 10 = 15 → sink = 30。
+    const QString midOriginal = mid->getParam(QStringLiteral("expression")).toString();
+    mid->setParam(QStringLiteral("expression"), QStringLiteral("{%1} + 10").arg(source->moduleId()));
+    exec.executeFrom(mid);
+    auto sinkOut = sink->getOutputData(0);
+    QVERIFY(sinkOut);
+    QCOMPARE(sinkOut->getData().toDouble(), 30.0);
+
+    // 恢复参数后下一轮重新冻结：回到 (5 + 1) * 2 = 12，不受本地执行残留影响。
+    mid->setParam(QStringLiteral("expression"), midOriginal);
+    auto second = runWorkerRound();
+    QCOMPARE(second.size(), qsizetype(1));
+    QCOMPARE(second.first(), 12.0);   // 下一轮重新冻结，不受本地执行残留影响
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testLocalExecutionGateExcludesRound()
+{
+    // 统一执行闸门：本地执行与 worker 轮互斥，拒绝必须立即返回（不死锁、不起线程）。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("RegressionLocalExecutionGate"));
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Delay"));
+    QVERIFY(delay != nullptr);
+    delay->setParam(QStringLiteral("delayMs"), 300);
+    exec.setFlowScene(&scene);
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+
+    // 1) 本地执行登记期间：手动启动与外部触发都被拒绝，且给出具体原因。
+    QVERIFY(exec.beginLocalExecution());
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::DeferredRejected);
+    QVERIFY(!exec.lastStartRejectionReason().isEmpty());
+    QVERIFY(!exec.requestExternalRound());
+    QVERIFY(!exec.lastExternalRoundRejectionReason().isEmpty());
+    exec.endLocalExecution();
+
+    // 2) worker 轮进行中：本地执行（含手工单节点/预览共用闸门）不得进入。
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(!exec.beginLocalExecution());
+    QVERIFY(exec.wait(10000));
+    exec.setFlowScene(nullptr);
+    QCoreApplication::processEvents();
+
+    // 3) 轮结束后闸门恢复可用，计数不泄漏。
+    QVERIFY(exec.beginLocalExecution());
+    exec.endLocalExecution();
 }
 
 namespace {
@@ -2937,7 +3132,7 @@ void IntegrationTest::testBusyTriggerQueuedNotDropped()
         gtm->onDataReceived(QStringLiteral("TEST_DEV"), QByteArray("GO_BUSY"));
 
     QCOMPARE(exec->pendingExternalRounds(), 3);            // 有界队列已满
-    QCOMPARE(exec->droppedExternalRounds(), quint64(1));   // 第 4 笔被丢
+    QCOMPARE(exec->droppedExternalRounds(), quint64(1));   // 第 4 笔被拒（有界队列不丢旧笔）
     QCOMPARE(firedSpy.count(), 3);                        // 仅"会被执行"的才通知
     QCOMPARE(triggerCount(), 3);                          // 计数口径：排队也算（不虚报、不漏报）
     QCOMPARE(rejectedSpy.count(), 1);
@@ -3037,7 +3232,9 @@ void IntegrationTest::testConcurrentExternalTriggersKeepAccountingConsistent()
             storedCount = entry.triggerCount;
     }
     QCOMPARE(storedCount, fired);
-    QVERIFY2(rejected > 0, "64 笔并发触发应至少造成一次有界队列拒绝，否则压测强度不足");
+    QVERIFY2(rejected > 0,
+             qPrintable(QStringLiteral("%1 笔并发触发应至少造成一次有界队列拒绝，否则压测强度不足")
+                            .arg(kTotalTriggers)));
 
     // 停止会清掉未消费的补跑；不要求固定轮数，但所有已受理信号必须来自同一流程/源。
     for (const auto &event : firedSpy) {

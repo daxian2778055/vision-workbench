@@ -277,12 +277,25 @@ public:
     /// 节点若强持令牌，最后一个释放就推迟到**场景析构**，那时执行器析构里的
     /// 「flowScene()->nodes() 清归属」正要回调一个正在拆的场景 ⇒ 真实的悬垂窗口。
     /// 弱令牌同时保住 P3b 的「释放即同步收尾」语义（强持有只留在拥有本体的界面侧）。
-    void setOwnerToken(const std::shared_ptr<FlowExecutorToken> &token) { m_ownerToken = token; }
-    std::shared_ptr<FlowExecutorToken> ownerToken() const { return m_ownerToken.lock(); }
+    /// weak_ptr 对象自身的赋值/lock 不是原子的：与 m_ownerContext 共用归属锁。
+    void setOwnerToken(const std::shared_ptr<FlowExecutorToken> &token)
+    {
+        QMutexLocker locker(&m_ownerContextMutex);
+        m_ownerToken = token;
+    }
+    std::shared_ptr<FlowExecutorToken> ownerToken() const
+    {
+        QMutexLocker locker(&m_ownerContextMutex);
+        return m_ownerToken.lock();
+    }
     /// 借出本体（令牌已收或无令牌 ⇒ 返回空；调用方用完即放）。
     FlowExecutor *ownerExecutor() const
     {
-        const std::shared_ptr<FlowExecutorToken> token = m_ownerToken.lock();
+        std::shared_ptr<FlowExecutorToken> token;
+        {
+            QMutexLocker locker(&m_ownerContextMutex);
+            token = m_ownerToken.lock();
+        }
         return token ? token->executor() : nullptr;
     }
 

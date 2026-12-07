@@ -3979,6 +3979,21 @@ void MainWindow::executeNodeOnce(NodeBase *node)
             }
         }
     }
+    // 先登记本地执行闸门再取节点执行锁：持执行锁后若算法内部再取 m_mutex
+    // （子流程/循环边界），会与启动侧「持 m_mutex 等执行锁」形成 ABBA。
+    FlowExecutor *nodeExecutor = m_executor;
+    if (const int tabIndex = ui->flowTabs->currentIndex();
+        tabIndex >= 0 && tabIndex < m_flowScenes.size()) {
+        if (FlowExecutor *sceneExec = executorForScene(m_flowScenes[tabIndex]))
+            nodeExecutor = sceneExec;
+    }
+    if (!nodeExecutor || !nodeExecutor->beginLocalExecution()) {
+        logMessage(tr("上一轮仍在收尾或其它执行未结束，请等待后再执行单算子"));
+        return;
+    }
+    const auto localExecutionGate = qScopeGuard([nodeExecutor] {
+        nodeExecutor->endLocalExecution();
+    });
     // stop 后旧 worker 可能仍在同一节点收尾。GUI 不能无限等待不可协作的 SDK，
     // 因此手动单节点执行也采用尝试锁：忙时明确拒绝，而不是与旧轮共享输入/输出。
     if (!node->executionMutex().tryLock()) {
@@ -8603,7 +8618,7 @@ void MainWindow::reorganizeMenuBar()
         runPolicyMenu->addAction(tr("策略模式：耗时稳定（每流程单线程串行执行）"));
     strategyAct->setEnabled(false);
     runPolicyMenu->addSeparator();
-    m_planDrivenAction = runPolicyMenu->addAction(tr("计划内核（直线/条件分支；暂不支持循环/子流程）"));
+    m_planDrivenAction = runPolicyMenu->addAction(tr("计划内核（直线/条件分支/循环/子流程）"));
     m_planDrivenAction->setObjectName(QStringLiteral("actionPlanDrivenExecution"));
     m_planDrivenAction->setCheckable(true);
     m_planDrivenAction->setChecked(QSettings().value(QStringLiteral("flow/planDriven"), false).toBool());

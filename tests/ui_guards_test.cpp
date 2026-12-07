@@ -1305,6 +1305,15 @@ void UiGuardsTest::nodeExecutionPreviewGuards()
              && outputGetter.contains(QStringLiteral("m_executionMutex.tryLock()"))
              && outputGetter.contains(QStringLiteral("getOutputData(0)")),
              "图像 getter 忙时必须返回同侧端口快照，不能无锁复制成员或等待长推理");
+    // 解锁必须是 RAII 且早于返回成员：手工 unlock 在 HObject 拷贝抛异常时泄漏执行锁。
+    const auto raiiUnlockBeforeReturn = [](const QString &body, const QString &memberReturn) {
+        const int guard = body.indexOf(QStringLiteral("qScopeGuard"));
+        const int ret = body.indexOf(memberReturn);
+        return guard >= 0 && ret > guard;
+    };
+    QVERIFY2(raiiUnlockBeforeReturn(inputGetter, QStringLiteral("return m_inputImage"))
+             && raiiUnlockBeforeReturn(outputGetter, QStringLiteral("return m_outputImage")),
+             "图像 getter 必须在返回成员前登记 RAII 解锁（异常安全）");
     const QString inputSetter = functionBody(
         QStringLiteral("void HalconNode::setInputImage("),
         QStringLiteral("HObject HalconNode::getOutputImage() const"));

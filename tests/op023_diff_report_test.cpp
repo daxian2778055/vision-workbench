@@ -145,8 +145,9 @@ private slots:
     void midStopConcluded();
     void saveReloadConcluded();
     void planBackendMatchesLegacyAndCanFallback();
-    void planBackendRejectsUnsupportedLoop();
+    void planBackendAcceptsSubFlowNode();
     void planBackendMatchesSelectedConditionalBranch();
+    void loopBodyHonorsConditionalInPlanMode();
     void roundSnapshotCarriesTypedModuleVars();
     void roundStartFatalErrorsTerminateWorker();
     void planBackendDisabledNodePassesImageThrough();
@@ -546,34 +547,56 @@ void Op023DiffReportTest::saveReloadConcluded()
 
     ReplayChain chain(reloaded);
     NodeBase *source = chain.nodes.value(reloaded.nodes.first().uid);
-    source->setParam(QStringLiteral("filePath"), workspace.filePath(QStringLiteral("input-ok.pgm")));
-    QVERIFY(chain.runRound(reloaded));
     NodeBase *threshold = nullptr;
     NodeBase *blob = nullptr;
+    NodeBase *cls = nullptr;
     for (const auto &p : reloaded.nodes) {
         if (p.typeId == QStringLiteral("OpencvThresholdNode"))
             threshold = chain.nodes.value(p.uid);
         else if (p.typeId == QStringLiteral("OpencvBlobNode"))
             blob = chain.nodes.value(p.uid);
+        else if (p.typeId == QStringLiteral("ClassifyNode"))
+            cls = chain.nodes.value(p.uid);
     }
-    QVERIFY(threshold);
-    QVERIFY(blob);
+    QVERIFY(source && threshold && blob && cls);
 
-    const auto truth = truthFor(QStringLiteral("ok"));
-    QHash<QString, QVariant> expected;
-    expected.insert(QStringLiteral("nodes"), 4);
-    expected.insert(QStringLiteral("connections"), 3);
-    expected.insert(QStringLiteral("foregroundPixels"), truth.value(QStringLiteral("foregroundPixels")));
-    expected.insert(QStringLiteral("blobCount"), truth.value(QStringLiteral("blobCount")));
-    const QVector<InputCaseResult> rows{
-        {QStringLiteral("save-reload"), QStringLiteral("new"), expected,
-         {{QStringLiteral("nodes"), again->nodes().size()},
-          {QStringLiteral("connections"), again->connections().size()},
-          {QStringLiteral("foregroundPixels"), threshold->getParam(QStringLiteral("foregroundPixels")).toInt()},
-          {QStringLiteral("blobCount"), blob->getParam(QStringLiteral("blobCount")).toInt()}},
-         {QStringLiteral("recompiled plan from reopened project matches frozen truth")}}};
+    // 重开工程后重编译的计划必须对全部三样本给出与冻结真值一致的逐字段结果。
+    QVector<InputCaseResult> rows;
+    for (const auto &entry : m_cases) {
+        const auto row = entry.toObject();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        const auto truth = truthFor(id);
+        QVERIFY(!truth.isEmpty());
+        source->setParam(QStringLiteral("filePath"),
+                         workspace.filePath(row.value(QStringLiteral("image")).toString()));
+        QVERIFY2(chain.runRound(reloaded), qPrintable(id));
+        auto clsOut = cls->getOutputData(0);
+        QVERIFY(clsOut);
+        QHash<QString, QVariant> actual;
+        actual.insert(QStringLiteral("foregroundPixels"),
+                      threshold->getParam(QStringLiteral("foregroundPixels")).toInt());
+        actual.insert(QStringLiteral("maxBlobArea"),
+                      blob->getParam(QStringLiteral("maxBlobArea")).toInt());
+        actual.insert(QStringLiteral("blobCount"),
+                      blob->getParam(QStringLiteral("blobCount")).toInt());
+        actual.insert(QStringLiteral("category"), clsOut->getData().toString());
+        // 组包字节同样来自本轮值：缺值不补 0，0 是有效值。
+        QHash<int, QVariantMap> moduleVars;
+        QVariantMap blobVars;
+        blobVars[QStringLiteral("maxBlobArea")] = actual.value(QStringLiteral("maxBlobArea"));
+        blobVars[QStringLiteral("blobCount")] = actual.value(QStringLiteral("blobCount"));
+        moduleVars.insert(3, blobVars);
+        const auto round = makeRoundResult(QStringLiteral("W1-RELOAD"), 1, QStringLiteral("W1"),
+                                           true, false, QVariantMap(), moduleVars);
+        actual.insert(QStringLiteral("expectedHex"),
+                      QString::fromLatin1(packHex(m_fields, machineValues(round)).toHex()));
+        rows.append({id, QStringLiteral("save-reload"), truth, actual,
+                     {QStringLiteral("recompiled plan from reopened project")}});
+    }
     printReport(rows);
     QVERIFY(allMatch(rows));
+    QCOMPARE(again->nodes().size(), 4);
+    QCOMPARE(again->connections().size(), 3);
 }
 
 namespace {
@@ -665,15 +688,17 @@ void Op023DiffReportTest::planBackendMatchesLegacyAndCanFallback()
     QVERIFY(planRound.sequence > 0);
 }
 
-void Op023DiffReportTest::planBackendRejectsUnsupportedLoop()
+void Op023DiffReportTest::planBackendAcceptsSubFlowNode()
 {
+    // OP-032：子流程节点不再被计划后端以“不支持”拒绝；成员由调用点内联调度。
+    // 本用例只断言计划层受理（未定义定义的运行期报错另算），真实执行见 SubFlowTest。
     FlowScene scene;
-    auto *loop = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Loop"));
-    QVERIFY(loop);
+    auto *subflow = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("SubFlow"));
+    QVERIFY(subflow);
     auto token = FlowExecutorToken::create(new FlowExecutor());
     FlowExecutor *exec = token->executor();
     exec->setFlowScene(&scene);
-    exec->setFlowName(QStringLiteral("OP024-loop-reject"));
+    exec->setFlowName(QStringLiteral("OP032-subflow-accept"));
     exec->setFlowMode(FlowMode::SoftwareTrigger);
     exec->setPlanDrivenEnabled(true);
     QString error;
@@ -683,13 +708,74 @@ void Op023DiffReportTest::planBackendRejectsUnsupportedLoop()
     QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
     QVERIFY(exec->wait(5000));
     QCoreApplication::processEvents();
-    QVERIFY2(error.contains(QStringLiteral("循环")), qPrintable(error));
-    QVERIFY(exec->lastPlanDiagnostic().contains(QStringLiteral("循环")));
+    QVERIFY2(!exec->lastPlanDiagnostic().contains(QStringLiteral("不支持")),
+             qPrintable(exec->lastPlanDiagnostic()));
+    QVERIFY2(!error.contains(QStringLiteral("计划执行首片尚不支持")), qPrintable(error));
     exec->setFlowScene(nullptr);
+}
 
-    // 关闭开关即回退旧链：同一 Loop 不再被“计划不支持”拒绝。
-    exec->setPlanDrivenEnabled(false);
-    QVERIFY(!exec->planDrivenEnabled());
+void Op023DiffReportTest::loopBodyHonorsConditionalInPlanMode()
+{
+    // OP-032 组合：循环体内的条件分支。每次迭代都重算激活集合，
+    // 选中支路每迭代执行一次，未选支路从未执行；旧链与计划后端一致。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        auto *loop = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Loop"));
+        auto *cond = scene.createNode(NodeBase::LOGIC, QPointF(200, 0), QStringLiteral("If-Else"));
+        auto *t = scene.createNode(NodeBase::LOGIC, QPointF(400, -100), QStringLiteral("Formula"));
+        auto *f = scene.createNode(NodeBase::LOGIC, QPointF(400, 100), QStringLiteral("Formula"));
+        QVERIFY(loop && cond && t && f);
+        loop->setParam(QStringLiteral("loopCount"), 2);
+        cond->setParam(QStringLiteral("condition"), true);
+        t->setParam(QStringLiteral("expression"), QStringLiteral("11"));
+        f->setParam(QStringLiteral("expression"), QStringLiteral("22"));
+        QVERIFY(scene.createConnection(loop->outputPorts().first(), cond->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(cond->outputPorts().value(1), t->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(cond->outputPorts().value(2), f->inputPorts().first(), true));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowScene(&scene);
+        exec->setFlowName(QStringLiteral("OP032-loop-conditional"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(planDriven);
+        exec->setStatsLogIntervalMs(0);
+        // 每轮独立计数：同一执行器连续多轮切换条件，上一轮支路不得残留。
+        auto runOnce = [&]() -> QPair<int, int> {
+            int trueRuns = 0;
+            int falseRuns = 0;
+            QObject receiver;
+            const auto conn = QObject::connect(exec, &FlowExecutor::nodeExecuted, &receiver,
+                [&](NodeBase *n, bool ok) {
+                    if (!ok) return;
+                    if (n == t) ++trueRuns;
+                    if (n == f) ++falseRuns;
+                }, Qt::DirectConnection);
+            QList<FlowRoundSnapshot> rounds;
+            const auto roundConn = QObject::connect(exec, &FlowExecutor::roundFinished, &receiver,
+                [&rounds](const FlowRoundSnapshot &s) { rounds.append(s); });
+            exec->startExecution();
+            exec->wait(10000);
+            QObject::disconnect(conn);
+            QObject::disconnect(roundConn);
+            return {trueRuns, falseRuns};
+        };
+        const auto first = runOnce();   // condition=true
+        QVERIFY2(first.first == 2 && first.second == 0,
+                 qPrintable(QStringLiteral("planDriven=%1 true=%2 false=%3")
+                                .arg(planDriven).arg(first.first).arg(first.second)));
+        cond->setParam(QStringLiteral("condition"), false);
+        const auto second = runOnce();  // 切换后只走 FALSE 支路
+        QVERIFY2(second.first == 0 && second.second == 2,
+                 qPrintable(QStringLiteral("planDriven=%1 true=%2 false=%3")
+                                .arg(planDriven).arg(second.first).arg(second.second)));
+        cond->setParam(QStringLiteral("condition"), true);
+        const auto third = runOnce();   // 再切回 TRUE，不得沿用上一轮
+        QVERIFY2(third.first == 2 && third.second == 0,
+                 qPrintable(QStringLiteral("planDriven=%1 true=%2 false=%3")
+                                .arg(planDriven).arg(third.first).arg(third.second)));
+        exec->setFlowScene(nullptr);
+    }
 }
 
 void Op023DiffReportTest::planBackendMatchesSelectedConditionalBranch()

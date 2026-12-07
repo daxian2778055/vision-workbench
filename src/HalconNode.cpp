@@ -409,6 +409,14 @@ void HalconNode::executePreview()
     // 取消后已投递的 timeout 事件同样不得再写结果；与排队触发同一抑制位。
     if (m_previewSuppressed.load(std::memory_order_acquire))
         return;
+    // 有归属执行器时登记本地执行闸门（无执行器的独立场景/测试保持原行为）：
+    // 预览持节点执行锁期间不得有轮启动，否则与 resetState 取执行锁形成 ABBA。
+    FlowExecutor *previewExecutor = ownerExecutor();
+    if (previewExecutor && !previewExecutor->beginLocalExecution())
+        return;
+    const auto localExecutionGate = qScopeGuard([previewExecutor] {
+        if (previewExecutor) previewExecutor->endLocalExecution();
+    });
     // r19 P1-8：执行器正在处理这个节点时，别在界面线程抢同一份输入/输出。
     // 归属块先拷贝保活，执行器换绑/析构不会使状态检查访问已释放对象。
     if (auto ctx = ownerContext(); ctx && ctx->state() == ExecutionState::Running)
@@ -647,9 +655,9 @@ HObject HalconNode::getInputImage() const
     // GUI 不得等待不可协作的 worker/SDK。锁可用时复制当前句柄；忙时返回
     // 最近一次已发布的输入数据对象，绝不读取正在改写的 m_inputImage。
     if (m_executionMutex.tryLock()) {
-        const HObject image = m_inputImage;
-        m_executionMutex.unlock();
-        return image;
+        // RAII：HObject 拷贝若抛异常也必须解锁，否则执行锁永久泄漏。
+        const auto unlock = qScopeGuard([this] { m_executionMutex.unlock(); });
+        return m_inputImage;
     }
     if (const QSharedPointer<DataObject> input = getInputData(0))
         return input->getHImage();
@@ -666,9 +674,8 @@ HObject HalconNode::getOutputImage() const
 {
     // 与输入同侧：忙时读最近一次完整输出端口快照，避免等待长推理。
     if (m_executionMutex.tryLock()) {
-        const HObject image = m_outputImage;
-        m_executionMutex.unlock();
-        return image;
+        const auto unlock = qScopeGuard([this] { m_executionMutex.unlock(); });
+        return m_outputImage;
     }
     if (const QSharedPointer<DataObject> output = getOutputData(0))
         return output->getHImage();

@@ -110,8 +110,15 @@ public:
     /// AH2i/AH2l：外部触发据此决定是否计数/发 triggerFired
     StartOutcome startExecution();
 
+    /// 非轮执行（本地同步 executeUpTo/executeFrom、GUI 手工单节点、自动预览）的统一闸门：
+    /// 与 worker 轮互斥。返回 false = 当前有轮或其它执行在跑，调用方必须放弃本次执行。
+    /// 登记必须先于获取任何节点执行锁，否则持执行锁再取 m_mutex 会与启动侧形成 ABBA。
+    bool beginLocalExecution();
+    void endLocalExecution();
+
     /// S9：外部触发受理。空闲→立即起一轮；忙（运行/暂停）→有界排队补跑（上限
-    /// kMaxPendingExternalRounds）；超界→丢最旧一笔并累计 droppedExternalRounds（"丢"可见，不再静默）。
+    /// kMaxPendingExternalRounds）；超界→拒绝本笔并累计 droppedExternalRounds（"拒"可见，不再静默；
+    /// 成员名保留历史拼写，实际不丢弃已入队的触发）。
     /// 返回 true = 这一笔会被执行（已起或已排队）；false = 未受理（模式不符/队列满/启动拒绝）。
     /// rejectionReason 可选：false 时返回本次调用的具体原因，true 时清空；与“最近原因”相比，
     /// 它不会被其他线程的后续触发覆盖，GTM 应优先使用该输出记录诊断。
@@ -122,7 +129,7 @@ public:
     QString lastExternalRoundRejectionReason() const;
     /// 待补跑轮数（界面/统计观测用）
     int pendingExternalRounds() const;
-    /// 累计因超出排队上限而丢弃的触发数
+    /// 累计因超出排队上限而未受理的触发数（历史成员名，实际为“拒绝本笔”）
     quint64 droppedExternalRounds() const;
     void pauseExecution();
     void resumeExecution();
@@ -482,7 +489,7 @@ private:
     // ---- S9 外部触发排队（有界 FIFO；忙时不再静默丢弃）----
     static constexpr int kMaxPendingExternalRounds = 3;  /// 待补跑上限：有界，避免越跑越落后腿
     int m_pendingExternalRounds = 0;      /// 待补跑轮数（m_mutex 保护）
-    quint64 m_droppedExternalRounds = 0;  /// 累计超界丢弃数（m_mutex 保护）
+    quint64 m_droppedExternalRounds = 0;  /// 累计超界拒绝数（m_mutex 保护；历史成员名）
     QString m_flowName;            /// 流程名称
     mutable QMutex m_flowNameMutex;   /// GUI 改名 / worker 每节点写库读取，必须加锁
     mutable QMutex m_mutex;
@@ -537,6 +544,8 @@ private:
     /// worker 已在最终退出判定中选择结束；QThread::isRunning() 仍为 true 时拒绝新启动，
     /// 避免 start()/wakeAll 后旧线程直接返回而吞掉请求。run 返回后 isRunning=false 可正常重启。
     std::atomic<bool> m_workerFinalizing{false};
+    /// 受 m_mutex 保护：已登记的本地/手工/预览执行数。startExecutionLocked 据此拒绝启动。
+    int m_localExecutionCount = 0;
     /// 一轮正在执行或结算（轮首快照后到 executionFinished 前）。与 m_workerFinalizing 不同：
     /// stop 已把状态置 Stopped、但旧节点/轮末尚未结束时也必须拒绝新会话，避免清空旧轮
     /// aborted/failure 标志或并发复位节点。executionFinished 前清除，保留该回调内的快速重启。
