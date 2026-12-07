@@ -315,7 +315,8 @@ void SubFlowTest::testSubFlowWithNestedLoopPropagates()
     // 成员 m1(p0+7) 是入口、innerLoop(LoopNode) 是中间成员、body(DelayNode) 是循环体与出口。
     // v1 口径：LoopNode 输出 HImage，不向循环体传数值；循环体用 DelayNode 只验证调度次数，
     // 子流程出口取 m1 的数值（body 若输出空则回落到缓存中的 m1 值——见下断言）。
-    // 本用例证明：循环体存在不破坏入口成员数值传播，且循环体每迭代恰执行一次。
+    // 本用例证明：循环体存在不破坏入口成员数值传播，且循环体每迭代恰执行一次
+    // （exec-20261207-07 修复重复调度后，loopCount=2 ⇒ 严格 2 次）。
     for (const bool planDriven : {false, true}) {
         FlowScene scene;
         NodeBase *gen = addFormula(&scene, QStringLiteral("7"), QPointF(0, 0));
@@ -339,11 +340,9 @@ void SubFlowTest::testSubFlowWithNestedLoopPropagates()
         const RoundResult r = runOneRound(&scene, planDriven);
         QVERIFY2(r.errors.isEmpty(), qPrintable(QStringLiteral("planDriven=%1 errors=%2")
                                                     .arg(planDriven).arg(r.errors.join(QStringLiteral("|")))));
-        // 循环体至少被内层迭代调度 2 次（外层图遍历是否额外访问一次属既有边界，
-        // 精确次数由 testSubFlowInsideLoopRunsPerIteration 覆盖，本腿只关心数值传播不受影响）
-        QVERIFY2(r.runCounts.value(body->fullName()) >= 2,
-                 qPrintable(QStringLiteral("planDriven=%1 body 执行次数=%2")
-                                .arg(planDriven).arg(r.runCounts.value(body->fullName()))));
+        // EXEC-20261207-07：循环体节点同时是子流程成员时，必须只由内层 LoopNode 调度
+        // 恰好 2 次（旧实现还会被子流程成员遍历直调一次 ⇒ 3 次）
+        QCOMPARE(r.runCounts.value(body->fullName()), 2);
         QVERIFY2(r.lastByNode.value(m1->fullName(), false), "入口成员 m1 未执行");
         QVERIFY2(qAbs(readOutNumber(m1) - 14.0) < 1e-9, "入口成员数值传播应为 14");
     }

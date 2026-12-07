@@ -2956,9 +2956,26 @@ bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
     }
     inputNode->setInputData(0, in);
 
+    // EXEC-20261207-07：成员内若含 LoopNode，其循环体由该 LoopNode 在下面的成员遍历里
+    // 经 executeLoop 调度；若它同时是子流程成员，直接再执行一次就会多跑一遍
+    // （实测 loopCount=2 的循环体节点执行 3 次 = 2 次迭代 + 1 次成员直调）。
+    // 与 executeLoop 的 nestedBodyNodes 同口径：这里跳过，统一由内层 LoopNode 调度。
+    QSet<NodeBase *> innerLoopBodies;
+    for (NodeBase *m : memIt.value()) {
+        if (qobject_cast<LoopNode *>(m)) {
+            for (NodeBase *ib : collectLoopBody(m))
+                innerLoopBodies.insert(ib);
+        }
+    }
+
     m_subFlowCallStack.append(name);
     bool aborted = false;
     for (NodeBase *bn : memIt.value()) {
+        if (innerLoopBodies.contains(bn)) {
+            // 由成员内的 LoopNode 调度；子流程直接调度会重复执行
+            recordNodeSkipped(bn, QStringLiteral("成员内循环体由 LoopNode 调度"));
+            continue;
+        }
         // 成员边界处理暂停/停止（P5 同循环体；真停稳才上报 executionParked）
         {
             QMutexLocker l(&m_mutex);
