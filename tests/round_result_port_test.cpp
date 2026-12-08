@@ -123,13 +123,18 @@ void RoundResultPortTest::payloadAdapterKeepsOnlyRealRoundKeys()
     payload.insert(QStringLiteral("3.empty"), QVariant());
     payload.insert(QStringLiteral("flow.name"), QStringLiteral("spoofed"));
     payload.insert(QStringLiteral("round.sequence"), 999);
-    const RoundResult result = makeRoundResultFromPayload(
+    RoundResult result = makeRoundResultFromPayload(
         QStringLiteral("R3"), 9, QStringLiteral("W1"), true, false, payload);
     QCOMPARE(result.values.size(), 1);
     QCOMPARE(result.values.value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
-    const QVariantMap machine = machineValues(result);
+    QVariantMap machine = machineValues(result);
     QCOMPARE(machine.value(QStringLiteral("flow.name")).toString(), QStringLiteral("W1"));
     QCOMPARE(machine.value(QStringLiteral("round.sequence")).toULongLong(), quint64(9));
+    // 后续 run 的 DB roundId 可重新从 1 开始，但通信仍发送执行器生命周期序号 42。
+    result.executorSequence = 42;
+    machine = machineValues(result);
+    QCOMPARE(result.roundId, quint64(9));
+    QCOMPARE(machine.value(QStringLiteral("round.sequence")).toULongLong(), quint64(42));
     QVERIFY(!machine.contains(QStringLiteral("3.empty")));
 }
 
@@ -147,6 +152,8 @@ void RoundResultPortTest::summaryRecordUsesFinalPassedWithoutRewritingWorkpieceR
     QVERIFY(!record.passed);
     QCOMPARE(record.value, QStringLiteral("NG"));
     QCOMPARE(record.timestamp, result.finishedAt);
+    QCOMPARE(record.runId, result.runId);
+    QCOMPARE(record.roundId, result.roundId);
     QVERIFY(result.passed);   // 最终运行判定不得回写工件/算法结果
 
     result.finalPassed = true;

@@ -18,6 +18,12 @@ struct InspectionRecord {
     bool passed = false;
     QString value;
     QDateTime timestamp;
+    /// OP-022：轮次身份。空 runId / roundId=0 表示旧历史行、手工/预览单条写入
+    /// 或无 RoundResult 的同步局部执行，不得伪造轮次。当前 runId 是运行会话 UUID，
+    /// roundId 是该 run 内从 1 开始的序号；历史行可能保留 flowName#sequence 文本，
+    /// 读取时不得推断或改写其格式。
+    QString runId;
+    quint64 roundId = 0;
 };
 
 /// 「整轮汇总」记录的节点名（每轮一条，供报表按**轮**统计良率）。

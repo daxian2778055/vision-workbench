@@ -984,6 +984,8 @@ void NodeExecuteSmokeTest::spillBatchWritesJsonl()
     a.value = QStringLiteral("OK\n第二行\"引号\"\\反斜杠");
     a.timestamp = QDateTime::fromString(QStringLiteral("2026-10-30T10:00:00.000"),
                                         Qt::ISODateWithMs);
+    a.runId = QStringLiteral("产线A#7");
+    a.roundId = 7;
     batch << a;
     InspectionRecord b;
     b.flowName = QStringLiteral("产线B");
@@ -1025,6 +1027,15 @@ void NodeExecuteSmokeTest::spillBatchWritesJsonl()
     const QJsonObject first = QJsonDocument::fromJson(lines.first().toUtf8()).object();
     QCOMPARE(first.value(QStringLiteral("value")).toString(), a.value);
     QCOMPARE(first.value(QStringLiteral("flow")).toString(), a.flowName);
+    QCOMPARE(first.value(QStringLiteral("runId")).toString(), a.runId);
+    QCOMPARE(first.value(QStringLiteral("roundId")).toInt(), 7);
+    // 手工/无轮次记录不得在兜底文件里获得默认身份；重放侧应按“字段缺失→NULL”处理。
+    for (int index = 1; index < lines.size(); ++index) {
+        const QJsonObject object =
+            QJsonDocument::fromJson(lines.at(index).toUtf8()).object();
+        QVERIFY(!object.contains(QStringLiteral("runId")));
+        QVERIFY(!object.contains(QStringLiteral("roundId")));
+    }
 
     QVERIFY(FlowExecutor::spillBatchToDisk(dbPath, QList<InspectionRecord>(), nullptr));
 }

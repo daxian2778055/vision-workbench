@@ -11,6 +11,7 @@
 #include <QJsonObject>
 #include <QCryptographicHash>
 #include <QScopeGuard>
+#include <QUuid>
 #include <QTemporaryDir>
 #include <QObject>
 #include <QSharedPointer>
@@ -727,8 +728,11 @@ void Op023DiffReportTest::loopBodyHonorsConditionalInPlanMode()
         QVERIFY(loop && cond && t && f);
         loop->setParam(QStringLiteral("loopCount"), 2);
         cond->setParam(QStringLiteral("condition"), true);
-        t->setParam(QStringLiteral("expression"), QStringLiteral("11"));
-        f->setParam(QStringLiteral("expression"), QStringLiteral("22"));
+        // 即使支路公式文本引用条件节点，也不能绕过 TRUE/FALSE 端口选择。
+        t->setParam(QStringLiteral("expression"),
+                    QStringLiteral("{%1.elapsedMs} + 11").arg(cond->moduleId()));
+        f->setParam(QStringLiteral("expression"),
+                    QStringLiteral("{%1.elapsedMs} + 22").arg(cond->moduleId()));
         QVERIFY(scene.createConnection(loop->outputPorts().first(), cond->inputPorts().first(), true));
         QVERIFY(scene.createConnection(cond->outputPorts().value(1), t->inputPorts().first(), true));
         QVERIFY(scene.createConnection(cond->outputPorts().value(2), f->inputPorts().first(), true));
@@ -890,9 +894,11 @@ void Op023DiffReportTest::roundSnapshotCarriesTypedModuleVars()
     QCOMPARE(round.moduleVars.value(3).value(QStringLiteral("blobCount")).toInt(), 1);
     QCOMPARE(round.values.value(QStringLiteral("3.maxBlobArea")).toInt(), 6);
     QVERIFY(round.passed);
-    QCOMPARE(snapshot.roundResult.runId,
-             QStringLiteral("%1#%2").arg(snapshot.payload.value(QStringLiteral("flow.name")).toString())
-                 .arg(snapshot.sequence));
+    const QUuid runUuid(snapshot.roundResult.runId);
+    QVERIFY(!runUuid.isNull());
+    QCOMPARE(runUuid.toString(QUuid::WithoutBraces), snapshot.roundResult.runId);
+    QCOMPARE(snapshot.roundResult.roundId, quint64(1));
+    QCOMPARE(snapshot.roundResult.executorSequence, snapshot.sequence);
     QCOMPARE(snapshot.roundResult.values, round.values);
     QCOMPARE(snapshot.roundResult.passed, snapshot.algorithmPassed);
     QCOMPARE(snapshot.payload.value(QStringLiteral("round.algorithmPassed")).toBool(),

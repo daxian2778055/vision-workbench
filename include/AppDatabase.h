@@ -67,8 +67,11 @@ public:
     bool clearAlarms();
 
     // ---- \u68C0\u6D4B\u7ED3\u679C ----
+    /// 单条写入兼容入口：runId 为空/roundId=0 时写 NULL，不伪造轮次。
+    /// 带轮次的生产路径应使用 InspectionRecord 批量重载，与同轮节点/汇总统一提交。
     bool saveInspectionResult(const QString &flowName, const QString &nodeName,
-                              bool passed, const QString &value);
+                              bool passed, const QString &value,
+                              const QString &runId = QString(), quint64 roundId = 0);
     /// 批量写入检测结果：整批在**同一个事务**内提交。
     /// 为什么需要它：SQLite 每次自动提交都是一次真实的写事务（WAL 下要写帧、可能触发检查点），
     /// 而连续模式下一轮里每个节点都会写一条记录（40 节点 = 40 次提交/轮），这是主要的固定开销；
@@ -77,6 +80,12 @@ public:
     bool saveInspectionResults(const QList<InspectionRecord> &records);
     QList<InspectionRecord> queryResults(const QDateTime &from, const QDateTime &to,
                                          int limit = 500, const QString &flowNameFilter = QString()) const;
+    /// 按 runId + roundId 精确取回节点记录与整轮汇总，二者必须同时匹配；
+    /// limit<=0 表示不限制。新记录的 runId 是运行会话 UUID，roundId 为 run 内序号；
+    /// 旧历史行可能使用 flowName#sequence 文本，本查询不校验格式、不重写历史身份。
+    /// flowName 仅用于显示/过滤；projectId/flowId 尚未持久化，不能据此替代工程级追溯。
+    QList<InspectionRecord> queryRoundResults(const QString &runId, quint64 roundId,
+                                              int limit = 1000) const;
 
     // ---- \u7528\u6237\u7BA1\u7406 ----
     bool addUser(const QString &name, const QString &password, const QString &role);

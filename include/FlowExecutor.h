@@ -45,6 +45,7 @@ using DataObjectPtr = QSharedPointer<DataObject>;
 /// 轮末值快照：跨线程投递后不再读取节点、UI 缓存或下一轮变量。
 struct FlowRoundSnapshot {
     QString flowName;
+    /// 执行器生命周期序号，停止后重新启动也不回退；不是 run 内 roundId。
     quint64 sequence = 0;
     /// OP-031：本轮开始时的场景绑定代次；0 表示未记录（仅供旧测试手工构造快照）。
     quint64 sceneBindingGeneration = 0;
@@ -66,7 +67,8 @@ struct FlowRoundSnapshot {
     /// 不含 flow.name/round.* 元数据。失败节点为空表，缺值不会回退上一轮。
     QHash<int, QVariantMap> moduleVars;
     /// OP-022：worker 在轮末冻结的类型化结果，与 payload/moduleVars 同源。
-    /// runId=flowName#sequence，passed=algorithmPassed，不含上报/发送回执。
+    /// runId 是本次启动会话的 UUID，roundId 为 run 内序号，executorSequence
+    /// 与 snapshot.sequence 相同；passed=algorithmPassed，不含上报/发送回执。
     vfp::domain::RoundResult roundResult;
 };
 Q_DECLARE_METATYPE(FlowRoundSnapshot)
@@ -201,6 +203,11 @@ public:
     /// 流程名称（供全局触发识别）
     void setFlowName(const QString &name) { m_flowNameMutex.lock(); m_flowName = name; m_flowNameMutex.unlock(); }
     QString flowName() const { m_flowNameMutex.lock(); const QString n = m_flowName; m_flowNameMutex.unlock(); return n; }
+
+    /// 当前 worker 正在执行的轮次身份，供“数据记录”等直接写库节点关联同一轮。
+    /// 仅发布该轮的 worker 线程可读；GUI/其它线程以及同步局部/预览/手工执行
+    /// 一律返回空 runId 与 0，避免并发借用别的线程正在跑的轮次。
+    vfp::domain::RoundResult currentRoundIdentity() const;
 
     /// 是否允许被外部触发（通讯/字符串/事件/手动）启动
     /// 硬触发模式下仅允许相机硬件触发帧门控执行，禁止外部触发
@@ -378,6 +385,15 @@ private:
     void collectNodeOutputVars(NodeBase *node);
     /// 替换字符串中的 {模块号} / {模块号.参数名} 引用
     QString resolveParamRefs(const QString &raw) const;
+    /// 提取参数原文中的模块引用；只返回当前活节点表内的源，未知/自引用由校验/执行显式处理。
+    QSet<int> referencedModuleIds(const NodeBase *node) const;
+    /// 执行前验证全部数字模块引用在本轮有可用值；失败时写 lastError/executionError 并返回 false。
+    bool validateParamReferencesForExecution(NodeBase *node);
+    /// 重建文本参数引用反向索引（调用方持有图缓存锁）。
+    void rebuildParamReferenceIndexLocked(const QList<NodeBase *> &liveNodes);
+    /// 配置修订签名：表达式变化即使不改连线，也必须使旧链拓扑缓存失效。
+    quint64 parameterReferenceRevision(const QList<NodeBase *> &nodes) const;
+    quint64 m_graphParameterRevision = 0;
     /// 循环执行：由 LoopNode 统一调度全部迭代（1..loopCount），主遍历已跳过循环体节点（P3）
     void executeLoop(NodeBase *loopNode, int loopCount);
     /// 识别循环体节点（按缓存拓扑序）
@@ -397,6 +413,9 @@ private:
     void resetState();
     /// 记录一个节点被跳过（未激活分支 / 循环体由外层调度），并对外发 nodeSkipped
     void recordNodeSkipped(NodeBase *node, const QString &reason);
+    /// 未激活分支：清空全部逻辑输出、节点数据/变量缓存和可复用标记，再发跳过信号。
+    /// 主图、循环体、子流程成员共用，防止某一调度路径遗漏清值而读到上一轮结果。
+    void skipInactiveBranch(NodeBase *node);
     /// 工作线程返回当前轮所属会话；GUI 线程的局部重算/启动前错误读取最新会话。
     quint64 controlSignalSession() const;
     /// 轮次结束：累计轮次统计，并按间隔采样进程资源 + 输出统计日志
@@ -409,6 +428,11 @@ private:
                               const QList<MyProject::Connection *> &connections);
     /// 执行成功后按分支激活下游节点（条件节点仅激活被选中分支）
     void activateDownstream(NodeBase *node);
+    /// 局部执行开始前重建激活集合：集合边界上的根可复用范围外输入，
+    /// executeFrom 的起点即使有被排除的上游也必须强制执行。
+    void activateLocalRoots(const QList<NodeBase *> &sorted,
+                            const QSet<NodeBase *> &keep,
+                            NodeBase *forcedRoot);
     /// 在已持有 m_graphCacheMutex 时调用
     bool cacheMatchesScene(const QList<NodeBase *> &nodes) const;
     /// OP-024：从本轮场景快照编译计划并映射回活节点；返回空表示不满足首片范围，
@@ -528,6 +552,10 @@ private:
     /// 模块号 -> 节点：逻辑输入槽的订阅绑定按模块号解析（B2 单输入契约）。
     /// 与 m_incoming 同批重建，只在本轮快照的活节点表内解析。
     QHash<int, NodeBase *> m_nodesByModuleId;
+    /// 文本参数引用 {模块号[.字段]} 的反向依赖：源模块 -> 引用它的节点。
+    /// 与 m_incoming/m_outgoing 分开保存：引用影响执行顺序和局部重算范围，
+    /// 但不是画布连线，不参与端口数据传播。
+    QHash<NodeBase *, QSet<NodeBase *>> m_paramReferenceConsumers;
     QSet<NodeBase *> m_activeNodes;                                /// 本轮执行激活集合（条件分支）
     /// 本次遍历已进入 executeNode 的节点（worker 轮或 GUI 局部执行私有）。
     /// 用于避免外层拓扑遍历把已由循环/子流程内联执行过的节点再次标记为“跳过”。
@@ -536,6 +564,9 @@ private:
     QHash<int, QHash<QString, QVariant>> m_nodeOutputVars;
     /// 只含本轮已执行的模块（与参数引用跨轮缓存分离）；受图缓存锁保护。
     QHash<int, QVariantMap> m_roundModuleVars;
+    /// 本轮成功产出、可供下游文本参数引用的模块。失败/跳过即使在 m_roundModuleVars
+    /// 留下空表或原因字段，也不能用正式参数默认值冒充本轮有效结果。
+    QSet<int> m_roundReferenceableModules;
     /// OP-033：本轮参数原文快照，key 为参数内核地址；仅执行线程访问。
     QHash<const ThreadSafeParams::Core *, ThreadSafeParams::ParamMap> m_roundParamSnapshots;
     quint64 m_roundConfigurationVersion = 0;
@@ -557,7 +588,17 @@ private:
     QString m_lastStartRejectionReason;
     mutable QMutex m_externalRejectionMutex;
     QString m_lastExternalRejectionReason;
-    quint64 m_roundSequence = 0;   // worker 单写，不随统计清零而复用轮次号
+    quint64 m_roundSequence = 0;   // 执行器生命周期序号：worker 单写，拒绝路径也保持原消耗语义
+    /// 一次 startExecutionLocked 受理对应一个 UUID 与一个新的 run 内计数。
+    /// m_activeRunId 受 m_mutex 保护；worker 在会话切换时复制到局部变量。
+    QString m_activeRunId;
+    std::atomic<quint64> m_runRoundSequence{0};
+    /// 当前轮身份：worker 在节点执行前发布，轮末交付后清空。
+    /// 互斥保护 QString 与发布线程；只有该 worker 线程读取时才返回身份。
+    mutable QMutex m_currentRoundIdentityMutex;
+    QString m_currentRoundRunId;
+    quint64 m_currentRoundId = 0;
+    Qt::HANDLE m_currentRoundThreadId = nullptr;
     QMutex m_reportHandlerMutex;
     RoundReportHandler m_roundReportHandler;
     /// 默认空 = 使用 FlowExecutor.cpp 内的 AppDatabase 生产适配器。

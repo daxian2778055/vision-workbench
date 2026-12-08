@@ -17,6 +17,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
+#include <QUuid>
 #include <QScopeGuard>
 #include <memory>
 #include <QUdpSocket>
@@ -38,6 +39,7 @@
 #include "OpencvThresholdNode.h"
 #include "OpencvUtil.h"
 #include "ReceiveDataNode.h"
+#include "RecordNode.h"
 #include "SessionManager.h"
 #include "SendEvent.h"
 #include "CameraAcquisitionRestart.h"
@@ -82,6 +84,29 @@ RoundCounterNode *addCounter(FlowScene &scene, int moduleId, int offset = 0)
     return node;
 }
 
+class RoundTextSourceNode final : public HalconNode {
+public:
+    void init() override { addOutputPort(QStringLiteral("文本"), PortDataType::String); }
+    bool process() override { return processDataOutputs(); }
+    void run(bool = true) override
+    {
+        m_params[QStringLiteral("moduleStatus")] = true;
+        auto data = QSharedPointer<DataObject>::create(
+            DataObject::DataType::String, QVariant(QStringLiteral("record-value")));
+        setOutputData(0, data);
+    }
+};
+
+RoundTextSourceNode *addTextSource(FlowScene &scene, int moduleId)
+{
+    auto *node = new RoundTextSourceNode;
+    node->setModuleId(moduleId);
+    node->setName(QStringLiteral("文本源"));
+    node->init();
+    scene.adoptNode(node, QPointF(moduleId * 100, 0));
+    return node;
+}
+
 class SendProbeNode final : public CommunicationNodeBase {
 public:
     bool openConnection() override { return true; }
@@ -118,6 +143,9 @@ private slots:
     }
     void cleanupTestCase() { AppDatabase::instance()->initialize(QString()); }
     void roundSummaryGoesThroughInjectedStoragePort();
+    void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
+    void rejectedPlanDoesNotConsumeRunRoundId();
+    void recordNodeDirectWriteUsesCurrentRoundIdentity();
     void queuedRoundsKeepTheirOwnValues();
     void concurrentFlowsKeepTheirOwnVariables();
     void failedRoundDoesNotReportUnexecutedNodes();
@@ -194,7 +222,7 @@ void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
     } sink;
 
     FlowScene scene;
-    addCounter(scene, 7);
+    RoundCounterNode *counter = addCounter(scene, 7);
     auto token = FlowExecutorToken::create(new FlowExecutor());
     auto *ex = token->executor();
     ex->setFlowScene(&scene);
@@ -205,6 +233,22 @@ void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
     // 模拟自动上报未入队：algorithmPassed 仍为 true，最终汇总必须为 NG。
     ex->setRoundReportHandler([](const FlowRoundSnapshot &,
                                  const std::shared_ptr<FlowRunContext> &) { return false; });
+
+    // 先验证同步局部执行：没有 RoundResult，就不得借用上一轮或伪造轮次身份。
+    CaptureSink localSink;
+    ex->setInspectionSink(&localSink);
+    ex->executeUpTo(counter);
+    QCOMPARE(localSink.batches.size(), 1);
+    QCOMPARE(localSink.rounds.size(), 1);
+    QVERIFY(localSink.rounds.first().runId.isEmpty());
+    QCOMPARE(localSink.rounds.first().roundId, quint64(0));
+    QVERIFY(!localSink.batches.first().isEmpty());
+    for (const InspectionRecord &record : localSink.batches.first()) {
+        QVERIFY(record.runId.isEmpty());
+        QCOMPARE(record.roundId, quint64(0));
+        QVERIFY(record.nodeName != kRoundSummaryNodeName);
+    }
+    ex->setInspectionSink(&sink);
 
     QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
     QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
@@ -224,6 +268,10 @@ void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
     QCOMPARE(sink.rounds.first().flowName, QStringLiteral("storage-port"));
     QVERIFY(!sink.rounds.first().runId.isEmpty());
     QCOMPARE(sink.rounds.first().roundId, quint64(1));
+    for (const InspectionRecord &record : batch) {
+        QCOMPARE(record.runId, sink.rounds.first().runId);
+        QCOMPARE(record.roundId, sink.rounds.first().roundId);
+    }
 
     const auto snapshot = rounds.at(0).at(0).value<FlowRoundSnapshot>();
     QVERIFY(snapshot.algorithmPassed);
@@ -232,6 +280,196 @@ void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
     QVERIFY(!snapshot.roundResult.finalPassed);
     ex->setInspectionSink(nullptr);
     ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence()
+{
+    // 身份有三个不同维度：UUID run、run 内 roundId、执行器生命周期 sequence。
+    // 停止再启动必须换 runId 且 roundId 从 1 开始；旧 {round.sequence} 仍全局递增。
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *executor = token->executor();
+    executor->setFlowScene(&scene);
+    executor->setFlowName(QStringLiteral("run-id-contract"));
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+    executor->setStatsLogIntervalMs(0);
+
+    QList<FlowRoundSnapshot> snapshots;
+    QObject snapshotReceiver;   // 断言提前返回时先断开连接，再销毁 snapshots
+    connect(executor, &FlowExecutor::roundFinished, &snapshotReceiver,
+            [&snapshots](const FlowRoundSnapshot &snapshot) { snapshots.append(snapshot); });
+    auto runOneRound = [this, executor] {
+        QSignalSpy finished(executor, &FlowExecutor::roundFinished);
+        QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(executor->wait(10000));
+        QTRY_COMPARE(finished.size(), 1);
+    };
+
+    // 同一连续运行的前两轮共享 UUID，roundId=1,2，旧 sequence 也是 1,2。
+    executor->setFlowMode(FlowMode::Continuous);
+    const QMetaObject::Connection stopAfterTwo = connect(
+        executor, &FlowExecutor::roundFinished, executor,
+        [executor](const FlowRoundSnapshot &snapshot) {
+            if (snapshot.sequence == 2)
+                executor->stopExecution();
+        }, Qt::DirectConnection);
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QTRY_COMPARE(snapshots.size(), 2);
+    disconnect(stopAfterTwo);
+
+    // 停止后再次启动是新 run：roundId 重新从 1 开始，旧 sequence 继续为 3。
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+    runOneRound();
+    QTRY_COMPARE(snapshots.size(), 3);
+    const FlowRoundSnapshot &first = snapshots.at(0);
+    const FlowRoundSnapshot &second = snapshots.at(1);
+    const FlowRoundSnapshot &third = snapshots.at(2);
+    QVERIFY(!first.roundResult.runId.isEmpty());
+    QCOMPARE(second.roundResult.runId, first.roundResult.runId);
+    QVERIFY(third.roundResult.runId != first.roundResult.runId);
+    QCOMPARE(first.roundResult.roundId, quint64(1));
+    QCOMPARE(second.roundResult.roundId, quint64(2));
+    QCOMPARE(third.roundResult.roundId, quint64(1));
+    QCOMPARE(first.roundResult.executorSequence, quint64(1));
+    QCOMPARE(second.roundResult.executorSequence, quint64(2));
+    QCOMPARE(third.roundResult.executorSequence, quint64(3));
+    QCOMPARE(first.sequence, quint64(1));
+    QCOMPARE(second.sequence, quint64(2));
+    QCOMPARE(third.sequence, quint64(3));
+    QCOMPARE(first.payload.value(QStringLiteral("round.sequence")).toULongLong(), quint64(1));
+    QCOMPARE(second.payload.value(QStringLiteral("round.sequence")).toULongLong(), quint64(2));
+    QCOMPARE(vfp::domain::machineValues(third.roundResult)
+                 .value(QStringLiteral("round.sequence")).toULongLong(), quint64(3));
+    // UUID 是无花括号 canonical 文本；只校验可解析且规范化后一致，不依赖具体随机值。
+    const QUuid firstUuid(first.roundResult.runId);
+    const QUuid thirdUuid(third.roundResult.runId);
+    QVERIFY(!firstUuid.isNull());
+    QVERIFY(!thirdUuid.isNull());
+    QCOMPARE(firstUuid.toString(QUuid::WithoutBraces), first.roundResult.runId);
+    QCOMPARE(thirdUuid.toString(QUuid::WithoutBraces), third.roundResult.runId);
+
+    // 重建执行器模拟应用重启后的新实例：不得复用旧 runId 或继承旧 sequence。
+    auto rebuiltToken = FlowExecutorToken::create(new FlowExecutor());
+    auto *rebuilt = rebuiltToken->executor();
+    rebuilt->setFlowScene(&scene);
+    rebuilt->setFlowName(QStringLiteral("run-id-contract"));
+    rebuilt->setFlowMode(FlowMode::SoftwareTrigger);
+    rebuilt->setStatsLogIntervalMs(0);
+    QSignalSpy rebuiltRounds(rebuilt, &FlowExecutor::roundFinished);
+    QCOMPARE(rebuilt->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(rebuilt->wait(10000));
+    QTRY_COMPARE(rebuiltRounds.size(), 1);
+    const auto rebuiltSnapshot = qvariant_cast<FlowRoundSnapshot>(rebuiltRounds.first().at(0));
+    QVERIFY(rebuiltSnapshot.roundResult.runId != first.roundResult.runId);
+    QVERIFY(rebuiltSnapshot.roundResult.runId != third.roundResult.runId);
+    QCOMPARE(rebuiltSnapshot.roundResult.roundId, quint64(1));
+    QCOMPARE(rebuiltSnapshot.roundResult.executorSequence, quint64(1));
+
+    executor->setFlowScene(nullptr);
+    rebuilt->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::rejectedPlanDoesNotConsumeRunRoundId()
+{
+    // 计划编译拒绝发生在进入节点调度前：不得消耗 run 内 roundId；
+    // 旧 executorSequence 保持历史行为，仍在轮首递增，因此下一次成功轮为 2。
+    FlowScene scene;
+    auto *first = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Formula"));
+    auto *second = scene.createNode(NodeBase::LOGIC, QPointF(180, 0), QStringLiteral("Formula"));
+    QVERIFY(first && second);
+    first->setParam(QStringLiteral("expression"), QStringLiteral("1"));
+    second->setParam(QStringLiteral("expression"), QStringLiteral("2"));
+    first->setModuleId(7);
+    second->setModuleId(7);   // 重复 moduleId：计划校验稳定拒绝
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *executor = token->executor();
+    executor->setFlowScene(&scene);
+    executor->setFlowName(QStringLiteral("run-id-rejected-plan"));
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+    executor->setStatsLogIntervalMs(0);
+    executor->setPlanDrivenEnabled(true);
+
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QCOMPARE(rounds.size(), 0);
+
+    second->setModuleId(8);   // 消除重复 moduleId，下一次计划可编译
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QTRY_COMPARE(rounds.size(), 1);
+    const auto snapshot = qvariant_cast<FlowRoundSnapshot>(rounds.first().at(0));
+    QCOMPARE(snapshot.roundResult.roundId, quint64(1));
+    QCOMPARE(snapshot.roundResult.executorSequence, quint64(2));
+    QCOMPARE(snapshot.sequence, quint64(2));
+
+    executor->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::recordNodeDirectWriteUsesCurrentRoundIdentity()
+{
+    // “数据记录”节点在 execute() 内即时单条写库，不经过 FlowExecutor 的轮末批次。
+    // 它必须主动读取当前轮身份；局部执行没有 RoundResult，仍须写 NULL。
+    const QString flowName = QStringLiteral("record-round-identity");
+    FlowScene scene;
+    RoundTextSourceNode *source = addTextSource(scene, 21);
+    auto *recorder = new RecordNode;
+    recorder->setModuleId(22);
+    recorder->setName(QStringLiteral("数据记录"));
+    recorder->init();
+    recorder->setParam(QStringLiteral("flowName"), flowName);
+    recorder->setParam(QStringLiteral("nodeName"), QStringLiteral("record-node"));
+    scene.adoptNode(recorder, QPointF(400, 0));
+    QVERIFY(scene.createConnection(source->outputPorts().first(),
+                                  recorder->inputPorts().first(), true));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *executor = token->executor();
+    executor->setFlowScene(&scene);
+    executor->setFlowName(flowName);
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+    executor->setStatsLogIntervalMs(0);
+
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QTRY_COMPARE(rounds.size(), 1);
+    const auto snapshot = qvariant_cast<FlowRoundSnapshot>(rounds.first().at(0));
+    QVERIFY(snapshot.passed);
+
+    const QList<InspectionRecord> roundRows = AppDatabase::instance()->queryRoundResults(
+        snapshot.roundResult.runId, snapshot.roundResult.roundId, 0);
+    bool foundRecorder = false;
+    for (const InspectionRecord &row : roundRows) {
+        if (row.nodeName != QStringLiteral("record-node"))
+            continue;
+        foundRecorder = true;
+        QCOMPARE(row.value, QStringLiteral("record-value"));
+        QCOMPARE(row.runId, snapshot.roundResult.runId);
+        QCOMPARE(row.roundId, snapshot.roundResult.roundId);
+    }
+    QVERIFY2(foundRecorder, "RecordNode 的即时写库行没有关联到当前轮");
+
+    executor->executeUpTo(recorder);
+    const QList<InspectionRecord> recent = AppDatabase::instance()->queryResults(
+        QDateTime::currentDateTime().addSecs(-300),
+        QDateTime::currentDateTime().addSecs(60), 500, flowName);
+    bool foundLocal = false;
+    for (const InspectionRecord &row : recent) {
+        if (row.nodeName != QStringLiteral("record-node")
+            || (row.runId == snapshot.roundResult.runId
+                && row.roundId == snapshot.roundResult.roundId)) {
+            continue;
+        }
+        foundLocal = true;
+        QVERIFY(row.runId.isEmpty());
+        QCOMPARE(row.roundId, quint64(0));
+    }
+    QVERIFY2(foundLocal, "局部执行后未找到独立的 RecordNode 行");
+
+    executor->setFlowScene(nullptr);
 }
 
 void ReliabilityRegressionTest::queuedRoundsKeepTheirOwnValues()
@@ -615,6 +853,21 @@ void ReliabilityRegressionTest::automaticReportFailureAffectsSameRound()
     }
     QCOMPARE(goodRows, 1);
     QCOMPARE(badRows, 1);
+
+    // 真实 SQLite 端到端：两轮各自的节点记录与汇总必须能用完整轮次身份取回，
+    // 不能只在内存 CaptureSink 里看到 runId。limit=0 避免节点数增长截断断言。
+    for (int roundIndex = 0; roundIndex < rounds.size(); ++roundIndex) {
+        const auto snapshot = qvariant_cast<FlowRoundSnapshot>(rounds.at(roundIndex).at(0));
+        const QList<InspectionRecord> roundRows = AppDatabase::instance()->queryRoundResults(
+            snapshot.roundResult.runId, snapshot.roundResult.roundId, 0);
+        QVERIFY(roundRows.size() >= 2);
+        QCOMPARE(roundRows.last().nodeName, kRoundSummaryNodeName);
+        for (const InspectionRecord &row : roundRows) {
+            QCOMPARE(row.runId, snapshot.roundResult.runId);
+            QCOMPARE(row.roundId, snapshot.roundResult.roundId);
+            QCOMPARE(row.flowName, flowName);
+        }
+    }
     CommunicationNodeBase::resetSendWriteFailureCount(ctx.get());
 }
 

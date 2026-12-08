@@ -174,6 +174,11 @@ private slots:
     void testLocalExecutionGateExcludesRound();
     void testSubscriptionSemanticsInPlanMode();
     void testPlanModeIncrementalExecutionKeepsRoundState();
+    void testTextParameterReferencesOrderAndLocalDependencyClosure();
+    void testMissingTextParameterReferenceFailsExplicitly();
+    void testConditionalFieldTextReferenceActivatesIndependentConsumer();
+    void testFailedSourceCannotSupplyTextParameterReference();
+    void testMissingSubscriptionFailsDuringLocalExecution();
     void testNestedLoopInPlanMode();
     void testLifecycleStopFixture();   // OP-005：停止/暂停行为夹具（独立手工终态）
     void testDelayPauseResumeKeepsRemaining();
@@ -523,6 +528,201 @@ void IntegrationTest::testSubscriptionSemanticsInPlanMode()
         QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(), original);
         QCOMPARE(consumer->getParam(QStringLiteral("__sub__expression")).toString(), subscription);
     }
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testTextParameterReferencesOrderAndLocalDependencyClosure()
+{
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor &exec = *token->executor();
+        exec.setFlowName(QStringLiteral("TextReferenceDependencies"));
+        exec.setFlowMode(FlowMode::SoftwareTrigger);
+        exec.setPlanDrivenEnabled(planDriven);
+        exec.setStatsLogIntervalMs(0);
+
+        // 故意先创建消费者、后创建源，且不建立画布连线：旧拓扑若只看边/订阅，
+        // 会按节点表顺序先执行消费者，文本引用只能解析成空串或旧值。
+        NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(240, 0),
+                                              QStringLiteral("Formula"));
+        NodeBase *source = scene.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                            QStringLiteral("Formula"));
+        QVERIFY(consumer && source);
+        source->setParam(QStringLiteral("expression"), QStringLiteral("21"));
+        const QString referenceExpression =
+            QStringLiteral("{%1.value} + 1").arg(source->moduleId());
+        consumer->setParam(QStringLiteral("expression"), referenceExpression);
+
+        QStringList errors;
+        const auto errorConnection = QObject::connect(
+            &exec, &FlowExecutor::executionError, &exec,
+            [&errors](const QString &message) { errors << message; }, Qt::DirectConnection);
+        exec.setFlowScene(&scene);
+
+        const auto runWorker = [&] {
+            errors.clear();
+            QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+            QVERIFY(exec.wait(10000));
+            QCoreApplication::processEvents();
+        };
+        runWorker();
+        QVERIFY2(errors.isEmpty(), qPrintable(QStringLiteral("planDriven=%1 %2")
+                                                  .arg(planDriven).arg(errors.join('|'))));
+        QVERIFY(consumer->getOutputData(0));
+        QCOMPARE(consumer->getOutputData(0)->getData().toDouble(), 22.0);
+        QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(),
+                 referenceExpression);
+
+        // 局部“执行到此”必须沿文本引用自动带上源；改源后结果应立即变化。
+        source->setParam(QStringLiteral("expression"), QStringLiteral("40"));
+        errors.clear();
+        exec.executeUpTo(consumer);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join('|')));
+        QCOMPARE(consumer->getOutputData(0)->getData().toDouble(), 41.0);
+        QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(),
+                 referenceExpression);
+
+        // “从此处执行”必须沿反向引用找到消费者，即使二者没有画布连线。
+        source->setParam(QStringLiteral("expression"), QStringLiteral("50"));
+        errors.clear();
+        exec.executeFrom(source);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join('|')));
+        QCOMPARE(consumer->getOutputData(0)->getData().toDouble(), 51.0);
+
+        QObject::disconnect(errorConnection);
+        exec.setFlowScene(nullptr);
+    }
+}
+
+void IntegrationTest::testMissingTextParameterReferenceFailsExplicitly()
+{
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *token->executor();
+    exec.setFlowName(QStringLiteral("MissingTextReference"));
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    exec.setStatsLogIntervalMs(0);
+    NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                          QStringLiteral("Formula"));
+    QVERIFY(consumer);
+    consumer->setParam(QStringLiteral("expression"), QStringLiteral("{987654.value} + 1"));
+    QStringList errors;
+    QObject::connect(&exec, &FlowExecutor::executionError, &exec,
+                     [&errors](const QString &message) { errors << message; },
+                     Qt::DirectConnection);
+    exec.setFlowScene(&scene);
+    exec.executeUpTo(consumer);
+    QVERIFY2(!errors.isEmpty(), "不存在的文本引用不得静默按空串/0 执行");
+    QVERIFY2(errors.join('\n').contains(QStringLiteral("987654")),
+             qPrintable(errors.join('\n')));
+    QVERIFY2(!consumer->getOutputData(0), "引用失败不得保留/发布旧输出");
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testConditionalFieldTextReferenceActivatesIndependentConsumer()
+{
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor &exec = *token->executor();
+        exec.setFlowName(QStringLiteral("ConditionalTextReference"));
+        exec.setFlowMode(FlowMode::SoftwareTrigger);
+        exec.setPlanDrivenEnabled(planDriven);
+        exec.setStatsLogIntervalMs(0);
+
+        NodeBase *condition = scene.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                               QStringLiteral("If-Else"));
+        NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(260, 0),
+                                              QStringLiteral("Formula"));
+        QVERIFY(condition && consumer);
+        condition->setParam(QStringLiteral("condition"), true);
+        consumer->setParam(QStringLiteral("expression"),
+                           QStringLiteral("{%1.elapsedMs} + 1").arg(condition->moduleId()));
+        exec.setFlowScene(&scene);
+        exec.executeUpTo(consumer);
+
+        QVERIFY(consumer->getOutputData(0));
+        bool ok = false;
+        const double value = consumer->getOutputData(0)->getData().toDouble(&ok);
+        QVERIFY(ok);
+        QVERIFY(value >= 1.0);
+        QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(),
+                 QStringLiteral("{%1.elapsedMs} + 1").arg(condition->moduleId()));
+        exec.setFlowScene(nullptr);
+    }
+}
+
+void IntegrationTest::testFailedSourceCannotSupplyTextParameterReference()
+{
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *token->executor();
+    exec.setFlowName(QStringLiteral("FailedTextReferenceSource"));
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    exec.setStopOnFailure(false);
+    exec.setStatsLogIntervalMs(0);
+
+    NodeBase *source = scene.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                        QStringLiteral("Formula"));
+    NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(260, 0),
+                                          QStringLiteral("Formula"));
+    QVERIFY(source && consumer);
+    // p0 未接线：Formula 必然失败，但 expression 本身仍是一个合法默认参数。
+    source->setParam(QStringLiteral("expression"), QStringLiteral("p0 + 1"));
+    consumer->setParam(QStringLiteral("expression"),
+                       QStringLiteral("{%1.expression}").arg(source->moduleId()));
+    QStringList errors;
+    QObject::connect(&exec, &FlowExecutor::executionError, &exec,
+                     [&errors](const QString &message) { errors << message; },
+                     Qt::DirectConnection);
+    exec.setFlowScene(&scene);
+    exec.executeUpTo(consumer);
+
+    QVERIFY2(errors.join('\n').contains(QStringLiteral("本轮尚无有效字段")),
+             qPrintable(errors.join('\n')));
+    QVERIFY(!consumer->getOutputData(0));
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testMissingSubscriptionFailsDuringLocalExecution()
+{
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *token->executor();
+    exec.setFlowName(QStringLiteral("MissingSubscriptionLocal"));
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    exec.setStatsLogIntervalMs(0);
+    NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(0, 0),
+                                          QStringLiteral("Formula"));
+    QVERIFY(consumer);
+    consumer->setParam(QStringLiteral("expression"), QStringLiteral("1"));
+    consumer->setParam(QStringLiteral("__sub__expression"),
+                       QStringLiteral("{987655.value}"));
+    QStringList errors;
+    int successfulRuns = 0;
+    QObject::connect(&exec, &FlowExecutor::executionError, &exec,
+                     [&errors](const QString &message) { errors << message; },
+                     Qt::DirectConnection);
+    QObject::connect(&exec, &FlowExecutor::nodeExecuted, &exec,
+                     [&successfulRuns](NodeBase *, bool ok) {
+                         if (ok)
+                             ++successfulRuns;
+                     }, Qt::DirectConnection);
+    exec.setFlowScene(&scene);
+
+    exec.executeUpTo(consumer);
+    QVERIFY2(!errors.isEmpty(), "executeUpTo 不得把缺失订阅静默当成功");
+    QVERIFY2(errors.join('\n').contains(QStringLiteral("987655")),
+             qPrintable(errors.join('\n')));
+    QCOMPARE(successfulRuns, 0);
+    QVERIFY(!consumer->getOutputData(0));
+
+    errors.clear();
+    exec.executeFrom(consumer);
+    QVERIFY2(!errors.isEmpty(), "executeFrom 不得把缺失订阅静默当成功");
+    QCOMPARE(successfulRuns, 0);
+    QVERIFY(!consumer->getOutputData(0));
     exec.setFlowScene(nullptr);
 }
 

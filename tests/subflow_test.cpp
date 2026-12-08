@@ -16,6 +16,7 @@
 #include "DataObject.h"
 #include "Port.h"
 #include "SubFlowDefs.h"
+#include "DelayNode.h"
 
 #include <QtTest/QtTest>
 #include <QCoreApplication>
@@ -35,6 +36,9 @@ private slots:
     void testSubFlowInsideLoopRunsPerIteration();
     void testLocalExecutionCollectsSubFlowDefinitions();
     void testIncrementalExecutionInsideSubFlowUsesInternalTopology();
+    void testLocalExecutionSchedulesLoopBodyOncePerIteration();
+    void testLocalExecutionInsideSubFlowLoopUsesInternalDependencies();
+    void testSubFlowConditionalBranchesStayInactiveAcrossRunsAndLocalExecution();
     void testTwoCallersIsolation();
     void testRecursionRejected();
     void testUndefinedRejected();
@@ -163,11 +167,14 @@ double readOutNumber(NodeBase *node)
     return out->getData().toDouble();
 }
 
+void registerTwoInputMergeProbe();
+
 } // namespace
 
 void SubFlowTest::initTestCase()
 {
     registerAllNodes();
+    registerTwoInputMergeProbe();
 }
 
 void SubFlowTest::testDefineValidation()
@@ -442,6 +449,10 @@ void SubFlowTest::testIncrementalExecutionInsideSubFlowUsesInternalTopology()
     connectNodes(&scene, gen, caller);
     connectNodes(&scene, caller, sink);
     QVERIFY(scene.createConnection(m1->outputPorts().first(), m2->inputPorts().first(), true));
+    // 同时使用文本参数引用：局部 executeUpTo(m2) 必须沿两种依赖带上 m1，
+    // 且执行视图解析不能把正式表达式改写成常量。
+    m2->setParam(QStringLiteral("expression"),
+                 QStringLiteral("{%1.value} + 1").arg(m1->moduleId()));
     selectOnly(&scene, {m1, m2});
     QString error;
     QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("增量成员"), &error),
@@ -494,6 +505,277 @@ void SubFlowTest::testIncrementalExecutionInsideSubFlowUsesInternalTopology()
     QCOMPARE(localRuns.value(sink), 0);
 
     exec->setFlowScene(nullptr);
+}
+
+namespace {
+
+QSharedPointer<DataObject> makeTestImage()
+{
+    HalconCpp::HImage image;
+    HalconCpp::GenImageConst(&image, "byte", 8, 8);
+    auto data = QSharedPointer<DataObject>::create();
+    data->setHImage(image);
+    return data;
+}
+
+/// 仅供条件子流程测试：产品节点遵循单可见输入约定，无法把 TRUE/FALSE 两支
+/// 同时接到一个汇合节点。该测试节点提供两个真实输入，用于验证执行器对
+/// 多入边汇合、未选分支清值和单进单出定义的处理，不进入产品注册表。
+class TwoInputMergeProbeNode : public DelayNode
+{
+public:
+    explicit TwoInputMergeProbeNode(QObject *parent = nullptr) : DelayNode(parent) {}
+
+    void init() override
+    {
+        DelayNode::init();
+        addInputPort(QStringLiteral("第二支路"), PortDataType::Any);
+    }
+};
+
+void registerTwoInputMergeProbe()
+{
+    NodeRegistration registration;
+    registration.id = QStringLiteral("TwoInputMergeProbeNode");
+    registration.displayName = QStringLiteral("双输入汇合探针");
+    registration.englishName = QStringLiteral("Two Input Merge Probe");
+    registration.category = NodeBase::LOGIC;
+    registration.group = QStringLiteral("测试");
+    registration.factory = [](QObject *parent) -> NodeBase * {
+        return new TwoInputMergeProbeNode(parent);
+    };
+    NodeRegistry::instance().registerNode(registration);
+}
+
+} // namespace
+
+void SubFlowTest::testLocalExecutionSchedulesLoopBodyOncePerIteration()
+{
+    FlowScene scene;
+    NodeBase *loop = addNodeById(&scene, QStringLiteral("LoopNode"), QPointF(0, 0));
+    NodeBase *body = addDelay(&scene, QPointF(220, 0));
+    QVERIFY(loop && body);
+    loop->setParam(QStringLiteral("loopCount"), 2);
+    body->setParam(QStringLiteral("delayMs"), 0);
+    QVERIFY(scene.createConnection(loop->outputPorts().first(), body->inputPorts().first(), true));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    QHash<NodeBase *, int> runs;
+    QHash<NodeBase *, int> skippedAfterRun;
+    QStringList errors;
+    QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                     [&runs](QPointer<NodeBase> node, bool ok, quint64) {
+                         if (ok && node)
+                             ++runs[node.data()];
+                     }, Qt::DirectConnection);
+    QObject::connect(exec, &FlowExecutor::nodeSkipped, exec,
+                     [&runs, &skippedAfterRun](QPointer<NodeBase> node, const QString &, quint64) {
+                         if (node && runs.value(node.data()) > 0)
+                             ++skippedAfterRun[node.data()];
+                     }, Qt::DirectConnection);
+    QObject::connect(exec, &FlowExecutor::executionError, exec,
+                     [&errors](const QString &message) { errors << message; },
+                     Qt::DirectConnection);
+    exec->setFlowName(QStringLiteral("LocalLoop"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setStatsLogIntervalMs(0);
+    exec->setFlowScene(&scene);
+
+    const auto verifyLoopRun = [&](const char *step) {
+        QVERIFY2(errors.isEmpty(), qPrintable(QString::fromLatin1(step) + QLatin1Char(':')
+                                              + errors.join(QStringLiteral("\n"))));
+        QCOMPARE(runs.value(loop), 1);
+        QCOMPARE(runs.value(body), 2);
+        QCOMPARE(skippedAfterRun.value(loop), 0);
+        QCOMPARE(skippedAfterRun.value(body), 0);
+        QVERIFY2(!body->executionAborted(),
+                 qPrintable(QString::fromLatin1(step)
+                            + QStringLiteral("：循环体成功执行后不得被补标为跳过")));
+    };
+
+    loop->setInputData(0, makeTestImage());
+    runs.clear();
+    skippedAfterRun.clear();
+    exec->executeFrom(loop);
+    verifyLoopRun("executeFrom(loop)");
+
+    loop->setInputData(0, makeTestImage());
+    runs.clear();
+    skippedAfterRun.clear();
+    exec->executeUpTo(body);
+    verifyLoopRun("executeUpTo(body)");
+
+    // 终点是 LoopNode 本身时，执行一次循环节点也必须保持完整的循环语义。
+    loop->setInputData(0, makeTestImage());
+    runs.clear();
+    skippedAfterRun.clear();
+    exec->executeUpTo(loop);
+    verifyLoopRun("executeUpTo(loop)");
+
+    exec->setFlowScene(nullptr);
+}
+
+void SubFlowTest::testLocalExecutionInsideSubFlowLoopUsesInternalDependencies()
+{
+    FlowScene scene;
+    NodeBase *caller = addCaller(&scene, QStringLiteral("局部循环子流程"), QPointF(0, 0));
+    NodeBase *loop = addNodeById(&scene, QStringLiteral("LoopNode"), QPointF(0, 220));
+    NodeBase *body = addDelay(&scene, QPointF(220, 220));
+    QVERIFY(caller && loop && body);
+    loop->setParam(QStringLiteral("loopCount"), 2);
+    body->setParam(QStringLiteral("delayMs"), 0);
+    QVERIFY(scene.createConnection(loop->outputPorts().first(), body->inputPorts().first(), true));
+    selectOnly(&scene, {loop, body});
+    QString definitionError;
+    QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("局部循环子流程"), &definitionError),
+             qPrintable(definitionError));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    QHash<NodeBase *, int> runs;
+    QHash<NodeBase *, int> skippedAfterRun;
+    QStringList errors;
+    QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                     [&runs](QPointer<NodeBase> node, bool ok, quint64) {
+                         if (ok && node)
+                             ++runs[node.data()];
+                     }, Qt::DirectConnection);
+    QObject::connect(exec, &FlowExecutor::nodeSkipped, exec,
+                     [&runs, &skippedAfterRun](QPointer<NodeBase> node, const QString &, quint64) {
+                         if (node && runs.value(node.data()) > 0)
+                             ++skippedAfterRun[node.data()];
+                     }, Qt::DirectConnection);
+    QObject::connect(exec, &FlowExecutor::executionError, exec,
+                     [&errors](const QString &message) { errors << message; },
+                     Qt::DirectConnection);
+    exec->setFlowName(QStringLiteral("LocalSubFlowLoop"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setStatsLogIntervalMs(0);
+    exec->setFlowScene(&scene);
+
+    caller->setInputData(0, makeTestImage());
+    exec->executeUpTo(caller);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("\n"))));
+    QCOMPARE(runs.value(caller), 1);
+    QCOMPARE(runs.value(loop), 1);
+    QCOMPARE(runs.value(body), 2);
+    QCOMPARE(skippedAfterRun.value(body), 0);
+
+    // 成员级局部执行：循环保留集合包含 body，executeLoop 已完成两次迭代；
+    // 拓扑遍历不得再把 body 当作普通成员直调一次。
+    loop->setInputData(0, makeTestImage());
+    runs.clear();
+    skippedAfterRun.clear();
+    exec->executeFrom(loop);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("\n"))));
+    QCOMPARE(runs.value(caller), 0);
+    QCOMPARE(runs.value(loop), 1);
+    QCOMPARE(runs.value(body), 2);
+    QCOMPARE(skippedAfterRun.value(body), 0);
+
+    loop->setInputData(0, makeTestImage());
+    runs.clear();
+    skippedAfterRun.clear();
+    exec->executeUpTo(body);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("\n"))));
+    QCOMPARE(runs.value(caller), 0);
+    QCOMPARE(runs.value(loop), 1);
+    QCOMPARE(runs.value(body), 2);
+    QCOMPARE(skippedAfterRun.value(body), 0);
+
+    exec->setFlowScene(nullptr);
+}
+
+void SubFlowTest::testSubFlowConditionalBranchesStayInactiveAcrossRunsAndLocalExecution()
+{
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *caller = addCaller(&scene, QStringLiteral("条件子流程"), QPointF(0, 0));
+        NodeBase *condition = addNodeById(&scene, QStringLiteral("ConditionNode"), QPointF(0, 220));
+        NodeBase *trueBranch = addFormula(&scene, QStringLiteral("11"), QPointF(240, 120));
+        NodeBase *falseBranch = addFormula(&scene, QStringLiteral("22"), QPointF(240, 320));
+        NodeBase *merge = addNodeById(&scene, QStringLiteral("TwoInputMergeProbeNode"),
+                                      QPointF(480, 220));
+        QVERIFY(caller && condition && trueBranch && falseBranch && merge);
+        condition->setParam(QStringLiteral("condition"), true);
+        QVERIFY(scene.createConnection(condition->outputPorts().value(1),
+                                       trueBranch->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(condition->outputPorts().value(2),
+                                       falseBranch->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(trueBranch->outputPorts().first(),
+                                       merge->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(falseBranch->outputPorts().first(),
+                                       merge->inputPorts().value(1), true));
+        selectOnly(&scene, {condition, trueBranch, falseBranch, merge});
+        QString definitionError;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("条件子流程"), &definitionError),
+                 qPrintable(definitionError));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowName(QStringLiteral("SubFlowConditional"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(planDriven);
+        exec->setStatsLogIntervalMs(0);
+        exec->setFlowScene(&scene);
+        QStringList errors;
+        QObject::connect(exec, &FlowExecutor::executionError, exec,
+                         [&errors](const QString &message) { errors << message; },
+                         Qt::DirectConnection);
+
+        QHash<NodeBase *, int> successfulRuns;
+        QHash<NodeBase *, int> branchSkips;
+        QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                         [&successfulRuns](QPointer<NodeBase> node, bool ok, quint64) {
+                             if (ok && node)
+                                 ++successfulRuns[node.data()];
+                         }, Qt::DirectConnection);
+        QObject::connect(exec, &FlowExecutor::nodeSkipped, exec,
+                         [&branchSkips](QPointer<NodeBase> node, const QString &reason, quint64) {
+                             if (node && reason == QStringLiteral("分支未激活"))
+                                 ++branchSkips[node.data()];
+                         }, Qt::DirectConnection);
+
+        const auto resetCounters = [&] {
+            successfulRuns.clear();
+            branchSkips.clear();
+            errors.clear();
+        };
+        const auto verifySelected = [&](bool expectedTrue, const QString &step) {
+            NodeBase *selected = expectedTrue ? trueBranch : falseBranch;
+            NodeBase *rejected = expectedTrue ? falseBranch : trueBranch;
+            QVERIFY2(errors.isEmpty(), qPrintable(step + QStringLiteral("：")
+                                                  + errors.join(QStringLiteral("\n"))));
+            QCOMPARE(successfulRuns.value(condition), 1);
+            QCOMPARE(successfulRuns.value(selected), 1);
+            QCOMPARE(successfulRuns.value(rejected), 0);
+            QCOMPARE(branchSkips.value(rejected), 1);
+            QVERIFY2(!rejected->getOutputData(0),
+                     qPrintable(step + QStringLiteral("：未选支路不得保留输出")));
+            QVERIFY2(!rejected->executionAborted() || branchSkips.value(rejected) > 0,
+                     qPrintable(step + QStringLiteral("：未选支路应处于明确的跳过状态")));
+        };
+
+        caller->setInputData(0, makeTestImage());
+        exec->executeUpTo(caller);
+        verifySelected(true, QStringLiteral("整段调用计划后端=%1").arg(planDriven));
+
+        // 切换条件后再次调用：上一轮选中的 TRUE 本轮必须被清空并跳过，不能沿用旧值。
+        condition->setParam(QStringLiteral("condition"), false);
+        caller->setInputData(0, makeTestImage());
+        resetCounters();
+        exec->executeUpTo(caller);
+        verifySelected(false, QStringLiteral("切换 FALSE 后计划后端=%1").arg(planDriven));
+
+        // 成员级“执行到此”从入口条件开始，也必须重建同一套分支激活集合。
+        condition->setParam(QStringLiteral("condition"), true);
+        resetCounters();
+        exec->executeUpTo(merge);
+        verifySelected(true, QStringLiteral("成员 executeUpTo(merge) 计划后端=%1").arg(planDriven));
+
+        exec->setFlowScene(nullptr);
+    }
 }
 
 void SubFlowTest::testTwoCallersIsolation()
@@ -578,6 +860,29 @@ void SubFlowTest::testUndefinedRejected()
         if (e.contains(QStringLiteral("未定义")))
             hasUndefinedError = true;
     QVERIFY(hasUndefinedError);
+
+    // 局部“执行到此”不能因为不走 worker 轮末汇总就吞掉未定义错误。
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowName(QStringLiteral("LocalUndefinedSubFlow"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setStatsLogIntervalMs(0);
+    exec->setFlowScene(&scene);
+    QStringList localErrors;
+    bool callerSucceeded = false;
+    QObject::connect(exec, &FlowExecutor::executionError, exec,
+                     [&localErrors](const QString &message) { localErrors << message; },
+                     Qt::DirectConnection);
+    QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                     [&callerSucceeded, caller](QPointer<NodeBase> node, bool ok, quint64) {
+                         if (node == caller && ok)
+                             callerSucceeded = true;
+                     }, Qt::DirectConnection);
+    exec->executeUpTo(caller);
+    QVERIFY2(localErrors.join('\n').contains(QStringLiteral("未定义")),
+             qPrintable(localErrors.join('\n')));
+    QVERIFY(!callerSucceeded);
+    exec->setFlowScene(nullptr);
 }
 
 // A5 口径（有执行器侧）：子流程没有喂入时，调用点允许绿灯，但**不得凭空造数据**。

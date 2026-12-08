@@ -24,6 +24,7 @@
 #include <QRegularExpression>
 #include <QElapsedTimer>
 #include <QScopeGuard>
+#include <QUuid>
 #include <QRectF>
 #include <limits>
 #include <functional>
@@ -388,6 +389,7 @@ void FlowExecutor::setFlowScene(FlowScene *scene)
     {
         QMutexLocker locker(&m_graphCacheMutex);
         m_graphStructureDirty = true;
+        m_graphParameterRevision = 0;
         ++m_graphCacheClearCount;   // 段四：慢路径清空计数（只读视图；同场景幂等快速路不计）
         // 切换场景：立即清空上一场景的图缓存。否则下一次 rebuildIncomingIndex
         // 识别循环体时会误用旧场景的节点（漏识别循环体），若旧场景已销毁还会
@@ -395,6 +397,7 @@ void FlowExecutor::setFlowScene(FlowScene *scene)
         m_cachedSortedNodes.clear();
         m_incoming.clear();
         m_outgoing.clear();
+        m_paramReferenceConsumers.clear();
         m_loopBodyNodes.clear();
         // FR15.10：子流程的轮首收集物同样随场景切换清空（成员指针属于旧场景，悬垂风险同循环体）
         m_subFlowBodyNodes.clear();
@@ -546,6 +549,10 @@ FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked(QString *errorMess
     const quint64 session =
         m_sessionGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     Q_UNUSED(session);   // 原子发布；run()/各信号在需要时读取同一会话号。
+    // runId 只在启动受理点生成：连续轮次和排队补跑复用，停止后重启得到新 UUID。
+    // 不使用流程名/路径/时间戳，避免改名、另存、同秒启动或多实例造成身份碰撞。
+    m_activeRunId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_runRoundSequence.store(0, std::memory_order_release);
     setRunState(ExecutionState::Running);
     resetState();
     
@@ -915,6 +922,14 @@ void FlowExecutor::run()
         // 段三（P1-6，r11 复核）：轮首仍在 m_mutex 持握内抄块副本——与 setFlowScene 的同锁发布
         // 成对；解锁后 helper 只吃副本（shared_ptr 对象自身的读写在锁内完成，票口锁不管这层）。
         std::shared_ptr<FlowSceneAliveBlock> blockCopy = m_aliveBlock;
+        // m_roundActive 已置位，startExecutionLocked 不能在本轮取快照后切换 runId。
+        // 本轮即使在结束阶段收到停止后重启，也继续使用这份旧身份完成旧轮交付。
+        if (m_activeRunId.isEmpty()) {
+            // 兼容直接 QThread::start 的历史调用；正常 startExecutionLocked 已生成。
+            m_activeRunId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            m_runRoundSequence.store(0, std::memory_order_release);
+        }
+        const QString activeRunId = m_activeRunId;
         locker.unlock();
 
         // AH2d：连续/硬触发轮次与软件触发补跑都回到这里，不经过 startExecution；
@@ -971,6 +986,10 @@ void FlowExecutor::run()
             if (n) n->resetRoundState();
 
         m_dispatchedNodes.clear();
+        // 保留原执行器生命周期序号的递增位置：计划/拓扑拒绝也按历史行为消耗号码，
+        // 避免改变 {round.sequence}、UI 旧轮判断和既有停止条件。
+        const quint64 executorSequence = ++m_roundSequence;
+        const QString roundFlowName = flowName();
         QList<NodeBase *> sortedNodes;
         const bool planDriven = m_planDriven.load(std::memory_order_relaxed);
         if (planDriven) {
@@ -1000,10 +1019,14 @@ void FlowExecutor::run()
             // S1 Stage 1b：轮首安全点消费"删节点待清理"登记（GUI 侧只登记、不取本锁）
             applyPendingCachePurgesLocked();
             m_roundModuleVars.clear();
-            const bool needRebuild = planDriven || m_graphStructureDirty
+            m_roundReferenceableModules.clear();
+            const quint64 parameterRevision = parameterReferenceRevision(nodes);
+            const bool referencesChanged = parameterRevision != m_graphParameterRevision;
+            const bool needRebuild = planDriven || m_graphStructureDirty || referencesChanged
                 || m_cachedSortedNodes.isEmpty() || !cacheMatchesScene(nodes);
             if (needRebuild) {
                 rebuildIncomingIndex(nodes, graphSnapshot.snapshot().connections);
+                m_graphParameterRevision = parameterRevision;
                 if (planDriven) {
                     // 计划已在进入图锁前编译完成；激活集合在下面按源节点/条件结果重建。
                     // 计划序同时作为缓存拓扑序：collectLoopBody 按它给循环体排序，
@@ -1035,6 +1058,24 @@ void FlowExecutor::run()
         }
         m_diagPhase.store(4, std::memory_order_relaxed);   // 诊断：已出图锁/节点循环前
 
+        // 计划编译与拓扑检查均已通过：从此进入节点调度才消耗 run 内 roundId。
+        // 此后即使立即停止/失败/中止，号码也不回收、不回填。
+        const quint64 roundSequence =
+            m_runRoundSequence.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const QString roundRunId = activeRunId;
+        {
+            QMutexLocker identityLock(&m_currentRoundIdentityMutex);
+            m_currentRoundRunId = roundRunId;
+            m_currentRoundId = roundSequence;
+            m_currentRoundThreadId = QThread::currentThreadId();
+        }
+        const auto clearCurrentRoundIdentity = qScopeGuard([this] {
+            QMutexLocker identityLock(&m_currentRoundIdentityMutex);
+            m_currentRoundRunId.clear();
+            m_currentRoundId = 0;
+            m_currentRoundThreadId = nullptr;
+        });
+
         VFP_EXEC_DEBUG << "Sorted nodes count:" << sortedNodes.size();
 
         // 每轮执行前构建激活集合。计划后端只覆盖无分支 DAG，计划中的每个节点都应按拓扑序
@@ -1047,7 +1088,29 @@ void FlowExecutor::run()
             // 其余节点由 activateDownstream 按连线/条件结果逐段激活。
             for (NodeBase *n : sortedNodes) {
                 const auto incIt = m_incoming.constFind(n);
-                if (incIt == m_incoming.cend() || incIt->isEmpty())
+                const bool hasVisualInput = incIt != m_incoming.cend() && !incIt->isEmpty();
+                bool hasConditionalVisualInput = false;
+                if (incIt != m_incoming.cend()) {
+                    for (MyProject::Connection *connection : *incIt) {
+                        if (connection && qobject_cast<ConditionalNode *>(
+                                connection->getSourceNode())) {
+                            hasConditionalVisualInput = true;
+                            break;
+                        }
+                    }
+                }
+                bool hasParameterReferenceInput = false;
+                for (int sourceModuleId : referencedModuleIds(n)) {
+                    if (NodeBase *source = m_nodesByModuleId.value(sourceModuleId, nullptr)) {
+                        if (source != n) {
+                            hasParameterReferenceInput = true;
+                            break;
+                        }
+                    }
+                }
+                // 条件画布下游不能因文本引用或“根节点”扫描被无条件激活；
+                // 其最终激活由 ConditionalNode 的选中端口决定。
+                if (!hasConditionalVisualInput && !hasVisualInput && !hasParameterReferenceInput)
                     m_activeNodes.insert(n);
             }
         }
@@ -1117,18 +1180,7 @@ void FlowExecutor::run()
             // 条件分支：未激活节点跳过执行并清空输出，防止下游误用旧数据
             if (!m_activeNodes.contains(node)) {
                 VFP_EXEC_DEBUG << "Node skipped (inactive branch):" << node->fullName();
-                for (int p = 0; p < node->outputPorts().size(); ++p) {
-                    node->setOutputData(p, QSharedPointer<DataObject>());
-                }
-                {
-                    // S1 Stage 1b：三类执行缓存统一受 m_graphCacheMutex 保护
-                    //（锁内只有容器操作与 moduleId() 内联取值，无任何会再取锁的调用）
-                    QMutexLocker cacheLock(&m_graphCacheMutex);
-                    m_nodeData[node].clear();   // 清空缓存，避免下游误用上一轮数据（E2）
-                    m_nodeOutputVars[node->moduleId()].clear();  // 清空变量缓存，避免引用上一轮数值（P2）
-                    m_validOutputs.remove(node);   // E2：输出已清空，"可复用"标记必须同步撤销（口径见 executeNode 内注释）
-                }
-                recordNodeSkipped(node, QStringLiteral("分支未激活"));
+                skipInactiveBranch(node);
                 continue;
             }
             
@@ -1190,8 +1242,8 @@ void FlowExecutor::run()
             m_roundAborted = true;   // 人为停止或 abandoned 均不得把半截流程写成整轮 OK
         m_userStopRequested.store(false, std::memory_order_relaxed);
         FlowRoundSnapshot snapshot;
-        snapshot.flowName = flowName();
-        snapshot.sequence = ++m_roundSequence;
+        snapshot.flowName = roundFlowName;
+        snapshot.sequence = executorSequence;
         snapshot.sceneBindingGeneration = m_sceneBindingGeneration.load(std::memory_order_acquire);
         snapshot.configurationVersion = m_roundConfigurationVersion;
         snapshot.executionGeneration = executionGeneration;
@@ -1207,8 +1259,8 @@ void FlowExecutor::run()
             moduleVars = m_roundModuleVars;
         }
         snapshot.moduleVars = moduleVars;
-        // OP-022：同一冻结快照可直接转换为类型化 RoundResult；runId 用流程名+本轮序号，
-        // 不新增跨进程协议或持久化身份。诊断只带轮次状态，不复制全部节点原因。
+        // OP-022：同一冻结快照可直接转换为类型化 RoundResult。runId 是本次启动会话 UUID，
+        // roundId 是 run 内序号；通信字段 round.sequence 另用 executorSequence 保持旧口径。
         snapshot.payload = RoundVariableFeed::roundPayload(
             GlobalVariableManager::instance()->variables(), moduleVars);
         snapshot.payload.insert(QStringLiteral("flow.name"), snapshot.flowName);
@@ -1218,9 +1270,9 @@ void FlowExecutor::run()
         // OP-022：唯一一份在 worker 冻结的类型化结果；自动上报与 UI 只消费它，
         // 不再各自从最终 passed（可能已含发送失败）重新推导。
         snapshot.roundResult = vfp::domain::makeRoundResultFromPayload(
-            QStringLiteral("%1#%2").arg(snapshot.flowName).arg(snapshot.sequence),
-            snapshot.sequence, snapshot.flowName, snapshot.algorithmPassed,
+            roundRunId, roundSequence, snapshot.flowName, snapshot.algorithmPassed,
             snapshot.aborted, snapshot.payload, {}, snapshot.moduleVars);
+        snapshot.roundResult.executorSequence = executorSequence;
         RoundReportHandler reportHandler;
         {
             QMutexLocker reportLock(&m_reportHandlerMutex);
@@ -1288,6 +1340,14 @@ void FlowExecutor::run()
         }
         // 轮末批量落库：整轮结果一个事务提交。放在统计之前，保证本轮记录已落库。
         deliverPendingResults(snapshot.roundResult);
+        {
+            // 节点执行期已结束：先撤销当前身份，再发 roundFinished。
+            // 防止信号回调里的同步/手工执行被误记到刚结束的一轮；早退路径仍由守卫清理。
+            QMutexLocker identityLock(&m_currentRoundIdentityMutex);
+            m_currentRoundRunId.clear();
+            m_currentRoundId = 0;
+            m_currentRoundThreadId = nullptr;
+        }
         m_diagPhase.store(7, std::memory_order_relaxed);   // 诊断：轮末·落库后
 
         // 轮次统计 + 周期性进程资源采样/日志
@@ -1539,6 +1599,7 @@ void FlowExecutor::rebuildIncomingIndex(const QList<NodeBase *> &liveNodes,
     m_incoming.clear();
     m_outgoing.clear();
     m_nodesByModuleId.clear();
+    m_paramReferenceConsumers.clear();
     m_incoming.reserve(connections.size());
     m_outgoing.reserve(connections.size());
     for (NodeBase *n : liveNodes) {
@@ -1570,6 +1631,7 @@ void FlowExecutor::rebuildIncomingIndex(const QList<NodeBase *> &liveNodes,
             n->setOwnerToken(m_lifetimeToken.lock());   // 残余面：仅子流程节点的执行调用需要（见 NodeBase 注释）
         }
     }
+    rebuildParamReferenceIndexLocked(liveNodes);
 
     // 图结构已变化：清掉指向"已不在当前场景中"的节点缓存条目。
     // 撤销 / 删除节点后，旧指针地址与 moduleId 都可能被新节点复用，残留键会让
@@ -1621,43 +1683,113 @@ void FlowExecutor::rebuildIncomingIndex(const QList<NodeBase *> &liveNodes,
 
 void FlowExecutor::activateDownstream(NodeBase *node)
 {
-    if (!node) {
+    if (!node)
         return;
-    }
-    const auto it = m_outgoing.constFind(node);
-    if (it == m_outgoing.cend()) {
-        return;
-    }
-
     ConditionalNode *cond = qobject_cast<ConditionalNode *>(node);
     const bool isCond = (cond != nullptr);
     const bool condResult = cond ? cond->conditionResult() : false;
     const bool evaluated = cond ? cond->hasEvaluated() : true;
 
-    for (MyProject::Connection *conn : *it) {
-        if (!conn) {
+    const auto it = m_outgoing.constFind(node);
+    if (it != m_outgoing.cend()) {
+        for (MyProject::Connection *conn : *it) {
+            if (!conn)
+                continue;
+            NodeBase *dst = conn->getDestinationNode();
+            if (!dst)
+                continue;
+            if (!isCond) {
+                m_activeNodes.insert(dst);
+                continue;
+            }
+            // 条件节点：未执行（从未评估）则不激活任何分支。
+            if (!evaluated)
+                continue;
+            const int srcIdx = conn->getSourcePort();
+            if (srcIdx == 1) {            // TRUE 分支
+                if (condResult) m_activeNodes.insert(dst);
+            } else if (srcIdx == 2) {     // FALSE 分支
+                if (!condResult) m_activeNodes.insert(dst);
+            } else {                      // 端口 0 直连（兼容旧项目连线）：无条件激活
+                m_activeNodes.insert(dst);
+            }
+        }
+    }
+    // 文本参数引用不是画布边，但源成功执行后同样要激活引用它的节点。
+    // 若消费者已经通过画布边挂在某个条件分支上，则仍由上面的端口选择决定，
+    // 不能再因文本引用把未选支路激活；完全独立的结果字段引用则允许。
+    const auto referenceIt = m_paramReferenceConsumers.constFind(node);
+    if (referenceIt != m_paramReferenceConsumers.cend()) {
+        for (NodeBase *consumer : *referenceIt) {
+            bool conditionWired = false;
+            if (isCond) {
+                const auto incoming = m_incoming.constFind(consumer);
+                if (incoming != m_incoming.cend()) {
+                    for (MyProject::Connection *connection : *incoming) {
+                        if (connection && qobject_cast<ConditionalNode *>(
+                                connection->getSourceNode())) {
+                            conditionWired = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!conditionWired)
+                m_activeNodes.insert(consumer);
+        }
+    }
+}
+
+void FlowExecutor::activateLocalRoots(const QList<NodeBase *> &sorted,
+                                      const QSet<NodeBase *> &keep,
+                                      NodeBase *forcedRoot)
+{
+    m_activeNodes.clear();
+    for (NodeBase *node : sorted) {
+        if (!node || !keep.contains(node))
+            continue;
+        if (node == forcedRoot) {
+            m_activeNodes.insert(node);
             continue;
         }
-        NodeBase *dst = conn->getDestinationNode();
-        if (!dst) {
-            continue;
+        // 局部集合边界：上游不在本次范围内时，沿用其最近一次有效输出作为输入；
+        // 节点仍会经 propagateData 显式读取/清空当前输入，不会跳过执行。
+        bool hasKeptUpstream = false;
+        const auto incomingIt = m_incoming.constFind(node);
+        if (incomingIt != m_incoming.cend()) {
+            for (MyProject::Connection *connection : *incomingIt) {
+                NodeBase *source = connection ? connection->getSourceNode() : nullptr;
+                if (source && keep.contains(source)) {
+                    hasKeptUpstream = true;
+                    break;
+                }
+            }
         }
-        if (!isCond) {
-            m_activeNodes.insert(dst);
-            continue;
+        // 只有文本引用、没有画布连线的节点也必须等待引用源先执行；
+        // 若它已经是某条件节点的画布下游，则根判定仍交给条件端口激活，
+        // 不能仅因另一条文本引用就把它提前标成无条件根。
+        bool hasConditionalVisualUpstream = false;
+        const auto incomingForCondition = m_incoming.constFind(node);
+        if (incomingForCondition != m_incoming.cend()) {
+            for (MyProject::Connection *connection : *incomingForCondition) {
+                if (connection && qobject_cast<ConditionalNode *>(
+                        connection->getSourceNode())) {
+                    hasConditionalVisualUpstream = true;
+                    break;
+                }
+            }
         }
-        // 条件节点：未执行（从未评估）则不激活任何分支
-        if (!evaluated) {
-            continue;
+        if (!hasKeptUpstream && !hasConditionalVisualUpstream) {
+            for (int sourceModuleId : referencedModuleIds(node)) {
+                NodeBase *source = m_nodesByModuleId.value(sourceModuleId, nullptr);
+                if (source && source != node && keep.contains(source)) {
+                    hasKeptUpstream = true;
+                    break;
+                }
+            }
         }
-        const int srcIdx = conn->getSourcePort();
-        if (srcIdx == 1) {            // TRUE 分支
-            if (condResult) m_activeNodes.insert(dst);
-        } else if (srcIdx == 2) {     // FALSE 分支
-            if (!condResult) m_activeNodes.insert(dst);
-        } else {                      // 端口 0 直连（兼容旧项目连线）：无条件激活
-            m_activeNodes.insert(dst);
-        }
+        if (!hasKeptUpstream)
+            m_activeNodes.insert(node);
     }
 }
 
@@ -1696,6 +1828,15 @@ bool FlowExecutor::visit(NodeBase *node, QSet<NodeBase*> &visited, QSet<NodeBase
             if (!visit(sourceNode, visited, tempMarked, sortedNodes)) {
                 return false;
             }
+        }
+    }
+    // 文本参数引用同样决定本轮读取的先后顺序。它不是数据连线，
+    // 因此只参与依赖排序，不进入 propagateData 的端口传播。
+    for (int sourceModuleId : referencedModuleIds(node)) {
+        NodeBase *sourceNode = m_nodesByModuleId.value(sourceModuleId, nullptr);
+        if (sourceNode && sourceNode != node
+            && !visit(sourceNode, visited, tempMarked, sortedNodes)) {
+            return false;
         }
     }
 
@@ -1932,11 +2073,23 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             ThreadSafeParams::setExecutionValue(paramCore, targetKey, subscribed);
         }
 
+        // 在替换成空串之前验证引用源与本轮值；缺失引用是配置/数据错误，
+        // 不能让字符串节点把空文本当成合法结果，也不能回退到上一轮输出。
+        if (!validateParamReferencesForExecution(node)) {
+            m_roundHadFailure = true;
+            paramRefs.restore();
+            clearNodeCachesOnException(node);
+            emit nodeExecuted(QPointer<NodeBase>(node), false,
+                              m_executionGeneration.load(std::memory_order_acquire));
+            m_lastNodeSuccess = false;
+            return;
+        }
+
         // 参数引用解析：{模块号.参数名} 引用前级输出（对标 VisionMaster 参数引用）
         if (profiling) phaseTimer.restart();
         const QList<QString> paramKeys = node->getAllParamNames();
         for (const QString &k : paramKeys) {
-            if (k.startsWith(QStringLiteral("__sub__")))
+            if (k.startsWith(QStringLiteral("__sub__")) || isNodeReasonKey(k))
                 continue;
             QVariant v = node->getParam(k);
             if (v.typeId() == QMetaType::QString) {
@@ -2114,6 +2267,10 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         // 输出变量快照 → 结果数据表（成功时带本轮各输出项；失败时带算子本轮写下的「原因」字段）
         {
             const bool varsSuccess = success && !m_lastNodeAborted;
+            // 判 NG 但结果有效的节点（如 Blob 超差）仍发布本轮结果字段，允许下游引用；
+            // 真正执行失败/异常/中止的节点只发布原因，不能作为参数引用源。
+            const bool referenceableRoundResult = !m_lastNodeAborted
+                && (varsSuccess || node->isResultNg());
             QVariantMap vars;
             if (varsSuccess) {
                 // resetState/局部执行清理会在 GUI 线程清空同一 QHash；写侧虽已持锁，
@@ -2156,7 +2313,11 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             }
             {
                 QMutexLocker cacheLock(&m_graphCacheMutex);
-                m_roundModuleVars.insert(node->moduleId(), varsSuccess ? vars : QVariantMap());
+                m_roundModuleVars.insert(node->moduleId(), vars);
+                if (referenceableRoundResult)
+                    m_roundReferenceableModules.insert(node->moduleId());
+                else
+                    m_roundReferenceableModules.remove(node->moduleId());
             }
             emit nodeOutputsUpdated(QPointer<NodeBase>(node), varsSuccess, nodeElapsed, vars,
                                     m_executionGeneration.load(std::memory_order_acquire));
@@ -2327,6 +2488,12 @@ bool FlowExecutor::spillBatchToDisk(const QString &dbPath, const QList<Inspectio
         obj.insert(QStringLiteral("node"), r.nodeName);
         obj.insert(QStringLiteral("passed"), r.passed);
         obj.insert(QStringLiteral("value"), r.value);
+        // 轮次身份只在真实轮次记录中出现；手工/局部记录缺省不写，重放时保持 NULL，
+        // 不能因为 JSON 缺字段而被误补成某个通用 runId 或第 0 轮。
+        if (!r.runId.isEmpty())
+            obj.insert(QStringLiteral("runId"), r.runId);
+        if (r.roundId > 0)
+            obj.insert(QStringLiteral("roundId"), static_cast<qint64>(r.roundId));
         ts << QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)) << "\n";
     }
     ts.flush();
@@ -2437,6 +2604,17 @@ public:
 
 } // namespace
 
+vfp::domain::RoundResult FlowExecutor::currentRoundIdentity() const
+{
+    vfp::domain::RoundResult identity;
+    QMutexLocker locker(&m_currentRoundIdentityMutex);
+    if (m_currentRoundThreadId != QThread::currentThreadId())
+        return identity;
+    identity.runId = m_currentRoundRunId;
+    identity.roundId = m_currentRoundId;
+    return identity;
+}
+
 void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
 {
     // 先在锁内判空：未启用 DB 的常见路径不得构造/调用端口或读取全局数据库路径。
@@ -2445,12 +2623,20 @@ void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
         if (m_pendingResults.isEmpty())
             return;
     }
-    const QList<InspectionRecord> batch = [this]() {
+    QList<InspectionRecord> batch = [this]() {
         QMutexLocker locker(&m_pendingResultsMutex);
         const QList<InspectionRecord> copy = m_pendingResults;
         m_pendingResults.clear();
         return copy;
     }();
+    // 同一轮的所有节点/异常记录在唯一交付点统一盖轮次身份，避免各出口遗漏。
+    // 局部执行的 round.runId 为空、roundId=0，不伪造轮次。
+    if (!round.runId.isEmpty() && round.roundId > 0) {
+        for (InspectionRecord &record : batch) {
+            record.runId = round.runId;
+            record.roundId = round.roundId;
+        }
+    }
 
     const QString dbPath = AppDatabase::instance()->databasePath();
     AppDatabaseInspectionSink defaultSink;
@@ -2509,6 +2695,7 @@ void FlowExecutor::clearNodeCachesOnException(NodeBase *node)
         m_nodeData[node].clear();
         m_nodeOutputVars[node->moduleId()].clear();
         m_roundModuleVars.remove(node->moduleId());
+        m_roundReferenceableModules.remove(node->moduleId());
         m_validOutputs.remove(node);
     }
     m_roundHadFailure = true;   // 本轮按失败收口（与 try 内失败分支同口径）
@@ -2557,6 +2744,136 @@ void FlowExecutor::collectNodeOutputVars(NodeBase *node)
         QMutexLocker cacheLock(&m_graphCacheMutex);
         m_nodeOutputVars[node->moduleId()] = vars;
     }
+}
+
+QSet<int> FlowExecutor::referencedModuleIds(const NodeBase *node) const
+{
+    QSet<int> moduleIds;
+    if (!node)
+        return moduleIds;
+    // 只读轮首冻结的正式参数快照：图重建/拓扑排序可能持有图缓存锁，
+    // 不能在这里调用节点虚函数或再取参数锁（ABBA，也会让异常探针逃出执行 try）。
+    const auto snapshotIt = m_roundParamSnapshots.constFind(node->paramCore().get());
+    ThreadSafeParams::ParamMap localSnapshot;
+    const ThreadSafeParams::ParamMap *params = nullptr;
+    if (snapshotIt != m_roundParamSnapshots.cend()) {
+        params = &snapshotIt.value();
+    } else if (node->paramCore()) {
+        // invalidateDownstreamOf 等轮外路径尚未建立本轮快照时，直接读参数内核，
+        // 仍不经过 getAllParamNames() 虚函数。
+        localSnapshot = ThreadSafeParams::snapshotFormal(node->paramCore());
+        params = &localSnapshot;
+    }
+    if (!params)
+        return moduleIds;
+    // 与 resolveParamRefs 使用同一语法；__sub__ 的值由订阅路径单独求值，
+    // 但其文本同样可能包含模块引用，故也必须形成上游依赖。
+    static const QRegularExpression referencePattern(
+        QStringLiteral(R"(\{(\d+)(?:\.[^{}]+)?\})"));
+    for (auto it = params->cbegin(); it != params->cend(); ++it) {
+        const QString &key = it.key();
+        // 原因/说明字段可能回显解析后的错误原文，不能作为配置依赖再次参与排序。
+        if (isNodeReasonKey(key))
+            continue;
+        const QVariant &value = it.value();
+        if (value.typeId() != QMetaType::QString)
+            continue;
+        auto matches = referencePattern.globalMatch(value.toString());
+        while (matches.hasNext()) {
+            bool ok = false;
+            const int moduleId = matches.next().captured(1).toInt(&ok);
+            if (ok && moduleId > 0)
+                moduleIds.insert(moduleId);
+        }
+    }
+    return moduleIds;
+}
+
+bool FlowExecutor::validateParamReferencesForExecution(NodeBase *node)
+{
+    if (!node)
+        return true;
+    static const QRegularExpression pattern(
+        QStringLiteral(R"(\{(\d+)(?:\.([^{}]+))?\})"));
+    for (const QString &key : node->getAllParamNames()) {
+        if (key.startsWith(QStringLiteral("__sub__")) || isNodeReasonKey(key))
+            continue;   // 订阅表达式由下面的 __sub__ 路径单独解析/校验。
+        const QVariant value = node->getParam(key);
+        if (value.typeId() != QMetaType::QString)
+            continue;
+        auto matches = pattern.globalMatch(value.toString());
+        while (matches.hasNext()) {
+            const QRegularExpressionMatch match = matches.next();
+            bool idOk = false;
+            const int sourceModuleId = match.captured(1).toInt(&idOk);
+            const QString field = match.captured(2).trimmed().isEmpty()
+                ? QStringLiteral("value") : match.captured(2).trimmed();
+            NodeBase *source = m_nodesByModuleId.value(sourceModuleId, nullptr);
+            QString reason;
+            if (!idOk || sourceModuleId <= 0 || !source) {
+                reason = QStringLiteral("引用的模块 %1 不存在或已删除")
+                             .arg(match.captured(1));
+            } else if (source == node) {
+                reason = QStringLiteral("节点不能引用自身：%1").arg(match.captured(0));
+            } else {
+                bool sourceSucceededThisRound = false;
+                bool fieldValid = false;
+                {
+                    QMutexLocker cacheLock(&m_graphCacheMutex);
+                    sourceSucceededThisRound =
+                        m_roundReferenceableModules.contains(sourceModuleId);
+                    // m_roundModuleVars 是节点成功发布的完整本轮变量表：
+                    // 既有 expression/loopCount，也有 value、iteration 与 elapsedMs 等
+                    // 执行后注入字段。失败/跳过节点已从该表与成功集合移除。
+                    fieldValid = m_roundModuleVars.value(sourceModuleId)
+                                     .value(field).isValid();
+                }
+                if (!sourceSucceededThisRound || !fieldValid) {
+                    reason = QStringLiteral("引用的模块 %1 本轮尚无有效字段「%2」")
+                                 .arg(source->fullName(), field);
+                }
+            }
+            if (!reason.isEmpty()) {
+                const QString message = QStringLiteral("节点 %1 的参数 %2 引用无效：%3（原文 %4）")
+                                            .arg(node->fullName(), key, reason, match.captured(0));
+                node->setParam(QStringLiteral("lastError"), message);
+                emit executionError(message, controlSignalSession());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void FlowExecutor::rebuildParamReferenceIndexLocked(const QList<NodeBase *> &liveNodes)
+{
+    m_paramReferenceConsumers.clear();
+    for (NodeBase *node : liveNodes) {
+        if (!node)
+            continue;
+        const QSet<int> references = referencedModuleIds(node);
+        for (int sourceModuleId : references) {
+            NodeBase *source = m_nodesByModuleId.value(sourceModuleId, nullptr);
+            if (source && source != node)
+                m_paramReferenceConsumers[source].insert(node);
+        }
+    }
+}
+
+quint64 FlowExecutor::parameterReferenceRevision(const QList<NodeBase *> &nodes) const
+{
+    quint64 revision = 1469598103934665603ULL;
+    for (NodeBase *node : nodes) {
+        if (!node)
+            continue;
+        // 只混合参数内核修订号，不复制/序列化参数值。任何表达式编辑都会推进修订号；
+        // 误触发一次重建比漏掉新依赖导致读到旧值更安全。
+        const quint64 nodeRevision =
+            ThreadSafeParams::configurationRevision(node->paramCore());
+        revision ^= nodeRevision + 0x9e3779b97f4a7c15ULL
+            + (revision << 6) + (revision >> 2);
+    }
+    return revision;
 }
 
 QString FlowExecutor::resolveParamRefs(const QString &raw) const
@@ -2657,14 +2974,30 @@ void FlowExecutor::executeLoop(NodeBase *loopNode, int loopCount)
             }
         }
         for (NodeBase *bn : body) {
+            bool hasExternalInput = false;
             const auto incIt = m_incoming.constFind(bn);
-            if (incIt == m_incoming.cend()) continue;
-            bool externalIn = false;
-            for (MyProject::Connection *c : *incIt) {
-                NodeBase *src = c ? c->getSourceNode() : nullptr;
-                if (src && !bodySet.contains(src)) { externalIn = true; break; }
+            if (incIt != m_incoming.cend()) {
+                for (MyProject::Connection *c : *incIt) {
+                    NodeBase *src = c ? c->getSourceNode() : nullptr;
+                    if (src && !bodySet.contains(src)) {
+                        hasExternalInput = true;
+                        break;
+                    }
+                }
             }
-            if (externalIn) m_activeNodes.insert(bn);
+            bool hasInternalReference = false;
+            for (int sourceModuleId : referencedModuleIds(bn)) {
+                NodeBase *src = m_nodesByModuleId.value(sourceModuleId, nullptr);
+                if (!src || src == bn)
+                    continue;   // 缺失/自引用由执行前校验显式失败。
+                if (bodySet.contains(src))
+                    hasInternalReference = true;
+                else
+                    hasExternalInput = true;
+            }
+            // 有同体引用时必须等引用源执行后激活；仅有体外输入的边界节点直接放行。
+            if (hasExternalInput && !hasInternalReference)
+                m_activeNodes.insert(bn);
         }
 
         // 迭代开始：暂停 / 停止检查（P5 取消语义）
@@ -2692,16 +3025,7 @@ void FlowExecutor::executeLoop(NodeBase *loopNode, int loopCount)
 
             if (!m_activeNodes.contains(bn)) {
                 // 跳过未激活分支：清空输出与缓存，避免下游误用旧数据（E2/E5/P2）
-                for (int p = 0; p < bn->outputPorts().size(); ++p)
-                    bn->setOutputData(p, QSharedPointer<DataObject>());
-                {
-                    // S1 Stage 1b：循环体内跳过分支的清理同样入锁
-                    QMutexLocker cacheLock(&m_graphCacheMutex);
-                    m_nodeData[bn].clear();
-                    m_nodeOutputVars[bn->moduleId()].clear();
-                    m_validOutputs.remove(bn);   // E2：同上，清空输出即撤销"可复用"标记
-                }
-                recordNodeSkipped(bn, QStringLiteral("分支未激活"));
+                skipInactiveBranch(bn);
                 continue;
             }
             executeNode(bn, false);
@@ -2965,21 +3289,44 @@ bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
     // 经 executeLoop 调度；若它同时是子流程成员，直接再执行一次就会多跑一遍
     // （实测 loopCount=2 的循环体节点执行 3 次 = 2 次迭代 + 1 次成员直调）。
     // 与 executeLoop 的 nestedBodyNodes 同口径：这里跳过，统一由内层 LoopNode 调度。
-    QSet<NodeBase *> innerLoopBodies;
+    QHash<NodeBase *, QList<LoopNode *>> innerLoopOwners;
     for (NodeBase *m : memIt.value()) {
-        if (qobject_cast<LoopNode *>(m)) {
-            for (NodeBase *ib : collectLoopBody(m))
-                innerLoopBodies.insert(ib);
+        if (LoopNode *loop = qobject_cast<LoopNode *>(m)) {
+            for (NodeBase *ib : collectLoopBody(loop))
+                innerLoopOwners[ib].append(loop);
         }
     }
+
+    // 每次调用都从“仅入口激活”开始：同一执行器连续调用、两个调用点共用同一份
+    // 成员定义时，上一轮选中的支路不能继续保持激活。入口数据已在上面喂入。
+    for (NodeBase *member : memIt.value())
+        m_activeNodes.remove(member);
+    m_activeNodes.insert(inputNode);
+    QSet<LoopNode *> dispatchedInnerLoops;
 
     m_subFlowCallStack.append(name);
     bool aborted = false;
     for (NodeBase *bn : memIt.value()) {
-        if (innerLoopBodies.contains(bn)) {
+        const auto ownerIt = innerLoopOwners.constFind(bn);
+        bool alreadyScheduledByLoop = false;
+        if (ownerIt != innerLoopOwners.cend()) {
+            for (LoopNode *owner : ownerIt.value()) {
+                if (dispatchedInnerLoops.contains(owner)) {
+                    alreadyScheduledByLoop = true;
+                    break;
+                }
+            }
+        }
+        if (alreadyScheduledByLoop) {
             // 已由上面的 LoopNode::executeLoop 逐次执行。这里只排除成员遍历的第二次直调，
             // 不能再记一次 nodeSkipped：那会在成功结果之后把 runAborted/结果状态改回“跳过”，
             // 并虚增 skipped 统计、把结果表和画布从成功覆盖成跳过。
+            continue;
+        }
+        if (!m_activeNodes.contains(bn)) {
+            // 条件未选中的成员（包括未执行循环的循环体）必须清空旧输出与变量，
+            // 不能因为它属于 innerLoopBodies 就静默保留上一轮结果。
+            skipInactiveBranch(bn);
             continue;
         }
         // 成员边界处理暂停/停止（P5 同循环体；真停稳才上报 executionParked）
@@ -3003,6 +3350,7 @@ bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
         // 成员内的循环节点：其循环体由内层自行调度（嵌套语义同 executeLoop）
         if (LoopNode *inner = qobject_cast<LoopNode *>(bn)) {
             executeLoop(inner, qMax(1, bn->getParam(QStringLiteral("loopCount")).toInt()));
+            dispatchedInnerLoops.insert(inner);
         }
         {
             QMutexLocker l(&m_mutex);
@@ -3232,8 +3580,27 @@ void FlowExecutor::recordNodeSkipped(NodeBase *node, const QString &reason)
     // 跳过 = 第三态（2026-10-28 P3-14）：画布琥珀表示"本轮未执行"，不是绿（成功）
     node->resetRoundState();   // 本轮跳过：不得沿用上一轮的 NG 态
     node->setRunAborted(true);
-    emit nodeSkipped(QPointer<NodeBase>(node), reason,
+    emit nodeSkipped(node, reason,
                      m_executionGeneration.load(std::memory_order_acquire));
+}
+
+void FlowExecutor::skipInactiveBranch(NodeBase *node)
+{
+    if (!node)
+        return;
+    // 显式传播空值：只清执行器缓存不够，propagateData 在缓存缺项时会回落到端口，
+    // 因此所有逻辑输出端口也必须一起清空。
+    for (int port = 0; port < node->logicalOutputPortCount(); ++port)
+        node->setOutputData(port, QSharedPointer<DataObject>());
+    {
+        QMutexLocker cacheLock(&m_graphCacheMutex);
+        m_nodeData[node].clear();
+        m_nodeOutputVars[node->moduleId()].clear();
+        m_roundModuleVars.remove(node->moduleId());
+        m_roundReferenceableModules.remove(node->moduleId());
+        m_validOutputs.remove(node);
+    }
+    recordNodeSkipped(node, QStringLiteral("分支未激活"));
 }
 
 void FlowExecutor::recordRoundFinished(qint64 roundMs)
@@ -3276,6 +3643,9 @@ bool FlowExecutor::beginLocalExecution()
         || m_runContext->state() == ExecutionState::Running
         || m_runContext->state() == ExecutionState::Paused)
         return false;
+    if (m_abandoned.load(std::memory_order_acquire)
+        || m_runContext->state() == ExecutionState::Error)
+        return false;
     ++m_localExecutionCount;
     return true;
 }
@@ -3298,7 +3668,21 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
     // 与 worker 轮/手工执行/预览统一闸门：本地执行期间不得再起轮，反之亦然。
     if (!beginLocalExecution())
         return;
-    const auto localExecutionGuard = qScopeGuard([this] { endLocalExecution(); });
+    // 仅“执行到此/从此处执行”需要让循环/子流程内部的 Running/Paused 检查按本次
+    // 同步操作工作；预览、单算子和本地全部运行不经过这里，状态语义保持原样。
+    const ExecutionState stateBeforeLocal = m_runContext->state();
+    const bool restoreIdleOrStopped = stateBeforeLocal == ExecutionState::Idle
+        || stateBeforeLocal == ExecutionState::Stopped;
+    m_userStopRequested.store(false, std::memory_order_release);
+    setRunState(ExecutionState::Running);
+    const auto localExecutionGuard = qScopeGuard([this, stateBeforeLocal, restoreIdleOrStopped] {
+        if (restoreIdleOrStopped
+            && m_runContext->state() == ExecutionState::Running
+            && !m_userStopRequested.load(std::memory_order_acquire)) {
+            setRunState(stateBeforeLocal);
+        }
+        endLocalExecution();
+    });
 
     // S1：同步执行同样走快照（UI 线程单发；持快照期间删除走墓碑，函数返回即释放）。
     // 段二：借面改走存活控制块（同族同面）；未借到（亡/未绑）＝与「无起点」同形：静默返回。
@@ -3320,14 +3704,25 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
     beginRoundParameterSnapshot(nodes);
     m_executionGeneration.fetch_add(1, std::memory_order_acq_rel);
     QList<NodeBase *> sorted;
+    QString topologyError;
     {
         QMutexLocker cacheLock(&m_graphCacheMutex);
         applyPendingCachePurgesLocked();   // S1 Stage 1b：同步执行入口同样消费待清理登记
         rebuildIncomingIndex(nodes, graphSnapshot.snapshot().connections);
+        m_graphParameterRevision = parameterReferenceRevision(nodes);
         if (!topologicalSort(nodes, sorted))
-            return;
-        m_cachedSortedNodes = sorted;
-        m_graphStructureDirty = false;
+            topologyError = QStringLiteral(
+                "局部执行到此处失败：画布连线、逻辑订阅或文本参数引用形成循环依赖。");
+        else {
+            m_cachedSortedNodes = sorted;
+            m_graphStructureDirty = false;
+        }
+    }
+    if (!topologyError.isEmpty()) {
+        qWarning().noquote() << topologyError;
+        emit executionError(topologyError, controlSignalSession());
+        m_lastNodeSuccess = false;
+        return;
     }
     collectSubFlowBodies(subFlowDefs, nodes);
 
@@ -3344,6 +3739,8 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
             if (src && src != n)
                 walkUp(src);
         }
+        for (int sourceModuleId : referencedModuleIds(n))
+            walkUp(m_nodesByModuleId.value(sourceModuleId, nullptr));
         const auto it = m_incoming.constFind(n);
         if (it == m_incoming.cend())
             return;
@@ -3353,10 +3750,62 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
         }
     };
     walkUp(endNode);
+    {
+        // 集合内节点必须重新产出本轮值；先撤销上一次局部执行的“本轮已执行”标记，
+        // 防止拓扑/激活异常时引用校验把旧值当成本轮值。集合外边界上游不在此列，
+        // executeFrom 允许显式复用其最近有效输出。
+        QMutexLocker cacheLock(&m_graphCacheMutex);
+        for (NodeBase *node : keep) {
+            if (node) {
+                m_roundModuleVars.remove(node->moduleId());
+                m_roundReferenceableModules.remove(node->moduleId());
+            }
+        }
+    }
+    activateLocalRoots(sorted, keep, nullptr);
+
+    // 控制节点内联调度的成员不能再被局部拓扑遍历直调一次：
+    // executeLoop/executeSubFlow 已按迭代/成员顺序执行它们。这里只登记“所属控制节点
+    // 也在本次 keep 中”的成员；若用户从循环体/子流程成员本身开始 executeFrom，
+    // 所属 LoopNode/调用点不在 keep，仍按普通起点执行，不被误排除。
+    QHash<NodeBase *, QList<NodeBase *>> inlineOwners;
+    for (NodeBase *controlNode : keep) {
+        if (LoopNode *loopNode = qobject_cast<LoopNode *>(controlNode)) {
+            for (NodeBase *bodyNode : collectLoopBody(loopNode))
+                inlineOwners[bodyNode].append(loopNode);
+        } else if (SubFlowNode *caller = qobject_cast<SubFlowNode *>(controlNode)) {
+            const QString name = caller->getParam(QStringLiteral("subFlowName")).toString().trimmed();
+            for (NodeBase *member : m_subFlowMembers.value(name))
+                inlineOwners[member].append(caller);
+        }
+    }
+    QSet<NodeBase *> dispatchedControls;
 
     for (NodeBase *node : sorted) {
         if (!keep.contains(node))
             continue;
+        const auto ownerIt = inlineOwners.constFind(node);
+        if (ownerIt != inlineOwners.cend()) {
+            bool ownerWillSchedule = false;
+            for (NodeBase *owner : ownerIt.value()) {
+                if (dispatchedControls.contains(owner) || m_activeNodes.contains(owner)) {
+                    ownerWillSchedule = true;
+                    break;
+                }
+            }
+            if (ownerWillSchedule) {
+                // 调用点可能排在无连线成员之后：尚未派发不等于不执行，
+                // 此时必须留给它稍后内联调度，不能提前清值或记跳过。
+                continue;
+            }
+            // 所属循环/调用点本次未激活（例如条件未选中）：内部成员不能保留旧输出。
+            skipInactiveBranch(node);
+            continue;
+        }
+        if (!m_activeNodes.contains(node)) {
+            skipInactiveBranch(node);
+            continue;
+        }
         // keep 已沿画布连线和逻辑订阅展开：若终点是子流程成员，其内部上游也在集合中，
         // 必须按拓扑序一起执行，不能再按“由调用点内联调度”跳过。对外部调用点执行
         // executeUpTo(caller) 时，成员不在 keep 中，仍只执行 caller 并由它内联整段定义。
@@ -3367,6 +3816,14 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
             || m_abandoned.load(std::memory_order_acquire))
             break;
         executeNode(node, node == endNode);
+        if (!m_lastNodeAborted)
+            activateDownstream(node);
+        // 与 worker 主循环一致：LoopNode 只执行一次迭代变量/节点本体，循环体由
+        // executeLoop 调度；局部 executeUpTo 也不能只跑 LoopNode 而漏掉 body。
+        if (LoopNode *loopNode = qobject_cast<LoopNode *>(node)) {
+            executeLoop(loopNode, qMax(1, node->getParam(QStringLiteral("loopCount")).toInt()));
+        }
+        dispatchedControls.insert(node);
         if (m_lastNodeAborted
             || m_userStopRequested.load(std::memory_order_acquire)
             || m_abandoned.load(std::memory_order_acquire))
@@ -3380,7 +3837,8 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
     // · 节点记录当场刷库，否则会被拖到下一轮一起提交、时间戳被记成下一轮。
     m_roundHadFailure = false;
     m_roundAborted = false;
-    m_userStopRequested.store(false, std::memory_order_relaxed);
+    // 本次若收到停止，保留请求位供 localExecutionGuard 保持 Stopped；
+    // 下一次 startExecution/局部入口会在确认可启动后清除，不会跨轮误中止。
     flushPendingResults();
 }
 
@@ -3395,7 +3853,19 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     // 与 executeUpTo 同一闸门。
     if (!beginLocalExecution())
         return;
-    const auto localExecutionGuard = qScopeGuard([this] { endLocalExecution(); });
+    const ExecutionState stateBeforeLocal = m_runContext->state();
+    const bool restoreIdleOrStopped = stateBeforeLocal == ExecutionState::Idle
+        || stateBeforeLocal == ExecutionState::Stopped;
+    m_userStopRequested.store(false, std::memory_order_release);
+    setRunState(ExecutionState::Running);
+    const auto localExecutionGuard = qScopeGuard([this, stateBeforeLocal, restoreIdleOrStopped] {
+        if (restoreIdleOrStopped
+            && m_runContext->state() == ExecutionState::Running
+            && !m_userStopRequested.load(std::memory_order_acquire)) {
+            setRunState(stateBeforeLocal);
+        }
+        endLocalExecution();
+    });
 
     // S1：同步执行同样走快照（UI 线程单发；持快照期间删除走墓碑，函数返回即释放）。
     // 段二：借面改走存活控制块（同族同面）；未借到（亡/未绑）＝与「无起点」同形：静默返回。
@@ -3417,14 +3887,25 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     beginRoundParameterSnapshot(nodes);
     m_executionGeneration.fetch_add(1, std::memory_order_acq_rel);
     QList<NodeBase *> sorted;
+    QString topologyError;
     {
         QMutexLocker cacheLock(&m_graphCacheMutex);
         applyPendingCachePurgesLocked();   // S1 Stage 1b：同步执行入口同样消费待清理登记
         rebuildIncomingIndex(nodes, graphSnapshot.snapshot().connections);
+        m_graphParameterRevision = parameterReferenceRevision(nodes);
         if (!topologicalSort(nodes, sorted))
-            return;
-        m_cachedSortedNodes = sorted;
-        m_graphStructureDirty = false;
+            topologyError = QStringLiteral(
+                "局部从此处执行失败：画布连线、逻辑订阅或文本参数引用形成循环依赖。");
+        else {
+            m_cachedSortedNodes = sorted;
+            m_graphStructureDirty = false;
+        }
+    }
+    if (!topologyError.isEmpty()) {
+        qWarning().noquote() << topologyError;
+        emit executionError(topologyError, controlSignalSession());
+        m_lastNodeSuccess = false;
+        return;
     }
     collectSubFlowBodies(subFlowDefs, nodes);
 
@@ -3445,6 +3926,11 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
                 }
             }
         }
+        const auto referenceIt = m_paramReferenceConsumers.constFind(n);
+        if (referenceIt != m_paramReferenceConsumers.cend()) {
+            for (NodeBase *consumer : *referenceIt)
+                walkDown(consumer);
+        }
         const auto it = m_outgoing.constFind(n);
         if (it == m_outgoing.cend())
             return;
@@ -3454,6 +3940,32 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
         }
     };
     walkDown(startNode);
+    {
+        QMutexLocker cacheLock(&m_graphCacheMutex);
+        for (NodeBase *node : keep) {
+            if (node) {
+                m_roundModuleVars.remove(node->moduleId());
+                m_roundReferenceableModules.remove(node->moduleId());
+            }
+        }
+    }
+    activateLocalRoots(sorted, keep, startNode);
+
+    // 与 executeUpTo 同口径：仅当控制节点也在本次下游集合中时，其内部成员已由
+    // executeLoop/executeSubFlow 内联执行，拓扑遍历不得重复直调。从成员自身开始时
+    // 控制节点不在 keep，成员仍由下面的普通局部路径执行。
+    QHash<NodeBase *, QList<NodeBase *>> inlineOwners;
+    for (NodeBase *controlNode : keep) {
+        if (LoopNode *loopNode = qobject_cast<LoopNode *>(controlNode)) {
+            for (NodeBase *bodyNode : collectLoopBody(loopNode))
+                inlineOwners[bodyNode].append(loopNode);
+        } else if (SubFlowNode *caller = qobject_cast<SubFlowNode *>(controlNode)) {
+            const QString name = caller->getParam(QStringLiteral("subFlowName")).toString().trimmed();
+            for (NodeBase *member : m_subFlowMembers.value(name))
+                inlineOwners[member].append(caller);
+        }
+    }
+    QSet<NodeBase *> dispatchedControls;
 
     // 末节点判定的修正：isLastNode 只用来决定"是否把执行结果推到预览"，
     // 它应当是**本次实际执行的最后一个节点**（keep 集合的末端），而不是整张图的拓扑末端。
@@ -3461,13 +3973,32 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     // 结果算完了但预览不刷新（表现为"点了没反应"）。
     NodeBase *lastKept = nullptr;
     for (NodeBase *node : sorted) {
-        if (keep.contains(node))
-            lastKept = node;
+        if (!keep.contains(node) || inlineOwners.contains(node))
+            continue;
+        lastKept = node;
     }
 
     for (NodeBase *node : sorted) {
         if (!keep.contains(node))
             continue;
+        const auto ownerIt = inlineOwners.constFind(node);
+        if (ownerIt != inlineOwners.cend()) {
+            bool ownerWillSchedule = false;
+            for (NodeBase *owner : ownerIt.value()) {
+                if (dispatchedControls.contains(owner) || m_activeNodes.contains(owner)) {
+                    ownerWillSchedule = true;
+                    break;
+                }
+            }
+            if (ownerWillSchedule)
+                continue;
+            skipInactiveBranch(node);
+            continue;
+        }
+        if (!m_activeNodes.contains(node)) {
+            skipInactiveBranch(node);
+            continue;
+        }
         // 与 executeUpTo 同口径：startNode 是成员时，keep 已沿内部边/订阅包含其下游，
         // 不能把这些成员留给并不会在本次局部遍历中出现的调用点调度。
         // OP-033：与 executeUpTo 同一中止边界。停止发生在起点或上游节点时，
@@ -3476,6 +4007,13 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
             || m_abandoned.load(std::memory_order_acquire))
             break;
         executeNode(node, node == lastKept);
+        if (!m_lastNodeAborted)
+            activateDownstream(node);
+        // 同 executeUpTo/worker：局部从 LoopNode 或其上游重算也必须执行循环体。
+        if (LoopNode *loopNode = qobject_cast<LoopNode *>(node)) {
+            executeLoop(loopNode, qMax(1, node->getParam(QStringLiteral("loopCount")).toInt()));
+        }
+        dispatchedControls.insert(node);
         if (m_lastNodeAborted
             || m_userStopRequested.load(std::memory_order_acquire)
             || m_abandoned.load(std::memory_order_acquire))
@@ -3487,7 +4025,7 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     // 局部执行不写轮级标志、也不与下一轮混批（P2-B，同 executeUpTo）
     m_roundHadFailure = false;
     m_roundAborted = false;
-    m_userStopRequested.store(false, std::memory_order_relaxed);
+    // 同 executeUpTo：保留本次停止请求到守卫完成状态恢复。
     flushPendingResults();
 }
 
@@ -3532,6 +4070,7 @@ void FlowExecutor::invalidateDownstreamOf(NodeBase *startNode)
             graphSnapshot = captureViaAliveBlock(blockCopy);
             if (graphSnapshot.isHeld()) {
                 const QList<NodeBase *> &snapNodes = graphSnapshot.snapshot().nodes;
+                beginRoundParameterSnapshot(snapNodes);
                 rebuildIncomingIndex(snapNodes, graphSnapshot.snapshot().connections);
                 QList<NodeBase *> sorted;
                 if (topologicalSort(snapNodes, sorted))

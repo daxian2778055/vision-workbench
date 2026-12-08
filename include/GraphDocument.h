@@ -121,6 +121,30 @@ inline int moduleIdForUid(const GraphDocument &doc, const NodeUid &uid)
     return doc.legacyModuleIds.value(uid, 0);
 }
 
+/// 参数原文中的旧模块号引用：{模块号} / {模块号.字段}。
+/// 只提取数字模块引用，{global.名称} 不属于节点间依赖。
+inline QSet<int> referencedModuleIds(const GraphNode &node)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral(R"(\{(\d+)(?:\.[^{}]+)?\})"));
+    QSet<int> moduleIds;
+    for (auto it = node.params.constBegin(); it != node.params.constEnd(); ++it) {
+        // 与 NodeResultFields.h 的 isNodeReasonKey 同口径；domain 头不得依赖 UI/节点层。
+        if (it.key() == QLatin1String("lastError") || it.key().endsWith(QLatin1String("Note")))
+            continue;
+        if (!it.value().isString())
+            continue;
+        auto matches = pattern.globalMatch(it.value().toString());
+        while (matches.hasNext()) {
+            bool ok = false;
+            const int moduleId = matches.next().captured(1).toInt(&ok);
+            if (ok && moduleId > 0)
+                moduleIds.insert(moduleId);
+        }
+    }
+    return moduleIds;
+}
+
 inline NodeUid addNode(GraphDocument &doc, QString typeId, int moduleId, QString name,
                        QJsonObject params = {}, QPointF pos = {})
 {
@@ -369,6 +393,21 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
         }
     }
 
+    // 文本参数引用与订阅共用“模块号必须存在”的事实源；数字花括号保留给模块引用。
+    for (const auto &n : doc.nodes) {
+        const QSet<int> references = referencedModuleIds(n);
+        for (int sourceModuleId : references) {
+            const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
+            if (sourceUid.isEmpty() || !node(doc, sourceUid)) {
+                add(IssueCode::InvalidBinding, n.uid,
+                    QStringLiteral("参数引用的模块 %1 不存在").arg(sourceModuleId));
+            } else if (sourceUid == n.uid) {
+                add(IssueCode::InvalidCycle, n.uid,
+                    QStringLiteral("节点不能通过参数引用自身"));
+            }
+        }
+    }
+
     // 逻辑订阅绑定：{slot, sourceModuleId, sourcePort}。模块号必须能解析到当前 uid，
     // 槽位必须落在逻辑区，源端口必须存在；否则新核无法建立完整依赖图。
     for (const auto &n : doc.nodes) {
@@ -419,6 +458,11 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
                 if (indegree.contains(n.uid) && indegree.contains(sourceUid))
                     indegree[n.uid] += 1;
             }
+            for (int sourceModuleId : referencedModuleIds(n)) {
+                const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
+                if (sourceUid != n.uid && indegree.contains(n.uid) && indegree.contains(sourceUid))
+                    indegree[n.uid] += 1;
+            }
         }
         bool progressed = true;
         while (progressed) {
@@ -435,6 +479,13 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
                                 doc, b.value(QStringLiteral("sourceModuleId")).toInt(-1));
                             if (sourceUid == it.key() && indegree.contains(target.uid))
                                 --indegree[target.uid];
+                        }
+                        for (int sourceModuleId : referencedModuleIds(target)) {
+                            const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
+                            if (sourceUid != target.uid && sourceUid == it.key()
+                                && indegree.contains(target.uid)) {
+                                --indegree[target.uid];
+                            }
                         }
                     }
                     it = indegree.erase(it);

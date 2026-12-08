@@ -14,8 +14,14 @@
 namespace vfp::domain {
 
 struct RoundResult {
+    /// 一次获受理的运行会话对应一个随机 UUID；跨进程、重建执行器与重启不重号。
+    /// 空 runId 与 roundId=0 表示没有轮次上下文（例如同步局部执行）。
     QString runId;
+    /// 本次 run 内从 1 开始的轮序号；与 executorSequence 是不同维度。
     quint64 roundId = 0;
+    /// 执行器生命周期内单调递增的序号，供 FlowRoundSnapshot.sequence 和既有
+    /// {round.sequence} 通信字段使用；0 表示手工构造未提供，machineValues 回退 roundId。
+    quint64 executorSequence = 0;
     QString flowName;
     QDateTime finishedAt;
     bool passed = false;      ///< 仅算法/工件结果，不含发送回执
@@ -59,6 +65,7 @@ inline RoundResult makeRoundResult(const QString &runId, quint64 roundId,
     RoundResult result;
     result.runId = runId;
     result.roundId = roundId;
+    result.executorSequence = roundId;   // 纯领域手工构造默认两者相同；生产执行器显式覆盖
     result.flowName = flowName;
     result.finishedAt = QDateTime::currentDateTimeUtc();
     result.passed = algorithmPassed;
@@ -87,6 +94,7 @@ inline RoundResult makeRoundResultFromPayload(const QString &runId, quint64 roun
     RoundResult result;
     result.runId = runId;
     result.roundId = roundId;
+    result.executorSequence = roundId;   // 同上：兼容既有纯值调用方，不猜测额外执行器序号
     result.flowName = flowName;
     result.finishedAt = QDateTime::currentDateTimeUtc();
     result.passed = algorithmPassed;
@@ -111,7 +119,9 @@ inline QVariantMap machineValues(const RoundResult &result)
     for (auto it = result.values.constBegin(); it != result.values.constEnd(); ++it)
         values.insert(it.key(), it.value());
     values.insert(QStringLiteral("flow.name"), result.flowName);
-    values.insert(QStringLiteral("round.sequence"), QVariant::fromValue(result.roundId));
+    values.insert(QStringLiteral("round.sequence"),
+                  QVariant::fromValue(result.executorSequence > 0
+                                          ? result.executorSequence : result.roundId));
     values.insert(QStringLiteral("round.algorithmPassed"), result.passed);
     return values;
 }

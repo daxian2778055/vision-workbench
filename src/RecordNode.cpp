@@ -3,6 +3,7 @@
 #include "Port.h"
 #include "PortDataType.h"
 #include "AppDatabase.h"
+#include "FlowExecutor.h"
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QSignalBlocker>
@@ -51,7 +52,18 @@ void RecordNode::run(bool /*autoSwitch*/)
     // 检测结果就静默消失了（现场只能靠翻 crash.log 发现少了记录）。
     // 现在按本仓判红契约处理：moduleStatus=false + lastError 原因，由基类作废输出、
     // 执行器把原因推给结果面板/CSV（见 include/NodeResultFields.h 的 U-18 口径）。
-    if (!AppDatabase::instance()->saveInspectionResult(flowName, nodeName, passed, valueStr)) {
+    // 轮次身份由执行器在首个节点前发布；脱离执行器的预览/手工/局部执行返回空值，
+    // 数据库写 NULL，不能把这些行伪造成某一轮检测。RecordNode 仍是独立即时写入，
+    // 不并入执行器轮末批次，也不改变其“写库失败立即判节点失败”的既有语义。
+    QString runId;
+    quint64 roundId = 0;
+    if (FlowExecutor *executor = ownerExecutor()) {
+        const auto identity = executor->currentRoundIdentity();
+        runId = identity.runId;
+        roundId = identity.roundId;
+    }
+    if (!AppDatabase::instance()->saveInspectionResult(flowName, nodeName, passed, valueStr,
+                                                       runId, roundId)) {
         m_params[QStringLiteral("moduleStatus")] = false;
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("检测结果未写入数据库(%1/%2): %3")

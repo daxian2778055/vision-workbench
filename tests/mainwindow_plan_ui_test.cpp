@@ -28,6 +28,7 @@
 #include "FlowExecutor.h"
 #include "FlowExecutorToken.h"
 #include "FlowScene.h"
+#include "DataObject.h"
 #include "FormulaNode.h"
 #include "GlobalVariableManager.h"
 #include "GlobalTriggerManager.h"
@@ -130,6 +131,7 @@ private slots:
     void concurrentOutOfOrderImageGenerationsAreFiltered();
     void realProjectSwitchRejectsStaleRoundAndKeepsNewFlowResult();
     void projectSwitchWithMultipleExecutorsDiscardsAllOldRounds();
+    void savedProjectContextMenuRequestsExecuteOnlyRequestedSubgraph();
 
 private:
     // 构造函数是测试私有权限；直接在本友元测试类里 new/delete，避免 make_unique
@@ -1690,6 +1692,121 @@ void MainWindowPlanUiTest::projectSwitchWithMultipleExecutorsDiscardsAllOldRound
         QCOMPARE(firstGuard.data(), newExecutor);
     if (!secondGuard.isNull())
         QCOMPARE(secondGuard.data(), newExecutor);
+}
+
+void MainWindowPlanUiTest::savedProjectContextMenuRequestsExecuteOnlyRequestedSubgraph()
+{
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+    const QString projectPath = workspace.filePath(QStringLiteral("context-local.vfp"));
+
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowScene *scene = m_window->activeExecutorForDiagnostics()->flowScene();
+    QVERIFY(scene);
+    auto *source = adoptBlockingFormula(scene, 7701, QStringLiteral("2"));
+    auto *mid = adoptBlockingFormula(scene, 7702,
+                                     QStringLiteral("{%1.value} + 1").arg(7701));
+    auto *sink = adoptBlockingFormula(scene, 7703,
+                                      QStringLiteral("{%1.value} * 3").arg(7702));
+    auto *other = adoptBlockingFormula(scene, 7711, QStringLiteral("40"));
+    auto *outside = adoptBlockingFormula(scene, 7712,
+                                         QStringLiteral("{%1.value} + 1").arg(7711));
+    QVERIFY(source && mid && sink && other && outside);
+    QVERIFY(scene->createConnection(source->outputPorts().first(),
+                                   mid->inputPorts().first(), true));
+    QVERIFY(scene->createConnection(mid->outputPorts().first(),
+                                   sink->inputPorts().first(), true));
+    QVERIFY(scene->createConnection(other->outputPorts().first(),
+                                   outside->inputPorts().first(), true));
+    // 文本引用与画布依赖同时存在时只应形成一条逻辑边；保存重载不能丢引用原文。
+    ProjectManager manager;
+    QVERIFY(manager.saveProject(projectPath, {scene}));
+    // 关闭并删除窗口；旧场景指针不得跨重载继续使用。
+    cleanup();
+
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QCoreApplication::processEvents();
+    QVERIFY2(m_window->loadProjectForUiSmoke(projectPath), "保存后的工程重载失败");
+    FlowScene *loadedScene = m_window->activeExecutorForDiagnostics()->flowScene();
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(loadedScene && executor);
+    QCOMPARE(m_window->currentFlowScene(), loadedScene);
+    QVERIFY2(executor->getState() != ExecutionState::Running
+                 && executor->getState() != ExecutionState::Paused,
+             qPrintable(QStringLiteral("局部请求前执行器状态=%1")
+                            .arg(static_cast<int>(executor->getState()))));
+    QStringList localErrors;
+    QObject::connect(executor, &FlowExecutor::executionError, m_window,
+                     [&localErrors](const QString &message) { localErrors << message; },
+                     Qt::DirectConnection);
+
+    QHash<int, NodeBase *> nodes;
+    for (int moduleId : {7701, 7702, 7703, 7711, 7712}) {
+        NodeBase *node = loadedScene->nodeByModuleId(moduleId);
+        QVERIFY2(node, qPrintable(QStringLiteral("重载后缺少模块 %1").arg(moduleId)));
+        nodes.insert(moduleId, node);
+    }
+    QCOMPARE(nodes.value(7702)->getParam(QStringLiteral("expression")).toString(),
+             QStringLiteral("{7701.value} + 1"));
+
+    QHash<int, int> successRuns;
+    QHash<int, int> attemptedRuns;
+    QHash<int, int> skippedNodes;
+    const auto connection = QObject::connect(
+        executor, &FlowExecutor::nodeExecuted, m_window,
+        [&successRuns, &attemptedRuns](QPointer<NodeBase> node, bool ok, quint64) {
+            if (!node)
+                return;
+            ++attemptedRuns.insert(node->moduleId(), 0).value();
+            if (ok)
+                ++successRuns.insert(node->moduleId(), 0).value();
+        }, Qt::DirectConnection);
+    const auto skippedConnection = QObject::connect(
+        executor, &FlowExecutor::nodeSkipped, m_window,
+        [&skippedNodes](QPointer<NodeBase> node, const QString &, quint64) {
+            if (node)
+                ++skippedNodes.insert(node->moduleId(), 0).value();
+        }, Qt::DirectConnection);
+    const auto resetRuns = [&] {
+        successRuns.clear();
+        attemptedRuns.clear();
+        skippedNodes.clear();
+    };
+
+    // 真实场景请求 → MainWindow::executeToHereRequested → runWithBusyFeedback
+    // → executeUpTo。目标 sink 的画布/文本上游必须执行，独立链不得误跑。
+    const quint64 generationBeforeRequest = executor->executionGeneration();
+    QSignalSpy requestSpy(loadedScene, &FlowScene::executeToHereRequested);
+    loadedScene->requestExecuteToHere(nodes.value(7703));
+    QCOMPARE(requestSpy.count(), 1);
+    QVERIFY2(executor->executionGeneration() > generationBeforeRequest,
+             qPrintable(QStringLiteral("局部执行未推进代次；state=%1 errors=%2")
+                            .arg(static_cast<int>(executor->getState()))
+                            .arg(localErrors.join('|'))));
+    QVERIFY2(localErrors.isEmpty(), qPrintable(localErrors.join('\n')));
+    QCOMPARE(attemptedRuns.value(7701), 1);
+    QCOMPARE(successRuns.value(7701), 1);
+    QCOMPARE(successRuns.value(7702), 1);
+    QCOMPARE(successRuns.value(7703), 1);
+    QCOMPARE(successRuns.value(7711), 0);
+    QCOMPARE(successRuns.value(7712), 0);
+    QVERIFY(nodes.value(7703)->getOutputData(0));
+    QCOMPARE(nodes.value(7703)->getOutputData(0)->getData().toDouble(), 9.0);
+
+    // 从 mid 开始：mid/sink 执行；source 不在下游，独立链仍不执行。
+    resetRuns();
+    loadedScene->requestExecuteFromHere(nodes.value(7702));
+    QCOMPARE(successRuns.value(7701), 0);
+    QCOMPARE(successRuns.value(7702), 1);
+    QCOMPARE(successRuns.value(7703), 1);
+    QCOMPARE(successRuns.value(7711), 0);
+    QCOMPARE(successRuns.value(7712), 0);
+    QCOMPARE(nodes.value(7703)->getOutputData(0)->getData().toDouble(), 9.0);
+
+    QObject::disconnect(connection);
+    QObject::disconnect(skippedConnection);
 }
 
 QTEST_MAIN(MainWindowPlanUiTest)

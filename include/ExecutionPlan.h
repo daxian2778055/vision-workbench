@@ -97,6 +97,13 @@ inline ExecutionPlan compilePlan(const GraphDocument &doc,
             addDependency(sourceUid, n.uid);
             allBindings.append(PlanBinding{sourceUid, sourcePort, n.uid, slot, true});
         }
+        // 文本参数引用只构成排序依赖，不生成端口传播绑定（logicalSlot 保持 false
+        // 也不会被当成画布边，因为 plan.bindings 只用于校验，不驱动 propagateData）。
+        for (int sourceModuleId : referencedModuleIds(n)) {
+            const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
+            if (!sourceUid.isEmpty() && sourceUid != n.uid)
+                addDependency(sourceUid, n.uid);
+        }
     }
     QVector<NodeUid> order;
     QSet<NodeUid> done;

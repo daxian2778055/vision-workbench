@@ -15,6 +15,7 @@ private slots:
     void missingTypeIdRejected();
     void paramRefPreserved();
     void logicalSubscriptionIsPartOfPlan();
+    void textParameterReferenceIsOrderDependency();
     void planVersionFrozen();
 };
 
@@ -167,6 +168,35 @@ void PlanCompilerTest::logicalSubscriptionIsPartOfPlan()
     const ExecutionPlan cyclic = compilePlan(doc, w1Config());
     QVERIFY(!validatePlan(cyclic));
     QVERIFY(hasCode(cyclic, IssueCode::InvalidCycle));
+}
+
+void PlanCompilerTest::textParameterReferenceIsOrderDependency()
+{
+    GraphDocument doc;
+    const NodeUid consumer = addNode(doc, QStringLiteral("FormulaNode"), 101,
+                                     QStringLiteral("consumer"));
+    const NodeUid source = addNode(doc, QStringLiteral("FormulaNode"), 102,
+                                   QStringLiteral("source"));
+    node(doc, consumer)->params.insert(QStringLiteral("expression"),
+                                       QStringLiteral("{102.value} + 1"));
+    ValidateConfig config;
+    config.isKnownTypeId = [](const QString &id) { return id == QStringLiteral("FormulaNode"); };
+
+    QString error;
+    ExecutionPlan plan = compilePlan(doc, config, &error);
+    QVERIFY2(validatePlan(plan, &error), qPrintable(error));
+    QCOMPARE(plan.nodes.size(), 2);
+    QCOMPARE(plan.nodes.at(0).uid, source);
+    QCOMPARE(plan.nodes.at(1).uid, consumer);
+    // 文本引用只影响排序，不伪装成画布/订阅端口绑定。
+    QVERIFY(plan.bindings.isEmpty());
+
+    // 反向文本引用形成环时，validate 与 compilePlan 都必须拒绝。
+    node(doc, source)->params.insert(QStringLiteral("expression"),
+                                     QStringLiteral("{101.value} + 1"));
+    plan = compilePlan(doc, config, &error);
+    QVERIFY(hasCode(plan, IssueCode::InvalidCycle));
+    QVERIFY(!validatePlan(plan));
 }
 
 void PlanCompilerTest::planVersionFrozen()

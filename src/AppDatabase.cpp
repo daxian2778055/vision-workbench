@@ -282,6 +282,10 @@ bool AppDatabase::initialize(const QString &dbPath)
     } else {
         m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("visionflow_conn"));
     }
+    // 显式重新初始化到另一个路径时，先关闭仍打开的主连接；否则 setDatabaseName
+    // 对已打开连接不会可靠切换文件，后续“迁移/查询”可能仍落在旧库上。
+    if (m_db.isOpen())
+        m_db.close();
     m_db.setDatabaseName(m_dbPath);
     m_ownerThread = QThread::currentThread();   // 记录主连接归属的线程
 
@@ -389,12 +393,45 @@ bool AppDatabase::createTables()
         "  node_name TEXT NOT NULL,"
         "  passed INTEGER NOT NULL,"
         "  value TEXT,"
-        "  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP"
+        "  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
+        "  run_id TEXT,"
+        "  round_id INTEGER"
         ")"
     );
     if (!q.exec(createResults)) {
         noteFailure(QStringLiteral("createTables/inspection_results"), db, q.lastError().text());
         return false;
+    }
+
+    // 旧库只追加可空轮次列，不重写历史行：NULL 表示“轮次身份未知/非轮次记录”。
+    // 逐列检查保证重复初始化幂等；任何迁移失败都中止初始化，避免后续写入在缺列时
+    // 以“0 个绑定值/无此列”失败并造成整轮记录丢失。
+    const QPair<const char *, const char *> resultColumns[] = {
+        {"run_id", "TEXT"},
+        {"round_id", "INTEGER"},
+    };
+    for (const auto &column : resultColumns) {
+        QSqlQuery info(db);
+        if (!info.exec(QStringLiteral("PRAGMA table_info(inspection_results)"))) {
+            noteFailure(QStringLiteral("migrateResults/table_info"), db, info.lastError().text());
+            return false;
+        }
+        bool exists = false;
+        while (info.next()) {
+            if (info.value(1).toString() == QLatin1String(column.first)) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists)
+            continue;
+        QSqlQuery alter(db);
+        const QString sql = QStringLiteral("ALTER TABLE inspection_results ADD COLUMN %1 %2")
+                                .arg(QLatin1String(column.first), QLatin1String(column.second));
+        if (!alter.exec(sql)) {
+            noteFailure(QStringLiteral("migrateResults/alter"), db, alter.lastError().text(), sql);
+            return false;
+        }
     }
 
     const QString createUsers = QStringLiteral(
@@ -450,6 +487,7 @@ bool AppDatabase::createTables()
     const QStringList indexes = {
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_alarms_ts ON alarms(timestamp)"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_results_ts ON inspection_results(timestamp)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS idx_results_round ON inspection_results(run_id, round_id)"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_operlogs_ts ON operation_logs(timestamp)"),
     };
     for (const QString &sql : indexes) {
@@ -563,16 +601,29 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
     // 注意：不能用 const —— QSqlDatabase::transaction/commit/rollback 都是非 const 成员
     QSqlDatabase db = threadDatabase();
     const QString op = QStringLiteral("saveInspectionResults(%1)").arg(records.size());
+    for (int i = 0; i < records.size(); ++i) {
+        const InspectionRecord &record = records.at(i);
+        const bool hasRunId = !record.runId.isEmpty();
+        if (hasRunId == (record.roundId > 0))
+            continue;
+        // 半套身份无法用 queryRoundResults 精确取回，也不能静默归到 NULL/0 历史行。
+        // 必须在开启事务前拒绝，避免提前 return 留下未提交事务和同连接后续写入异常。
+        noteFailure(op, db, QStringLiteral("runId/roundId 必须同时为空或同时有效"),
+                    QStringLiteral("validate record %1 node=%2").arg(i + 1).arg(record.nodeName));
+        return false;
+    }
     if (!db.transaction()) {
         noteFailure(op, db, db.lastError().text(), QStringLiteral("transaction"));
         return false;
     }
     QSqlQuery q(db);
     // prepare 的返回值必须查：整批用同一条语句，prepare 一旦失败而放过，后面每条 exec()
-    // 都是「0 个占位符配 4 个绑定值」，报出来的是与真因无关的 "Parameter count mismatch"，
+    // 都是「占位符与绑定值数量不符」，报出来的是与真因无关的 "Parameter count mismatch"，
     // 连续模式下每轮的全部检测结果就这样丢掉而查不到根。
     if (!prepareWrite(q, db,
-                      QStringLiteral("INSERT INTO inspection_results (flow_name, node_name, passed, value) VALUES (?, ?, ?, ?)"),
+                      QStringLiteral("INSERT INTO inspection_results "
+                                     "(flow_name, node_name, passed, value, run_id, round_id) "
+                                     "VALUES (?, ?, ?, ?, ?, ?)"),
                       op)) {
         // 回滚是二次动作：只进调试日志，不覆盖上面那条主原因（见 lastDatabaseError 的注释）
         if (!db.rollback()) {
@@ -587,6 +638,9 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
         q.addBindValue(r.nodeName);
         q.addBindValue(r.passed ? 1 : 0);
         q.addBindValue(r.value);
+        q.addBindValue(r.runId.isEmpty() ? QVariant() : QVariant(r.runId));
+        q.addBindValue(r.roundId > 0 ? QVariant::fromValue<qulonglong>(r.roundId)
+                                     : QVariant());
         if (!q.exec()) {
             noteFailure(op, db, q.lastError().text(),
                         QStringLiteral("exec record %1/%2 node=%3").arg(i + 1).arg(records.size()).arg(r.nodeName));
@@ -613,13 +667,22 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
 }
 
 bool AppDatabase::saveInspectionResult(const QString &flowName, const QString &nodeName,
-                                        bool passed, const QString &value)
+                                        bool passed, const QString &value,
+                                        const QString &runId, quint64 roundId)
 {
     WriteLock locker(&s_writeMutex);
     const QSqlDatabase db = threadDatabase();
+    if (runId.isEmpty() != (roundId == 0)) {
+        noteFailure(QStringLiteral("saveInspectionResult %1/%2").arg(flowName, nodeName), db,
+                    QStringLiteral("runId/roundId 必须同时为空或同时有效"),
+                    QStringLiteral("validate"));
+        return false;
+    }
     QSqlQuery q(db);
     if (!prepareWrite(q, db,
-                      QStringLiteral("INSERT INTO inspection_results (flow_name, node_name, passed, value) VALUES (?, ?, ?, ?)"),
+                      QStringLiteral("INSERT INTO inspection_results "
+                                     "(flow_name, node_name, passed, value, run_id, round_id) "
+                                     "VALUES (?, ?, ?, ?, ?, ?)"),
                       QStringLiteral("saveInspectionResult"))) {
         return false;
     }
@@ -627,6 +690,8 @@ bool AppDatabase::saveInspectionResult(const QString &flowName, const QString &n
     q.addBindValue(nodeName);
     q.addBindValue(passed ? 1 : 0);
     q.addBindValue(value);
+    q.addBindValue(runId.isEmpty() ? QVariant() : QVariant(runId));
+    q.addBindValue(roundId > 0 ? QVariant::fromValue<qulonglong>(roundId) : QVariant());
     if (!q.exec()) {
         noteFailure(QStringLiteral("saveInspectionResult %1/%2").arg(flowName, nodeName),
                     db, q.lastError().text());
@@ -642,7 +707,8 @@ QList<InspectionRecord> AppDatabase::queryResults(const QDateTime &from, const Q
     const QSqlDatabase db = threadDatabase();
     QSqlQuery q(db);
     if (!prepareRead(q, db, QStringLiteral(
-                           "SELECT id, flow_name, node_name, passed, value, timestamp FROM inspection_results "
+                           "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id "
+                           "FROM inspection_results "
                            "WHERE timestamp BETWEEN ? AND ? AND (? = '' OR flow_name LIKE ?) "
                            "ORDER BY timestamp DESC, id DESC LIMIT ?"),
                      QStringLiteral("queryResults"))) {
@@ -665,7 +731,48 @@ QList<InspectionRecord> AppDatabase::queryResults(const QDateTime &from, const Q
         r.passed = q.value(3).toInt() != 0;
         r.value = q.value(4).toString();
         r.timestamp = readUtcTimestamp(q.value(5));
+        r.runId = q.value(6).toString();
+        r.roundId = q.value(7).toULongLong();
         records.append(r);
+    }
+    return records;
+}
+
+QList<InspectionRecord> AppDatabase::queryRoundResults(const QString &runId, quint64 roundId,
+                                                       int limit) const
+{
+    QList<InspectionRecord> records;
+    if (runId.isEmpty() || roundId == 0)
+        return records;   // 未知轮次不能匹配成一大批 NULL/0 历史行
+
+    const QSqlDatabase db = threadDatabase();
+    QSqlQuery q(db);
+    QString sql = QStringLiteral(
+        "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id "
+        "FROM inspection_results WHERE run_id = ? AND round_id = ? "
+        "ORDER BY id ASC");
+    if (limit > 0)
+        sql += QStringLiteral(" LIMIT ?");
+    if (!prepareRead(q, db, sql, QStringLiteral("queryRoundResults")))
+        return records;
+    q.addBindValue(runId);
+    q.addBindValue(QVariant::fromValue<qulonglong>(roundId));
+    if (limit > 0)
+        q.addBindValue(limit);
+    if (!execRead(q, db, QStringLiteral("queryRoundResults")))
+        return records;
+
+    while (q.next()) {
+        InspectionRecord record;
+        record.id = q.value(0).toInt();
+        record.flowName = q.value(1).toString();
+        record.nodeName = q.value(2).toString();
+        record.passed = q.value(3).toInt() != 0;
+        record.value = q.value(4).toString();
+        record.timestamp = readUtcTimestamp(q.value(5));
+        record.runId = q.value(6).toString();
+        record.roundId = q.value(7).toULongLong();
+        records.append(record);
     }
     return records;
 }

@@ -24,6 +24,7 @@
 #include <QSqlQuery>
 #include <QSqlError>   // lastError().text()：只含前两个头时 QSqlError 只有前向声明
 #include <QCryptographicHash>
+#include <QScopeGuard>
 
 #include "AppDatabase.h"
 #include <atomic>
@@ -96,6 +97,8 @@ private slots:
     void testConcurrentWriters();
     void testPasswordHashRoundTrip();
     void testBatchInspectionResults();
+    void testRoundIdentityPersistsAndSeparatesRounds();
+    void testLegacyResultsSchemaMigratesWithoutRewritingHistory();
     void testZeroRowWritesAreFailures();
     // U-97：读族六处 prepare/exec 返回值原先整份丢掉，读失败返回空表而无声。
     // 必须排在 testWriteFailureIsVisibleAndNotMisleading 之前——那一腿要 DROP
@@ -403,6 +406,145 @@ void DatabaseTest::testBatchInspectionResults()
         }
     }
     QCOMPARE(found, 30);
+}
+
+void DatabaseTest::testRoundIdentityPersistsAndSeparatesRounds()
+{
+    AppDatabase *db = AppDatabase::instance();
+    const QString flowA = QStringLiteral("roundIdentityA");
+    const QString flowB = QStringLiteral("roundIdentityB");
+
+    auto makeRecord = [](const QString &flow, const QString &node, bool passed,
+                         const QString &runId, quint64 roundId) {
+        InspectionRecord record;
+        record.flowName = flow;
+        record.nodeName = node;
+        record.passed = passed;
+        record.value = passed ? QStringLiteral("OK") : QStringLiteral("NG");
+        record.runId = runId;
+        record.roundId = roundId;
+        return record;
+    };
+
+    QList<InspectionRecord> firstRound{
+        makeRecord(flowA, QStringLiteral("node1"), true, flowA + QStringLiteral("#7"), 7),
+        makeRecord(flowA, kRoundSummaryNodeName, true, flowA + QStringLiteral("#7"), 7),
+    };
+    QList<InspectionRecord> secondRound{
+        makeRecord(flowA, QStringLiteral("node1"), false, flowA + QStringLiteral("#8"), 8),
+        makeRecord(flowA, kRoundSummaryNodeName, false, flowA + QStringLiteral("#8"), 8),
+    };
+    QList<InspectionRecord> sameSequenceOtherFlow{
+        makeRecord(flowB, QStringLiteral("node1"), true, flowB + QStringLiteral("#7"), 7),
+        makeRecord(flowB, kRoundSummaryNodeName, true, flowB + QStringLiteral("#7"), 7),
+    };
+    QVERIFY(db->saveInspectionResults(firstRound));
+    QVERIFY(db->saveInspectionResults(secondRound));
+    QVERIFY(db->saveInspectionResults(sameSequenceOtherFlow));
+
+    const QList<InspectionRecord> queried =
+        db->queryRoundResults(flowA + QStringLiteral("#7"), 7);
+    QCOMPARE(queried.size(), 2);
+    for (const InspectionRecord &record : queried) {
+        QCOMPARE(record.runId, flowA + QStringLiteral("#7"));
+        QCOMPARE(record.roundId, quint64(7));
+        QCOMPARE(record.flowName, flowA);
+    }
+    QCOMPARE(queried.at(0).nodeName, QStringLiteral("node1"));
+    QCOMPARE(queried.at(1).nodeName, kRoundSummaryNodeName);
+    QCOMPARE(db->queryRoundResults(flowA + QStringLiteral("#7"), 7, 1).size(), 1);
+    QCOMPARE(db->queryRoundResults(flowA + QStringLiteral("#7"), 7, 0).size(), 2);
+
+    const QList<InspectionRecord> next =
+        db->queryRoundResults(flowA + QStringLiteral("#8"), 8);
+    QCOMPARE(next.size(), 2);
+    QVERIFY(!next.first().passed);
+    QCOMPARE(db->queryRoundResults(flowB + QStringLiteral("#7"), 7).size(), 2);
+    // 只给 roundId 或只给 runId 都不能模糊匹配。
+    QVERIFY(db->queryRoundResults(QString(), 7).isEmpty());
+    QVERIFY(db->queryRoundResults(flowA + QStringLiteral("#7"), 0).isEmpty());
+    QVERIFY(db->queryRoundResults(flowA + QStringLiteral("#7"), 8).isEmpty());
+
+    // 半套身份是调用方错误：整批/单条都必须显式失败，不能写成无法按轮取回的孤儿行。
+    InspectionRecord halfIdentity = firstRound.first();
+    halfIdentity.runId.clear();
+    halfIdentity.roundId = 7;
+    QVERIFY(!db->saveInspectionResults({firstRound.first(), halfIdentity}));
+    QVERIFY(db->lastDatabaseError().contains(QStringLiteral("validate record 2")));
+    QVERIFY(!db->saveInspectionResult(flowA, QStringLiteral("half"), true,
+                                      QStringLiteral("OK"), QString(), 7));
+    QVERIFY(!db->saveInspectionResult(flowA, QStringLiteral("half"), true,
+                                      QStringLiteral("OK"), flowA + QStringLiteral("#7"), 0));
+
+    // 手工单条写入保持 NULL/0，不继承上一条/上一轮身份。
+    QVERIFY(db->saveInspectionResult(flowA, QStringLiteral("manual"), true, QStringLiteral("1")));
+    const QList<InspectionRecord> recent = db->queryResults(
+        QDateTime::currentDateTime().addYears(-1), QDateTime::currentDateTime().addDays(1), 1000);
+    bool foundManual = false;
+    for (const InspectionRecord &record : recent) {
+        if (record.flowName == flowA && record.nodeName == QStringLiteral("manual")) {
+            foundManual = true;
+            QVERIFY(record.runId.isEmpty());
+            QCOMPARE(record.roundId, quint64(0));
+        }
+    }
+    QVERIFY(foundManual);
+}
+
+void DatabaseTest::testLegacyResultsSchemaMigratesWithoutRewritingHistory()
+{
+    QTemporaryDir legacyDir;
+    QVERIFY(legacyDir.isValid());
+    const QString legacyPath = legacyDir.filePath(QStringLiteral("legacy-results.db"));
+    const QString connectionName = QStringLiteral("legacy_results_fixture");
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+        probe.setDatabaseName(legacyPath);
+        QVERIFY(probe.open());
+        QSqlQuery query(probe);
+        QVERIFY2(query.exec(QStringLiteral(
+                     "CREATE TABLE inspection_results ("
+                     "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                     "flow_name TEXT NOT NULL, node_name TEXT NOT NULL,"
+                     "passed INTEGER NOT NULL, value TEXT,"
+                     "timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)")),
+                 qPrintable(query.lastError().text()));
+        QVERIFY2(query.exec(QStringLiteral(
+                     "INSERT INTO inspection_results (flow_name, node_name, passed, value) "
+                     "VALUES ('legacyFlow', 'legacyNode', 1, 'old')")),
+                 qPrintable(query.lastError().text()));
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    // QVERIFY 会提前 return：无论迁移断言成败，都必须恢复后续用例使用的原库，
+    // 否则一个夹具失败会伪装成整串后续用例的“缺列/无表”。
+    const auto restoreOriginalDatabase = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+    QVERIFY2(db->initialize(legacyPath), qPrintable(db->lastDatabaseError()));
+    // 重复初始化必须幂等；若每次都盲目 ADD COLUMN，这里会因 duplicate column 失败。
+    QVERIFY2(db->initialize(legacyPath), qPrintable(db->lastDatabaseError()));
+
+    const QList<InspectionRecord> rows = db->queryResults(
+        QDateTime::currentDateTime().addYears(-1), QDateTime::currentDateTime().addDays(1), 50);
+    QCOMPARE(rows.size(), 1);
+    QCOMPARE(rows.first().flowName, QStringLiteral("legacyFlow"));
+    QCOMPARE(rows.first().nodeName, QStringLiteral("legacyNode"));
+    QVERIFY(rows.first().runId.isEmpty());
+    QCOMPARE(rows.first().roundId, quint64(0));
+
+    InspectionRecord modern;
+    modern.flowName = QStringLiteral("legacyFlow");
+    modern.nodeName = kRoundSummaryNodeName;
+    modern.passed = true;
+    modern.value = QStringLiteral("OK");
+    modern.runId = QStringLiteral("legacyFlow#1");
+    modern.roundId = 1;
+    QVERIFY(db->saveInspectionResults({modern}));
+    QCOMPARE(db->queryRoundResults(modern.runId, modern.roundId).size(), 1);
 }
 
 // P1：`UPDATE/DELETE 影响 0 行` 过去也算成功。改口令那条尤其危险——出厂口令守卫按
@@ -974,7 +1116,8 @@ void DatabaseTest::concurrentReadDoesNotBlockWriter()
                        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " flow_name TEXT NOT NULL, node_name TEXT NOT NULL,"
                        " passed INTEGER NOT NULL, value TEXT,"
-                       " timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)")),
+                       " timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
+                       " run_id TEXT, round_id INTEGER)")),
                  qPrintable(q.lastError().text()));
         probe.close();
     }
