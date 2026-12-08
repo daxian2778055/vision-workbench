@@ -87,6 +87,13 @@ public:
     QList<InspectionRecord> queryRoundResults(const QString &runId, quint64 roundId,
                                               int limit = 1000) const;
 
+    /// OP-022：重放 FlowExecutor 写库失败时的 JSONL 兜底文件。
+    /// 逐行 parseInspectionReplayLine 校验（与写侧共用身份口径），拒绝的行计数返回，
+    /// 不静默跳过；通过的行按批次事务写库（同一 run/round 一组，保持事务边界）。
+    /// 返回 false 仅在无法读取文件或整批写库失败；个别坏行走 rejected 计数，不中断其余行。
+    bool replayInspectionJsonl(const QString &filePath, int *imported, int *rejected,
+                               QString *firstError = nullptr);
+
     // ---- \u7528\u6237\u7BA1\u7406 ----
     bool addUser(const QString &name, const QString &password, const QString &role);
     /// 校验口令。readFailed 非空时告知道调用方「这次判定没能做出来」：

@@ -7,6 +7,8 @@
 #include <QSqlError>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QHash>
 #include <QCryptographicHash>
 #include <QRandomGenerator>
 #include <QMutexLocker>
@@ -603,8 +605,7 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
     const QString op = QStringLiteral("saveInspectionResults(%1)").arg(records.size());
     for (int i = 0; i < records.size(); ++i) {
         const InspectionRecord &record = records.at(i);
-        const bool hasRunId = !record.runId.isEmpty();
-        if (hasRunId == (record.roundId > 0))
+        if (isValidRoundIdentity(record.runId, record.roundId))
             continue;
         // 半套身份无法用 queryRoundResults 精确取回，也不能静默归到 NULL/0 历史行。
         // 必须在开启事务前拒绝，避免提前 return 留下未提交事务和同连接后续写入异常。
@@ -672,7 +673,7 @@ bool AppDatabase::saveInspectionResult(const QString &flowName, const QString &n
 {
     WriteLock locker(&s_writeMutex);
     const QSqlDatabase db = threadDatabase();
-    if (runId.isEmpty() != (roundId == 0)) {
+    if (!isValidRoundIdentity(runId, roundId)) {
         noteFailure(QStringLiteral("saveInspectionResult %1/%2").arg(flowName, nodeName), db,
                     QStringLiteral("runId/roundId 必须同时为空或同时有效"),
                     QStringLiteral("validate"));
@@ -742,8 +743,8 @@ QList<InspectionRecord> AppDatabase::queryRoundResults(const QString &runId, qui
                                                        int limit) const
 {
     QList<InspectionRecord> records;
-    if (runId.isEmpty() || roundId == 0)
-        return records;   // 未知轮次不能匹配成一大批 NULL/0 历史行
+    if (!hasRoundIdentity(runId, roundId))
+        return records;   // 未知轮次不能匹配成一大批 NULL/0 历史行（与写侧共用身份口径）
 
     const QSqlDatabase db = threadDatabase();
     QSqlQuery q(db);
@@ -775,6 +776,64 @@ QList<InspectionRecord> AppDatabase::queryRoundResults(const QString &runId, qui
         records.append(record);
     }
     return records;
+}
+
+bool AppDatabase::replayInspectionJsonl(const QString &filePath, int *imported,
+                                        int *rejected, QString *firstError)
+{
+    if (imported) *imported = 0;
+    if (rejected) *rejected = 0;
+    if (firstError) firstError->clear();
+
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (firstError)
+            *firstError = QStringLiteral("无法打开 JSONL 兜底文件：") + f.errorString();
+        return false;
+    }
+
+    // 按 (runId,roundId) 分组成批写库：同一轮的行落在一个事务里，批次边界与
+    // 生产轮次一致；历史/手工行（无身份）单条写，保持 NULL/0 不伪造轮次。
+    QHash<QString, QList<InspectionRecord>> rounds;
+    QList<InspectionRecord> legacyRows;
+    int lineNo = 0;
+    while (!f.atEnd()) {
+        const QByteArray line = f.readLine().trimmed();
+        ++lineNo;
+        if (line.isEmpty())
+            continue;
+        InspectionRecord r;
+        QString err;
+        if (!parseInspectionReplayLine(line, &r, &err)) {
+            if (rejected) ++(*rejected);
+            if (firstError && firstError->isEmpty())
+                *firstError = QStringLiteral("第 %1 行：%2").arg(lineNo).arg(err);
+            continue;   // 坏行不中断其余行，但必须计数并给出首条原因
+        }
+        if (hasRoundIdentity(r.runId, r.roundId))
+            rounds[r.runId + QStringLiteral("|") + QString::number(r.roundId)].append(r);
+        else
+            legacyRows.append(r);
+    }
+    f.close();
+
+    int importedCount = 0;
+    for (const QList<InspectionRecord> &batch : rounds) {
+        if (!batch.isEmpty() && saveInspectionResults(batch)) {
+            importedCount += batch.size();
+        } else if (firstError && firstError->isEmpty()) {
+            *firstError = QStringLiteral("轮次批次写库失败");
+        }
+    }
+    for (const InspectionRecord &r : legacyRows) {
+        if (saveInspectionResult(r.flowName, r.nodeName, r.passed, r.value,
+                                 r.runId, r.roundId))
+            ++importedCount;
+        else if (firstError && firstError->isEmpty())
+            *firstError = QStringLiteral("历史行写库失败：") + r.nodeName;
+    }
+    if (imported) *imported = importedCount;
+    return true;
 }
 
 // ---- User management ----

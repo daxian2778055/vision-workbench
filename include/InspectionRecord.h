@@ -2,6 +2,9 @@
 
 #include <QString>
 #include <QDateTime>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 
 /// 检测结果记录（"某流程的某算子跑出一轮结果"的最小描述）。
 ///
@@ -11,6 +14,21 @@
 /// QtSql 依赖带进执行器的头文件，于是"改任何一个核心头"都会触发大规模重编
 /// （本地实测 369s、runner 上要二十多分钟）。本文件只依赖 QString/QDateTime，
 /// 数据库侧与执行器侧各自包含即可。
+/// OP-022：轮次身份一致性校验——DB 写、JSONL 读回放、查询入口必须共用同一套口径。
+/// 两个维度要么都有效（runId 非空 且 roundId>0），要么都是"无轮次上下文"（runId 空 且 roundId=0）。
+/// "半套身份"无法被 queryRoundResults 精确取回，必须拒绝，不能静默归到 NULL/0 历史行。
+inline bool hasRoundIdentity(const QString &runId, quint64 roundId)
+{
+    return !runId.isEmpty() && roundId > 0;
+}
+
+inline bool isValidRoundIdentity(const QString &runId, quint64 roundId)
+{
+    const bool hasRun = !runId.isEmpty();
+    const bool hasRound = roundId > 0;
+    return (hasRun && hasRound) || (!hasRun && !hasRound);
+}
+
 struct InspectionRecord {
     int id = 0;
     QString flowName;
@@ -25,6 +43,58 @@ struct InspectionRecord {
     QString runId;
     quint64 roundId = 0;
 };
+
+/// OP-022：把 spillBatchToDisk 写出的单行 JSONL 解析成记录。
+/// 返回 false 的条件（重放工具必须逐行拒绝、不得跳过）：
+///   ① 非法 JSON / 非对象；② 半套身份（runId 与 roundId 不同时有效）；
+///   ③ runId 存在但不是字符串、roundId 存在但不是整数或 <=0。
+/// 缺身份字段的行合法——表示历史/手工记录，重放时保持 NULL/0。
+/// 与 AppDatabase 写侧共用 isValidRoundIdentity，避免读/写口径分叉。
+inline bool parseInspectionReplayLine(const QByteArray &line, InspectionRecord *out,
+                                      QString *error = nullptr)
+{
+    const auto fail = [error](const QString &why) {
+        if (error) *error = why;
+        return false;
+    };
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(line, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject())
+        return fail(QStringLiteral("非法 JSONL 行"));
+    const QJsonObject obj = doc.object();
+    if (!out)
+        return fail(QStringLiteral("无输出记录"));
+
+    InspectionRecord r;
+    r.flowName = obj.value(QStringLiteral("flow")).toString();
+    r.nodeName = obj.value(QStringLiteral("node")).toString();
+    r.passed = obj.value(QStringLiteral("passed")).toBool(false);
+    r.value = obj.value(QStringLiteral("value")).toString();
+    const QJsonValue stamp = obj.value(QStringLiteral("ts"));
+    if (stamp.isString())
+        r.timestamp = QDateTime::fromString(stamp.toString(), Qt::ISODateWithMs);
+
+    // 身份：缺字段 = 无轮次上下文；有字段必须完整且类型正确。
+    const QJsonValue run = obj.value(QStringLiteral("runId"));
+    const QJsonValue round = obj.value(QStringLiteral("roundId"));
+    const bool hasRun = obj.contains(QStringLiteral("runId"));
+    const bool hasRound = obj.contains(QStringLiteral("roundId"));
+    if (hasRun != hasRound)
+        return fail(QStringLiteral("轮次身份字段必须同时存在或同时缺失"));
+    if (hasRun) {
+        if (!run.isString() || run.toString().isEmpty())
+            return fail(QStringLiteral("runId 必须是非空字符串"));
+        if (!round.isDouble() || round.toInt() <= 0)
+            return fail(QStringLiteral("roundId 必须是正整数"));
+        r.runId = run.toString();
+        r.roundId = static_cast<quint64>(round.toInt());
+    }
+    if (!isValidRoundIdentity(r.runId, r.roundId))
+        return fail(QStringLiteral("半套轮次身份"));
+
+    *out = r;
+    return true;
+}
 
 /// 「整轮汇总」记录的节点名（每轮一条，供报表按**轮**统计良率）。
 ///

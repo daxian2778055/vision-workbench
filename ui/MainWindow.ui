@@ -175,6 +175,7 @@
     <addaction name="actionRuntimeDesigner"/>
     <addaction name="separator"/>
     <addaction name="actionResultTable"/>
+    <addaction name="actionQueryRound"/>
     </widget>
    <widget class="QMenu" name="menuCommunication">
     <property name="title">
@@ -388,6 +389,14 @@
   <action name="actionResultTable">
    <property name="text">
     <string>结果表</string>
+   </property>
+  </action>
+  <action name="actionQueryRound">
+   <property name="text">
+    <string>按轮次查询…</string>
+   </property>
+   <property name="toolTip">
+    <string>按 runId + roundId 精确查询历史检测结果（OP-022 只读侧）</string>
    </property>
   </action>
   <action name="actionParameterSearch">

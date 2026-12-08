@@ -1806,6 +1806,11 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
             connect(ui->actionResultTable, &QAction::triggered, this,
                     &MainWindow::onOpenResultTable);
         }
+        // OP-022：按轮次精确查询（与 JSONL 重放共用 hasRoundIdentity 身份口径）
+        if (ui->actionQueryRound) {
+            connect(ui->actionQueryRound, &QAction::triggered, this,
+                    &MainWindow::onQueryRoundByIdentity);
+        }
 
 
             
@@ -9912,6 +9917,44 @@ void MainWindow::onOpenResultTable()
     // 打开结果数据表：历史结果 / 帮助（当前轮结果常驻在图像区「模块结果」页）
     m_auxPanels->open(QStringLiteral("resultTable"));
     logMessage(QStringLiteral("结果表已打开：查看历史结果与帮助；当前轮结果见右侧「模块结果」页"));
+}
+
+void MainWindow::onQueryRoundByIdentity()
+{
+    // OP-022 只读侧查询入口：与 JSONL 重放/DB 写侧共用 hasRoundIdentity 身份口径。
+    bool okRun = false;
+    const QString runId = QInputDialog::getText(
+        this, tr("按轮次查询"), tr("运行会话 UUID（runId）:"),
+        QLineEdit::Normal, QString(), &okRun).trimmed();
+    if (!okRun || runId.isEmpty())
+        return;
+    bool okRound = false;
+    const int roundNo = QInputDialog::getInt(
+        this, tr("按轮次查询"), tr("轮序号（roundId，从 1 开始）:"),
+        1, 1, 2147483647, 1, &okRound);
+    if (!okRound)
+        return;
+    if (!hasRoundIdentity(runId, static_cast<quint64>(roundNo))) {
+        QMessageBox::warning(this, tr("按轮次查询"), tr("轮次身份不完整，已拒绝查询"));
+        return;
+    }
+    const QList<InspectionRecord> rows =
+        AppDatabase::instance()->queryRoundResults(runId, static_cast<quint64>(roundNo), 0);
+    if (rows.isEmpty()) {
+        QMessageBox::information(this, tr("按轮次查询"), tr("该轮次没有匹配的记录"));
+        return;
+    }
+    QStringList lines;
+    lines << tr("匹配 %1 条记录，前 10 条：").arg(rows.size());
+    for (int i = 0; i < qMin(10, rows.size()); ++i) {
+        const InspectionRecord &r = rows.at(i);
+        lines << QStringLiteral("%1 | %2 | %3 | %4")
+                     .arg(r.nodeName, r.passed ? tr("OK") : tr("NG"), r.value,
+                          r.timestamp.toString(QStringLiteral("MM-dd hh:mm:ss")));
+    }
+    QMessageBox::information(this, tr("按轮次查询"), lines.join(QLatin1Char('\n')));
+    logMessage(tr("按轮次查询：runId=%1 round=%2，%3 条")
+                   .arg(runId).arg(roundNo).arg(rows.size()));
 }
 
 void MainWindow::onOpenOutputViewer()

@@ -1887,6 +1887,9 @@ private:
 
 void FlowExecutor::beginRoundParameterSnapshot(const QList<NodeBase *> &nodes)
 {
+    // 叶子锁：worker 轮首、GUI 局部执行与 invalidateDownstreamOf 三条路径都写这里，
+    // 原注释"仅执行线程访问"已不成立；不加锁时 QHash 并发写会破坏容器（审核 R1）。
+    QMutexLocker locker(&m_roundParamMutex);
     m_roundParamSnapshots.clear();
     m_roundParamSnapshots.reserve(nodes.size());
     for (NodeBase *node : nodes) {
@@ -1961,10 +1964,16 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
     // 执行器的表达式解析/结果写回覆盖。作用域覆盖内联子流程，退出即移除线程局部视图。
     const std::shared_ptr<ThreadSafeParams::Core> paramCore = node->paramCore();
     QMap<QString, QVariant> formalParams;
-    const auto roundIt = m_roundParamSnapshots.constFind(paramCore.get());
-    if (roundIt != m_roundParamSnapshots.cend()) {
-        formalParams = roundIt.value();
-    } else if (paramCore) {
+    bool haveRoundSnapshot = false;
+    {
+        QMutexLocker snapLock(&m_roundParamMutex);
+        const auto roundIt = m_roundParamSnapshots.constFind(paramCore.get());
+        if (roundIt != m_roundParamSnapshots.cend()) {
+            formalParams = roundIt.value();
+            haveRoundSnapshot = true;
+        }
+    }
+    if (!haveRoundSnapshot && paramCore) {
         // 单独执行/测试直调 executeNode 的路径：退化为进入节点时冻结。
         formalParams = ThreadSafeParams::snapshotFormal(paramCore);
     }
@@ -2753,11 +2762,20 @@ QSet<int> FlowExecutor::referencedModuleIds(const NodeBase *node) const
         return moduleIds;
     // 只读轮首冻结的正式参数快照：图重建/拓扑排序可能持有图缓存锁，
     // 不能在这里调用节点虚函数或再取参数锁（ABBA，也会让异常探针逃出执行 try）。
-    const auto snapshotIt = m_roundParamSnapshots.constFind(node->paramCore().get());
+    // 必须把快照拷出来再释放叶子锁：调用方会在锁外遍历它。
     ThreadSafeParams::ParamMap localSnapshot;
-    const ThreadSafeParams::ParamMap *params = nullptr;
-    if (snapshotIt != m_roundParamSnapshots.cend()) {
-        params = &snapshotIt.value();
+    bool haveRoundSnapshot = false;
+    {
+        QMutexLocker snapLock(&m_roundParamMutex);
+        const auto snapshotIt = m_roundParamSnapshots.constFind(node->paramCore().get());
+        if (snapshotIt != m_roundParamSnapshots.cend()) {
+            localSnapshot = snapshotIt.value();
+            haveRoundSnapshot = true;
+        }
+    }
+    ThreadSafeParams::ParamMap *params = nullptr;
+    if (haveRoundSnapshot) {
+        params = &localSnapshot;
     } else if (node->paramCore()) {
         // invalidateDownstreamOf 等轮外路径尚未建立本轮快照时，直接读参数内核，
         // 仍不经过 getAllParamNames() 虚函数。

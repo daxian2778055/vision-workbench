@@ -144,6 +144,8 @@ private:
 private slots:
     /// 打开「结果表」面板（视图菜单）
     void onOpenResultTable();
+    /// OP-022：按 runId/roundId 精确查询历史记录（视图菜单 → 按轮次查询）
+    void onQueryRoundByIdentity();
     void onNewProject();
     void onSaveProject();
     void onLoadProject();

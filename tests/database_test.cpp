@@ -23,6 +23,7 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QSqlError>   // lastError().text()：只含前两个头时 QSqlError 只有前向声明
+#include <QFile>
 #include <QCryptographicHash>
 #include <QScopeGuard>
 
@@ -97,6 +98,8 @@ private slots:
     void testConcurrentWriters();
     void testPasswordHashRoundTrip();
     void testBatchInspectionResults();
+    // OP-022：JSONL 重放行的身份校验必须与 DB 写侧同一套口径
+    void testReplayLineIdentityGate();
     void testRoundIdentityPersistsAndSeparatesRounds();
     void testLegacyResultsSchemaMigratesWithoutRewritingHistory();
     void testZeroRowWritesAreFailures();
@@ -406,6 +409,68 @@ void DatabaseTest::testBatchInspectionResults()
         }
     }
     QCOMPARE(found, 30);
+}
+
+void DatabaseTest::testReplayLineIdentityGate()
+{
+    // 与 FlowExecutor::spillBatchToDisk 写出的 JSONL 同形；读侧逐行校验身份
+    const QByteArray full = R"({"ts":"2026-12-08T01:02:03.456Z","flow":"f","node":"n","passed":true,"value":"42","runId":"{uuid}","roundId":7})";
+    InspectionRecord r;
+    QString err;
+    QVERIFY2(parseInspectionReplayLine(full, &r, &err), qPrintable(err));
+    QVERIFY2(hasRoundIdentity(r.runId, r.roundId), "完整身份必须识别为有效");
+    QCOMPARE(r.runId, QStringLiteral("{uuid}"));
+    QCOMPARE(r.roundId, quint64(7));
+    QCOMPARE(r.value, QStringLiteral("42"));
+    QVERIFY(r.timestamp.isValid());
+
+    // 历史/手工行：两字段都缺，合法且保持 NULL/0
+    const QByteArray legacy = R"({"ts":"2026-12-08T01:02:03.456Z","flow":"f","node":"n","passed":false,"value":"x"})";
+    QVERIFY2(parseInspectionReplayLine(legacy, &r, &err), qPrintable(err));
+    QVERIFY(!hasRoundIdentity(r.runId, r.roundId));
+    QVERIFY(r.runId.isEmpty());
+    QCOMPARE(r.roundId, quint64(0));
+
+    // 半套身份：只缺一边，必须逐行拒绝，不能补 0/NULL
+    QVERIFY(!parseInspectionReplayLine(
+        R"({"flow":"f","node":"n","runId":"r1"})", &r, &err));
+    QVERIFY(!err.isEmpty());
+    QVERIFY(!parseInspectionReplayLine(
+        R"({"flow":"f","node":"n","roundId":3})", &r, &err));
+    // 类型错误 / 非正 roundId 同样拒绝
+    QVERIFY(!parseInspectionReplayLine(
+        R"({"flow":"f","node":"n","runId":123,"roundId":3})", &r, &err));
+    QVERIFY(!parseInspectionReplayLine(
+        R"({"flow":"f","node":"n","runId":"r1","roundId":0})", &r, &err));
+    QVERIFY(!parseInspectionReplayLine("not-json", &r, &err));
+    // 与 DB 写侧共用：半套身份写库同样失败
+    QVERIFY(!AppDatabase::instance()->saveInspectionResult(
+        QStringLiteral("replayFlow"), QStringLiteral("half"), true,
+        QStringLiteral("1"), QStringLiteral("onlyRun"), 0));
+
+    // 完整闭环：写一份与 spillBatchToDisk 同形的 JSONL → 导入 → 用 queryRoundResults 精确取回。
+    const QString jsonl = m_tempDir.filePath(QStringLiteral("spill-replay.jsonl"));
+    QFile jf(jsonl);
+    QVERIFY(jf.open(QIODevice::WriteOnly | QIODevice::Text));
+    jf.write(R"({"ts":"2026-12-08T01:02:03.456Z","flow":"replayFlow","node":"n1","passed":true,"value":"11","runId":"replay-run","roundId":1})");
+    jf.write("\n");
+    jf.write(R"({"flow":"replayFlow","node":"bad","runId":"half-only"})");
+    jf.write("\n");
+    jf.write(R"({"ts":"2026-12-08T01:02:04.456Z","flow":"replayFlow","node":"n2","passed":true,"value":"22","runId":"replay-run","roundId":1})");
+    jf.write("\n");
+    jf.close();
+    int imported = -1, rejected = -1;
+    QString replayErr;
+    QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(jsonl, &imported, &rejected, &replayErr),
+             qPrintable(replayErr));
+    QCOMPARE(imported, 2);
+    QCOMPARE(rejected, 1);
+    QVERIFY(!replayErr.isEmpty());   // 坏行必须留下首条原因，不静默跳过
+    const QList<InspectionRecord> replayed =
+        AppDatabase::instance()->queryRoundResults(QStringLiteral("replay-run"), 1);
+    QCOMPARE(replayed.size(), 2);
+    QVERIFY(replayed.at(0).nodeName == QStringLiteral("n1")
+            || replayed.at(0).nodeName == QStringLiteral("n2"));
 }
 
 void DatabaseTest::testRoundIdentityPersistsAndSeparatesRounds()

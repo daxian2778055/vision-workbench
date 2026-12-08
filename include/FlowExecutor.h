@@ -567,8 +567,11 @@ private:
     /// 本轮成功产出、可供下游文本参数引用的模块。失败/跳过即使在 m_roundModuleVars
     /// 留下空表或原因字段，也不能用正式参数默认值冒充本轮有效结果。
     QSet<int> m_roundReferenceableModules;
-    /// OP-033：本轮参数原文快照，key 为参数内核地址；仅执行线程访问。
+    /// OP-033：本轮参数原文快照，key 为参数内核地址。
+    /// 原注释写"仅执行线程访问"已不成立：GUI 的 invalidateDownstreamOf() 也会写。
+    /// 由专用叶子锁保护（不嵌套其它锁，避免与 m_mutex/图锁成环）。
     QHash<const ThreadSafeParams::Core *, ThreadSafeParams::ParamMap> m_roundParamSnapshots;
+    mutable QMutex m_roundParamMutex;
     quint64 m_roundConfigurationVersion = 0;
     std::atomic<quint64> m_lastRoundConfigurationVersion{0};
     /// worker 轮次与 GUI 同步局部执行都会写；原子值供信号发射与诊断读取。
