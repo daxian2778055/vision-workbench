@@ -250,6 +250,28 @@ void PlanCompilerTest::missingReferencesArePreDiagnosed()
     QCOMPARE(plan.diagnostics.size(), 2);
     QVERIFY(hasCode(plan, IssueCode::InvalidBinding));
     QVERIFY(!validatePlan(plan));
+
+    // 不同节点引用同一缺失模块：issue 的 subject 不同，展示文本不能按 message 合并。
+    GraphDocument sameMissing = before;
+    sameMissing.nodes[0].params[QStringLiteral("noteA")] = QStringLiteral("{987654.value}");
+    sameMissing.nodes[1].params[QStringLiteral("noteB")] = QStringLiteral("{987654}");
+    const QVector<ValidationIssue> sameIssues = missingReferenceIssues(sameMissing);
+    QCOMPARE(sameIssues.size(), 2);
+    const QStringList displayed = formatValidationIssues(sameMissing, sameIssues);
+    QCOMPARE(displayed.size(), 2);
+    QVERIFY(displayed.at(0) != displayed.at(1));
+
+    // 逻辑订阅结构问题：不存在的源模块与同槽重复绑定都应进入共享预诊断。
+    GraphDocument badSubscription = before;
+    QJsonObject binding;
+    binding.insert(QStringLiteral("slot"), 0);
+    binding.insert(QStringLiteral("sourceModuleId"), 987654);
+    binding.insert(QStringLiteral("sourcePort"), 0);
+    badSubscription.nodes[0].inputBindings.append(binding);
+    const QVector<ValidationIssue> subscriptionIssues = invalidSubscriptionIssues(badSubscription);
+    QCOMPARE(subscriptionIssues.size(), 1);
+    QCOMPARE(subscriptionIssues.first().subject, badSubscription.nodes[0].uid);
+    QVERIFY(!validate(badSubscription, ValidateConfig()).isEmpty());
 }
 
 QTEST_GUILESS_MAIN(PlanCompilerTest)

@@ -204,6 +204,7 @@
     <addaction name="actionRecipeManager"/>
     <addaction name="actionAlarmHistory"/>
     <addaction name="actionInspectionResults"/>
+    <addaction name="actionReplayInspectionJsonl"/>
     <addaction name="actionReport"/>
     <addaction name="separator"/>
     <addaction name="actionStopOnFailure"/>
@@ -397,6 +398,14 @@
    </property>
    <property name="toolTip">
     <string>按 runId + roundId 精确查询历史检测结果（OP-022 只读侧）</string>
+   </property>
+  </action>
+  <action name="actionReplayInspectionJsonl">
+   <property name="text">
+    <string>导入检测结果兜底文件…</string>
+   </property>
+   <property name="toolTip">
+    <string>选择 inspection-spill.jsonl 恢复未落库记录；按 recordId 幂等导入，不删除源文件</string>
    </property>
   </action>
   <action name="actionParameterSearch">

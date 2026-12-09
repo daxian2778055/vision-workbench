@@ -397,7 +397,8 @@ bool AppDatabase::createTables()
         "  value TEXT,"
         "  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
         "  run_id TEXT,"
-        "  round_id INTEGER"
+        "  round_id INTEGER,"
+        "  record_id TEXT"
         ")"
     );
     if (!q.exec(createResults)) {
@@ -411,6 +412,7 @@ bool AppDatabase::createTables()
     const QPair<const char *, const char *> resultColumns[] = {
         {"run_id", "TEXT"},
         {"round_id", "INTEGER"},
+        {"record_id", "TEXT"},
     };
     for (const auto &column : resultColumns) {
         QSqlQuery info(db);
@@ -490,12 +492,19 @@ bool AppDatabase::createTables()
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_alarms_ts ON alarms(timestamp)"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_results_ts ON inspection_results(timestamp)"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_results_round ON inspection_results(run_id, round_id)"),
+        // 只约束非空执行记录身份：历史 NULL/空串可重复，不做数据回填。
+        // 重放的 ON CONFLICT(record_id) 依赖这个唯一索引；若历史库已有人为重复的
+        // 非空 record_id，迁移必须显式失败，不能跳过索引后假装幂等已生效。
+        QStringLiteral("CREATE UNIQUE INDEX IF NOT EXISTS idx_results_record "
+                       "ON inspection_results(record_id) WHERE record_id IS NOT NULL AND record_id <> ''"),
         QStringLiteral("CREATE INDEX IF NOT EXISTS idx_operlogs_ts ON operation_logs(timestamp)"),
     };
     for (const QString &sql : indexes) {
         QSqlQuery iq(db);
         if (!iq.exec(sql)) {
             noteFailure(QStringLiteral("createTables/index"), db, iq.lastError().text(), sql);
+            if (sql.contains(QStringLiteral("idx_results_record")))
+                return false;
         }
     }
 
@@ -596,36 +605,59 @@ bool AppDatabase::clearAlarms()
 
 bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
 {
-    if (records.isEmpty()) {
+    return writeInspectionBatch(records, false,
+                                QStringLiteral("saveInspectionResults(%1)").arg(records.size()),
+                                nullptr);
+}
+
+bool AppDatabase::writeInspectionBatch(const QList<InspectionRecord> &records,
+                                       bool idempotentReplay, const QString &op, int *inserted)
+{
+    if (inserted)
+        *inserted = 0;
+    if (records.isEmpty())
         return true;   // 空批不产生事务
-    }
     WriteLock locker(&s_writeMutex);
     // 注意：不能用 const —— QSqlDatabase::transaction/commit/rollback 都是非 const 成员
     QSqlDatabase db = threadDatabase();
-    const QString op = QStringLiteral("saveInspectionResults(%1)").arg(records.size());
+    const QString batchOp = op;
     for (int i = 0; i < records.size(); ++i) {
         const InspectionRecord &record = records.at(i);
         if (isValidRoundIdentity(record.runId, record.roundId))
             continue;
         // 半套身份无法用 queryRoundResults 精确取回，也不能静默归到 NULL/0 历史行。
         // 必须在开启事务前拒绝，避免提前 return 留下未提交事务和同连接后续写入异常。
-        noteFailure(op, db, QStringLiteral("runId/roundId 必须同时为空或同时有效"),
+        noteFailure(batchOp, db, QStringLiteral("runId/roundId 必须同时为空或同时有效"),
                     QStringLiteral("validate record %1 node=%2").arg(i + 1).arg(record.nodeName));
         return false;
     }
+    if (!db.isOpen()) {
+        // 与旧单条写路径一致：连接未打开应在 prepare 阶段给出 open=no，而不是先尝试
+        // transaction 并把诊断退化成“驱动未知错误”。也避免无意义的事务状态变化。
+        QSqlQuery probe(db);
+        prepareWrite(probe, db, QStringLiteral("SELECT 1"), batchOp);
+        return false;
+    }
     if (!db.transaction()) {
-        noteFailure(op, db, db.lastError().text(), QStringLiteral("transaction"));
+        noteFailure(batchOp, db, db.lastError().text(), QStringLiteral("transaction"));
         return false;
     }
     QSqlQuery q(db);
     // prepare 的返回值必须查：整批用同一条语句，prepare 一旦失败而放过，后面每条 exec()
     // 都是「占位符与绑定值数量不符」，报出来的是与真因无关的 "Parameter count mismatch"，
     // 连续模式下每轮的全部检测结果就这样丢掉而查不到根。
-    if (!prepareWrite(q, db,
-                      QStringLiteral("INSERT INTO inspection_results "
-                                     "(flow_name, node_name, passed, value, run_id, round_id, timestamp) "
-                                     "VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))"),
-                      op)) {
+    QString sql = QStringLiteral(
+        "INSERT INTO inspection_results "
+        "(flow_name, node_name, passed, value, run_id, round_id, timestamp, record_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?)");
+    if (idempotentReplay) {
+        // 只忽略 record_id 冲突；不用 INSERT OR IGNORE，避免 NOT NULL/类型/其它约束错误
+        // 也被静默跳过。changes() 在冲突跳过时为 0，可据此精确统计实际导入行数。
+        sql += QStringLiteral(
+            " ON CONFLICT(record_id) WHERE record_id IS NOT NULL AND record_id <> '' "
+            "DO NOTHING");
+    }
+    if (!prepareWrite(q, db, sql, op)) {
         // 回滚是二次动作：只进调试日志，不覆盖上面那条主原因（见 lastDatabaseError 的注释）
         if (!db.rollback()) {
             VFP_DEBUG << "Rollback after prepare failure failed:" << db.lastError().text();
@@ -633,6 +665,7 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
         return false;
     }
     bool ok = true;
+    int insertedCount = 0;
     for (int i = 0; i < records.size(); ++i) {
         const InspectionRecord &r = records.at(i);
         q.addBindValue(r.flowName);
@@ -642,17 +675,18 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
         q.addBindValue(r.runId.isEmpty() ? QVariant() : QVariant(r.runId));
         q.addBindValue(r.roundId > 0 ? QVariant::fromValue<qulonglong>(r.roundId)
                                      : QVariant());
-        // OP-022：轮末汇总行的 finishedAt 由此落库（此前 INSERT 不写 timestamp，
-        // 库里是 SQLite 写入瞬间而非轮末结算时刻）。普通节点行 timestamp 无效 ⇒
-        // 绑 NULL 沿用列默认值，行为与旧版一致；有效值统一走 utcBindText 口径。
+        // 轮末汇总与重放历史行都保留记录自身时间；无效时间由 SQL 层取当前 UTC。
         q.addBindValue(r.timestamp.isValid() ? QVariant(utcBindText(r.timestamp))
                                              : QVariant());
+        q.addBindValue(r.recordId.isEmpty() ? QVariant() : QVariant(r.recordId));
         if (!q.exec()) {
             noteFailure(op, db, q.lastError().text(),
                         QStringLiteral("exec record %1/%2 node=%3").arg(i + 1).arg(records.size()).arg(r.nodeName));
             ok = false;
             break;
         }
+        if (idempotentReplay)
+            insertedCount += q.numRowsAffected() > 0 ? 1 : 0;
     }
     if (!ok) {
         // 整批原子：任一条失败则全部回滚，避免"半轮结果"。回滚失败只进调试日志——
@@ -669,41 +703,36 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
         }
         return false;
     }
+    if (inserted)
+        *inserted = insertedCount;
     return true;
 }
 
 bool AppDatabase::saveInspectionResult(const QString &flowName, const QString &nodeName,
                                         bool passed, const QString &value,
-                                        const QString &runId, quint64 roundId)
+                                        const QString &runId, quint64 roundId,
+                                        const QString &recordId)
 {
-    WriteLock locker(&s_writeMutex);
-    const QSqlDatabase db = threadDatabase();
     if (!isValidRoundIdentity(runId, roundId)) {
+        // 保留旧接口的操作名：半套身份必须能直接定位到流程和节点。
+        WriteLock locker(&s_writeMutex);
+        const QSqlDatabase db = threadDatabase();
         noteFailure(QStringLiteral("saveInspectionResult %1/%2").arg(flowName, nodeName), db,
                     QStringLiteral("runId/roundId 必须同时为空或同时有效"),
                     QStringLiteral("validate"));
         return false;
     }
-    QSqlQuery q(db);
-    if (!prepareWrite(q, db,
-                      QStringLiteral("INSERT INTO inspection_results "
-                                     "(flow_name, node_name, passed, value, run_id, round_id) "
-                                     "VALUES (?, ?, ?, ?, ?, ?)"),
-                      QStringLiteral("saveInspectionResult"))) {
-        return false;
-    }
-    q.addBindValue(flowName);
-    q.addBindValue(nodeName);
-    q.addBindValue(passed ? 1 : 0);
-    q.addBindValue(value);
-    q.addBindValue(runId.isEmpty() ? QVariant() : QVariant(runId));
-    q.addBindValue(roundId > 0 ? QVariant::fromValue<qulonglong>(roundId) : QVariant());
-    if (!q.exec()) {
-        noteFailure(QStringLiteral("saveInspectionResult %1/%2").arg(flowName, nodeName),
-                    db, q.lastError().text());
-        return false;
-    }
-    return true;
+    InspectionRecord record;
+    record.flowName = flowName;
+    record.nodeName = nodeName;
+    record.passed = passed;
+    record.value = value;
+    record.runId = runId;
+    record.roundId = roundId;
+    record.recordId = recordId;
+    return writeInspectionBatch({record}, false,
+                                QStringLiteral("saveInspectionResult %1/%2").arg(flowName, nodeName),
+                                nullptr);
 }
 
 QList<InspectionRecord> AppDatabase::queryResults(const QDateTime &from, const QDateTime &to,
@@ -713,7 +742,7 @@ QList<InspectionRecord> AppDatabase::queryResults(const QDateTime &from, const Q
     const QSqlDatabase db = threadDatabase();
     QSqlQuery q(db);
     if (!prepareRead(q, db, QStringLiteral(
-                           "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id "
+                           "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id, record_id "
                            "FROM inspection_results "
                            "WHERE timestamp BETWEEN ? AND ? AND (? = '' OR flow_name LIKE ?) "
                            "ORDER BY timestamp DESC, id DESC LIMIT ?"),
@@ -739,6 +768,7 @@ QList<InspectionRecord> AppDatabase::queryResults(const QDateTime &from, const Q
         r.timestamp = readUtcTimestamp(q.value(5));
         r.runId = q.value(6).toString();
         r.roundId = q.value(7).toULongLong();
+        r.recordId = q.value(8).toString();
         records.append(r);
     }
     return records;
@@ -754,7 +784,7 @@ QList<InspectionRecord> AppDatabase::queryRoundResults(const QString &runId, qui
     const QSqlDatabase db = threadDatabase();
     QSqlQuery q(db);
     QString sql = QStringLiteral(
-        "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id "
+        "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id, record_id "
         "FROM inspection_results WHERE run_id = ? AND round_id = ? "
         "ORDER BY id ASC");
     if (limit > 0)
@@ -778,9 +808,63 @@ QList<InspectionRecord> AppDatabase::queryRoundResults(const QString &runId, qui
         record.timestamp = readUtcTimestamp(q.value(5));
         record.runId = q.value(6).toString();
         record.roundId = q.value(7).toULongLong();
+        record.recordId = q.value(8).toString();
         records.append(record);
     }
     return records;
+}
+
+bool AppDatabase::queryRoundResultsPage(const QString &runId, quint64 roundId, int limit,
+                                        QList<InspectionRecord> *rows, int *total) const
+{
+    if (rows)
+        rows->clear();
+    if (total)
+        *total = 0;
+    if (!hasRoundIdentity(runId, roundId) || limit <= 0 || !rows || !total)
+        return false;
+
+    // COUNT 与分页查询使用同一线程连接；中间没有写锁，极端并发下总数与页内容
+    // 可能来自不同 SQLite 读快照。该入口只做人工查看，不作为对账事务。
+    QSqlDatabase db = threadDatabase();
+    QSqlQuery countQuery(db);
+    if (!prepareRead(countQuery, db,
+                     QStringLiteral("SELECT COUNT(*) FROM inspection_results "
+                                    "WHERE run_id = ? AND round_id = ?"),
+                     QStringLiteral("queryRoundResultsPage/count")))
+        return false;
+    countQuery.addBindValue(runId);
+    countQuery.addBindValue(QVariant::fromValue<qulonglong>(roundId));
+    if (!execRead(countQuery, db, QStringLiteral("queryRoundResultsPage/count")) || !countQuery.next())
+        return false;
+    *total = countQuery.value(0).toInt();
+
+    QSqlQuery q(db);
+    if (!prepareRead(q, db,
+                     QStringLiteral("SELECT id, flow_name, node_name, passed, value, timestamp, "
+                                    "run_id, round_id, record_id FROM inspection_results "
+                                    "WHERE run_id = ? AND round_id = ? ORDER BY id ASC LIMIT ?"),
+                     QStringLiteral("queryRoundResultsPage/rows")))
+        return false;
+    q.addBindValue(runId);
+    q.addBindValue(QVariant::fromValue<qulonglong>(roundId));
+    q.addBindValue(limit);
+    if (!execRead(q, db, QStringLiteral("queryRoundResultsPage/rows")))
+        return false;
+    while (q.next()) {
+        InspectionRecord record;
+        record.id = q.value(0).toInt();
+        record.flowName = q.value(1).toString();
+        record.nodeName = q.value(2).toString();
+        record.passed = q.value(3).toInt() != 0;
+        record.value = q.value(4).toString();
+        record.timestamp = readUtcTimestamp(q.value(5));
+        record.runId = q.value(6).toString();
+        record.roundId = q.value(7).toULongLong();
+        record.recordId = q.value(8).toString();
+        rows->append(record);
+    }
+    return true;
 }
 
 bool AppDatabase::replayInspectionJsonl(const QString &filePath, int *imported,
@@ -797,10 +881,11 @@ bool AppDatabase::replayInspectionJsonl(const QString &filePath, int *imported,
         return false;
     }
 
-    // 按 (runId,roundId) 分组成批写库：同一轮的行落在一个事务里，批次边界与
-    // 生产轮次一致；历史/手工行（无身份）单条写，保持 NULL/0 不伪造轮次。
-    QHash<QString, QList<InspectionRecord>> rounds;
-    QList<InspectionRecord> legacyRows;
+    // 按完整身份分组，仅用于控制事务大小；分组键不参与解析或查重。
+    // 历史/手工行也走同一个批量入口，以保留 JSONL 中的原始 timestamp。
+    QHash<QPair<QString, quint64>, QList<InspectionRecord>> batches;
+    QList<InspectionRecord> unkeyedRows;
+    QHash<QString, int> legacyOccurrences;
     int lineNo = 0;
     while (!f.atEnd()) {
         const QByteArray line = f.readLine().trimmed();
@@ -815,49 +900,53 @@ bool AppDatabase::replayInspectionJsonl(const QString &filePath, int *imported,
                 *firstError = QStringLiteral("第 %1 行：%2").arg(lineNo).arg(err);
             continue;   // 坏行不中断其余行，但必须计数并给出首条原因
         }
+        if (r.recordId.isEmpty()) {
+            // 旧 spill 没有 recordId。相同内容的第 N 次出现使用不同 occurrence，
+            // 因而循环保留多行；同一文件原样重放时序号稳定，不会重复插入。
+            const QString signature = QStringLiteral("%1\x1f%2\x1f%3\x1f%4\x1f%5\x1f%6\x1f%7")
+                .arg(r.runId, QString::number(r.roundId), r.flowName, r.nodeName,
+                     r.passed ? QStringLiteral("1") : QStringLiteral("0"), r.value,
+                     r.timestamp.isValid() ? r.timestamp.toUTC().toString(Qt::ISODateWithMs)
+                                           : QString());
+            const int occurrence = legacyOccurrences.value(signature, 0);
+            legacyOccurrences.insert(signature, occurrence + 1);
+            r.recordId = legacyReplayRecordId(r, occurrence);
+        }
         if (hasRoundIdentity(r.runId, r.roundId))
-            rounds[r.runId + QStringLiteral("|") + QString::number(r.roundId)].append(r);
+            batches[qMakePair(r.runId, r.roundId)].append(r);
         else
-            legacyRows.append(r);
+            unkeyedRows.append(r);
     }
     f.close();
 
     int importedCount = 0;
-    for (auto it = rounds.constBegin(); it != rounds.constEnd(); ++it) {
-        // OP-022 幂等：按 (runId,roundId) 查库内已存在的 node_name，重复行跳过。
-        // 不改表结构加唯一索引——历史库可能已有重复行，加索引会让迁移失败；
-        // 且 UUID runId 本就唯一，重复只可能来自同一份 JSONL 被重放两次。
-        const QString key = it.key();
-        const int sep = key.indexOf(QLatin1Char('|'));
-        const QString runId = key.left(sep);
-        const quint64 roundId = key.mid(sep + 1).toULongLong();
-        QSet<QString> existing;
-        const QList<InspectionRecord> present = queryRoundResults(runId, roundId, 0);
-        for (const InspectionRecord &row : present)
-            existing.insert(row.nodeName);
-
-        QList<InspectionRecord> fresh;
-        for (const InspectionRecord &r : it.value()) {
-            if (existing.contains(r.nodeName))
-                continue;
-            existing.insert(r.nodeName);   // 同一文件内重复 node 也只留一条
-            fresh.append(r);
+    bool writeFailed = false;
+    const auto flush = [this, &importedCount, &writeFailed, firstError](
+                           const QList<InspectionRecord> &batch, const QString &op) {
+        if (batch.isEmpty())
+            return;
+        int inserted = 0;
+        if (writeInspectionBatch(batch, true, op, &inserted)) {
+            importedCount += inserted;
+            return;
         }
-        if (!fresh.isEmpty() && saveInspectionResults(fresh)) {
-            importedCount += fresh.size();
-        } else if (firstError && firstError->isEmpty()) {
-            *firstError = QStringLiteral("轮次批次写库失败");
-        }
+        writeFailed = true;
+        if (firstError && firstError->isEmpty())
+            *firstError = QStringLiteral("%1：%2").arg(op, lastDatabaseError());
+    };
+    for (auto it = batches.constBegin(); it != batches.constEnd(); ++it) {
+        flush(it.value(), QStringLiteral("replayInspectionJsonl(run=%1 round=%2)")
+                              .arg(it.key().first).arg(it.key().second));
     }
-    for (const InspectionRecord &r : legacyRows) {
-        if (saveInspectionResult(r.flowName, r.nodeName, r.passed, r.value,
-                                 r.runId, r.roundId))
-            ++importedCount;
-        else if (firstError && firstError->isEmpty())
-            *firstError = QStringLiteral("历史行写库失败：") + r.nodeName;
+    // 无身份行没有 run/round 分组键，按固定大小分批，避免超大文件形成单事务。
+    constexpr int kLegacyBatchSize = 500;
+    for (int offset = 0; offset < unkeyedRows.size(); offset += kLegacyBatchSize) {
+        const int count = qMin(kLegacyBatchSize, unkeyedRows.size() - offset);
+        flush(unkeyedRows.mid(offset, count),
+              QStringLiteral("replayInspectionJsonl(legacy offset=%1)").arg(offset));
     }
     if (imported) *imported = importedCount;
-    return true;
+    return !writeFailed;
 }
 
 // ---- User management ----

@@ -1097,11 +1097,22 @@ void IntegrationTest::testNodeDeletedDuringExecuteUpToIsTombstoned()
     QVERIFY2(exec.getState() != ExecutionState::Running,
              "局部执行结束后状态未收敛");
 
-    // 下一次局部执行必须仍能受理（闸门计数不泄漏）
-    bool gateOk = false;
+    // 下一次局部执行必须真的再次执行 upstream。只检查 state != Running 无法区分
+    // “闸门拒绝、提前返回”和“执行完成”，因此统计 nodeExecuted。
+    int secondRunExecuted = 0;
+    const auto secondRunConn = QObject::connect(
+        &exec, &FlowExecutor::nodeExecuted, &exec,
+        [&](NodeBase *node, bool) { if (node == upstream) ++secondRunExecuted; },
+        Qt::DirectConnection);
     exec.executeUpTo(upstream);
-    gateOk = (exec.getState() != ExecutionState::Running);
-    QVERIFY2(gateOk, "删节点后局部执行闸门未恢复");
+    QObject::disconnect(secondRunConn);
+    QCOMPARE(secondRunExecuted, 1);
+    QVERIFY2(exec.getState() != ExecutionState::Running,
+             "局部执行结束后状态未收敛");
+    // m_localExecutionCount 只在 worker 启动受理处检查；再验证启动不被该计数拒绝。
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY2(exec.wait(10000), "闸门恢复后的 worker 轮未退出");
+    QVERIFY(exec.getState() != ExecutionState::Running);
     exec.setFlowScene(nullptr);
 }
 
@@ -1154,10 +1165,20 @@ void IntegrationTest::testStopDuringExecuteUpToStopsDownstream()
     QVERIFY2(!executed.contains(c->fullName()), "停止后下游 c 不应再执行");
     QCOMPARE(exec.getState(), ExecutionState::Stopped);
 
-    // 停止后闸门计数不泄漏：下一次局部执行仍能受理
+    // 停止后下一次 executeFrom(a) 必须真的执行 a；终态仍可能是 Stopped，
+    // 所以不能用状态白名单证明受理。
+    int restartedAExecuted = 0;
+    const auto restartConn = QObject::connect(
+        &exec, &FlowExecutor::nodeExecuted, &exec,
+        [&](NodeBase *node, bool) { if (node == a) ++restartedAExecuted; },
+        Qt::DirectConnection);
     exec.executeFrom(a);
+    QObject::disconnect(restartConn);
+    QCOMPARE(restartedAExecuted, 1);
     QVERIFY2(exec.getState() == ExecutionState::Stopped || exec.getState() == ExecutionState::Idle,
              "停止后局部执行未收敛到终态");
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY2(exec.wait(10000), "停止后 worker 启动被本地执行计数阻塞或未退出");
     exec.setFlowScene(nullptr);
 }
 

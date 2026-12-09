@@ -1,0 +1,112 @@
+#pragma once
+
+// OP-041：生产触发链使用的有界 FIFO 纯数据面。
+// 与 LatestFrameQueue 的“预览只留最新一帧”不同：生产帧不允许被静默覆盖，
+// 队列满时必须拒绝并入队失败计数，由上层让本轮判定失败/报警，而不是丢件后仍报 OK。
+// 当前不接入 MVS 采图回调；触发号/轮次/SDK 帧号的关联由后续采集适配层负责。
+
+#include <QByteArray>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QVector>
+
+#include <cstdint>
+
+struct ProductionFrame {
+    quint64 sequence = 0;      ///< SDK/采集层帧号；0 是否合法由适配层约定，本类只比较顺序
+    quint64 triggerId = 0;     ///< 可选触发关联；0 表示尚未关联，不在本类伪造触发号
+    QByteArray bytes;          ///< 自有帧缓冲，入队时随值移动/复制，不共享 SDK 缓冲所有权
+    int width = 0;
+    int height = 0;
+    int pixelType = 0;
+    qint64 timestampMs = 0;
+};
+
+class ProductionFrameQueue
+{
+public:
+    struct Stats {
+        quint64 pushed = 0;       ///< 成功入队帧数
+        quint64 taken = 0;        ///< 成功取出帧数
+        quint64 rejectedFull = 0; ///< 队列满而拒绝的新帧数（不得当作已采集待处理）
+        quint64 gaps = 0;         ///< 与上一成功入队帧号之间的前向缺口
+        quint64 duplicates = 0;   ///< 重复/回退帧号次数
+        quint64 sdkLostPackets = 0;
+        int depth = 0;            ///< 当前待处理帧数（快照）
+    };
+
+    /// capacity 限制为 1..64，防止误配置导致无界内存；非法值回退 1。
+    explicit ProductionFrameQueue(int capacity = 8)
+        : m_capacity(capacity > 0 ? qMin(capacity, 64) : 1)
+    {
+        m_frames.reserve(m_capacity);
+    }
+
+    /// 满队列返回 false 且不覆盖旧帧；调用方必须把 false 转成显式生产异常。
+    bool push(const ProductionFrame &frame)
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_frames.size() >= m_capacity) {
+            ++m_stats.rejectedFull;
+            m_stats.depth = m_frames.size();
+            return false;
+        }
+        if (m_stats.pushed > 0) {
+            const qint64 diff = static_cast<qint64>(frame.sequence)
+                              - static_cast<qint64>(m_lastSequence);
+            if (diff > 1)
+                m_stats.gaps += static_cast<quint64>(diff - 1);
+            else if (diff <= 0)
+                ++m_stats.duplicates;
+        }
+        m_lastSequence = frame.sequence;
+        ++m_stats.pushed;
+        m_frames.append(frame);
+        m_stats.depth = m_frames.size();
+        return true;
+    }
+
+    bool take(ProductionFrame *out)
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_frames.isEmpty()) {
+            m_stats.depth = 0;
+            return false;
+        }
+        if (out)
+            *out = m_frames.first();
+        m_frames.removeFirst();   // 容量最多 64；如后续扩大应改为环形索引避免搬移
+        ++m_stats.taken;
+        m_stats.depth = m_frames.size();
+        return true;
+    }
+
+    void noteSdkLostPackets(quint64 count)
+    {
+        QMutexLocker locker(&m_mutex);
+        m_stats.sdkLostPackets += count;
+    }
+
+    Stats stats() const
+    {
+        QMutexLocker locker(&m_mutex);
+        Stats snapshot = m_stats;
+        snapshot.depth = m_frames.size();
+        return snapshot;
+    }
+
+    void clear()
+    {
+        QMutexLocker locker(&m_mutex);
+        m_frames.clear();
+        m_lastSequence = 0;
+        m_stats = Stats();
+    }
+
+private:
+    mutable QMutex m_mutex;
+    int m_capacity = 1;
+    quint64 m_lastSequence = 0;
+    Stats m_stats;
+    QVector<ProductionFrame> m_frames;
+};

@@ -1571,12 +1571,9 @@ QList<NodeBase *> FlowExecutor::compilePlanOrderedNodes(
         if (diagnostic) {
             // OP-032：工程级预诊断要把全部引用缺失带出，不能只报第一条——
             // 现场一次改参可能同时打断多个下游引用，逐条修太慢且容易漏。
-            QStringList all;
-            for (const vfp::domain::ValidationIssue &issue : plan.diagnostics)
-                all.append(issue.message);
+            QStringList all = vfp::domain::formatValidationIssues(document, plan.diagnostics);
             if (all.isEmpty())
                 all.append(compileError);
-            all.removeDuplicates();
             *diagnostic = QStringLiteral("计划编译失败（%1 项）：%2")
                               .arg(all.size()).arg(all.join(QStringLiteral("；")));
         }
@@ -2362,7 +2359,8 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             // 不在这里直接落库：按轮缓冲，轮末用**单个事务**批量提交（见 run() 中的轮末刷新）。
             // 连续模式下"每节点一次自动提交"是主要固定开销（40 节点 = 40 次提交/轮）。
             appendPendingResult(InspectionRecord{ 0, flowName, node->fullName(), success,
-                                                  resultVal, QDateTime() });
+                                                  resultVal, QDateTime(),
+                                                  QUuid::createUuid().toString(QUuid::WithoutBraces) });
             m_nodeRecordWritten = true;   // 已落库：异常出口据此不重复落库（P3-2）
             if (!success) {
                 AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
@@ -2513,6 +2511,8 @@ bool FlowExecutor::spillBatchToDisk(const QString &dbPath, const QList<Inspectio
             obj.insert(QStringLiteral("runId"), r.runId);
         if (r.roundId > 0)
             obj.insert(QStringLiteral("roundId"), static_cast<qint64>(r.roundId));
+        if (!r.recordId.isEmpty())
+            obj.insert(QStringLiteral("recordId"), r.recordId);
         ts << QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)) << "\n";
     }
     ts.flush();
@@ -2727,7 +2727,8 @@ void FlowExecutor::clearNodeCachesOnException(NodeBase *node)
     if (!m_nodeRecordWritten && !AppDatabase::instance()->databasePath().isEmpty()) {
         const QString flowName = this->flowName().isEmpty() ? QStringLiteral("(未命名流程)") : this->flowName();
         appendPendingResult(InspectionRecord{ 0, flowName, node->fullName(), false,
-                                              QString(), QDateTime() });
+                                              QString(), QDateTime(),
+                                              QUuid::createUuid().toString(QUuid::WithoutBraces) });
         AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
                                           QStringLiteral("算子执行异常: %1").arg(node->name()));
     }

@@ -167,6 +167,65 @@ inline QVector<ValidationIssue> missingReferenceIssues(const GraphDocument &doc)
     return issues;
 }
 
+/// 逻辑订阅的结构诊断（不依赖注册表端口数量）。
+/// 加载预诊断与 validate 共用，保证“模块不存在/自订阅/重复槽位”口径一致；
+/// 槽位是否落在逻辑区、源/目标端口是否越界仍由带 portCount 的 validate 检查。
+inline QVector<ValidationIssue> invalidSubscriptionIssues(const GraphDocument &doc)
+{
+    QVector<ValidationIssue> issues;
+    for (const auto &n : doc.nodes) {
+        const QJsonArray bindings = n.inputBindings;
+        QSet<int> boundSlots;
+        for (const auto &value : bindings) {
+            const QJsonObject binding = value.toObject();
+            const int slot = binding.value(QStringLiteral("slot")).toInt(-1);
+            const int sourceModuleId = binding.value(QStringLiteral("sourceModuleId")).toInt(-1);
+            const int sourcePort = binding.value(QStringLiteral("sourcePort")).toInt(0);
+            const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
+            if (slot < 0 || sourceUid.isEmpty() || !node(doc, sourceUid) || sourcePort < 0
+                || sourceUid == n.uid) {
+                issues.append(ValidationIssue{IssueCode::InvalidBinding, n.uid,
+                    QStringLiteral("订阅绑定的槽位、源模块号或源端口无效")});
+                continue;
+            }
+            if (boundSlots.contains(slot)) {
+                issues.append(ValidationIssue{IssueCode::InvalidBinding, n.uid,
+                    QStringLiteral("同一输入槽存在重复订阅")});
+                continue;
+            }
+            boundSlots.insert(slot);
+        }
+    }
+    return issues;
+}
+
+/// 将诊断转成可展示文本：去重键包含 subject/code/message，不能只按 message 合并。
+/// 否则不同节点引用同一缺失模块时，“N 项”会少计且丢失需要修复的节点位置。
+inline QStringList formatValidationIssues(const GraphDocument &doc,
+                                          const QVector<ValidationIssue> &issues)
+{
+    QStringList lines;
+    QSet<QString> seen;
+    for (const ValidationIssue &issue : issues) {
+        const QString key = issue.subject + QLatin1Char('\x1f')
+            + QString::number(static_cast<int>(issue.code)) + QLatin1Char('\x1f')
+            + issue.message;
+        if (seen.contains(key))
+            continue;
+        seen.insert(key);
+        const GraphNode *subjectNode = node(doc, issue.subject);
+        if (!subjectNode) {
+            lines.append(issue.message);
+            continue;
+        }
+        const QString label = subjectNode->name.isEmpty()
+            ? QStringLiteral("节点[%1]").arg(subjectNode->moduleId)
+            : QStringLiteral("节点[%1] %2").arg(subjectNode->moduleId).arg(subjectNode->name);
+        lines.append(QStringLiteral("%1：%2").arg(label, issue.message));
+    }
+    return lines;
+}
+
 inline NodeUid addNode(GraphDocument &doc, QString typeId, int moduleId, QString name,
                        QJsonObject params = {}, QPointF pos = {})
 {
@@ -420,8 +479,10 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
     for (const ValidationIssue &issue : missingReferenceIssues(doc))
         add(issue.code, issue.subject, issue.message);
 
-    // 逻辑订阅绑定：{slot, sourceModuleId, sourcePort}。模块号必须能解析到当前 uid，
-    // 槽位必须落在逻辑区，源端口必须存在；否则新核无法建立完整依赖图。
+    // 逻辑订阅绑定：{slot, sourceModuleId, sourcePort}。结构规则与加载预诊断共用；
+    // 这里只额外检查注册表才能回答的逻辑槽位/端口越界。
+    for (const ValidationIssue &issue : invalidSubscriptionIssues(doc))
+        add(issue.code, issue.subject, issue.message);
     for (const auto &n : doc.nodes) {
         const QJsonArray bindings = n.inputBindings;
         QSet<int> boundSlots;
@@ -433,14 +494,10 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
             const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
             if (slot < 0 || sourceUid.isEmpty() || !node(doc, sourceUid) || sourcePort < 0
                 || sourceUid == n.uid) {
-                add(IssueCode::InvalidBinding, n.uid,
-                    QStringLiteral("订阅绑定的槽位、源模块号或源端口无效"));
-                continue;
+                continue;   // 结构错误已由 invalidSubscriptionIssues 报告
             }
-            if (boundSlots.contains(slot)) {
-                add(IssueCode::InvalidBinding, n.uid, QStringLiteral("同一输入槽存在重复订阅"));
-                continue;
-            }
+            if (boundSlots.contains(slot))
+                continue;   // 重复槽位已由共享函数报告
             boundSlots.insert(slot);
             if (cfg.portCount) {
                 const int inputCount = cfg.portCount(n.uid, false);

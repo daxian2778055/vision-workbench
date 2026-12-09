@@ -7,6 +7,7 @@
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QSignalBlocker>
+#include <QUuid>
 
 RecordNode::RecordNode(QObject *parent)
     : HalconNode(parent)
@@ -63,7 +64,8 @@ void RecordNode::run(bool /*autoSwitch*/)
         roundId = identity.roundId;
     }
     if (!AppDatabase::instance()->saveInspectionResult(flowName, nodeName, passed, valueStr,
-                                                       runId, roundId)) {
+                                                       runId, roundId,
+                                                       QUuid::createUuid().toString(QUuid::WithoutBraces))) {
         m_params[QStringLiteral("moduleStatus")] = false;
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("检测结果未写入数据库(%1/%2): %3")

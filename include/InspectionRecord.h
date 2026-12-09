@@ -5,6 +5,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QByteArray>
+#include <QCryptographicHash>
+#include <QStringList>
 
 /// 检测结果记录（"某流程的某算子跑出一轮结果"的最小描述）。
 ///
@@ -36,6 +39,10 @@ struct InspectionRecord {
     bool passed = false;
     QString value;
     QDateTime timestamp;
+    /// 一次节点执行记录的稳定身份（UUID 或重放回退哈希）。
+    /// 同一轮循环/子流程可以多次执行同一 nodeName，因此 nodeName 不是幂等键。
+    /// 历史行和尚未启用身份的调用方为空；数据库唯一索引只约束非空 record_id。
+    QString recordId;
     /// OP-022：轮次身份。空 runId / roundId=0 表示旧历史行、手工/预览单条写入
     /// 或无 RoundResult 的同步局部执行，不得伪造轮次。当前 runId 是运行会话 UUID，
     /// roundId 是该 run 内从 1 开始的序号；历史行可能保留 flowName#sequence 文本，
@@ -43,6 +50,27 @@ struct InspectionRecord {
     QString runId;
     quint64 roundId = 0;
 };
+
+/// 为没有 recordId 的旧 JSONL 行生成确定性身份。
+/// occurrence 是同一文件内“完全相同内容”的第几次出现（从 0 开始）：
+/// 既保留循环中内容完全相同的多条真实记录，也使同一文件重复重放得到相同 ID。
+inline QString legacyReplayRecordId(const InspectionRecord &record, int occurrence)
+{
+    const QStringList parts{
+        record.runId,
+        QString::number(record.roundId),
+        record.flowName,
+        record.nodeName,
+        record.passed ? QStringLiteral("1") : QStringLiteral("0"),
+        record.value,
+        record.timestamp.isValid() ? record.timestamp.toUTC().toString(Qt::ISODateWithMs)
+                                   : QString(),
+        QString::number(qMax(0, occurrence)),
+    };
+    return QStringLiteral("legacy-") + QString::fromLatin1(
+        QCryptographicHash::hash(parts.join(QLatin1Char('\x1f')).toUtf8(),
+                                 QCryptographicHash::Sha256).toHex());
+}
 
 /// OP-022：把 spillBatchToDisk 写出的单行 JSONL 解析成记录。
 /// 返回 false 的条件（重放工具必须逐行拒绝、不得跳过）：
@@ -70,9 +98,18 @@ inline bool parseInspectionReplayLine(const QByteArray &line, InspectionRecord *
     r.nodeName = obj.value(QStringLiteral("node")).toString();
     r.passed = obj.value(QStringLiteral("passed")).toBool(false);
     r.value = obj.value(QStringLiteral("value")).toString();
+    const QJsonValue recordId = obj.value(QStringLiteral("recordId"));
+    if (obj.contains(QStringLiteral("recordId"))) {
+        if (!recordId.isString() || recordId.toString().trimmed().isEmpty())
+            return fail(QStringLiteral("recordId 必须是非空字符串"));
+        r.recordId = recordId.toString();
+    }
     const QJsonValue stamp = obj.value(QStringLiteral("ts"));
-    if (stamp.isString())
+    if (stamp.isString() && !stamp.toString().isEmpty()) {
         r.timestamp = QDateTime::fromString(stamp.toString(), Qt::ISODateWithMs);
+        if (!r.timestamp.isValid())
+            return fail(QStringLiteral("ts 不是有效的 ISO 时间"));
+    }
 
     // 身份：缺字段 = 无轮次上下文；有字段必须完整且类型正确。
     const QJsonValue run = obj.value(QStringLiteral("runId"));
@@ -84,10 +121,17 @@ inline bool parseInspectionReplayLine(const QByteArray &line, InspectionRecord *
     if (hasRun) {
         if (!run.isString() || run.toString().isEmpty())
             return fail(QStringLiteral("runId 必须是非空字符串"));
-        if (!round.isDouble() || round.toInt() <= 0)
+        if (!round.isDouble())
+            return fail(QStringLiteral("roundId 必须是正整数"));
+        bool integerOk = false;
+        const double numericRound = round.toDouble();
+        const qint64 signedRound = round.toInteger(-1);
+        integerOk = signedRound > 0
+            && numericRound == static_cast<double>(signedRound);
+        if (!integerOk)
             return fail(QStringLiteral("roundId 必须是正整数"));
         r.runId = run.toString();
-        r.roundId = static_cast<quint64>(round.toInt());
+        r.roundId = static_cast<quint64>(signedRound);
     }
     if (!isValidRoundIdentity(r.runId, r.roundId))
         return fail(QStringLiteral("半套轮次身份"));

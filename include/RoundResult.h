@@ -7,6 +7,7 @@
 #include <QVariant>
 #include <QVariantMap>
 #include <QVector>
+#include <exception>
 #include <memory>
 
 /// OP-022：类型化轮末结果。纯 QtCore 值类型，不持有 NodeBase/QWidget/FlowExecutor 指针。
@@ -106,6 +107,8 @@ inline RoundResult makeRoundResultFromPayload(const QString &runId, quint64 roun
             continue;
         if (it.key() == QStringLiteral("flow.name")
             || it.key() == QStringLiteral("round.sequence")
+            || it.key() == QStringLiteral("round.runId")
+            || it.key() == QStringLiteral("round.roundId")
             || it.key() == QStringLiteral("round.algorithmPassed"))
             continue;   // 由 machineValues 统一生成，不允许 payload 覆盖轮次元数据
         result.values.insert(it.key(), it.value());
@@ -123,6 +126,12 @@ inline QVariantMap machineValues(const RoundResult &result)
                   QVariant::fromValue(result.executorSequence > 0
                                           ? result.executorSequence : result.roundId));
     values.insert(QStringLiteral("round.algorithmPassed"), result.passed);
+    // 只在真实轮次上下文发布身份；局部/手工执行保持缺键，不伪造空 UUID 或第 0 轮。
+    if (!result.runId.isEmpty() && result.roundId > 0) {
+        values.insert(QStringLiteral("round.runId"), result.runId);
+        values.insert(QStringLiteral("round.roundId"),
+                      QVariant::fromValue<quint64>(result.roundId));
+    }
     return values;
 }
 
@@ -134,11 +143,38 @@ inline RoundDispatchSummary dispatchRound(
     summary.passed = result.passed;   // 发送失败不得改写工件/算法判定
     for (const auto &port : ports) {
         if (!port) continue;
-        const RoundDelivery delivery = port->deliver(result);
-        if (delivery.sendFailed)
+        try {
+            const RoundDelivery delivery = port->deliver(result);
+            if (delivery.sendFailed)
+                summary.sendFailed = true;
+            if (!delivery.accepted) {
+                summary.sendFailed = true;
+                if (delivery.diagnostic.isEmpty())
+                    summary.diagnostics.append(QStringLiteral("轮次输出端口未接受本轮结果"));
+            }
+            if (!delivery.runId.isEmpty() && delivery.runId != result.runId) {
+                summary.sendFailed = true;
+                summary.diagnostics.append(QStringLiteral(
+                    "输出回执 runId 与本轮不一致：expected=%1 actual=%2")
+                    .arg(result.runId, delivery.runId));
+            }
+            if (delivery.roundId != 0 && delivery.roundId != result.roundId) {
+                summary.sendFailed = true;
+                summary.diagnostics.append(QStringLiteral(
+                    "输出回执 roundId 与本轮不一致：expected=%1 actual=%2")
+                    .arg(result.roundId).arg(delivery.roundId));
+            }
+            if (!delivery.diagnostic.isEmpty())
+                summary.diagnostics.append(delivery.diagnostic);
+        } catch (const std::exception &error) {
+            // 一个输出端口故障不能阻断其后的存储/通信端口，也不能逃出 worker 轮末边界。
             summary.sendFailed = true;
-        if (!delivery.accepted || !delivery.diagnostic.isEmpty())
-            summary.diagnostics.append(delivery.diagnostic);
+            summary.diagnostics.append(QStringLiteral("轮次输出端口异常：%1")
+                                           .arg(QString::fromLocal8Bit(error.what())));
+        } catch (...) {
+            summary.sendFailed = true;
+            summary.diagnostics.append(QStringLiteral("轮次输出端口抛出未知异常"));
+        }
     }
     return summary;
 }

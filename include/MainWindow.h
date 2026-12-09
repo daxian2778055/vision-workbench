@@ -119,6 +119,16 @@ private:
     bool triggerStartActionAndCheckStartedForUiSmoke();
     QString activeFlowNameForDiagnostics() const;
     QString activePlanDiagnosticForDiagnostics() const;
+    struct ReplayImportOutcome {
+        bool attempted = false;
+        bool success = false;
+        int imported = 0;
+        int rejected = 0;
+        int duplicateOrSkipped = 0;
+        QString firstError;
+        QString filePath;
+    };
+    ReplayImportOutcome replayInspectionJsonlForDiagnostics(const QString &filePath);
     FlowExecutor *activeExecutorForDiagnostics() const { return m_executor; }
     QHash<QString, QVariant> lastTypedRoundValuesForDiagnostics() const { return m_lastTypedRound.values; }
     bool lastTypedRoundAlgorithmPassedForDiagnostics() const { return m_lastTypedRound.passed; }
@@ -146,6 +156,8 @@ private slots:
     void onOpenResultTable();
     /// OP-022：按 runId/roundId 精确查询历史记录（视图菜单 → 按轮次查询）
     void onQueryRoundByIdentity();
+    /// OP-022：手动选择并导入 JSONL 兜底文件（系统菜单；不自动删除源文件）
+    void onReplayInspectionJsonl();
     void onNewProject();
     void onSaveProject();
     void onLoadProject();

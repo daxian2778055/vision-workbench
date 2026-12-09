@@ -71,12 +71,15 @@ public:
     /// 带轮次的生产路径应使用 InspectionRecord 批量重载，与同轮节点/汇总统一提交。
     bool saveInspectionResult(const QString &flowName, const QString &nodeName,
                               bool passed, const QString &value,
-                              const QString &runId = QString(), quint64 roundId = 0);
+                              const QString &runId = QString(), quint64 roundId = 0,
+                              const QString &recordId = QString());
     /// 批量写入检测结果：整批在**同一个事务**内提交。
     /// 为什么需要它：SQLite 每次自动提交都是一次真实的写事务（WAL 下要写帧、可能触发检查点），
     /// 而连续模式下一轮里每个节点都会写一条记录（40 节点 = 40 次提交/轮），这是主要的固定开销；
     /// 同一轮的结果本就是一次逻辑写入，合并成一个事务既省开销，语义也更合理。
     /// 空列表直接返回 true（不产生任何事务）。
+    /// 带非空 recordId 的在线记录若与已有 ID 冲突，整批失败；重放请使用
+    /// replayInspectionJsonl 的幂等写入路径，避免把重试误当新执行。
     bool saveInspectionResults(const QList<InspectionRecord> &records);
     QList<InspectionRecord> queryResults(const QDateTime &from, const QDateTime &to,
                                          int limit = 500, const QString &flowNameFilter = QString()) const;
@@ -89,10 +92,14 @@ public:
 
     /// OP-022：重放 FlowExecutor 写库失败时的 JSONL 兜底文件。
     /// 逐行 parseInspectionReplayLine 校验（与写侧共用身份口径），拒绝的行计数返回，
-    /// 不静默跳过；通过的行按批次事务写库（同一 run/round 一组，保持事务边界）。
-    /// 返回 false 仅在无法读取文件或整批写库失败；个别坏行走 rejected 计数，不中断其余行。
+    /// 不静默跳过；通过的行按 recordId 幂等写入，重复记录不计入 imported。
+    /// 返回 false 表示存在文件读取或数据库写入失败；个别坏行只计入 rejected，
+    /// 不中断其余行。firstError 保存首条可读原因，调用方仍应检查 imported/rejected。
     bool replayInspectionJsonl(const QString &filePath, int *imported, int *rejected,
                                QString *firstError = nullptr);
+    /// 只取某轮前 limit 条及该轮总行数，供 UI 有界展示；limit 必须 >0。
+    bool queryRoundResultsPage(const QString &runId, quint64 roundId, int limit,
+                               QList<InspectionRecord> *rows, int *total) const;
 
     // ---- \u7528\u6237\u7BA1\u7406 ----
     bool addUser(const QString &name, const QString &password, const QString &role);
@@ -221,6 +228,11 @@ private:
     /// 抽成一处的理由与 prepareRead 同一条：判据只有一份，不会出现「修了一处忘了另一处」。
     /// **调用方必须已持有 s_dbMutex。**
     bool execRead(QSqlQuery &q, const QSqlDatabase &db, const QString &op) const;
+
+    /// 批量写入的唯一事务实现。idempotentReplay=true 时仅忽略 record_id 唯一冲突，
+    /// inserted（若非空）返回 SQLite 实际插入行数；普通在线写入不允许重复 record_id。
+    bool writeInspectionBatch(const QList<InspectionRecord> &records, bool idempotentReplay,
+                              const QString &op, int *inserted);
 
     mutable QString m_lastDatabaseError;   ///< 最近一次失败诊断（由 s_dbMutex 保护的调用方写）
     QString m_dbPath;

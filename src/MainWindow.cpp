@@ -1812,6 +1812,10 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
             connect(ui->actionQueryRound, &QAction::triggered, this,
                     &MainWindow::onQueryRoundByIdentity);
         }
+        if (ui->actionReplayInspectionJsonl) {
+            connect(ui->actionReplayInspectionJsonl, &QAction::triggered, this,
+                    &MainWindow::onReplayInspectionJsonl);
+        }
 
 
             
@@ -5494,15 +5498,16 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
             if (!docErr.isEmpty())
                 continue;   // 文档转换失败属于加载期其它诊断，本腿只管引用
             const QVector<vfp::domain::ValidationIssue> issues =
-                vfp::domain::missingReferenceIssues(doc);
-            for (const vfp::domain::ValidationIssue &issue : issues) {
+                vfp::domain::missingReferenceIssues(doc)
+                + vfp::domain::invalidSubscriptionIssues(doc);
+            const QStringList lines = vfp::domain::formatValidationIssues(doc, issues);
+            for (const QString &line : lines) {
                 ++refIssueCount;
-                logMessage(tr("引用预诊断 [%1] %2：%3")
-                               .arg(scene->flowName(), issue.subject, issue.message));
+                logMessage(tr("引用/订阅预诊断 [%1] %2").arg(scene->flowName(), line));
             }
         }
         if (refIssueCount > 0)
-            logMessage(tr("引用预诊断：共 %1 处参数引用目标缺失或自引用，相关节点运行时会报错")
+            logMessage(tr("引用/订阅预诊断：共 %1 处结构问题（参数引用、订阅目标或重复槽位），相关节点运行时会报错")
                            .arg(refIssueCount));
     }
     // VM 5.2.5 响应配置：方案加载成功 → 通知外部通信设备（配置含延迟时走定时器）
@@ -9189,6 +9194,8 @@ void MainWindow::applyPermissionRestrictions()
             m_recentFiles->menu()->setEnabled(false);
         if (ui->actionCodeExport)
             ui->actionCodeExport->setEnabled(false);
+        if (ui->actionReplayInspectionJsonl)
+            ui->actionReplayInspectionJsonl->setEnabled(false);
         if (m_editMenu)
             m_editMenu->setEnabled(false);
         if (m_actionAcquisitionStrategy)
@@ -9214,6 +9221,11 @@ void MainWindow::applyPermissionRestrictions()
     }
     if (ui->actionRecipeManager)
         ui->actionRecipeManager->setEnabled(canEdit);   // 配方库写入与加载需 Engineer 以上
+    if (ui->actionReplayInspectionJsonl) {
+        // 重放会向业务检测结果表补写历史记录：与配方/工程写入口同级，
+        // Operator 可查看报表但不能改历史；写闸开启（如强制改密）时同样禁用。
+        ui->actionReplayInspectionJsonl->setEnabled(canEdit && !session->writesBlocked());
+    }
     if (ui->actionSave)
         ui->actionSave->setEnabled(canEdit);
     if (ui->actionLoad)
@@ -9963,16 +9975,23 @@ void MainWindow::onQueryRoundByIdentity()
         QMessageBox::warning(this, tr("按轮次查询"), tr("轮次身份不完整，已拒绝查询"));
         return;
     }
-    const QList<InspectionRecord> rows =
-        AppDatabase::instance()->queryRoundResults(runId, static_cast<quint64>(roundNo), 0);
-    if (rows.isEmpty()) {
+    QList<InspectionRecord> rows;
+    int total = 0;
+    constexpr int kRoundQueryPreviewLimit = 10;
+    if (!AppDatabase::instance()->queryRoundResultsPage(
+            runId, static_cast<quint64>(roundNo), kRoundQueryPreviewLimit, &rows, &total)) {
+        QMessageBox::warning(this, tr("按轮次查询"),
+                            tr("查询失败：%1")
+                                .arg(AppDatabase::instance()->lastDatabaseError()));
+        return;
+    }
+    if (total == 0) {
         QMessageBox::information(this, tr("按轮次查询"), tr("该轮次没有匹配的记录"));
         return;
     }
     QStringList lines;
-    lines << tr("匹配 %1 条记录，前 10 条：").arg(rows.size());
-    for (int i = 0; i < qMin(10, rows.size()); ++i) {
-        const InspectionRecord &r = rows.at(i);
+    lines << tr("匹配 %1 条记录，前 %2 条：").arg(total).arg(rows.size());
+    for (const InspectionRecord &r : rows) {
         lines << QStringLiteral("%1 | %2 | %3 | %4")
                      .arg(r.nodeName, r.passed ? tr("OK") : tr("NG"), r.value,
                           r.timestamp.toString(QStringLiteral("MM-dd hh:mm:ss")));
@@ -9980,6 +9999,78 @@ void MainWindow::onQueryRoundByIdentity()
     QMessageBox::information(this, tr("按轮次查询"), lines.join(QLatin1Char('\n')));
     logMessage(tr("按轮次查询：runId=%1 round=%2，%3 条")
                    .arg(runId).arg(roundNo).arg(rows.size()));
+}
+
+void MainWindow::onReplayInspectionJsonl()
+{
+    const QString dbPath = AppDatabase::instance()->databasePath();
+    const QString suggested = dbPath.isEmpty()
+        ? QString()
+        : QFileInfo(dbPath).absolutePath() + QStringLiteral("/inspection-spill.jsonl");
+    const QString filePath = QFileDialog::getOpenFileName(
+        this, tr("导入检测结果 JSONL 兜底文件"), suggested,
+        tr("JSONL 文件 (*.jsonl);;所有文件 (*.*)"));
+    if (filePath.isEmpty())
+        return;
+
+    const ReplayImportOutcome outcome = replayInspectionJsonlForDiagnostics(filePath);
+    if (!outcome.attempted)
+        return;
+    const QString summary = tr("实际导入 %1 条；重复跳过 %2 条；坏行拒绝 %3 条。\n"
+                               "源文件未删除，确认查询/报表无误后可自行归档。")
+                                .arg(outcome.imported)
+                                .arg(outcome.duplicateOrSkipped)
+                                .arg(outcome.rejected);
+    if (!outcome.success) {
+        QMessageBox::critical(this, tr("JSONL 重放存在失败"),
+                             summary + QLatin1Char('\n') + outcome.firstError);
+    } else if (outcome.rejected > 0) {
+        QMessageBox::warning(this, tr("JSONL 重放完成但有坏行"),
+                             summary + QLatin1Char('\n') + outcome.firstError);
+    } else {
+        QMessageBox::information(this, tr("JSONL 重放完成"), summary);
+    }
+    logMessage(tr("JSONL 重放：%1，导入 %2，重复跳过 %3，拒绝 %4，成功=%5")
+                   .arg(filePath).arg(outcome.imported).arg(outcome.duplicateOrSkipped)
+                   .arg(outcome.rejected).arg(outcome.success));
+}
+
+MainWindow::ReplayImportOutcome MainWindow::replayInspectionJsonlForDiagnostics(
+    const QString &filePath)
+{
+    ReplayImportOutcome outcome;
+    outcome.filePath = filePath;
+    if (filePath.trimmed().isEmpty()) {
+        outcome.firstError = tr("未选择文件");
+        return outcome;
+    }
+    outcome.attempted = true;
+    if (!SessionManager::instance()->canEditScheme()
+        || SessionManager::instance()->writesBlocked()) {
+        outcome.success = false;
+        outcome.firstError = tr("当前角色或写闸状态不允许导入检测结果");
+        return outcome;
+    }
+
+    // 先读取有效行数，仅用于向操作员报告“重复/已存在”数量；坏行由数据库解析器计数。
+    // 这里不自行复制身份校验或决定导入语义，实际写入全部交给 AppDatabase。
+    int candidateRows = 0;
+    QFile source(filePath);
+    if (source.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        while (!source.atEnd()) {
+            if (!source.readLine().trimmed().isEmpty())
+                ++candidateRows;
+        }
+    }
+    outcome.success = AppDatabase::instance()->replayInspectionJsonl(
+        filePath, &outcome.imported, &outcome.rejected, &outcome.firstError);
+    // 只有全部写库成功时，剩余有效行才能解释为“已存在/重复”；失败批次的行
+    // 仍未导入，不能计入重复而掩盖待恢复数据。
+    if (outcome.success) {
+        outcome.duplicateOrSkipped = qMax(
+            0, candidateRows - outcome.imported - outcome.rejected);
+    }
+    return outcome;
 }
 
 void MainWindow::onOpenOutputViewer()

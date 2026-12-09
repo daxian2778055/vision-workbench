@@ -42,6 +42,38 @@ private:
     bool m_accepted = true;
 };
 
+class ThrowingPort final : public IRoundOutputPort
+{
+public:
+    explicit ThrowingPort(bool unknown = false) : m_unknown(unknown) {}
+    RoundDelivery deliver(const RoundResult &) override
+    {
+        if (m_unknown)
+            throw 42;
+        throw std::runtime_error("port offline");
+    }
+private:
+    bool m_unknown = false;
+};
+
+class MismatchedReceiptPort final : public IRoundOutputPort
+{
+public:
+    MismatchedReceiptPort(QString runId, quint64 roundId)
+        : m_runId(runId), m_roundId(roundId) {}
+    RoundDelivery deliver(const RoundResult &) override
+    {
+        RoundDelivery d;
+        d.accepted = true;
+        d.runId = m_runId;
+        d.roundId = m_roundId;
+        return d;
+    }
+private:
+    QString m_runId;
+    quint64 m_roundId = 0;
+};
+
 RoundResult w1Round(bool withValue)
 {
     QHash<int, QVariantMap> modules;
@@ -64,6 +96,7 @@ private slots:
     void sendFailureIsNotWorkpieceNg();
     void payloadAdapterKeepsOnlyRealRoundKeys();
     void summaryRecordUsesFinalPassedWithoutRewritingWorkpieceResult();
+    void portExceptionsAndStaleReceiptsAreContained();
 };
 
 void RoundResultPortTest::sameRoundReachesEveryPort()
@@ -130,12 +163,25 @@ void RoundResultPortTest::payloadAdapterKeepsOnlyRealRoundKeys()
     QVariantMap machine = machineValues(result);
     QCOMPARE(machine.value(QStringLiteral("flow.name")).toString(), QStringLiteral("W1"));
     QCOMPARE(machine.value(QStringLiteral("round.sequence")).toULongLong(), quint64(9));
+    QCOMPARE(machine.value(QStringLiteral("round.runId")).toString(), QStringLiteral("R3"));
+    QCOMPARE(machine.value(QStringLiteral("round.roundId")).toULongLong(), quint64(9));
     // 后续 run 的 DB roundId 可重新从 1 开始，但通信仍发送执行器生命周期序号 42。
     result.executorSequence = 42;
     machine = machineValues(result);
     QCOMPARE(result.roundId, quint64(9));
     QCOMPARE(machine.value(QStringLiteral("round.sequence")).toULongLong(), quint64(42));
+    QCOMPARE(machine.value(QStringLiteral("round.runId")).toString(), QStringLiteral("R3"));
     QVERIFY(!machine.contains(QStringLiteral("3.empty")));
+
+    // 局部/手工结果没有轮次身份：不发布 round.runId/roundId，也不接受 payload 伪造。
+    QVariantMap localPayload;
+    localPayload.insert(QStringLiteral("round.runId"), QStringLiteral("spoof"));
+    localPayload.insert(QStringLiteral("round.roundId"), 99);
+    const RoundResult local = makeRoundResultFromPayload(
+        QString(), 0, QStringLiteral("local"), true, false, localPayload);
+    const QVariantMap localMachine = machineValues(local);
+    QVERIFY(!localMachine.contains(QStringLiteral("round.runId")));
+    QVERIFY(!localMachine.contains(QStringLiteral("round.roundId")));
 }
 
 void RoundResultPortTest::summaryRecordUsesFinalPassedWithoutRewritingWorkpieceResult()
@@ -160,6 +206,46 @@ void RoundResultPortTest::summaryRecordUsesFinalPassedWithoutRewritingWorkpieceR
     const InspectionRecord accepted = roundSummaryRecord(result);
     QVERIFY(accepted.passed);
     QCOMPARE(accepted.value, QStringLiteral("OK"));
+}
+
+void RoundResultPortTest::portExceptionsAndStaleReceiptsAreContained()
+{
+    const RoundResult result = w1Round(true);
+
+    auto afterStdException = std::make_shared<MemoryPort>();
+    auto afterUnknownException = std::make_shared<MemoryPort>();
+    const auto mixed = dispatchRound(result, {
+        nullptr,
+        std::make_shared<ThrowingPort>(),
+        afterStdException,
+        std::make_shared<ThrowingPort>(true),
+        afterUnknownException,
+    });
+    QVERIFY(mixed.passed);                  // 工件判定不被输出异常改写
+    QVERIFY(mixed.sendFailed);
+    QCOMPARE(afterStdException->seen.size(), 1);
+    QCOMPARE(afterUnknownException->seen.size(), 1);   // 异常后仍继续通知其它端口
+    QCOMPARE(mixed.diagnostics.size(), 2);
+    QVERIFY(mixed.diagnostics.at(0).contains(QStringLiteral("port offline")));
+    QVERIFY(mixed.diagnostics.at(1).contains(QStringLiteral("未知异常")));
+
+    const auto rejected = dispatchRound(result, {
+        std::make_shared<FakeFailPort>(false, false)});
+    QVERIFY(rejected.sendFailed);
+    QCOMPARE(rejected.diagnostics.size(), 1);
+    QVERIFY(rejected.diagnostics.first().contains(QStringLiteral("未接受")));
+
+    const auto wrongRun = dispatchRound(result, {
+        std::make_shared<MismatchedReceiptPort>(QStringLiteral("other-run"), 7)});
+    QVERIFY(wrongRun.sendFailed);
+    QCOMPARE(wrongRun.diagnostics.size(), 1);
+    QVERIFY(wrongRun.diagnostics.first().contains(QStringLiteral("runId")));
+
+    const auto wrongRound = dispatchRound(result, {
+        std::make_shared<MismatchedReceiptPort>(result.runId, 8)});
+    QVERIFY(wrongRound.sendFailed);
+    QCOMPARE(wrongRound.diagnostics.size(), 1);
+    QVERIFY(wrongRound.diagnostics.first().contains(QStringLiteral("roundId")));
 }
 
 QTEST_GUILESS_MAIN(RoundResultPortTest)

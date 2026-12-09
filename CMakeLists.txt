@@ -1063,6 +1063,12 @@ if(MSVC)
     add_executable(latest_frame_queue_test tests/latest_frame_queue_test.cpp)
     target_link_libraries(latest_frame_queue_test PRIVATE vfp_core Qt6::Test)
     vfp_add_qtest(NAME LatestFrameQueueTest TARGET latest_frame_queue_test)
+
+    # OP-041：生产触发 FIFO 与预览 latest-only 分开；满队列拒绝而非覆盖。
+    add_executable(production_frame_queue_test tests/production_frame_queue_test.cpp)
+    target_include_directories(production_frame_queue_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(production_frame_queue_test PRIVATE vfp_domain Qt6::Core Qt6::Test)
+    vfp_add_qtest(NAME ProductionFrameQueueTest TARGET production_frame_queue_test)
 endif()
 
 # 相机 IO 控制功能测试（🥉：MVS 数字 IO 逻辑 + 序列化 + 缺相机降级）

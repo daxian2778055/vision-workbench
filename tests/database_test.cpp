@@ -475,37 +475,135 @@ void DatabaseTest::testReplayLineIdentityGate()
         QStringLiteral("1"), QStringLiteral("onlyRun"), 0));
 
     // 完整闭环：写一份与 spillBatchToDisk 同形的 JSONL → 导入 → 用 queryRoundResults 精确取回。
+    // n1/n2 之外再放一条同名 n1 的第二次执行：它代表循环/子流程的真实多行，不是重复导入。
     const QString jsonl = m_tempDir.filePath(QStringLiteral("spill-replay.jsonl"));
     QFile jf(jsonl);
     QVERIFY(jf.open(QIODevice::WriteOnly | QIODevice::Text));
-    jf.write(R"({"ts":"2026-12-08T01:02:03.456Z","flow":"replayFlow","node":"n1","passed":true,"value":"11","runId":"replay-run","roundId":1})");
+    jf.write(R"({"ts":"2026-12-08T01:02:03.456Z","flow":"replayFlow","node":"n1","passed":true,"value":"11","runId":"replay-run","roundId":1,"recordId":"exec-1"})");
     jf.write("\n");
     jf.write(R"({"flow":"replayFlow","node":"bad","runId":"half-only"})");
     jf.write("\n");
-    jf.write(R"({"ts":"2026-12-08T01:02:04.456Z","flow":"replayFlow","node":"n2","passed":true,"value":"22","runId":"replay-run","roundId":1})");
+    jf.write(R"({"ts":"2026-12-08T01:02:04.456Z","flow":"replayFlow","node":"n2","passed":true,"value":"22","runId":"replay-run","roundId":1,"recordId":"exec-2"})");
+    jf.write("\n");
+    jf.write(R"({"ts":"2026-12-08T01:02:05.456Z","flow":"replayFlow","node":"n1","passed":false,"value":"12","runId":"replay-run","roundId":1,"recordId":"exec-3"})");
     jf.write("\n");
     jf.close();
     int imported = -1, rejected = -1;
     QString replayErr;
     QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(jsonl, &imported, &rejected, &replayErr),
              qPrintable(replayErr));
-    QCOMPARE(imported, 2);
+    QCOMPARE(imported, 3);
     QCOMPARE(rejected, 1);
     QVERIFY(!replayErr.isEmpty());   // 坏行必须留下首条原因，不静默跳过
-    const QList<InspectionRecord> replayed =
+    QList<InspectionRecord> replayed =
         AppDatabase::instance()->queryRoundResults(QStringLiteral("replay-run"), 1);
-    QCOMPARE(replayed.size(), 2);
-    QVERIFY(replayed.at(0).nodeName == QStringLiteral("n1")
-            || replayed.at(0).nodeName == QStringLiteral("n2"));
+    QCOMPARE(replayed.size(), 3);
+    int n1Count = 0;
+    for (const InspectionRecord &row : replayed) {
+        if (row.nodeName == QStringLiteral("n1")) {
+            ++n1Count;
+            QVERIFY(row.recordId == QStringLiteral("exec-1")
+                    || row.recordId == QStringLiteral("exec-3"));
+        }
+    }
+    QCOMPARE(n1Count, 2);   // 同名但 recordId 不同的两次执行都必须保留
 
-    // 幂等：同一份兜底文件再次重放不得新增重复行（按 runId+roundId+node 去重）
+    // 幂等：同一份兜底文件再次重放不得新增重复行（按 recordId，而不是 nodeName）。
     int again = -1, rejectedAgain = -1;
+    replayErr.clear();
     QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(jsonl, &again, &rejectedAgain, &replayErr),
              qPrintable(replayErr));
-    QCOMPARE(again, 0);   // 两条有效行都已存在
-    QCOMPARE(rejectedAgain, 1);   // 坏行每次都拒绝，计数不吞
+    QCOMPARE(again, 0);
+    QCOMPARE(rejectedAgain, 1);
+    QVERIFY2(replayErr.startsWith(QStringLiteral("第 2 行")), qPrintable(replayErr));
     QCOMPARE(AppDatabase::instance()->queryRoundResults(
-                 QStringLiteral("replay-run"), 1).size(), 2);
+                 QStringLiteral("replay-run"), 1).size(), 3);
+
+    // 无坏行的全重复文件：成功跳过，不得误报“轮次批次写库失败”。
+    const QString cleanRepeat = m_tempDir.filePath(QStringLiteral("spill-repeat-clean.jsonl"));
+    QVERIFY(QFile::copy(jsonl, cleanRepeat));
+    {
+        QFile cleanFile(cleanRepeat);
+        QVERIFY(cleanFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QByteArray all = cleanFile.readAll();
+        cleanFile.close();
+        QVERIFY(cleanFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        for (const QByteArray &line : all.split('\n')) {
+            if (line.contains("half-only"))
+                continue;
+            if (!line.trimmed().isEmpty())
+                cleanFile.write(line + '\n');
+        }
+        cleanFile.close();
+    }
+    int cleanImported = -1, cleanRejected = -1;
+    QString cleanError;
+    QVERIFY(AppDatabase::instance()->replayInspectionJsonl(
+        cleanRepeat, &cleanImported, &cleanRejected, &cleanError));
+    QCOMPARE(cleanImported, 0);
+    QCOMPARE(cleanRejected, 0);
+    QVERIFY2(cleanError.isEmpty(), qPrintable(cleanError));
+
+    // 旧格式没有 recordId：相同内容出现两次代表两次执行；同一文件重放仍须幂等。
+    const QString legacyJsonl = m_tempDir.filePath(QStringLiteral("spill-legacy-repeat.jsonl"));
+    {
+        QFile legacyFile(legacyJsonl);
+        QVERIFY(legacyFile.open(QIODevice::WriteOnly | QIODevice::Text));
+        const QByteArray row = R"({"ts":"2026-12-08T02:03:04.000Z","flow":"legacy-replay","node":"loopBody","passed":true,"value":"7","runId":"a|b","roundId":1})";
+        legacyFile.write(row + "\n" + row + "\n");
+        legacyFile.close();
+    }
+    int legacyImported = 0;
+    QString legacyError;
+    QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(
+                 legacyJsonl, &legacyImported, nullptr, &legacyError), qPrintable(legacyError));
+    QCOMPARE(legacyImported, 2);
+    QCOMPARE(AppDatabase::instance()->queryRoundResults(QStringLiteral("a|b"), 1).size(), 2);
+    QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(
+                 legacyJsonl, &legacyImported, nullptr, &legacyError), qPrintable(legacyError));
+    QCOMPARE(legacyImported, 0);
+
+    // 无身份历史行保留原 ts，不能在重放时变成导入时刻。
+    const QString historyJsonl = m_tempDir.filePath(QStringLiteral("spill-history.jsonl"));
+    {
+        QFile historyFile(historyJsonl);
+        QVERIFY(historyFile.open(QIODevice::WriteOnly | QIODevice::Text));
+        historyFile.write(R"({"ts":"2026-11-01T01:02:03.000Z","flow":"history-replay","node":"old","passed":true,"value":"1"})");
+        historyFile.close();
+    }
+    int historyImported = 0;
+    QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(
+                 historyJsonl, &historyImported, nullptr, &legacyError), qPrintable(legacyError));
+    QCOMPARE(historyImported, 1);
+    bool foundHistory = false;
+    const QList<InspectionRecord> recentHistory = AppDatabase::instance()->queryResults(
+        QDateTime(QDate(2026, 11, 1), QTime(0, 0)),
+        QDateTime(QDate(2026, 11, 2), QTime(0, 0)), 50);
+    for (const InspectionRecord &row : recentHistory) {
+        if (row.flowName == QStringLiteral("history-replay")) {
+            foundHistory = true;
+            QCOMPARE(row.timestamp.toUTC(), QDateTime::fromString(
+                QStringLiteral("2026-11-01T01:02:03.000Z"), Qt::ISODateWithMs));
+            QVERIFY(row.runId.isEmpty());
+            QCOMPARE(row.roundId, quint64(0));
+        }
+    }
+    QVERIFY(foundHistory);
+
+    // 64 位 roundId：超过 INT_MAX 但可由 qint64/JSON 精确表示的值必须接受。
+    QVERIFY(parseInspectionReplayLine(
+        R"({"flow":"f","node":"n","runId":"big-round","roundId":2147483648})", &r, &err));
+    QCOMPARE(r.roundId, quint64(2147483648ULL));
+    QVERIFY(!parseInspectionReplayLine(
+        R"({"flow":"f","node":"n","runId":"r1","roundId":1.5})", &r, &err));
+
+    // 分页：只取展示所需行，同时返回准确总数。
+    QList<InspectionRecord> pageRows;
+    int total = 0;
+    QVERIFY(AppDatabase::instance()->queryRoundResultsPage(
+        QStringLiteral("replay-run"), 1, 2, &pageRows, &total));
+    QCOMPARE(total, 3);
+    QCOMPARE(pageRows.size(), 2);
 }
 
 void DatabaseTest::testRoundIdentityPersistsAndSeparatesRounds()
@@ -1094,6 +1192,24 @@ void DatabaseTest::testWriteFailureIsVisibleAndNotMisleading()
     qDebug().noquote() << QStringLiteral("P1-MISSING-TABLE batch:") << grouped;
     QVERIFY2(realReason(grouped, QStringLiteral("saveInspectionResults(1)")), qPrintable(grouped));
 
+    // 重放遇到真实写库失败也必须返回 false，不能只在 firstError 里留原因后报成功。
+    const QString failedReplay = m_tempDir.filePath(QStringLiteral("failed-replay.jsonl"));
+    {
+        QFile failedFile(failedReplay);
+        QVERIFY(failedFile.open(QIODevice::WriteOnly | QIODevice::Text));
+        failedFile.write(R"({"flow":"replayFailure","node":"n","passed":true,"value":"1","recordId":"failed-record"})");
+        failedFile.close();
+    }
+    int replayImported = -1;
+    int replayRejected = -1;
+    QString replayFailure;
+    QVERIFY2(!db->replayInspectionJsonl(failedReplay, &replayImported,
+                                        &replayRejected, &replayFailure),
+             "数据库表缺失时重放仍返回成功");
+    QCOMPARE(replayImported, 0);
+    QCOMPARE(replayRejected, 0);
+    QVERIFY(replayFailure.contains(QStringLiteral("no such table: inspection_results")));
+
     // ③ 算子侧：这种库上「数据记录」绝不绿灯，且原因能被界面显示
     RecordNode node;
     node.init();
@@ -1217,7 +1333,7 @@ void DatabaseTest::concurrentReadDoesNotBlockWriter()
                        " flow_name TEXT NOT NULL, node_name TEXT NOT NULL,"
                        " passed INTEGER NOT NULL, value TEXT,"
                        " timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
-                       " run_id TEXT, round_id INTEGER)")),
+                       " run_id TEXT, round_id INTEGER, record_id TEXT)")),
                  qPrintable(q.lastError().text()));
         probe.close();
     }

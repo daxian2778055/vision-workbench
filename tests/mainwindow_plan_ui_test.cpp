@@ -39,6 +39,7 @@
 #include "ProjectManager.h"
 #include "ProjectPaths.h"
 #include "SessionManager.h"
+#include "AppDatabase.h"
 
 namespace {
 
@@ -132,6 +133,7 @@ private slots:
     void realProjectSwitchRejectsStaleRoundAndKeepsNewFlowResult();
     void projectSwitchWithMultipleExecutorsDiscardsAllOldRounds();
     void savedProjectContextMenuRequestsExecuteOnlyRequestedSubgraph();
+    void replayInspectionJsonlActionAndOutcomeCounters();
 
 private:
     // 构造函数是测试私有权限；直接在本友元测试类里 new/delete，避免 make_unique
@@ -1807,6 +1809,74 @@ void MainWindowPlanUiTest::savedProjectContextMenuRequestsExecuteOnlyRequestedSu
 
     QObject::disconnect(connection);
     QObject::disconnect(skippedConnection);
+}
+
+void MainWindowPlanUiTest::replayInspectionJsonlActionAndOutcomeCounters()
+{
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QAction *action = m_window->findChild<QAction *>(
+        QStringLiteral("actionReplayInspectionJsonl"));
+    QVERIFY(action);
+    QVERIFY(action->isEnabled());
+
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString testDb = tempDir.filePath(QStringLiteral("ui-replay.db"));
+    QVERIFY2(db->initialize(testDb), qPrintable(db->lastDatabaseError()));
+    const auto restoreDb = qScopeGuard([db, originalPath] {
+        if (!originalPath.isEmpty())
+            db->initialize(originalPath);
+    });
+
+    const QString jsonl = tempDir.filePath(QStringLiteral("spill.jsonl"));
+    {
+        QFile file(jsonl);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write(R"({"flow":"uiReplay","node":"n1","passed":true,"value":"1","runId":"ui-run","roundId":1,"recordId":"ui-rec-1"})");
+        file.write("\n");
+        file.write(R"({"flow":"uiReplay","node":"n1","passed":false,"value":"2","runId":"ui-run","roundId":1,"recordId":"ui-rec-2"})");
+        file.write("\n");
+        file.write(R"({"flow":"uiReplay","node":"bad","runId":"half"})");
+        file.write("\n");
+    }
+
+    auto first = m_window->replayInspectionJsonlForDiagnostics(jsonl);
+    QVERIFY(first.attempted);
+    QVERIFY2(first.success, qPrintable(first.firstError));
+    QCOMPARE(first.imported, 2);
+    QCOMPARE(first.rejected, 1);
+    QCOMPARE(first.duplicateOrSkipped, 0);
+
+    auto second = m_window->replayInspectionJsonlForDiagnostics(jsonl);
+    QVERIFY2(second.success, qPrintable(second.firstError));
+    QCOMPARE(second.imported, 0);
+    QCOMPARE(second.rejected, 1);
+    QCOMPARE(second.duplicateOrSkipped, 2);
+    QCOMPARE(db->queryRoundResults(QStringLiteral("ui-run"), 1).size(), 2);
+
+    auto missing = m_window->replayInspectionJsonlForDiagnostics(
+        tempDir.filePath(QStringLiteral("missing.jsonl")));
+    QVERIFY(missing.attempted);
+    QVERIFY(!missing.success);
+    QCOMPARE(missing.imported, 0);
+
+    // 权限双闸：Operator 即使直接调用方法也不能补写历史；恢复 Engineer 后不受影响。
+    SessionManager::instance()->login(QStringLiteral("operator-ui"), QStringLiteral("Operator"));
+    m_window->applyPermissionRestrictions();
+    QVERIFY(!action->isEnabled());
+    const int beforeDenied = db->queryRoundResults(QStringLiteral("ui-run"), 1).size();
+    const auto denied = m_window->replayInspectionJsonlForDiagnostics(jsonl);
+    QVERIFY(denied.attempted);
+    QVERIFY(!denied.success);
+    QCOMPARE(denied.imported, 0);
+    QVERIFY(denied.firstError.contains(QStringLiteral("不允许")));
+    QCOMPARE(db->queryRoundResults(QStringLiteral("ui-run"), 1).size(), beforeDenied);
+    SessionManager::instance()->login(QStringLiteral("engineer-ui"), QStringLiteral("Engineer"));
+    m_window->applyPermissionRestrictions();
+    QVERIFY(action->isEnabled());
 }
 
 QTEST_MAIN(MainWindowPlanUiTest)

@@ -40,6 +40,7 @@ private slots:
     void testLocalExecutionInsideSubFlowLoopUsesInternalDependencies();
     void testSubFlowConditionalBranchesStayInactiveAcrossRunsAndLocalExecution();
     void testTwoCallersIsolation();
+    void testSharedUpstreamTwoCallersConvergeInPlanMode();
     void testRecursionRejected();
     void testUndefinedRejected();
     void testUnfedSubFlowCallerStaysGreenAndEmpty();
@@ -808,6 +809,50 @@ void SubFlowTest::testTwoCallersIsolation()
     // 隔离：两个调用点各拿各的结果（同一组成员，互不污染）
     QVERIFY(qAbs(readOutNumber(callerA) - 11.0) < 1e-9);
     QVERIFY(qAbs(readOutNumber(callerB) - 22.0) < 1e-9);
+}
+
+void SubFlowTest::testSharedUpstreamTwoCallersConvergeInPlanMode()
+{
+    // 复杂 DAG：同一上游 → 两个共享子流程调用点 → 双输入汇合节点。
+    // 同一组成员会被两个调用点各内联一次，但主拓扑不得再把成员/调用点重复调度。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *source = addFormula(&scene, QStringLiteral("5"), QPointF(0, 0));
+        NodeBase *callerA = addCaller(&scene, QStringLiteral("共享汇合段"), QPointF(220, -100));
+        NodeBase *callerB = addCaller(&scene, QStringLiteral("共享汇合段"), QPointF(220, 140));
+        NodeBase *merge = addNodeById(&scene, QStringLiteral("TwoInputMergeProbeNode"),
+                                       QPointF(500, 0));
+        NodeBase *m1 = addDelay(&scene, QPointF(0, 380));
+        NodeBase *m2 = addDelay(&scene, QPointF(220, 380));
+        QVERIFY(source && callerA && callerB && merge && m1 && m2);
+        QVERIFY(scene.createConnection(source->outputPorts().first(),
+                                       callerA->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(source->outputPorts().first(),
+                                       callerB->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(callerA->outputPorts().first(),
+                                       merge->inputPorts().at(0), true));
+        QVERIFY(scene.createConnection(callerB->outputPorts().first(),
+                                       merge->inputPorts().at(1), true));
+        QVERIFY(scene.createConnection(m1->outputPorts().first(),
+                                       m2->inputPorts().first(), true));
+        selectOnly(&scene, {m1, m2});
+        QString definitionError;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("共享汇合段"), &definitionError),
+                 qPrintable(definitionError));
+
+        const RoundResult result = runOneRound(&scene, planDriven);
+        QVERIFY2(result.errors.isEmpty(),
+                 qPrintable(QStringLiteral("plan=%1 errors=%2")
+                                .arg(planDriven).arg(result.errors.join(';'))));
+        QCOMPARE(result.runCounts.value(source->fullName()), 1);
+        QCOMPARE(result.runCounts.value(callerA->fullName()), 1);
+        QCOMPARE(result.runCounts.value(callerB->fullName()), 1);
+        QCOMPARE(result.runCounts.value(merge->fullName()), 1);
+        QCOMPARE(result.runCounts.value(m1->fullName()), 2);
+        QCOMPARE(result.runCounts.value(m2->fullName()), 2);
+        QCOMPARE(result.subflowSchedulingSkips.value(m1->fullName()), 0);
+        QCOMPARE(result.subflowSchedulingSkips.value(m2->fullName()), 0);
+    }
 }
 
 void SubFlowTest::testRecursionRejected()

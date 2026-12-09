@@ -27,6 +27,13 @@ inline InspectionRecord roundSummaryRecord(const RoundResult &result)
     record.timestamp = result.finishedAt;
     record.runId = result.runId;
     record.roundId = result.roundId;
+    if (hasRoundIdentity(result.runId, result.roundId)) {
+        // 每轮至多一条汇总：使用由轮次身份派生的稳定 ID，重复映射/重放不会产生第二条。
+        record.recordId = QStringLiteral("summary-") + QString::fromLatin1(
+            QCryptographicHash::hash(result.runId.toUtf8() + '\x1f'
+                                         + QByteArray::number(result.roundId),
+                                     QCryptographicHash::Sha256).toHex());
+    }
     return record;
 }
 
