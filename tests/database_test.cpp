@@ -471,6 +471,15 @@ void DatabaseTest::testReplayLineIdentityGate()
     QCOMPARE(replayed.size(), 2);
     QVERIFY(replayed.at(0).nodeName == QStringLiteral("n1")
             || replayed.at(0).nodeName == QStringLiteral("n2"));
+
+    // 幂等：同一份兜底文件再次重放不得新增重复行（按 runId+roundId+node 去重）
+    int again = -1, rejectedAgain = -1;
+    QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(jsonl, &again, &rejectedAgain, &replayErr),
+             qPrintable(replayErr));
+    QCOMPARE(again, 0);   // 两条有效行都已存在
+    QCOMPARE(rejectedAgain, 1);   // 坏行每次都拒绝，计数不吞
+    QCOMPARE(AppDatabase::instance()->queryRoundResults(
+                 QStringLiteral("replay-run"), 1).size(), 2);
 }
 
 void DatabaseTest::testRoundIdentityPersistsAndSeparatesRounds()

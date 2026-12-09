@@ -818,9 +818,28 @@ bool AppDatabase::replayInspectionJsonl(const QString &filePath, int *imported,
     f.close();
 
     int importedCount = 0;
-    for (const QList<InspectionRecord> &batch : rounds) {
-        if (!batch.isEmpty() && saveInspectionResults(batch)) {
-            importedCount += batch.size();
+    for (auto it = rounds.constBegin(); it != rounds.constEnd(); ++it) {
+        // OP-022 幂等：按 (runId,roundId) 查库内已存在的 node_name，重复行跳过。
+        // 不改表结构加唯一索引——历史库可能已有重复行，加索引会让迁移失败；
+        // 且 UUID runId 本就唯一，重复只可能来自同一份 JSONL 被重放两次。
+        const QString key = it.key();
+        const int sep = key.indexOf(QLatin1Char('|'));
+        const QString runId = key.left(sep);
+        const quint64 roundId = key.mid(sep + 1).toULongLong();
+        QSet<QString> existing;
+        const QList<InspectionRecord> present = queryRoundResults(runId, roundId, 0);
+        for (const InspectionRecord &row : present)
+            existing.insert(row.nodeName);
+
+        QList<InspectionRecord> fresh;
+        for (const InspectionRecord &r : it.value()) {
+            if (existing.contains(r.nodeName))
+                continue;
+            existing.insert(r.nodeName);   // 同一文件内重复 node 也只留一条
+            fresh.append(r);
+        }
+        if (!fresh.isEmpty() && saveInspectionResults(fresh)) {
+            importedCount += fresh.size();
         } else if (firstError && firstError->isEmpty()) {
             *firstError = QStringLiteral("轮次批次写库失败");
         }
