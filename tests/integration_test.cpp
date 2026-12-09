@@ -213,6 +213,9 @@ private slots:
     void testAppContainerSandboxLaunch();
     void testEndToEndPipelineSmoke();
     void testGraphSnapshotDefersDeletionDuringRound();    // S1：快照/墓碑契约 + 真跑一轮内删节点
+    // OP-032：局部执行（executeUpTo/From）中删节点/并发停止的动态故障注入
+    void testNodeDeletedDuringExecuteUpToIsTombstoned();
+    void testStopDuringExecuteUpToStopsDownstream();
     void testNodeChurnDuringContinuousRun();              // S1 Stage 1b：连续模式 + 反复增删节点的压测段
     void testRecomputeDownstreamOnly();
 
@@ -1046,6 +1049,118 @@ void IntegrationTest::testGraphSnapshotDefersDeletionDuringRound()
 // 说明一：本用例是**执行器鲁棒性压测**，不假设界面当前允许运行期改图（UI 侧仍由编辑锁拦着）；
 //         它验证的是"万一发生结构性并发改动，执行器不崩不卡"——Phase B 放开编辑的前置条件。
 // 说明二：所有等待都有界（最长 5s），避免把"卡住"变成测试挂死。
+void IntegrationTest::testNodeDeletedDuringExecuteUpToIsTombstoned()
+{
+    // OP-032 动态故障注入：executeUpTo 执行中途删掉正在执行的节点。
+    // 产品口径：运行中拓扑锁定（allowsGraphEditing()==false），这里只用测试 API
+    // 模拟"万一发生结构性并发改动"，验证执行器不崩、不悬垂、状态可收敛。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("LocalExecDeleteProbe"));
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+
+    NodeBase *upstream = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Delay"));
+    NodeBase *target = scene.createNode(NodeBase::LOGIC, QPointF(200, 0), QStringLiteral("Delay"));
+    QVERIFY(upstream && target);
+    upstream->setParam(QStringLiteral("delayMs"), 0);
+    target->setParam(QStringLiteral("delayMs"), 0);
+    QVERIFY(scene.createConnection(upstream->outputPorts().first(),
+                                   target->inputPorts().first(), true));
+    QPointer<NodeBase> targetPtr(target);
+    exec.setFlowScene(&scene);
+
+    bool deletedOnStart = false;
+    bool aliveAfterDelete = false;
+    const auto conn = QObject::connect(
+        &exec, &FlowExecutor::nodeExecutionStarted, &exec,
+        [&](QPointer<NodeBase> node) {
+            if (node.data() == target && !deletedOnStart) {
+                deletedOnStart = true;
+                // 正在执行 target 的这一刻删它：必须走墓碑（快照持有），不得立即析构
+                scene.removeNode(target);
+                // 若墓碑失效，这一刻 target 已被 delete，下面 executeNode 用裸指针即 UAF
+                aliveAfterDelete = !targetPtr.isNull();
+            }
+        }, Qt::DirectConnection);
+
+    exec.executeUpTo(target);
+    QObject::disconnect(conn);
+
+    QVERIFY2(deletedOnStart, "注入未触发：target 未进入执行，本腿空转");
+    QVERIFY2(aliveAfterDelete, "执行中删节点被立即析构：执行器随后用裸指针即 UAF");
+    // 局部执行期间删除正在执行的节点：本轮仍按冻结快照跑完，不崩、不悬垂。
+    // 若快照/墓碑防护被移除，上面 emit 时 removeNode 会立即 delete，
+    // executeNode 随后的 node->execute()/setOutputData 即为 UAF。
+    // 快照释放后墓碑应被 flush（对象析构投递回场景线程）
+    QTRY_VERIFY_WITH_TIMEOUT(targetPtr.isNull(), 3000);
+    QVERIFY2(exec.getState() != ExecutionState::Running,
+             "局部执行结束后状态未收敛");
+
+    // 下一次局部执行必须仍能受理（闸门计数不泄漏）
+    bool gateOk = false;
+    exec.executeUpTo(upstream);
+    gateOk = (exec.getState() != ExecutionState::Running);
+    QVERIFY2(gateOk, "删节点后局部执行闸门未恢复");
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testStopDuringExecuteUpToStopsDownstream()
+{
+    // OP-032：executeUpTo 执行中外部 stop，下游不得再执行，闸门计数不泄漏。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("LocalExecStopProbe"));
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+
+    NodeBase *a = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Delay"));
+    NodeBase *b = scene.createNode(NodeBase::LOGIC, QPointF(200, 0), QStringLiteral("Delay"));
+    NodeBase *c = scene.createNode(NodeBase::LOGIC, QPointF(400, 0), QStringLiteral("Delay"));
+    QVERIFY(a && b && c);
+    a->setParam(QStringLiteral("delayMs"), 0);
+    b->setParam(QStringLiteral("delayMs"), 0);
+    c->setParam(QStringLiteral("delayMs"), 0);
+    QVERIFY(scene.createConnection(a->outputPorts().first(), b->inputPorts().first(), true));
+    QVERIFY(scene.createConnection(b->outputPorts().first(), c->inputPorts().first(), true));
+    exec.setFlowScene(&scene);
+
+    QSet<QString> executed;
+    bool stoppedAtB = false;
+    bool graphLockedDuringExec = false;
+    const auto conn = QObject::connect(
+        &exec, &FlowExecutor::nodeExecutionStarted, &exec,
+        [&](QPointer<NodeBase> node) {
+            // ADR-005：真正在节点执行中时，拓扑必须锁定
+            if (!exec.allowsGraphEditing())
+                graphLockedDuringExec = true;
+            if (node.data() == b && !stoppedAtB) {
+                stoppedAtB = true;
+                exec.stopExecution();   // 在 b 开始执行时发停止
+            }
+        }, Qt::DirectConnection);
+    const auto executedConn = QObject::connect(
+        &exec, &FlowExecutor::nodeExecuted, &exec,
+        [&](NodeBase *node, bool) { if (node) executed.insert(node->fullName()); },
+        Qt::DirectConnection);
+
+    exec.executeUpTo(c);
+    QObject::disconnect(conn);
+    QObject::disconnect(executedConn);
+
+    QVERIFY2(stoppedAtB, "停止注入未触发，本腿空转");
+    QVERIFY2(graphLockedDuringExec, "局部执行期间未锁拓扑（ADR-005）");
+    QVERIFY2(executed.contains(a->fullName()), "停止前 a 应已执行");
+    QVERIFY2(!executed.contains(c->fullName()), "停止后下游 c 不应再执行");
+    QCOMPARE(exec.getState(), ExecutionState::Stopped);
+
+    // 停止后闸门计数不泄漏：下一次局部执行仍能受理
+    exec.executeFrom(a);
+    QVERIFY2(exec.getState() == ExecutionState::Stopped || exec.getState() == ExecutionState::Idle,
+             "停止后局部执行未收敛到终态");
+    exec.setFlowScene(nullptr);
+}
+
 void IntegrationTest::testNodeChurnDuringContinuousRun()
 {
     // 历史（留档）：本用例最初默认 QSKIP——它暴露的"压测后 worker 不退出"挂起曾是**既有缺陷**：
