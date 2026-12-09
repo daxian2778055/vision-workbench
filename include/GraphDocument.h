@@ -145,6 +145,28 @@ inline QSet<int> referencedModuleIds(const GraphNode &node)
     return moduleIds;
 }
 
+/// OP-032：参数文本引用的"目标模块缺失/自引用"统一诊断（单一事实源）。
+/// 工程加载预诊断与计划编译共用同一函数，避免两处各写正则/口径分叉。
+/// 只诊断不改文档；沿用 referencedModuleIds 的提取口径（含 reason 字段排除）。
+inline QVector<ValidationIssue> missingReferenceIssues(const GraphDocument &doc)
+{
+    QVector<ValidationIssue> issues;
+    for (const auto &n : doc.nodes) {
+        const QSet<int> references = referencedModuleIds(n);
+        for (int sourceModuleId : references) {
+            const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
+            if (sourceUid.isEmpty() || !node(doc, sourceUid)) {
+                issues.append(ValidationIssue{IssueCode::InvalidBinding, n.uid,
+                    QStringLiteral("参数引用的模块 %1 不存在").arg(sourceModuleId)});
+            } else if (sourceUid == n.uid) {
+                issues.append(ValidationIssue{IssueCode::InvalidCycle, n.uid,
+                    QStringLiteral("节点不能通过参数引用自身")});
+            }
+        }
+    }
+    return issues;
+}
+
 inline NodeUid addNode(GraphDocument &doc, QString typeId, int moduleId, QString name,
                        QJsonObject params = {}, QPointF pos = {})
 {
@@ -394,19 +416,9 @@ inline QVector<ValidationIssue> validate(const GraphDocument &doc, const Validat
     }
 
     // 文本参数引用与订阅共用“模块号必须存在”的事实源；数字花括号保留给模块引用。
-    for (const auto &n : doc.nodes) {
-        const QSet<int> references = referencedModuleIds(n);
-        for (int sourceModuleId : references) {
-            const NodeUid sourceUid = uidForModuleId(doc, sourceModuleId);
-            if (sourceUid.isEmpty() || !node(doc, sourceUid)) {
-                add(IssueCode::InvalidBinding, n.uid,
-                    QStringLiteral("参数引用的模块 %1 不存在").arg(sourceModuleId));
-            } else if (sourceUid == n.uid) {
-                add(IssueCode::InvalidCycle, n.uid,
-                    QStringLiteral("节点不能通过参数引用自身"));
-            }
-        }
-    }
+    // OP-032：委托给 missingReferenceIssues，工程加载/计划编译预诊断调用同一函数。
+    for (const ValidationIssue &issue : missingReferenceIssues(doc))
+        add(issue.code, issue.subject, issue.message);
 
     // 逻辑订阅绑定：{slot, sourceModuleId, sourcePort}。模块号必须能解析到当前 uid，
     // 槽位必须落在逻辑区，源端口必须存在；否则新核无法建立完整依赖图。

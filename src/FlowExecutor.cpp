@@ -1568,8 +1568,18 @@ QList<NodeBase *> FlowExecutor::compilePlanOrderedNodes(
     const vfp::domain::ExecutionPlan plan =
         vfp::domain::compilePlan(document, config, &compileError);
     if (!vfp::domain::validatePlan(plan, &compileError)) {
-        if (diagnostic)
-            *diagnostic = QStringLiteral("计划编译失败：%1").arg(compileError);
+        if (diagnostic) {
+            // OP-032：工程级预诊断要把全部引用缺失带出，不能只报第一条——
+            // 现场一次改参可能同时打断多个下游引用，逐条修太慢且容易漏。
+            QStringList all;
+            for (const vfp::domain::ValidationIssue &issue : plan.diagnostics)
+                all.append(issue.message);
+            if (all.isEmpty())
+                all.append(compileError);
+            all.removeDuplicates();
+            *diagnostic = QStringLiteral("计划编译失败（%1 项）：%2")
+                              .arg(all.size()).arg(all.join(QStringLiteral("；")));
+        }
         return {};
     }
     QList<NodeBase *> ordered;

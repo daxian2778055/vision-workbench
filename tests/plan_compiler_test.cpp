@@ -17,6 +17,8 @@ private slots:
     void logicalSubscriptionIsPartOfPlan();
     void textParameterReferenceIsOrderDependency();
     void planVersionFrozen();
+    // OP-032：工程加载/计划编译共用的"引用缺失"单一事实源
+    void missingReferencesArePreDiagnosed();
 };
 
 namespace {
@@ -212,6 +214,42 @@ void PlanCompilerTest::planVersionFrozen()
     QCOMPARE(first.planVersion, 1);
     QCOMPARE(toJson(first).value(QStringLiteral("planVersion")).toInt(), 1);
     QCOMPARE(first.nodes[1].params.value(QStringLiteral("lowThreshold")).toInt(), 128);
+}
+
+void PlanCompilerTest::missingReferencesArePreDiagnosed()
+{
+    // 单一事实源：validate() 与 missingReferenceIssues() 必须给出一致的引用诊断。
+    GraphDocument doc = w1Document();
+    QVERIFY(doc.nodes.size() >= 2);
+    const int selfModule = doc.nodes.at(0).moduleId;
+    const GraphDocument before = doc;
+    QVERIFY(missingReferenceIssues(before).isEmpty());
+
+    // ① 引用不存在的模块（多造两处，验证"全部诊断"而非首条）
+    doc.nodes[0].params[QStringLiteral("noteA")] = QStringLiteral("{987654.value}");
+    doc.nodes[1].params[QStringLiteral("noteB")] = QStringLiteral("{987655}");
+    const QVector<ValidationIssue> issues = missingReferenceIssues(doc);
+    QCOMPARE(issues.size(), 2);
+    for (const ValidationIssue &issue : issues)
+        QCOMPARE(issue.code, IssueCode::InvalidBinding);
+    // reason 字段排除仍生效（与 isNodeReasonKey 同口径）
+    GraphDocument reasonDoc = before;
+    reasonDoc.nodes[0].params[QStringLiteral("lastError")] = QStringLiteral("{987656}");
+    QVERIFY(missingReferenceIssues(reasonDoc).isEmpty());
+
+    // ② 自引用
+    GraphDocument selfDoc = before;
+    selfDoc.nodes[0].params[QStringLiteral("expression")] =
+        QStringLiteral("{%1.value}").arg(selfModule);
+    const QVector<ValidationIssue> selfIssues = missingReferenceIssues(selfDoc);
+    QCOMPARE(selfIssues.size(), 1);
+    QCOMPARE(selfIssues.first().code, IssueCode::InvalidCycle);
+
+    // ③ compilePlan 的诊断里两条缺失都在（不再只留首条）
+    const ExecutionPlan plan = compilePlan(doc, w1Config());
+    QCOMPARE(plan.diagnostics.size(), 2);
+    QVERIFY(hasCode(plan, IssueCode::InvalidBinding));
+    QVERIFY(!validatePlan(plan));
 }
 
 QTEST_GUILESS_MAIN(PlanCompilerTest)

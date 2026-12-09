@@ -39,6 +39,7 @@
 #include "FindCircleNode.h"
 #include "CaliperMeasureNode.h"
 #include "MvsImageSourceNode.h"
+#include "GraphDocument.h"   // OP-032：工程加载期的引用缺失统一预诊断
 #include "HalconImageSourceNode.h"
 #include "DeepOcrNode.h"
 #include "ColorConversionNode.h"
@@ -5480,6 +5481,30 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     }
 
     logMessage(tr("项目加载成功"));
+    // OP-032 工程级预诊断：加载后逐流程检查参数文本引用（{模块号[.字段]}）的目标是否存在。
+    // 只告警不拒载（保持产品范围），与计划编译共用 missingReferenceIssues 单一事实源；
+    // 现场可在运行前一次性看到全部断链，而不是逐节点跑到才报错。
+    {
+        int refIssueCount = 0;
+        for (FlowScene *scene : loadedScenes) {
+            if (!scene)
+                continue;
+            QString docErr;
+            const vfp::domain::GraphDocument doc = scene->toGraphDocument(&docErr);
+            if (!docErr.isEmpty())
+                continue;   // 文档转换失败属于加载期其它诊断，本腿只管引用
+            const QVector<vfp::domain::ValidationIssue> issues =
+                vfp::domain::missingReferenceIssues(doc);
+            for (const vfp::domain::ValidationIssue &issue : issues) {
+                ++refIssueCount;
+                logMessage(tr("引用预诊断 [%1] %2：%3")
+                               .arg(scene->flowName(), issue.subject, issue.message));
+            }
+        }
+        if (refIssueCount > 0)
+            logMessage(tr("引用预诊断：共 %1 处参数引用目标缺失或自引用，相关节点运行时会报错")
+                           .arg(refIssueCount));
+    }
     // VM 5.2.5 响应配置：方案加载成功 → 通知外部通信设备（配置含延迟时走定时器）
     CommResponseManager::instance()->notifySchemeLoaded();
     // P2-2：顶栏方案名跟随载入文件名（崩溃恢复也显示来源方案名）
