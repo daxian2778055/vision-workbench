@@ -623,8 +623,8 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
     // 连续模式下每轮的全部检测结果就这样丢掉而查不到根。
     if (!prepareWrite(q, db,
                       QStringLiteral("INSERT INTO inspection_results "
-                                     "(flow_name, node_name, passed, value, run_id, round_id) "
-                                     "VALUES (?, ?, ?, ?, ?, ?)"),
+                                     "(flow_name, node_name, passed, value, run_id, round_id, timestamp) "
+                                     "VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))"),
                       op)) {
         // 回滚是二次动作：只进调试日志，不覆盖上面那条主原因（见 lastDatabaseError 的注释）
         if (!db.rollback()) {
@@ -642,6 +642,11 @@ bool AppDatabase::saveInspectionResults(const QList<InspectionRecord> &records)
         q.addBindValue(r.runId.isEmpty() ? QVariant() : QVariant(r.runId));
         q.addBindValue(r.roundId > 0 ? QVariant::fromValue<qulonglong>(r.roundId)
                                      : QVariant());
+        // OP-022：轮末汇总行的 finishedAt 由此落库（此前 INSERT 不写 timestamp，
+        // 库里是 SQLite 写入瞬间而非轮末结算时刻）。普通节点行 timestamp 无效 ⇒
+        // 绑 NULL 沿用列默认值，行为与旧版一致；有效值统一走 utcBindText 口径。
+        q.addBindValue(r.timestamp.isValid() ? QVariant(utcBindText(r.timestamp))
+                                             : QVariant());
         if (!q.exec()) {
             noteFailure(op, db, q.lastError().text(),
                         QStringLiteral("exec record %1/%2 node=%3").arg(i + 1).arg(records.size()).arg(r.nodeName));

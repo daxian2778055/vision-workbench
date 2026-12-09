@@ -32,6 +32,7 @@
 #include <thread>
 #include "SchemeCrypto.h"
 #include "RecordNode.h"
+#include "RoundSummaryRecord.h"
 #include "DataObject.h"
 
 /// 模拟 FlowExecutor 工作线程执行一次检测结果落库
@@ -125,6 +126,8 @@ private slots:
     void testSameDayWindowFindsJustWrittenRow();
     void testOperationLogUserFilterPushedDown();
     void testReadBackTimestampMatchesInsertInstant();
+    // OP-022：轮末汇总行的 finishedAt 必须落库（不是 SQLite 写入瞬间）
+    void testRoundSummaryTimestampPersists();
     void testPurgeKeepsRowsInsideRetentionWindow();
     // ⚠️ 必须排在最后：本腿会 DROP 掉 inspection_results 来复现"表不在"的写失败路径
     void testWriteFailureIsVisibleAndNotMisleading();
@@ -261,6 +264,29 @@ void DatabaseTest::testReadBackTimestampMatchesInsertInstant()
             opOk = true;
     }
     QVERIFY2(opOk, "操作日志在同一天窗口查不到，或读回时间偏了一个时区");
+}
+
+void DatabaseTest::testRoundSummaryTimestampPersists()
+{
+    AppDatabase *db = AppDatabase::instance();
+    vfp::domain::RoundResult result;
+    result.flowName = QStringLiteral("summaryTsFlow");
+    result.runId = QStringLiteral("summary-ts-run");
+    result.roundId = 3;
+    result.finishedAt = QDateTime::currentDateTimeUtc().addSecs(-7200);  // 明确早于写入瞬间 2h
+    result.passed = true;
+    result.finalPassed = true;
+    const InspectionRecord summary = vfp::domain::roundSummaryRecord(result);
+    QVERIFY(summary.timestamp.isValid());
+    QVERIFY(db->saveInspectionResults({summary}));
+
+    const QList<InspectionRecord> rows = db->queryRoundResults(result.runId, result.roundId);
+    QCOMPARE(rows.size(), 1);
+    QCOMPARE(rows.first().nodeName, kRoundSummaryNodeName);
+    // 读回必须≈轮末结算时刻；旧实现写 SQLite CURRENT_TIMESTAMP 会得到写入瞬间（差 ~7200s）
+    const qint64 skew = rows.first().timestamp.secsTo(result.finishedAt.toLocalTime());
+    QVERIFY2(qAbs(skew) <= 2,
+             qPrintable(QStringLiteral("汇总行时间与轮末结算时刻相差 %1 秒（timestamp 未落库）").arg(skew)));
 }
 
 void DatabaseTest::testPurgeKeepsRowsInsideRetentionWindow()

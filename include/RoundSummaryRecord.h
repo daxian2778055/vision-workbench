@@ -22,8 +22,8 @@ inline InspectionRecord roundSummaryRecord(const RoundResult &result)
     // finalPassed 可以包含上报入队/异步发送失败；result.passed 只是工件/算法判定。
     record.passed = finalPassed;
     record.value = finalPassed ? QStringLiteral("OK") : QStringLiteral("NG");
-    // 旧 AppDatabase 插入语句不写 timestamp，实际时间仍由 SQLite 默认值生成；
-    // 这里保留轮末 UTC 时间供内存端口/测试使用，不声称已经落库。
+    // 轮末 UTC 时间：AppDatabase 批量 INSERT 会写 timestamp 列，汇总行据此可按
+    // 精确轮末时刻查询/分组（普通节点行无有效 timestamp 时仍用 SQLite 默认值）。
     record.timestamp = result.finishedAt;
     record.runId = result.runId;
     record.roundId = result.roundId;
