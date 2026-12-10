@@ -1308,8 +1308,10 @@ void UiGuardsTest::nodeExecutionPreviewGuards()
     // 解锁必须是 RAII 且早于返回成员：手工 unlock 在 HObject 拷贝抛异常时泄漏执行锁。
     const auto raiiUnlockBeforeReturn = [](const QString &body, const QString &memberReturn) {
         const int guard = body.indexOf(QStringLiteral("qScopeGuard"));
+        // 解锁必须发生在 RAII 守卫内：只要求出现 qScopeGuard 会被无关守卫骗过。
+        const int unlock = body.indexOf(QStringLiteral("m_executionMutex.unlock()"));
         const int ret = body.indexOf(memberReturn);
-        return guard >= 0 && ret > guard;
+        return guard >= 0 && unlock > guard && ret > unlock;
     };
     QVERIFY2(raiiUnlockBeforeReturn(inputGetter, QStringLiteral("return m_inputImage"))
              && raiiUnlockBeforeReturn(outputGetter, QStringLiteral("return m_outputImage")),

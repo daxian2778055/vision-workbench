@@ -275,7 +275,9 @@ bool AppDatabase::initialize(const QString &dbPath)
         m_initialized.store(false, std::memory_order_release);
         if (m_db.isOpen())
             m_db.close();
-        m_dbPath.clear();   // databasePath() 返回空 ⇒ 下游走"未启用数据库"分支
+        // 不能清空 m_dbPath：轮末记录交付依赖它把失败批次落 JSONL 兜底并报错。
+        // 清空会让“已配置但初始化失败”退化成“未启用数据库”，整轮记录静默丢失。
+        // 写入口由 m_initialized 拒绝（threadDatabase 返回空句柄）。
     });
 
     if (!dbPath.isEmpty()) {

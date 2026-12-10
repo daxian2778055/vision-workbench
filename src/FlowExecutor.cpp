@@ -3251,6 +3251,20 @@ void FlowExecutor::collectSubFlowBodies(const QList<SubFlowDef> &defs, const QLi
                     }
                 }
             }
+            // 文本引用 {模块号.参数} 同样是依赖：被引用成员必须先执行，否则下游先跑
+            // 会以“本轮尚无有效字段”显式失败。只加成员之间的边；外部模块不在本定义内。
+            QHash<int, NodeBase *> memberByModule;
+            for (NodeBase *m : usable)
+                memberByModule.insert(m->moduleId(), m);
+            for (NodeBase *m : usable) {
+                for (int sourceModuleId : referencedModuleIds(m)) {
+                    NodeBase *from = memberByModule.value(sourceModuleId, nullptr);
+                    if (from && from != m) {
+                        adj[from].append(m);
+                        ++indeg[m];
+                    }
+                }
+            }
             QList<NodeBase *> ordered;
             QSet<NodeBase *> emitted;
             while (ordered.size() < usable.size()) {

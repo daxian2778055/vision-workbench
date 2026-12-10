@@ -727,7 +727,8 @@ void DatabaseTest::testDuplicateRecordIdMigrationFailsClosed()
         db->initialize(originalPath);
     });
     QVERIFY(!db->initialize(legacyPath));   // 迁移显式失败
-    QVERIFY(db->databasePath().isEmpty());  // fail-closed：路径被撤销
+    // fail-closed 体现为写入口拒绝；路径保留供 JSONL 兜底与诊断（清空会静默丢记录）。
+    QCOMPARE(db->databasePath(), legacyPath);
 
     InspectionRecord record;
     record.flowName = QStringLiteral("fail-closed");
