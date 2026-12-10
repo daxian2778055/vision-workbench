@@ -143,6 +143,7 @@ private slots:
     }
     void cleanupTestCase() { AppDatabase::instance()->initialize(QString()); }
     void roundSummaryGoesThroughInjectedStoragePort();
+    void roundStorageFailureSpillsToDisk();
     void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
     void rejectedPlanDoesNotConsumeRunRoundId();
     void recordNodeDirectWriteUsesCurrentRoundIdentity();
@@ -298,6 +299,51 @@ void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
     QVERIFY(throwingSnapshot.algorithmPassed);   // 存储故障不改工件判定
 
     ex->setInspectionSink(nullptr);
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::roundStorageFailureSpillsToDisk()
+{
+    // 真实故障注入：数据库已配置但不可用（路径是目录）⇒ 轮末批次必须落 JSONL
+    // 兜底并报错，不能因为 databasePath 非空就静默丢记录。
+    QTemporaryDir brokenDir;
+    QVERIFY(brokenDir.isValid());
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+    QVERIFY(!db->initialize(brokenDir.path()));   // 目录不能当 SQLite 库
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("spill-fallback"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+
+    const QString spill = FlowExecutor::spillFilePath(brokenDir.path());
+    QVERIFY2(QFile::exists(spill), qPrintable(spill));
+    QFile spillFile(spill);
+    QVERIFY(spillFile.open(QIODevice::ReadOnly));
+    QVERIFY(!spillFile.readAll().trimmed().isEmpty());
+    // executionError 跨线程排队：先排空，否则 roundFinished（QSignalSpy 直连）会先满足断言。
+    QCoreApplication::processEvents();
+    bool hasSpillError = false;
+    for (const QString &e : errors)
+        if (e.contains(QStringLiteral("已落到")))
+            hasSpillError = true;
+    QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
     ex->setFlowScene(nullptr);
 }
 
