@@ -263,6 +263,7 @@ src/ModelCache.cpp
     src/FlowSceneAliveBlock.cpp
     src/NodeTemplateStore.cpp
     src/FlowExecutor.cpp
+    src/CommunicationRoundOutputPort.cpp
     src/FlowCachePurgeLedger.cpp
     src/ExecutionControlPolicy.cpp
     src/HalconWindow.cpp
@@ -589,6 +590,7 @@ set(HEADERS
     include/PlanNodeFactory.h
     include/RoundResult.h
     include/RoundResultOutput.h
+    include/CommunicationRoundOutputPort.h
     include/RoundSummaryRecord.h
     include/HeartbeatManager.h
     include/GlobalTriggerManager.h

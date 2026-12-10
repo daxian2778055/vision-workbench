@@ -10,7 +10,7 @@ namespace {
 class MemoryPort : public IRoundOutputPort
 {
 public:
-    RoundDelivery deliver(const RoundResult &result) override
+    RoundDelivery deliver(const RoundResult &result, const std::shared_ptr<FlowRunContext> &) override
     {
         seen.append(result);
         RoundDelivery d;
@@ -27,7 +27,7 @@ class FakeFailPort : public IRoundOutputPort
 public:
     explicit FakeFailPort(bool sendFailed, bool accepted = true)
         : m_sendFailed(sendFailed), m_accepted(accepted) {}
-    RoundDelivery deliver(const RoundResult &result) override
+    RoundDelivery deliver(const RoundResult &result, const std::shared_ptr<FlowRunContext> &) override
     {
         RoundDelivery d;
         d.accepted = m_accepted;
@@ -46,7 +46,7 @@ class ThrowingPort final : public IRoundOutputPort
 {
 public:
     explicit ThrowingPort(bool unknown = false) : m_unknown(unknown) {}
-    RoundDelivery deliver(const RoundResult &) override
+    RoundDelivery deliver(const RoundResult &, const std::shared_ptr<FlowRunContext> &) override
     {
         if (m_unknown)
             throw 42;
@@ -61,7 +61,7 @@ class MismatchedReceiptPort final : public IRoundOutputPort
 public:
     MismatchedReceiptPort(QString runId, quint64 roundId)
         : m_runId(runId), m_roundId(roundId) {}
-    RoundDelivery deliver(const RoundResult &) override
+    RoundDelivery deliver(const RoundResult &, const std::shared_ptr<FlowRunContext> &) override
     {
         RoundDelivery d;
         d.accepted = true;

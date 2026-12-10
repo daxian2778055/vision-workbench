@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FlowRunContext.h"
+
 #include <QDateTime>
 #include <QHash>
 #include <QString>
@@ -48,7 +50,10 @@ class IRoundOutputPort
 {
 public:
     virtual ~IRoundOutputPort() = default;
-    virtual RoundDelivery deliver(const RoundResult &result) = 0;
+    /// flow 是本轮运行上下文块（局部/手工执行可为空）：端口只可在本次调用内使用，
+    /// 用于把发送失败记到本轮桶，不得保存为跨轮状态。
+    virtual RoundDelivery deliver(const RoundResult &result,
+                                  const std::shared_ptr<FlowRunContext> &flow) = 0;
 };
 
 struct RoundDispatchSummary {
@@ -137,14 +142,15 @@ inline QVariantMap machineValues(const RoundResult &result)
 
 /// 端口只消费冻结的 RoundResult；回执带回 runId/roundId，便于按轮归属发送失败。
 inline RoundDispatchSummary dispatchRound(
-    const RoundResult &result, const QVector<std::shared_ptr<IRoundOutputPort>> &ports)
+    const RoundResult &result, const QVector<std::shared_ptr<IRoundOutputPort>> &ports,
+    const std::shared_ptr<FlowRunContext> &flow = {})
 {
     RoundDispatchSummary summary;
     summary.passed = result.passed;   // 发送失败不得改写工件/算法判定
     for (const auto &port : ports) {
         if (!port) continue;
         try {
-            const RoundDelivery delivery = port->deliver(result);
+            const RoundDelivery delivery = port->deliver(result, flow);
             if (delivery.sendFailed)
                 summary.sendFailed = true;
             if (!delivery.accepted) {

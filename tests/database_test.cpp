@@ -103,6 +103,7 @@ private slots:
     void testReplayLineIdentityGate();
     void testRoundIdentityPersistsAndSeparatesRounds();
     void testLegacyResultsSchemaMigratesWithoutRewritingHistory();
+    void testDuplicateRecordIdMigrationFailsClosed();
     void testZeroRowWritesAreFailures();
     // U-97：读族六处 prepare/exec 返回值原先整份丢掉，读失败返回空表而无声。
     // 必须排在 testWriteFailureIsVisibleAndNotMisleading 之前——那一腿要 DROP
@@ -687,6 +688,52 @@ void DatabaseTest::testRoundIdentityPersistsAndSeparatesRounds()
         }
     }
     QVERIFY(foundManual);
+}
+
+void DatabaseTest::testDuplicateRecordIdMigrationFailsClosed()
+{
+    // 旧库已有重复非空 record_id ⇒ 唯一索引迁移必须失败，且此后写入口 fail-closed，
+    // 不能"日志报失败、落库照常"（重放的 ON CONFLICT 依赖该索引）。
+    QTemporaryDir legacyDir;
+    QVERIFY(legacyDir.isValid());
+    const QString legacyPath = legacyDir.filePath(QStringLiteral("legacy-dup.db"));
+    const QString connectionName = QStringLiteral("legacy_dup_fixture");
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+        probe.setDatabaseName(legacyPath);
+        QVERIFY(probe.open());
+        QSqlQuery query(probe);
+        QVERIFY2(query.exec(QStringLiteral(
+                     "CREATE TABLE inspection_results ("
+                     "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                     "flow_name TEXT NOT NULL, node_name TEXT NOT NULL,"
+                     "passed INTEGER NOT NULL, value TEXT,"
+                     "timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
+                     "run_id TEXT, round_id INTEGER, record_id TEXT)")),
+                 qPrintable(query.lastError().text()));
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY2(query.exec(QStringLiteral(
+                         "INSERT INTO inspection_results (flow_name, node_name, passed, value, record_id) "
+                         "VALUES ('f', 'n', 1, 'v', 'dup-record')")),
+                     qPrintable(query.lastError().text()));
+        }
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreOriginalDatabase = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+    QVERIFY(!db->initialize(legacyPath));   // 迁移显式失败
+    QVERIFY(db->databasePath().isEmpty());  // fail-closed：路径被撤销
+
+    InspectionRecord record;
+    record.flowName = QStringLiteral("fail-closed");
+    record.nodeName = QStringLiteral("node");
+    record.passed = true;
+    QVERIFY(!db->saveInspectionResults({record}));   // 写入口拒绝
 }
 
 void DatabaseTest::testLegacyResultsSchemaMigratesWithoutRewritingHistory()

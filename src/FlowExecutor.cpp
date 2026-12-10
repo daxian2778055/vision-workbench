@@ -1274,21 +1274,40 @@ void FlowExecutor::run()
             snapshot.aborted, snapshot.payload, {}, snapshot.moduleVars);
         snapshot.roundResult.executorSequence = executorSequence;
         RoundReportHandler reportHandler;
+        QVector<std::shared_ptr<vfp::domain::IRoundOutputPort>> outputPorts;
         {
             QMutexLocker reportLock(&m_reportHandlerMutex);
             reportHandler = m_roundReportHandler;
+            outputPorts = m_roundOutputPorts;
         }
-        if (!snapshot.aborted && reportHandler) {
-            bool accepted = false;
-            try {
-                accepted = reportHandler(snapshot, m_runContext);
-            } catch (...) {
-                // 应用层异常不能越过轮末收口或导致 worker 退出。
-            }
-            if (!accepted) {
-                m_roundHadFailure = true;
-                emit executionError(QStringLiteral("本轮自动上报未能入队，本轮判 NG"),
-                                    workerSession);
+        if (!snapshot.aborted && (!outputPorts.isEmpty() || reportHandler)) {
+            if (!outputPorts.isEmpty()) {
+                // 端口是生产唯一副作用入口：即使 handler 也被注入也不并行调用，避免双入队。
+                if (reportHandler)
+                    VFP_EXEC_DEBUG << "round: output ports and report handler both set; ports win";
+                const auto summary =
+                    vfp::domain::dispatchRound(snapshot.roundResult, outputPorts, m_runContext);
+                if (summary.sendFailed) {
+                    m_roundHadFailure = true;
+                    emit executionError(
+                        summary.diagnostics.isEmpty()
+                            ? QStringLiteral("本轮输出端口未完成交付，本轮判 NG")
+                            : QStringLiteral("本轮输出端口失败：%1")
+                                  .arg(summary.diagnostics.join(QStringLiteral("；"))),
+                        workerSession);
+                }
+            } else {
+                bool accepted = false;
+                try {
+                    accepted = reportHandler(snapshot, m_runContext);
+                } catch (...) {
+                    // 应用层异常不能越过轮末收口或导致 worker 退出。
+                }
+                if (!accepted) {
+                    m_roundHadFailure = true;
+                    emit executionError(QStringLiteral("本轮自动上报未能入队，本轮判 NG"),
+                                        workerSession);
+                }
             }
         }
         // P1-11 报表：轮末追加一条「整轮汇总」记录（见 InspectionRecord.h 的 kRoundSummaryNodeName）。
@@ -2661,7 +2680,16 @@ void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
     AppDatabaseInspectionSink defaultSink;
     vfp::ports::IRoundInspectionSink *sink = m_inspectionSink ? m_inspectionSink : &defaultSink;
     QString detail;
-    const bool saved = sink->flushRoundRecords(round, dbPath, batch, &detail);
+    bool saved = false;
+    // 端口实现由应用层注入：异常绝不能越过 worker 轮末边界、更不能跳过 JSONL 兜底。
+    // 与 RoundResult::dispatchRound 同一口径（那里保护多端口，这里保护唯一生产交付点）。
+    try {
+        saved = sink->flushRoundRecords(round, dbPath, batch, &detail);
+    } catch (const std::exception &error) {
+        detail = QStringLiteral("轮末存储端口异常：%1").arg(QString::fromLocal8Bit(error.what()));
+    } catch (...) {
+        detail = QStringLiteral("轮末存储端口抛出未知异常");
+    }
     if (saved)
         return;
 
@@ -2942,10 +2970,12 @@ QString FlowExecutor::resolveParamRefs(const QString &raw) const
         const QString key = m.captured(2).isEmpty() ? QStringLiteral("value")
                                                     : m.captured(2);
         QString val;
-        // S1 Stage 1：输出变量表读取同样入锁（本函数在执行线程被调用；加锁后 GUI 侧将来读也安全）
+        // 与 validateParamReferencesForExecution 同一张表：m_roundModuleVars 才是本轮完整快照
+        // （含 value/iteration/elapsedMs/roi* 注入字段）。m_nodeOutputVars 只含参数表键，
+        // 用它做替换会让通过校验的 {模块.elapsedMs} 之类变成空串（F1）。
         QMutexLocker cacheLock(&m_graphCacheMutex);
-        const auto mit = m_nodeOutputVars.constFind(modId);
-        if (mit != m_nodeOutputVars.cend()) {
+        const auto mit = m_roundModuleVars.constFind(modId);
+        if (mit != m_roundModuleVars.cend()) {
             const auto &vars = mit.value();
             const auto vit = vars.constFind(key);
             if (vit != vars.cend()) {
@@ -2988,8 +3018,11 @@ void FlowExecutor::executeLoop(NodeBase *loopNode, int loopCount)
         loopNode->setParam(QStringLiteral("iteration"), iter);
         {
             // S1 Stage 1b：迭代变量写入入锁（后级 {循环模块号.iteration} 由 resolveParamRefs 读取）
+            // 两张表同写：resolveParamRefs 与引用校验统一读 m_roundModuleVars，
+            // m_nodeOutputVars 仍保留供 collectNodeOutputVars 之外的既有读取路径。
             QMutexLocker cacheLock(&m_graphCacheMutex);
             m_nodeOutputVars[loopNode->moduleId()][QStringLiteral("iteration")] = iter;
+            m_roundModuleVars[loopNode->moduleId()][QStringLiteral("iteration")] = iter;
         }
 
         // 重新评估循环体激活集合：尊重条件分支，每轮重算（E5/P3）
@@ -3601,6 +3634,10 @@ void FlowExecutor::recordNodeSkipped(NodeBase *node, const QString &reason)
     if (!node) {
         return;
     }
+    // 被显式跳过即视为“已处置”：主遍历/控制节点边界不再二次记录。
+    // 否则未激活分支先由 skipInactiveBranch 记“分支未激活”，主遍历又记
+    // “由控制节点调度”，同一节点同一轮收到两条 nodeSkipped 且统计双计。
+    m_dispatchedNodes.insert(node);
     {
         QMutexLocker locker(&m_statsMutex);
         m_stats.onNodeSkipped(node->fullName());

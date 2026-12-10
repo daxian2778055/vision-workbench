@@ -470,6 +470,7 @@ void SubFlowTest::testLoopDrivenReferencesInsideConditionalSubFlow()
         QList<double> selectedValues;
         int falseRuns = 0;
         int falseSkips = 0;
+        int falseBranchAllSkips = 0;   // 任意原因：同一节点每轮只应跳过一次（F2）
         bool secondRound = false;
         int trueRunsSecondRound = 0;
         int trueSkipsSecondRound = 0;
@@ -492,8 +493,11 @@ void SubFlowTest::testLoopDrivenReferencesInsideConditionalSubFlow()
                          }, Qt::DirectConnection);
         QObject::connect(exec, &FlowExecutor::nodeSkipped, exec,
                          [&](NodeBase *node, const QString &reason, quint64) {
-                             if (node == falseBranch && reason == QStringLiteral("分支未激活"))
-                                 ++falseSkips;
+                             if (node == falseBranch) {
+                                 ++falseBranchAllSkips;
+                                 if (reason == QStringLiteral("分支未激活"))
+                                     ++falseSkips;
+                             }
                          }, Qt::DirectConnection);
 
         const auto runRound = [&] {
@@ -510,6 +514,8 @@ void SubFlowTest::testLoopDrivenReferencesInsideConditionalSubFlow()
         QCOMPARE(selectedValues.at(1), 12.0);
         QCOMPARE(falseRuns, 0);
         QCOMPARE(falseSkips, 2);
+        // F2：未激活分支不得被二次记录（第二次会把原因覆盖成“由控制节点调度”）
+        QCOMPARE(falseBranchAllSkips, falseSkips);
         QVERIFY(!falseBranch->getOutputData(0));
 
         // 第二轮切到 FALSE：上一轮 TRUE 支路必须清空并跳过，FALSE 支路执行两次。

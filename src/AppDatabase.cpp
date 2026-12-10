@@ -267,6 +267,17 @@ bool AppDatabase::initialize(const QString &dbPath)
 {
     WriteLock locker(&s_writeMutex);
 
+    // fail-closed：初始化失败时统一撤销"可用"状态，任何失败出口都不能留下
+    // "日志报失败但写入照常"的窗口（旧库唯一索引迁移失败尤其危险：
+    // 重放的 ON CONFLICT 依赖该索引，缺索引会让幂等静默失效）。
+    m_initialized.store(false, std::memory_order_release);
+    auto initFailureGuard = qScopeGuard([this] {
+        m_initialized.store(false, std::memory_order_release);
+        if (m_db.isOpen())
+            m_db.close();
+        m_dbPath.clear();   // databasePath() 返回空 ⇒ 下游走"未启用数据库"分支
+    });
+
     if (!dbPath.isEmpty()) {
         m_dbPath = dbPath;
     } else {
@@ -295,6 +306,9 @@ bool AppDatabase::initialize(const QString &dbPath)
         noteFailure(QStringLiteral("initialize"), m_db, m_db.lastError().text(), QStringLiteral("open"));
         return false;
     }
+    // 建表/迁移期间允许本线程经 threadDatabase() 取连接；失败由守卫统一撤销。
+    // 并发的写入口被 s_writeMutex 串行化，初始化结束前拿不到锁。
+    m_initialized.store(true, std::memory_order_release);
 
     // Enable WAL mode for better concurrent performance
     // 三条 PRAGMA 逐条查返回值：历史上连返回值都没接，busy_timeout 没生效时现场只会
@@ -314,11 +328,17 @@ bool AppDatabase::initialize(const QString &dbPath)
     }
 
     VFP_DEBUG << "AppDatabase initialized at:" << m_dbPath;
+    initFailureGuard.dismiss();   // 成功：保留连接与路径
+    m_initialized.store(true, std::memory_order_release);
     return true;
 }
 
 QSqlDatabase AppDatabase::threadDatabase() const
 {
+    // 初始化失败后不得再建连接：空 m_dbPath 会让 QSQLITE 退化成一个临时内存库，
+    // 写入"成功"却随进程消失。返回无效句柄，既有 prepare/open 诊断自然报 open=no。
+    if (!m_initialized.load(std::memory_order_acquire))
+        return QSqlDatabase();
     // Qt 的连接注册表不是线程安全的；这里只锁取连接这一段（P1-2 拆锁）
     QMutexLocker connLocker(&s_connMutex);
     // 初始化线程（主线程）直接复用已打开的 m_db，避免多开一条无用连接
@@ -618,6 +638,11 @@ bool AppDatabase::writeInspectionBatch(const QList<InspectionRecord> &records,
     if (records.isEmpty())
         return true;   // 空批不产生事务
     WriteLock locker(&s_writeMutex);
+    if (!m_initialized.load(std::memory_order_acquire)) {
+        noteFailure(op, QSqlDatabase(), QStringLiteral("数据库初始化失败，拒绝落库"),
+                    QStringLiteral("not initialized"));
+        return false;   // fail-closed：初始化失败不得"日志报失败却照常写入"
+    }
     // 注意：不能用 const —— QSqlDatabase::transaction/commit/rollback 都是非 const 成员
     QSqlDatabase db = threadDatabase();
     const QString batchOp = op;

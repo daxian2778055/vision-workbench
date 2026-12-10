@@ -161,6 +161,7 @@ private slots:
     void automaticReportsKeepFlowBindings();
     void abortedRoundDoesNotInvokeReporter();
     void reportHandlerRejectionIsNg();
+    void roundOutputPortRejectionIsNg();
     void sendQueueHasBoundedCapacity();
     void sendQueueByteBudgetIsReleasedOnDestruction();
     void sendQueueGlobalLimit();
@@ -278,6 +279,24 @@ void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
     QVERIFY(!snapshot.passed);
     QVERIFY(snapshot.roundResult.passed);
     QVERIFY(!snapshot.roundResult.finalPassed);
+    // 轮末存储端口抛异常：不得越过 worker 边界；错误可见且轮次仍能正常收口。
+    class ThrowingSink final : public vfp::ports::IRoundInspectionSink {
+    public:
+        bool flushRoundRecords(const vfp::domain::RoundResult &, const QString &,
+                               const QList<InspectionRecord> &, QString *detail) override
+        {
+            if (detail) *detail = QStringLiteral("sink-boom");
+            throw std::runtime_error("sink-boom");
+        }
+    } throwingSink;
+    ex->setInspectionSink(&throwingSink);
+    QSignalSpy throwingRounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(throwingRounds.count(), 1);
+    const auto throwingSnapshot = throwingRounds.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(throwingSnapshot.algorithmPassed);   // 存储故障不改工件判定
+
     ex->setInspectionSink(nullptr);
     ex->setFlowScene(nullptr);
 }
@@ -735,18 +754,26 @@ void ReliabilityRegressionTest::reportingAndSdkWiringGuards()
     QFile main(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
     QVERIFY(main.open(QIODevice::ReadOnly));
     const auto mainSource = main.readAll();
-    QVERIFY(mainSource.contains("setRoundReportHandler("));
-    // OP-022：自动上报从同一份冻结 RoundResult 重建机器键，仍是唯一 postEnabledSendEvents 入口。
-    QVERIFY(mainSource.contains("postEnabledSendEvents("));
-    QVERIFY(mainSource.contains("machineValues(snapshot.roundResult)"));
+    QVERIFY(mainSource.contains("setRoundOutputPorts("));
+    // OP-022：端口是生产唯一入队点；MainWindow 不得再同时装 handler（双入队）。
+    QVERIFY(!mainSource.contains("setRoundReportHandler("));
+    // 机器键仍从同一份冻结 RoundResult 生成，postEnabledSendEvents 仍是唯一入队点。
+    QFile outputPort(QStringLiteral(SRC_DIR "/src/CommunicationRoundOutputPort.cpp"));
+    QVERIFY(outputPort.open(QIODevice::ReadOnly));
+    const auto outputPortSource = outputPort.readAll();
+    QVERIFY(outputPortSource.contains("postEnabledSendEvents("));
+    QVERIFY(outputPortSource.contains("machineValues(result)"));
     QVERIFY(mainSource.contains("renameSendEventFlow(oldName, name)"));
     QVERIFY(!mainSource.contains("m_sendEventFirePending"));
     QFile executor(QStringLiteral(SRC_DIR "/src/FlowExecutor.cpp"));
     QVERIFY(executor.open(QIODevice::ReadOnly));
     const auto executorSource = executor.readAll();
     const auto reportAt = executorSource.indexOf("accepted = reportHandler(snapshot, m_runContext)");
+    const auto portAt = executorSource.indexOf(
+        "dispatchRound(snapshot.roundResult, outputPorts, m_runContext)");
     const auto drainAt = executorSource.indexOf("const bool sendDrained =");
     QVERIFY(reportAt > 0 && reportAt < drainAt);
+    QVERIFY(portAt > 0 && portAt < drainAt);   // 端口交付同样必须在发送结算之前
     QFile camera(QStringLiteral(SRC_DIR "/src/GlobalCameraManager.cpp"));
     QVERIFY(camera.open(QIODevice::ReadOnly));
     const auto cameraSource = camera.readAll();
@@ -948,6 +975,41 @@ void ReliabilityRegressionTest::abortedRoundDoesNotInvokeReporter()
     ex->startExecution();
     QVERIFY(ex->wait(5000));
     QCOMPARE(reports.load(), 0);
+}
+
+void ReliabilityRegressionTest::roundOutputPortRejectionIsNg()
+{
+    // OP-022：生产端口是唯一副作用入口；拒绝只影响最终 passed，不改写算法判定。
+    class RejectPort final : public vfp::domain::IRoundOutputPort {
+    public:
+        vfp::domain::RoundDelivery deliver(const vfp::domain::RoundResult &result,
+                                           const std::shared_ptr<FlowRunContext> &) override
+        {
+            vfp::domain::RoundDelivery delivery;
+            delivery.accepted = false;
+            delivery.diagnostic = QStringLiteral("port rejected");
+            delivery.runId = result.runId;
+            delivery.roundId = result.roundId;
+            return delivery;
+        }
+    };
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    ex->setRoundOutputPorts({std::make_shared<RejectPort>()});
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(5000));
+    QTRY_COMPARE(rounds.size(), 1);
+    const FlowRoundSnapshot snapshot = qvariant_cast<FlowRoundSnapshot>(rounds[0][0]);
+    QVERIFY(!snapshot.passed);                 // 端口未交付：最终轮次 NG
+    QVERIFY(snapshot.algorithmPassed);         // 纯算法结果仍为 OK
+    QCOMPARE(ex->runtimeStats().failedRounds, quint64(1));
+    ex->setFlowScene(nullptr);
 }
 
 void ReliabilityRegressionTest::reportHandlerRejectionIsNg()

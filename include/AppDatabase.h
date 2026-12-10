@@ -7,6 +7,8 @@
 #include <QDateTime>
 #include <QSqlDatabase>
 
+#include <atomic>
+
 #include "InspectionRecord.h"   // 瘦头文件：不让 QtSql 依赖扩散到执行器侧
 
 class QThread;
@@ -235,6 +237,8 @@ private:
                               const QString &op, int *inserted);
 
     mutable QString m_lastDatabaseError;   ///< 最近一次失败诊断（由 s_dbMutex 保护的调用方写）
+    /// initialize() 成功的硬门槛：失败后所有写/读路径必须拒绝，不能"日志报失败但照常落库"。
+    std::atomic<bool> m_initialized{false};
     QString m_dbPath;
     QSqlDatabase m_db;          ///< 初始化线程（主线程）持有的连接
     QThread *m_ownerThread = nullptr;  ///< 创建 m_db 的线程

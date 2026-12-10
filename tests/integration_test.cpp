@@ -177,6 +177,7 @@ private slots:
     void testTextParameterReferencesOrderAndLocalDependencyClosure();
     void testMissingTextParameterReferenceFailsExplicitly();
     void testConditionalFieldTextReferenceActivatesIndependentConsumer();
+    void testCommonResultFieldReferenceResolvesToRealValue();
     void testFailedSourceCannotSupplyTextParameterReference();
     void testMissingSubscriptionFailsDuringLocalExecution();
     void testNestedLoopInPlanMode();
@@ -654,6 +655,35 @@ void IntegrationTest::testConditionalFieldTextReferenceActivatesIndependentConsu
                  QStringLiteral("{%1.elapsedMs} + 1").arg(condition->moduleId()));
         exec.setFlowScene(nullptr);
     }
+}
+
+void IntegrationTest::testCommonResultFieldReferenceResolvesToRealValue()
+{
+    // 回归 F1：{模块.elapsedMs} 这类公共字段只在 m_roundModuleVars 中，
+    // 校验通过但替换若读 m_nodeOutputVars 会得到空串 ⇒ 表达式恒为 1。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("CommonFieldRefResolves"));
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Delay"));
+    NodeBase *consumer = scene.createNode(NodeBase::LOGIC, QPointF(240, 0), QStringLiteral("Formula"));
+    QVERIFY(delay && consumer);
+    delay->setParam(QStringLiteral("delayMs"), 40);
+    consumer->setParam(QStringLiteral("expression"),
+                       QStringLiteral("{%1.elapsedMs} + 100").arg(delay->moduleId()));
+    QVERIFY(scene.createConnection(delay->outputPorts().first(),
+                                    consumer->inputPorts().first(), true));
+    exec.setFlowScene(&scene);
+    exec.executeUpTo(consumer);
+    QVERIFY(consumer->getOutputData(0));
+    const double value = consumer->getOutputData(0)->getData().toDouble();
+    // 正确解析：elapsedMs(≥40)+100 ≥ 140；空串替换会让表达式成为 " + 100" ⇒ 恒为 100。
+    QVERIFY2(value > 100.0,
+             qPrintable(QStringLiteral("elapsedMs 引用被解析成空串？value=%1").arg(value)));
+    // 原文不得被写回
+    QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(),
+             QStringLiteral("{%1.elapsedMs} + 100").arg(delay->moduleId()));
+    exec.setFlowScene(nullptr);
 }
 
 void IntegrationTest::testFailedSourceCannotSupplyTextParameterReference()

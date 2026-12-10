@@ -82,9 +82,17 @@ public:
     using RoundReportHandler = std::function<bool(const FlowRoundSnapshot &,
                                                  const std::shared_ptr<FlowRunContext> &)>;
     /// 安装应用层上报入口；在 worker 结算本轮之前调用，不依赖 UI 的 roundFinished 消费时机。
+    /// 与 setRoundOutputPorts 互斥：端口非空时轮末只走端口，避免双入队。
     void setRoundReportHandler(RoundReportHandler handler) {
         QMutexLocker locker(&m_reportHandlerMutex);
         m_roundReportHandler = std::move(handler);
+    }
+
+    /// OP-022：注入轮末输出端口（生产唯一副作用入口）。端口在 worker 轮末消费冻结
+    /// RoundResult；非空时优先于 RoundReportHandler 且不并行调用后者。
+    void setRoundOutputPorts(QVector<std::shared_ptr<vfp::domain::IRoundOutputPort>> ports) {
+        QMutexLocker locker(&m_reportHandlerMutex);
+        m_roundOutputPorts = std::move(ports);
     }
 
     /// OP-022：注入轮末记录持久化端口；空指针恢复默认 AppDatabase 适配器。
@@ -604,6 +612,8 @@ private:
     Qt::HANDLE m_currentRoundThreadId = nullptr;
     QMutex m_reportHandlerMutex;
     RoundReportHandler m_roundReportHandler;
+    /// OP-022：轮末输出端口；非空时轮末只走它（与 handler 不并行，单副作用入口）。
+    QVector<std::shared_ptr<vfp::domain::IRoundOutputPort>> m_roundOutputPorts;
     /// 默认空 = 使用 FlowExecutor.cpp 内的 AppDatabase 生产适配器。
     vfp::ports::IRoundInspectionSink *m_inspectionSink = nullptr;
     /// 循环体节点集合（由 LoopNode 统一调度，主遍历跳过，P3）

@@ -31,6 +31,7 @@
 #include "ManualPathResolver.h"   // 切片 B 手册解析族首抽：手册候选链与首读者胜出（判据见头件）
 #include "RoundVariableFeed.h"    // 切片 B 变量族首抽：变量域两出口装配（判据见头件）
 #include "RoundResult.h"
+#include "CommunicationRoundOutputPort.h"
 #include "NodeIconPalette.h"      // 切片 B 图标族首抽：类别色语义表与圆标合成（判据见头件）
 #include "CalibrationBoard.h"     // P2 工具菜单：标定板图案渲染与保存（纯数据面）
 #include "DiagnosticsCollector.h" // P2 工具菜单：异常信息收集报告生成与导出（纯数据面）
@@ -2241,14 +2242,8 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     // 管理器在 GUI 线程创建；worker 只投递封存快照，不读取事件或界面对象。
     // 上报任务计入本轮 pending，必须在轮末统计/落库前完成本地写入结算。
     auto *commManager = CommunicationManager::instance();
-    ex->setRoundReportHandler([commManager](const FlowRoundSnapshot &snapshot,
-                                            const std::shared_ptr<FlowRunContext> &flow) {
-        // OP-022：消费同一份 worker 冻结结果；当前通信模板仍使用机器键 payload，
-        // 因此这里用 RoundResult 重建 machineValues，键集合必须与既有报文完全一致。
-        // 这不是第二份输出：仍是唯一 reportHandler、唯一入队点。
-        return commManager->postEnabledSendEvents(
-            vfp::domain::machineValues(snapshot.roundResult), snapshot.flowName, flow);
-    });
+    // OP-022：生产输出端口是唯一入队点（端口契约 + 同步回执），不再注入 RoundReportHandler。
+    ex->setRoundOutputPorts({std::make_shared<CommunicationRoundOutputPort>(commManager)});
 
     // I 复核：编辑锁必须按**执行器自身场景**更新，后台流程同样要锁/解。
     // 原三个终态槽只处理 m_executor，后台流程启动时不锁、pause→resume→stop 后残留锁。
