@@ -46,6 +46,8 @@ private slots:
     void testTwoCallersIsolation();
     void testSharedUpstreamTwoCallersConvergeInPlanMode();
     void testRecursionRejected();
+    void testRecursionRejectedInLocalExecution();
+    void testDeepNestingRejected();
     void testUndefinedRejected();
     void testUnfedSubFlowCallerStaysGreenAndEmpty();
     void testLoopBodyOverlapIsReportedBroken();
@@ -1208,6 +1210,89 @@ void SubFlowTest::testRecursionRejected()
         if (e.contains(QStringLiteral("递归")))
             hasRecursionError = true;
     QVERIFY(hasRecursionError);
+}
+
+void SubFlowTest::testRecursionRejectedInLocalExecution()
+{
+    // OP-032 边界：局部执行（executeFrom/executeUpTo）中的子流程递归也必须显式失败、不得挂起。
+    FlowScene scene;
+    NodeBase *gen = addFormula(&scene, QStringLiteral("1"), QPointF(0, 0));
+    NodeBase *callerA = addCaller(&scene, QStringLiteral("A"), QPointF(220, 0));
+    NodeBase *innerAB = addCaller(&scene, QStringLiteral("B"), QPointF(0, 220));
+    NodeBase *mA = addDelay(&scene, QPointF(220, 220));
+    NodeBase *innerBA = addCaller(&scene, QStringLiteral("A"), QPointF(0, 440));
+    NodeBase *mB = addDelay(&scene, QPointF(220, 440));
+    QVERIFY(gen && callerA && innerAB && mA && innerBA && mB);
+    connectNodes(&scene, gen, callerA);
+    QVERIFY(scene.createConnection(innerAB->outputPorts().first(), mA->inputPorts().first(), true));
+    QVERIFY(scene.createConnection(innerBA->outputPorts().first(), mB->inputPorts().first(), true));
+    QString err;
+    selectOnly(&scene, { innerAB, mA });
+    QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("A"), &err), qPrintable(err));
+    selectOnly(&scene, { innerBA, mB });
+    QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("B"), &err), qPrintable(err));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    QStringList errors;
+    QObject::connect(exec, &FlowExecutor::executionError, exec,
+                     [&errors](const QString &message) { errors << message; },
+                     Qt::DirectConnection);
+    exec->setFlowName(QStringLiteral("SubFlowRecursionLocal"));
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setFlowScene(&scene);
+    exec->executeUpTo(callerA);   // 必须返回而不是递归到底/挂起
+    exec->setFlowScene(nullptr);
+    QCoreApplication::processEvents();
+
+    bool hasRecursionError = false;
+    for (const QString &e : errors)
+        if (e.contains(QStringLiteral("递归")))
+            hasRecursionError = true;
+    QVERIFY2(hasRecursionError, qPrintable(errors.join(QStringLiteral("\n"))));
+}
+
+void SubFlowTest::testDeepNestingRejected()
+{
+    // OP-032 边界：非重复调用的超深嵌套必须命中深度上限并显式报错（不是栈溢出）。
+    // S1→S2→…→S9：进入 S9 时调用栈已有 8 层，应被 kMaxSubFlowDepth 拒绝。
+    FlowScene scene;
+    NodeBase *gen = addFormula(&scene, QStringLiteral("1"), QPointF(0, 0));
+    NodeBase *root = addCaller(&scene, QStringLiteral("S1"), QPointF(220, 0));
+    QVERIFY(gen && root);
+    connectNodes(&scene, gen, root);
+
+    QList<NodeBase *> members;
+    QList<NodeBase *> callers;
+    for (int i = 1; i <= 9; ++i)
+        members << addDelay(&scene, QPointF(0, 220 + i * 60));
+    for (int i = 1; i <= 8; ++i)
+        callers << addCaller(&scene, QStringLiteral("S%1").arg(i + 1), QPointF(220, 220 + i * 60));
+    for (NodeBase *n : members) QVERIFY(n);
+    for (NodeBase *n : callers) QVERIFY(n);
+
+    QString err;
+    for (int i = 1; i <= 8; ++i) {
+        // 调用点 → 成员：定义时据此确定唯一入口/出口。
+        QVERIFY(scene.createConnection(callers.at(i - 1)->outputPorts().first(),
+                                       members.at(i - 1)->inputPorts().first(), true));
+        selectOnly(&scene, { callers.at(i - 1), members.at(i - 1) });
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("S%1").arg(i), &err), qPrintable(err));
+    }
+    // 链尾 S9：两个成员，不再调用，仅作为深度上限的进入点。
+    NodeBase *tail = addDelay(&scene, QPointF(220, 800));
+    QVERIFY(tail);
+    QVERIFY(scene.createConnection(members.at(8)->outputPorts().first(),
+                                   tail->inputPorts().first(), true));
+    selectOnly(&scene, { members.at(8), tail });
+    QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("S9"), &err), qPrintable(err));
+
+    const RoundResult r = runOneRound(&scene);
+    bool hasDepthError = false;
+    for (const QString &e : r.errors)
+        if (e.contains(QStringLiteral("深度")))
+            hasDepthError = true;
+    QVERIFY2(hasDepthError, qPrintable(r.errors.join(QStringLiteral("\n"))));
 }
 
 void SubFlowTest::testUndefinedRejected()

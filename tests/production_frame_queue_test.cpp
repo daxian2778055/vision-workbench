@@ -71,7 +71,12 @@ void ProductionFrameQueueTest::fullQueueRejectsWithoutOverwriting()
     QCOMPARE(stats.pushed, quint64(2));
     QCOMPARE(stats.taken, quint64(2));
     QCOMPARE(stats.rejectedFull, quint64(2));
-    QCOMPARE(stats.gaps, quint64(0));   // 被拒绝的 3/4 不伪装成“已入队后缺口”
+    // 拒绝后再次入队：3/4 已计入 rejectedFull，不得再算成缺口（同一帧双计）。
+    QVERIFY(queue.push(frame(5, 5)));
+    QCOMPARE(queue.stats().gaps, quint64(0));
+    // 真正的 SDK 前向缺口仍要计数：5 → 7 缺 6。
+    QVERIFY(queue.push(frame(7, 6)));
+    QCOMPARE(queue.stats().gaps, quint64(1));
 }
 
 void ProductionFrameQueueTest::gapsDuplicatesAndSdkLossAreSeparate()

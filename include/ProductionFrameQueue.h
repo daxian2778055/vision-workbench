@@ -29,13 +29,13 @@ public:
         quint64 pushed = 0;       ///< 成功入队帧数
         quint64 taken = 0;        ///< 成功取出帧数
         quint64 rejectedFull = 0; ///< 队列满而拒绝的新帧数（不得当作已采集待处理）
-        quint64 gaps = 0;         ///< 与上一成功入队帧号之间的前向缺口
+        quint64 gaps = 0;         ///< 与上一已见帧号（含被拒绝的）之间的前向缺口，不重复计拒绝帧
         quint64 duplicates = 0;   ///< 重复/回退帧号次数
         quint64 sdkLostPackets = 0;
         int depth = 0;            ///< 当前待处理帧数（快照）
     };
 
-    /// capacity 限制为 1..64，防止误配置导致无界内存；非法值回退 1。
+    /// capacity 限制为 1..64，防止误配置导致无界内存；非正值回退 1，超过 64 钳到 64。
     explicit ProductionFrameQueue(int capacity = 8)
         : m_capacity(capacity > 0 ? qMin(capacity, 64) : 1)
     {
@@ -48,17 +48,22 @@ public:
         QMutexLocker locker(&m_mutex);
         if (m_frames.size() >= m_capacity) {
             ++m_stats.rejectedFull;
+            // 已见帧号前进：否则后续成功入队会把被拒绝的帧号再算成缺口（同一帧双计）。
+            m_lastSeenSequence = frame.sequence;
+            m_hasSeen = true;
             m_stats.depth = m_frames.size();
             return false;
         }
-        if (m_stats.pushed > 0) {
+        if (m_hasSeen) {
             const qint64 diff = static_cast<qint64>(frame.sequence)
-                              - static_cast<qint64>(m_lastSequence);
+                              - static_cast<qint64>(m_lastSeenSequence);
             if (diff > 1)
                 m_stats.gaps += static_cast<quint64>(diff - 1);
             else if (diff <= 0)
                 ++m_stats.duplicates;
         }
+        m_lastSeenSequence = frame.sequence;
+        m_hasSeen = true;
         m_lastSequence = frame.sequence;
         ++m_stats.pushed;
         m_frames.append(frame);
@@ -100,6 +105,8 @@ public:
         QMutexLocker locker(&m_mutex);
         m_frames.clear();
         m_lastSequence = 0;
+        m_lastSeenSequence = 0;
+        m_hasSeen = false;
         m_stats = Stats();
     }
 
@@ -107,6 +114,8 @@ private:
     mutable QMutex m_mutex;
     int m_capacity = 1;
     quint64 m_lastSequence = 0;
+    quint64 m_lastSeenSequence = 0;   ///< 含被拒绝帧的最后帧号（缺口判定用）
+    bool m_hasSeen = false;
     Stats m_stats;
     QVector<ProductionFrame> m_frames;
 };

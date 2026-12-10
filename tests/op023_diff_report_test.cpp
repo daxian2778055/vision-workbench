@@ -149,6 +149,7 @@ private slots:
     void planBackendAcceptsSubFlowNode();
     void planBackendMatchesSelectedConditionalBranch();
     void loopBodyHonorsConditionalInPlanMode();
+    void executeFromUnselectedBranchRecomputesStart();
     void roundSnapshotCarriesTypedModuleVars();
     void roundStartFatalErrorsTerminateWorker();
     void planBackendDisabledNodePassesImageThrough();
@@ -712,6 +713,52 @@ void Op023DiffReportTest::planBackendAcceptsSubFlowNode()
     QVERIFY2(!exec->lastPlanDiagnostic().contains(QStringLiteral("不支持")),
              qPrintable(exec->lastPlanDiagnostic()));
     QVERIFY2(!error.contains(QStringLiteral("计划执行首片尚不支持")), qPrintable(error));
+    exec->setFlowScene(nullptr);
+}
+
+void Op023DiffReportTest::executeFromUnselectedBranchRecomputesStart()
+{
+    // OP-032 边界：增量起点恰为条件节点未选支路。必须显式重算起点及其下游，
+    // 且不得复用该支路上一轮的缓存值。
+    FlowScene scene;
+    auto *cond = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("If-Else"));
+    auto *t = scene.createNode(NodeBase::LOGIC, QPointF(200, -80), QStringLiteral("Formula"));
+    auto *f = scene.createNode(NodeBase::LOGIC, QPointF(200, 80), QStringLiteral("Formula"));
+    auto *after = scene.createNode(NodeBase::LOGIC, QPointF(400, -80), QStringLiteral("Formula"));
+    QVERIFY(cond && t && f && after);
+    cond->setParam(QStringLiteral("condition"), true);
+    t->setParam(QStringLiteral("expression"), QStringLiteral("11"));
+    f->setParam(QStringLiteral("expression"), QStringLiteral("22"));
+    after->setParam(QStringLiteral("expression"),
+                    QStringLiteral("{%1} + 0").arg(t->moduleId()));
+    QVERIFY(scene.createConnection(cond->outputPorts().value(1), t->inputPorts().first(), true));
+    QVERIFY(scene.createConnection(cond->outputPorts().value(2), f->inputPorts().first(), true));
+    QVERIFY(scene.createConnection(t->outputPorts().first(), after->inputPorts().first(), true));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *exec = token->executor();
+    exec->setFlowScene(&scene);
+    exec->setFlowMode(FlowMode::SoftwareTrigger);
+    exec->setStatsLogIntervalMs(0);
+
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec->wait(10000));
+    QVERIFY(after->getOutputData(0));
+    QCOMPARE(after->getOutputData(0)->getData().toDouble(), 11.0);
+
+    // 第二轮 TRUE 支路未被选中：端口被清空，不得沿用 11。
+    cond->setParam(QStringLiteral("condition"), false);
+    t->setParam(QStringLiteral("expression"), QStringLiteral("33"));
+    QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec->wait(10000));
+    QVERIFY(!t->getOutputData(0));
+
+    // 从未选支路节点起增量执行：重算起点与下游，结果来自新参数而非旧缓存。
+    exec->executeFrom(t);
+    QVERIFY(t->getOutputData(0));
+    QCOMPARE(t->getOutputData(0)->getData().toDouble(), 33.0);
+    QVERIFY(after->getOutputData(0));
+    QCOMPARE(after->getOutputData(0)->getData().toDouble(), 33.0);
     exec->setFlowScene(nullptr);
 }
 
