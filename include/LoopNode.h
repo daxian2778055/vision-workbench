@@ -9,6 +9,9 @@ class LoopNode : public HalconNode
 public:
     explicit LoopNode(QObject *parent = nullptr);
 
+    /// 继承来的“输入图像”端口只是 HalconNode::init() 的副产品：循环节点是控制结构，
+    /// 图像仅作可选透传，空载应透传空并判成功（E5）⇒ 不能被空图像守卫按“必须有图”处理。
+    bool requiresInputImage() const override { return false; }
     void init() override;
     void run(bool autoSwitch = true) override;
     QWidget *createParamPanel() override;
