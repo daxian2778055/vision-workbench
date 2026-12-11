@@ -9963,13 +9963,19 @@ void MainWindow::onQueryRoundByIdentity()
         QLineEdit::Normal, QString(), &okRun).trimmed();
     if (!okRun || runId.isEmpty())
         return;
+    // roundId 是 64 位：不能用 int 对话框截断到 2^31-1。
     bool okRound = false;
-    const int roundNo = QInputDialog::getInt(
+    const QString roundText = QInputDialog::getText(
         this, tr("按轮次查询"), tr("轮序号（roundId，从 1 开始）:"),
-        1, 1, 2147483647, 1, &okRound);
-    if (!okRound)
+        QLineEdit::Normal, QStringLiteral("1"), &okRound).trimmed();
+    if (!okRound || roundText.isEmpty())
         return;
-    if (!hasRoundIdentity(runId, static_cast<quint64>(roundNo))) {
+    const quint64 roundNo = roundText.toULongLong(&okRound);
+    if (!okRound || roundNo == 0) {
+        QMessageBox::warning(this, tr("按轮次查询"), tr("轮序号必须是正整数"));
+        return;
+    }
+    if (!hasRoundIdentity(runId, roundNo)) {
         QMessageBox::warning(this, tr("按轮次查询"), tr("轮次身份不完整，已拒绝查询"));
         return;
     }
@@ -9977,7 +9983,7 @@ void MainWindow::onQueryRoundByIdentity()
     int total = 0;
     constexpr int kRoundQueryPreviewLimit = 10;
     if (!AppDatabase::instance()->queryRoundResultsPage(
-            runId, static_cast<quint64>(roundNo), kRoundQueryPreviewLimit, &rows, &total)) {
+            runId, roundNo, kRoundQueryPreviewLimit, &rows, &total)) {
         QMessageBox::warning(this, tr("按轮次查询"),
                             tr("查询失败：%1")
                                 .arg(AppDatabase::instance()->lastDatabaseError()));
@@ -9995,8 +10001,8 @@ void MainWindow::onQueryRoundByIdentity()
                           r.timestamp.toString(QStringLiteral("MM-dd hh:mm:ss")));
     }
     QMessageBox::information(this, tr("按轮次查询"), lines.join(QLatin1Char('\n')));
-    logMessage(tr("按轮次查询：runId=%1 round=%2，%3 条")
-                   .arg(runId).arg(roundNo).arg(rows.size()));
+    logMessage(tr("按轮次查询：runId=%1 round=%2，匹配 %3 条（显示前 %4 条）")
+                   .arg(runId).arg(roundNo).arg(total).arg(rows.size()));
 }
 
 void MainWindow::onReplayInspectionJsonl()
