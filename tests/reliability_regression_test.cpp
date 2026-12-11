@@ -144,6 +144,7 @@ private slots:
     void cleanupTestCase() { AppDatabase::instance()->initialize(QString()); }
     void roundSummaryGoesThroughInjectedStoragePort();
     void roundStorageFailureSpillsToDisk();
+    void roundStorageAndSpillFailureIsReported();
     void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
     void rejectedPlanDoesNotConsumeRunRoundId();
     void recordNodeDirectWriteUsesCurrentRoundIdentity();
@@ -344,6 +345,52 @@ void ReliabilityRegressionTest::roundStorageFailureSpillsToDisk()
         if (e.contains(QStringLiteral("已落到")))
             hasSpillError = true;
     QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::roundStorageAndSpillFailureIsReported()
+{
+    // 数据库不可用且兜底目录不存在：必须明确报“落盘兜底也失败”，不能静默丢。
+    QTemporaryDir rootDir;
+    QVERIFY(rootDir.isValid());
+    // 用普通文件占位：spillBatchToDisk 会 mkpath 兜底目录，只有“目录无法创建”才真的写不出去。
+    const QString blocker = rootDir.filePath(QStringLiteral("blocker"));
+    QFile blockerFile(blocker);
+    QVERIFY(blockerFile.open(QIODevice::WriteOnly));
+    blockerFile.write("x");
+    blockerFile.close();
+    const QString brokenDb = blocker + QStringLiteral("/sub/visionflow.db");
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+    QVERIFY(!db->initialize(brokenDb));   // 父目录不存在，SQLite 无法打开
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("spill-impossible"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCoreApplication::processEvents();
+
+    bool bothFailed = false;
+    for (const QString &e : errors)
+        if (e.contains(QStringLiteral("落盘兜底也失败")))
+            bothFailed = true;
+    QVERIFY2(bothFailed, qPrintable(errors.join(QStringLiteral("\n"))));
+    QVERIFY(!QFile::exists(FlowExecutor::spillFilePath(brokenDb)));
     ex->setFlowScene(nullptr);
 }
 
