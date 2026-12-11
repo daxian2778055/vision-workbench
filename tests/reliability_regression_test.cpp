@@ -600,15 +600,22 @@ void ReliabilityRegressionTest::recordNodeDirectWriteUsesCurrentRoundIdentity()
     const QList<InspectionRecord> roundRows = AppDatabase::instance()->queryRoundResults(
         snapshot.roundResult.runId, snapshot.roundResult.roundId, 0);
     bool foundRecorder = false;
+    int recorderRows = 0;
+    int genericRows = 0;
     for (const InspectionRecord &row : roundRows) {
+        if (row.nodeName == recorder->fullName())
+            ++genericRows;   // 执行器通用行：RecordNode 自写后不得重复
         if (row.nodeName != QStringLiteral("record-node"))
             continue;
+        ++recorderRows;
         foundRecorder = true;
         QCOMPARE(row.value, QStringLiteral("record-value"));
         QCOMPARE(row.runId, snapshot.roundResult.runId);
         QCOMPARE(row.roundId, snapshot.roundResult.roundId);
     }
     QVERIFY2(foundRecorder, "RecordNode 的即时写库行没有关联到当前轮");
+    QCOMPARE(recorderRows, 1);   // 一次执行只落一行
+    QCOMPARE(genericRows, 0);    // 不再追加执行器通用行
 
     executor->executeUpTo(recorder);
     const QList<InspectionRecord> recent = AppDatabase::instance()->queryResults(

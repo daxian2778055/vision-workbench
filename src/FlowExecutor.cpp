@@ -33,6 +33,7 @@
 #include "GlobalTriggerManager.h"
 #include "CommunicationManager.h"
 #include "RoundVariableFeed.h"
+#include "RecordNode.h"
 #include "RoundSummaryRecord.h"
 #include "FlowScene.h"
 
@@ -2377,13 +2378,20 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             }
             // 不在这里直接落库：按轮缓冲，轮末用**单个事务**批量提交（见 run() 中的轮末刷新）。
             // 连续模式下"每节点一次自动提交"是主要固定开销（40 节点 = 40 次提交/轮）。
-            appendPendingResult(InspectionRecord{ 0, flowName, node->fullName(), success,
-                                                  resultVal, QDateTime(),
-                                                  QUuid::createUuid().toString(QUuid::WithoutBraces) });
-            m_nodeRecordWritten = true;   // 已落库：异常出口据此不重复落库（P3-2）
-            if (!success) {
-                AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
-                    QStringLiteral("\u7B97\u5B50\u6267\u884C\u5931\u8D25: %1").arg(node->name()));
+            // RecordNode 例外：它在 execute() 内已即时写库（带轮次身份），这里不再追加通用行，
+            // 否则一次执行落两行（自定义 nodeName 与 fullName 各一条，recordId 不同无法幂等合并）。
+            // 与 RecordNode.cpp 的既定注释一致：它不并入执行器轮末批次。
+            if (qobject_cast<RecordNode *>(node)) {
+                m_nodeRecordWritten = true;   // 已由节点自身落库
+            } else {
+                appendPendingResult(InspectionRecord{ 0, flowName, node->fullName(), success,
+                                                      resultVal, QDateTime(),
+                                                      QUuid::createUuid().toString(QUuid::WithoutBraces) });
+                m_nodeRecordWritten = true;   // 已落库：异常出口据此不重复落库（P3-2）
+                if (!success) {
+                    AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
+                        QStringLiteral("\u7B97\u5B50\u6267\u884C\u5931\u8D25: %1").arg(node->name()));
+                }
             }
         }
 
