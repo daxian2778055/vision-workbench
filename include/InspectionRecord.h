@@ -105,7 +105,10 @@ inline bool parseInspectionReplayLine(const QByteArray &line, InspectionRecord *
         r.recordId = recordId.toString();
     }
     const QJsonValue stamp = obj.value(QStringLiteral("ts"));
-    if (stamp.isString() && !stamp.toString().isEmpty()) {
+    if (obj.contains(QStringLiteral("ts"))) {
+        // 存在但类型不对/为空不能静默忽略：否则入库时间会变成导入时刻，历史追溯失真。
+        if (!stamp.isString() || stamp.toString().isEmpty())
+            return fail(QStringLiteral("ts 必须是 ISO 时间字符串"));
         r.timestamp = QDateTime::fromString(stamp.toString(), Qt::ISODateWithMs);
         if (!r.timestamp.isValid())
             return fail(QStringLiteral("ts 不是有效的 ISO 时间"));

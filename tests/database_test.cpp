@@ -488,13 +488,16 @@ void DatabaseTest::testReplayLineIdentityGate()
     jf.write("\n");
     jf.write(R"({"ts":"2026-12-08T01:02:05.456Z","flow":"replayFlow","node":"n1","passed":false,"value":"12","runId":"replay-run","roundId":1,"recordId":"exec-3"})");
     jf.write("\n");
+    // ts 存在但类型不对：不得静默丢弃后把历史时间改成导入时刻。
+    jf.write(R"({"ts":0,"flow":"replayFlow","node":"badts","passed":true})");
+    jf.write("\n");
     jf.close();
     int imported = -1, rejected = -1;
     QString replayErr;
     QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(jsonl, &imported, &rejected, &replayErr),
              qPrintable(replayErr));
     QCOMPARE(imported, 3);
-    QCOMPARE(rejected, 1);
+    QCOMPARE(rejected, 2);   // 半套身份 + 非法 ts
     QVERIFY(!replayErr.isEmpty());   // 坏行必须留下首条原因，不静默跳过
     QList<InspectionRecord> replayed =
         AppDatabase::instance()->queryRoundResults(QStringLiteral("replay-run"), 1);
@@ -515,7 +518,7 @@ void DatabaseTest::testReplayLineIdentityGate()
     QVERIFY2(AppDatabase::instance()->replayInspectionJsonl(jsonl, &again, &rejectedAgain, &replayErr),
              qPrintable(replayErr));
     QCOMPARE(again, 0);
-    QCOMPARE(rejectedAgain, 1);
+    QCOMPARE(rejectedAgain, 2);
     QVERIFY2(replayErr.startsWith(QStringLiteral("第 2 行")), qPrintable(replayErr));
     QCOMPARE(AppDatabase::instance()->queryRoundResults(
                  QStringLiteral("replay-run"), 1).size(), 3);
@@ -530,8 +533,8 @@ void DatabaseTest::testReplayLineIdentityGate()
         cleanFile.close();
         QVERIFY(cleanFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
         for (const QByteArray &line : all.split('\n')) {
-            if (line.contains("half-only"))
-                continue;
+            if (line.contains("half-only") || line.contains("badts"))
+                continue;   // 只留合法且已导入的行，验证“全重复 ⇒ 0 导入 0 拒绝”
             if (!line.trimmed().isEmpty())
                 cleanFile.write(line + '\n');
         }
