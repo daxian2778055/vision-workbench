@@ -150,6 +150,7 @@ private slots:
     void planBackendMatchesSelectedConditionalBranch();
     void loopBodyHonorsConditionalInPlanMode();
     void executeFromUnselectedBranchRecomputesStart();
+    void descriptorContractForAllRegisteredNodes();
     void skippedBranchReferenceFailsExplicitly();
     void roundSnapshotCarriesTypedModuleVars();
     void roundStartFatalErrorsTerminateWorker();
@@ -767,6 +768,53 @@ void Op023DiffReportTest::skippedBranchReferenceFailsExplicitly()
         QVERIFY(!y->getOutputData(0));   // 不产出 0/1 的假结果
         exec->setFlowScene(nullptr);
     }
+}
+
+void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
+{
+    // OP-050 切片 2：在册算子的描述契约结构（不评估语义，只钉 id/名称/参数/结果/端口形状）。
+    const NodeRegistry &registry = NodeRegistry::instance();
+    int checked = 0;
+    int withParams = 0;
+    int withResults = 0;
+    int withVisualPorts = 0;
+    int withExecutionThread = 0;
+    for (const QString &group : registry.groups()) {
+        for (const NodeRegistration *reg : registry.byGroup(group)) {
+            QVERIFY(reg);
+            const NodeDescriptor d = registry.describeById(reg->id);
+            QVERIFY2(!d.id.isEmpty(), qPrintable(reg->id));
+            QCOMPARE(d.id, reg->id);
+            QVERIFY2(!d.displayName.isEmpty(), qPrintable(reg->id));
+            QSet<QString> paramNames;
+            for (const ParamSpec &p : d.params) {
+                QVERIFY2(!p.name.isEmpty(), qPrintable(reg->id));
+                QVERIFY2(!paramNames.contains(p.name), qPrintable(reg->id + QLatin1Char(':') + p.name));
+                paramNames.insert(p.name);
+            }
+            QSet<QString> resultKeys;
+            for (const NodeResultField &field : d.results) {
+                QVERIFY2(!field.key.isEmpty(), qPrintable(reg->id));
+                QVERIFY2(!resultKeys.contains(field.key), qPrintable(reg->id + QLatin1Char(':') + field.key));
+                resultKeys.insert(field.key);
+            }
+            QVERIFY(d.inputPortCount >= 0);
+            QVERIFY(d.outputPortCount >= 0);
+            QVERIFY(d.inputSlotCount >= 0);
+            ++checked;
+            if (!d.params.isEmpty()) ++withParams;
+            if (!d.results.isEmpty()) ++withResults;
+            if (d.inputPortCount + d.outputPortCount > 0) ++withVisualPorts;
+            if (d.executionThread != NodeExecutionThread::Unspecified) ++withExecutionThread;
+        }
+    }
+    // 下限防止枚举悄悄变空；当前注册 79 个。
+    QVERIFY2(checked >= 70, qPrintable(QString::number(checked)));
+    qInfo().noquote() << QStringLiteral("[OP050] registered=%1 params=%2 results=%3 visualPorts=%4 executionThread=%5")
+                             .arg(checked).arg(withParams).arg(withResults)
+                             .arg(withVisualPorts).arg(withExecutionThread);
+    // 线程契约是迁移所需：至少要有声明，不能全靠 Unspecified。
+    QVERIFY(withExecutionThread > 0);
 }
 
 void Op023DiffReportTest::executeFromUnselectedBranchRecomputesStart()
