@@ -4013,8 +4013,11 @@ void MainWindow::executeNodeOnce(NodeBase *node)
         logMessage(tr("上一轮仍在收尾或其它执行未结束，请等待后再执行单算子"));
         return;
     }
-    const auto localExecutionGate = qScopeGuard([nodeExecutor] {
-        nodeExecutor->endLocalExecution();
+    // QPointer 与其它执行入口同口径：执行期间执行器若被替换/销毁，守卫不得回调悬垂指针。
+    const QPointer<FlowExecutor> nodeExecutorGuard(nodeExecutor);
+    const auto localExecutionGate = qScopeGuard([nodeExecutorGuard] {
+        if (nodeExecutorGuard)
+            nodeExecutorGuard->endLocalExecution();
     });
     // stop 后旧 worker 可能仍在同一节点收尾。GUI 不能无限等待不可协作的 SDK，
     // 因此手动单节点执行也采用尝试锁：忙时明确拒绝，而不是与旧轮共享输入/输出。
