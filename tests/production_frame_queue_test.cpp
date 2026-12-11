@@ -4,6 +4,9 @@
 #include "ProductionFrameQueue.h"
 #include "LatestFrameQueue.h"
 
+#include <atomic>
+#include <thread>
+
 namespace {
 
 ProductionFrame frame(quint64 sequence, quint64 triggerId)
@@ -34,6 +37,7 @@ private slots:
     void roundHealthForbidsOkOnOverflow();
     void previewAndProductionAreIndependent();
     void closeDrainsAndRejectsUntilReopen();
+    void closeWhileProducerInFlightRejects();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -255,6 +259,28 @@ void ProductionFrameQueueTest::closeDrainsAndRejectsUntilReopen()
     QCOMPARE(queue.stats().gaps, quint64(0));
     QVERIFY(queue.take(&out));
     QCOMPARE(out.sequence, quint64(10));
+}
+
+void ProductionFrameQueueTest::closeWhileProducerInFlightRejects()
+{
+    // OP-040 关闭排空：关闭先发生、在途回调随后入队 ⇒ 必须被拒绝，不得交付。
+    // 用闩锁保证顺序确定：主线程 close() 完成后才放行生产者。
+    ProductionFrameQueue queue(4);
+    std::atomic<bool> go{false};
+    std::atomic<int> pushResult{-1};
+    std::thread producer([&] {
+        while (!go.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        pushResult.store(queue.push(frame(1, 1)) ? 1 : 0, std::memory_order_release);
+    });
+    queue.close();
+    go.store(true, std::memory_order_release);
+    producer.join();
+
+    QCOMPARE(pushResult.load(std::memory_order_acquire), 0);
+    QCOMPARE(queue.stats().rejectedClosed, quint64(1));
+    ProductionFrame out;
+    QVERIFY(!queue.take(&out));
 }
 
 void ProductionFrameQueueTest::capacityIsBoundedAndClearResets()
