@@ -148,7 +148,9 @@ void ProductionFrameQueueTest::simulatedAcquisitionKeepsTriggerAssociation()
     for (quint64 round = 1; round <= 5; ++round) {
         const int framesThisRound = int(round % 3) + 1;
         for (int k = 0; k < framesThisRound; ++k) {
-            QVERIFY(queue.push(frame(frameId, round)));
+            ProductionFrame f = frame(frameId, round);
+            f.roundId = round;   // 适配层按触发上下文关联轮次
+            QVERIFY(queue.push(f));
             expected.append({frameId, round});
             ++frameId;
         }
@@ -158,6 +160,7 @@ void ProductionFrameQueueTest::simulatedAcquisitionKeepsTriggerAssociation()
     while (queue.take(&out)) {
         QCOMPARE(out.sequence, expected[taken].first);
         QCOMPARE(out.triggerId, expected[taken].second);
+        QCOMPARE(out.roundId, expected[taken].second);   // 轮次关联与触发号同源、不串轮
         ++taken;
     }
     QCOMPARE(taken, expected.size());

@@ -15,6 +15,7 @@
 struct ProductionFrame {
     quint64 sequence = 0;      ///< SDK/采集层帧号；0 是否合法由适配层约定，本类只比较顺序
     quint64 triggerId = 0;     ///< 可选触发关联；0 表示尚未关联，不在本类伪造触发号
+    quint64 roundId = 0;       ///< 可选轮次关联；0 表示尚未关联，由采集适配层按触发上下文填写
     QByteArray bytes;          ///< 自有帧缓冲，入队时随值移动/复制，不共享 SDK 缓冲所有权
     int width = 0;
     int height = 0;
