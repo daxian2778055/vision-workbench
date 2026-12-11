@@ -2,6 +2,7 @@
 #include <QtTest/QtTest>
 
 #include "ProductionFrameQueue.h"
+#include "LatestFrameQueue.h"
 
 namespace {
 
@@ -31,6 +32,7 @@ private slots:
     void producerConsumerConservation();
     void simulatedAcquisitionKeepsTriggerAssociation();
     void roundHealthForbidsOkOnOverflow();
+    void previewAndProductionAreIndependent();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -199,6 +201,35 @@ void ProductionFrameQueueTest::roundHealthForbidsOkOnOverflow()
     const auto quietBefore = queue.stats();
     const auto quiet = queue.roundHealthSince(quietBefore);
     QVERIFY(quiet.ok);   // 无异常轮才允许判 OK
+}
+
+void ProductionFrameQueueTest::previewAndProductionAreIndependent()
+{
+    // OP-040 契约：同一帧源分流到预览（latest-only）与生产（FIFO），互不影响。
+    LatestFrameQueue preview(1);
+    ProductionFrameQueue production(2);
+    for (quint64 seq = 1; seq <= 10; ++seq) {
+        LatestFrame previewFrame;
+        previewFrame.sequence = seq;
+        previewFrame.bytes = QByteArray(4, static_cast<char>(seq));
+        previewFrame.width = 64;
+        previewFrame.height = 48;
+        preview.push(previewFrame);
+        production.push(frame(seq, 1));   // 容量 2：第 3 帧起被拒
+    }
+
+    LatestFrame latest;
+    QVERIFY(preview.takeLatest(&latest));
+    QCOMPARE(latest.sequence, quint64(10));    // 预览只保留最新
+    QCOMPARE(preview.stats().consumed, quint64(1));
+    QVERIFY(preview.stats().replaced > 0);     // 旧帧被本地覆盖
+
+    ProductionFrame out;
+    QList<quint64> taken;
+    while (production.take(&out))
+        taken.append(out.sequence);
+    QCOMPARE(taken, (QList<quint64>{1, 2}));   // 生产 FIFO 不覆盖
+    QCOMPARE(production.stats().rejectedFull, quint64(8));  // 容量 2：第 3..10 帧共 8 帧被拒
 }
 
 void ProductionFrameQueueTest::capacityIsBoundedAndClearResets()
