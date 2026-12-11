@@ -2061,6 +2061,9 @@ void IntegrationTest::testOp033RoundFrozenConfigAndSubscriptionPersistence()
     QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(), nextExpression);
     const QJsonObject serialized = consumer->toJson().value(QStringLiteral("params")).toObject();
     QCOMPARE(serialized.value(QStringLiteral("expression")).toString(), nextExpression);
+    // 队列投递的 nodeOutputsUpdated 可能在 disconnect 之后仍被派发（QMetaCallEvent 已入队），
+    // 其 lambda 捕获本函数栈上局部变量。趁它们仍存活时排空，避免下一用例的事件循环里执行悬垂捕获。
+    QCoreApplication::processEvents();
     QVERIFY(firstVersion != 0);
     QVERIFY(secondVersion != 0);
     QVERIFY(firstVersion != secondVersion);
