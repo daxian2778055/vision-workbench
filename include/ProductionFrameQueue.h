@@ -46,24 +46,28 @@ public:
     bool push(const ProductionFrame &frame)
     {
         QMutexLocker locker(&m_mutex);
-        if (m_frames.size() >= m_capacity) {
-            ++m_stats.rejectedFull;
-            // 已见帧号前进：否则后续成功入队会把被拒绝的帧号再算成缺口（同一帧双计）。
-            m_lastSeenSequence = frame.sequence;
-            m_hasSeen = true;
-            m_stats.depth = m_frames.size();
-            return false;
-        }
+        // 缺口/重复先按“已见帧号”判定，再决定是否入队：被拒绝的帧同样是已见帧，
+        // 既不能事后重复算缺口，也不能让跳变恰好落在拒绝帧上时被吞掉。
+        bool forward = true;
         if (m_hasSeen) {
             const qint64 diff = static_cast<qint64>(frame.sequence)
                               - static_cast<qint64>(m_lastSeenSequence);
             if (diff > 1)
                 m_stats.gaps += static_cast<quint64>(diff - 1);
-            else if (diff <= 0)
+            else if (diff <= 0) {
                 ++m_stats.duplicates;
+                forward = false;   // 重复/回退不得把缺口基线倒回，否则下一帧会误报缺口
+            }
         }
-        m_lastSeenSequence = frame.sequence;
-        m_hasSeen = true;
+        if (forward) {
+            m_lastSeenSequence = frame.sequence;
+            m_hasSeen = true;
+        }
+        if (m_frames.size() >= m_capacity) {
+            ++m_stats.rejectedFull;
+            m_stats.depth = m_frames.size();
+            return false;
+        }
         m_lastSequence = frame.sequence;
         ++m_stats.pushed;
         m_frames.append(frame);

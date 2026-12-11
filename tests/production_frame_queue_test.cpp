@@ -28,6 +28,7 @@ private slots:
     void fullQueueRejectsWithoutOverwriting();
     void gapsDuplicatesAndSdkLossAreSeparate();
     void capacityIsBoundedAndClearResets();
+    void producerConsumerConservation();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -85,14 +86,54 @@ void ProductionFrameQueueTest::gapsDuplicatesAndSdkLossAreSeparate()
     QVERIFY(queue.push(frame(10, 1)));
     QVERIFY(queue.push(frame(13, 2)));   // 缺 11、12
     QVERIFY(queue.push(frame(13, 3)));   // 重复帧号仍是独立入队尝试，单独计数
+    QVERIFY(queue.push(frame(11, 4)));   // 乱序回退：不得把缺口基线倒回 11
+    QVERIFY(queue.push(frame(14, 5)));   // 14 紧接已见最大帧 13 ⇒ 不产生新缺口
     queue.noteSdkLostPackets(7);
 
     const ProductionFrameQueue::Stats stats = queue.stats();
-    QCOMPARE(stats.pushed, quint64(3));
-    QCOMPARE(stats.gaps, quint64(2));
-    QCOMPARE(stats.duplicates, quint64(1));
+    QCOMPARE(stats.pushed, quint64(5));
+    QCOMPARE(stats.gaps, quint64(2));      // 只有 10→13 的真实缺口
+    QCOMPARE(stats.duplicates, quint64(2));
     QCOMPARE(stats.rejectedFull, quint64(0));
     QCOMPARE(stats.sdkLostPackets, quint64(7));
+}
+
+void ProductionFrameQueueTest::producerConsumerConservation()
+{
+    // 模拟采集适配层：帧号连续推进，每 10 帧显式登记 2 帧 SDK 丢包，
+    // 队列容量 2 制造满拒绝，消费者间歇取帧。不变量必须守恒：
+    //   尝试入队 = 成功入队 + 满拒绝；取走 + 队列深度 = 成功入队；
+    //   缺口只来自显式 SDK 丢包（被拒绝帧不得再算缺口）。
+    ProductionFrameQueue queue(2);
+    quint64 nextSequence = 1;
+    quint64 attempts = 0;
+    quint64 sdkLost = 0;
+    quint64 observableGaps = 0;
+    for (int i = 0; i < 100; ++i) {
+        if (i % 10 == 0) {
+            nextSequence += 2;   // SDK 丢 2 帧，帧号跳过
+            sdkLost += 2;
+            // 首跳之前没有任何已见帧，无法被观测为缺口。
+            if (i > 0)
+                observableGaps += 2;
+        }
+        const bool accepted = queue.push(frame(nextSequence, static_cast<quint64>(i)));
+        ++attempts;
+        ++nextSequence;
+        if (accepted && i % 3 == 0) {
+            ProductionFrame out;
+            QVERIFY(queue.take(&out));
+        }
+    }
+    queue.noteSdkLostPackets(sdkLost);
+
+    const ProductionFrameQueue::Stats stats = queue.stats();
+    QCOMPARE(stats.pushed + stats.rejectedFull, attempts);
+    QCOMPARE(stats.taken + quint64(stats.depth), stats.pushed);
+    QCOMPARE(stats.gaps, observableGaps);
+    QCOMPARE(stats.sdkLostPackets, sdkLost);
+    QCOMPARE(stats.duplicates, quint64(0));
+    QVERIFY(stats.rejectedFull > 0);   // 容量 2 必须真的制造过拒绝
 }
 
 void ProductionFrameQueueTest::capacityIsBoundedAndClearResets()

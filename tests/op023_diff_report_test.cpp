@@ -150,6 +150,7 @@ private slots:
     void planBackendMatchesSelectedConditionalBranch();
     void loopBodyHonorsConditionalInPlanMode();
     void executeFromUnselectedBranchRecomputesStart();
+    void skippedBranchReferenceFailsExplicitly();
     void roundSnapshotCarriesTypedModuleVars();
     void roundStartFatalErrorsTerminateWorker();
     void planBackendDisabledNodePassesImageThrough();
@@ -714,6 +715,58 @@ void Op023DiffReportTest::planBackendAcceptsSubFlowNode()
              qPrintable(exec->lastPlanDiagnostic()));
     QVERIFY2(!error.contains(QStringLiteral("计划执行首片尚不支持")), qPrintable(error));
     exec->setFlowScene(nullptr);
+}
+
+void Op023DiffReportTest::skippedBranchReferenceFailsExplicitly()
+{
+    // OP-032 组合：引用×跳过。Y 在主路径上执行、引用未选支路上的 X：
+    // 必须显式报「本轮尚无有效字段」，不能静默替换成空串或上一轮值。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        auto *cond = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("If-Else"));
+        auto *x = scene.createNode(NodeBase::LOGIC, QPointF(200, -80), QStringLiteral("Formula"));
+        auto *y = scene.createNode(NodeBase::LOGIC, QPointF(200, 80), QStringLiteral("Formula"));
+        QVERIFY(cond && x && y);
+        cond->setParam(QStringLiteral("condition"), false);   // TRUE 支路未选中
+        x->setParam(QStringLiteral("expression"), QStringLiteral("11"));
+        y->setParam(QStringLiteral("expression"), QStringLiteral("{%1} + 1").arg(x->moduleId()));
+        QVERIFY(scene.createConnection(cond->outputPorts().value(1), x->inputPorts().first(), true));
+        // Y 走 FALSE 支路（本轮被激活），因此它确实会执行。
+        QVERIFY(scene.createConnection(cond->outputPorts().value(2), y->inputPorts().first(), true));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowScene(&scene);
+        exec->setFlowName(QStringLiteral("OP032-skip-reference"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(planDriven);
+        exec->setStatsLogIntervalMs(0);
+        QStringList errors;
+        int yRuns = 0;
+        QList<FlowRoundSnapshot> rounds;
+        QObject receiver;
+        QObject::connect(exec, &FlowExecutor::executionError, &receiver,
+                         [&errors](const QString &message) { errors << message; });
+        QObject::connect(exec, &FlowExecutor::nodeExecuted, &receiver,
+                         [&](NodeBase *n, bool ok) {
+                             if (ok && n == y) ++yRuns;
+                         });
+        QObject::connect(exec, &FlowExecutor::roundFinished, &receiver,
+                         [&rounds](const FlowRoundSnapshot &s) { rounds.append(s); });
+        QCOMPARE(exec->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(exec->wait(10000));
+        QCoreApplication::processEvents();
+        QVERIFY(!rounds.isEmpty());
+        bool hasMissingFieldError = false;
+        for (const QString &e : errors)
+            if (e.contains(QStringLiteral("尚无有效字段")))
+                hasMissingFieldError = true;
+        QVERIFY2(hasMissingFieldError,
+                 qPrintable(QStringLiteral("errors=[%1] yRuns=%2")
+                                .arg(errors.join(QStringLiteral(" | "))).arg(yRuns)));
+        QVERIFY(!y->getOutputData(0));   // 不产出 0/1 的假结果
+        exec->setFlowScene(nullptr);
+    }
 }
 
 void Op023DiffReportTest::executeFromUnselectedBranchRecomputesStart()
