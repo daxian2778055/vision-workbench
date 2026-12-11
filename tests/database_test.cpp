@@ -104,6 +104,7 @@ private slots:
     void testRoundIdentityPersistsAndSeparatesRounds();
     void testLegacyResultsSchemaMigratesWithoutRewritingHistory();
     void testDuplicateRecordIdMigrationFailsClosed();
+    void testThreadConnectionFollowsDatabasePath();
     void testZeroRowWritesAreFailures();
     // U-97：读族六处 prepare/exec 返回值原先整份丢掉，读失败返回空表而无声。
     // 必须排在 testWriteFailureIsVisibleAndNotMisleading 之前——那一腿要 DROP
@@ -738,6 +739,51 @@ void DatabaseTest::testDuplicateRecordIdMigrationFailsClosed()
     record.nodeName = QStringLiteral("node");
     record.passed = true;
     QVERIFY(!db->saveInspectionResults({record}));   // 写入口拒绝
+}
+
+void DatabaseTest::testThreadConnectionFollowsDatabasePath()
+{
+    // 切换数据库路径后，同一工作线程必须使用指向新库的连接（连接名含路径）。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString pathA = dir.filePath(QStringLiteral("a.db"));
+    const QString pathB = dir.filePath(QStringLiteral("b.db"));
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+
+    QVERIFY2(db->initialize(pathA), qPrintable(db->lastDatabaseError()));
+    QVERIFY(db->logOperation(QStringLiteral("u"), QStringLiteral("a"), QStringLiteral("d")));
+
+    class Probe : public QThread
+    {
+    public:
+        std::atomic<bool> ready{false};
+        std::atomic<bool> go{false};
+        int firstRead = -1;
+        int secondRead = -1;
+    protected:
+        void run() override
+        {
+            const QDateTime from = QDateTime::currentDateTime().addYears(-1);
+            const QDateTime to = QDateTime::currentDateTime().addDays(1);
+            firstRead = AppDatabase::instance()->queryOperationLogs(from, to).size();
+            ready.store(true);
+            while (!go.load(std::memory_order_acquire))
+                QThread::yieldCurrentThread();
+            secondRead = AppDatabase::instance()->queryOperationLogs(from, to).size();
+        }
+    } probe;
+    probe.start();
+    while (!probe.ready.load(std::memory_order_acquire))
+        QThread::yieldCurrentThread();
+    QVERIFY2(db->initialize(pathB), qPrintable(db->lastDatabaseError()));
+    probe.go.store(true, std::memory_order_release);
+    QVERIFY(probe.wait(15000));
+    QCOMPARE(probe.firstRead, 1);
+    QCOMPARE(probe.secondRead, 0);   // 指向新库：不得再读旧库
 }
 
 void DatabaseTest::testLegacyResultsSchemaMigratesWithoutRewritingHistory()

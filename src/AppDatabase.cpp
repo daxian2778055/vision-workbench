@@ -347,9 +347,13 @@ QSqlDatabase AppDatabase::threadDatabase() const
     if (m_ownerThread && m_ownerThread == QThread::currentThread() && m_db.isValid())
         return m_db;
 
-    // 其余线程（如 FlowExecutor 工作线程）各自持有一条同名规则的独立连接
-    const QString name = QStringLiteral("visionflow_conn_%1")
-                             .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()));
+    // 其余线程（如 FlowExecutor 工作线程）各自持有一条独立连接。
+    // 连接名 = 线程 + 当前库路径：切换数据库后同一线程会得到指向新库的新连接，
+    // 而不是复用仍指向旧文件的连接；旧连接留给线程结束时的 finished 清理，
+    // 避免跨线程 retarget 一个可能正在被使用的连接。
+    const QString name = QStringLiteral("visionflow_conn_%1_%2")
+                             .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))
+                             .arg(qHash(m_dbPath), 0, 16);
     if (QSqlDatabase::contains(name))
         return QSqlDatabase::database(name);
 

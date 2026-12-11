@@ -38,8 +38,10 @@ public:
 protected:
     void run() override
     {
-        connName = QStringLiteral("visionflow_conn_%1")
-                       .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()));
+        // 连接名 = 线程 + 当前库路径哈希（切换库后不复用旧连接）。
+        connName = QStringLiteral("visionflow_conn_%1_%2")
+                       .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))
+                       .arg(qHash(AppDatabase::instance()->databasePath()), 0, 16);
         writeOk = AppDatabase::instance()->saveInspectionResult(
             QStringLiteral("cleanupFlow"), QStringLiteral("cleanupNode"), true, QStringLiteral("1"));
         error = AppDatabase::instance()->lastDatabaseError();
