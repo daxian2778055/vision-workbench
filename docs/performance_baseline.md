@@ -1,6 +1,6 @@
 # Performance baseline and acceptance
 
-> Version: 1.0.0 (same as the CMake project version)
+> Version: 1.2.0 (same as the CMake project version)
 > Scope: end-to-end pipeline from image input to result output; does not include a real camera capture thread.
 
 ## 1. Why this document exists
@@ -57,4 +57,5 @@ These numbers are **not** acceptance targets; they are reference readings frozen
 - `total_us`, `mean_us` and `max_us` cover all calls; percentiles use the retained samples. Each phase retains at most 200000 samples and then sets `samples_truncated=true` while continuing to accumulate totals. The JSON schema is `vfp-phase-profile-v1`.
 - Profiling adds timers, mutex-protected accounting and sample allocation. A short `--phases` run can therefore move the relative gate; do not re-freeze the baseline from a profiled run. Use the normal unprofiled command for regression verdicts and phase JSON for diagnosis only.
 - 2026-12-10 diagnosis: the with-DB arm's extra cost is concentrated in `round_end` (mean 1314 us vs 238 us without DB; p99 36.9 ms, max 42.9 ms), while `node_execute` is essentially equal across arms (903 us vs 881 us). The p99/max spikes are consistent with SQLite commit/fsync stalls, not algorithm time. A same-disk SQLite probe (WAL, 7-row transactions, 400 commits) measured median commit latency of **11.9 ms with `synchronous=FULL`** (p99 92 ms) versus **0.1 ms with `NORMAL`**; index maintenance for 7 rows is microseconds by comparison. Conclusion: the with-DB arm is dominated by fsync/disk latency on this host, not by `idx_results_record` or the round-identity writes. Follow-up is a product decision on durability (`synchronous=NORMAL` under WAL trades recent-transaction loss on OS crash for throughput), AV exclusions, or faster storage - not a code regression fix. Do not re-freeze the baseline until that decision is made.
+- Decision (2026-12-10): keep `synchronous=FULL`. Inspection records are traceability data; losing the last transactions on an OS crash is not acceptable for a production inspection log. The db1 arm cost is therefore I/O-bound by design: the relative gate stays as is, a RED reading under load remains a W0 environment observation, and the baseline is not re-frozen. Revisit only with faster storage, an AV exclusion, or an explicit product decision to accept lossy durability.
 - Still missing before OP-070 can be called complete: separate HImage/Mat conversion and allocation/copy accounting, queue and UI-event cost, cold-vs-hot comparisons, long-run resource trends, and real-camera/device measurements.
