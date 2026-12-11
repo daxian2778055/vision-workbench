@@ -30,6 +30,7 @@ private slots:
     void capacityIsBoundedAndClearResets();
     void producerConsumerConservation();
     void simulatedAcquisitionKeepsTriggerAssociation();
+    void roundHealthForbidsOkOnOverflow();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -168,6 +169,36 @@ void ProductionFrameQueueTest::simulatedAcquisitionKeepsTriggerAssociation()
     QCOMPARE(stats.pushed, quint64(expected.size()));
     QCOMPARE(stats.gaps, quint64(0));        // 帧号连续
     QCOMPARE(stats.duplicates, quint64(0));
+}
+
+void ProductionFrameQueueTest::roundHealthForbidsOkOnOverflow()
+{
+    // 溢出后禁止错报 OK：轮内出现满拒绝/缺口/重复/SDK 丢包，健康谓词必须为 false。
+    ProductionFrameQueue queue(2);
+    const auto before = queue.stats();
+    QVERIFY(queue.push(frame(1, 1)));
+    QVERIFY(queue.push(frame(2, 1)));
+    QVERIFY(!queue.push(frame(3, 1)));   // 满拒绝
+    const auto overflowed = queue.roundHealthSince(before);
+    QVERIFY(!overflowed.ok);
+    QCOMPARE(overflowed.rejected, quint64(1));
+
+    ProductionFrame out;
+    QVERIFY(queue.take(&out));
+    QVERIFY(queue.take(&out));
+    const auto gapBefore = queue.stats();
+    QVERIFY(queue.push(frame(5, 2)));    // 已见帧号 3 → 5，缺 4
+    const auto gapped = queue.roundHealthSince(gapBefore);
+    QVERIFY(!gapped.ok);
+    QCOMPARE(gapped.gaps, quint64(1));
+
+    const auto lostBefore = queue.stats();
+    queue.noteSdkLostPackets(1);
+    QVERIFY(!queue.roundHealthSince(lostBefore).ok);
+
+    const auto quietBefore = queue.stats();
+    const auto quiet = queue.roundHealthSince(quietBefore);
+    QVERIFY(quiet.ok);   // 无异常轮才允许判 OK
 }
 
 void ProductionFrameQueueTest::capacityIsBoundedAndClearResets()

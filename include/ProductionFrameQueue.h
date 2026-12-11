@@ -97,6 +97,28 @@ public:
         m_stats.sdkLostPackets += count;
     }
 
+    /// 轮内帧健康：与轮首快照做差。任一满拒绝/缺口/重复/SDK 丢包都不得判 OK。
+    /// 供采集适配层在轮末决定本轮判定；本类不接入执行器，也不改写 passed。
+    struct RoundFrameHealth {
+        bool ok = false;
+        quint64 rejected = 0;
+        quint64 gaps = 0;
+        quint64 duplicates = 0;
+        quint64 sdkLost = 0;
+    };
+    RoundFrameHealth roundHealthSince(const Stats &since) const
+    {
+        QMutexLocker locker(&m_mutex);
+        RoundFrameHealth health;
+        health.rejected = m_stats.rejectedFull - since.rejectedFull;
+        health.gaps = m_stats.gaps - since.gaps;
+        health.duplicates = m_stats.duplicates - since.duplicates;
+        health.sdkLost = m_stats.sdkLostPackets - since.sdkLostPackets;
+        health.ok = health.rejected == 0 && health.gaps == 0
+            && health.duplicates == 0 && health.sdkLost == 0;
+        return health;
+    }
+
     Stats stats() const
     {
         QMutexLocker locker(&m_mutex);
