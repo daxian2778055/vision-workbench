@@ -33,6 +33,7 @@ private slots:
     void simulatedAcquisitionKeepsTriggerAssociation();
     void roundHealthForbidsOkOnOverflow();
     void previewAndProductionAreIndependent();
+    void closeDrainsAndRejectsUntilReopen();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -230,6 +231,30 @@ void ProductionFrameQueueTest::previewAndProductionAreIndependent()
         taken.append(out.sequence);
     QCOMPARE(taken, (QList<quint64>{1, 2}));   // 生产 FIFO 不覆盖
     QCOMPARE(production.stats().rejectedFull, quint64(8));  // 容量 2：第 3..10 帧共 8 帧被拒
+}
+
+void ProductionFrameQueueTest::closeDrainsAndRejectsUntilReopen()
+{
+    // OP-040 关闭排空：关闭即清空在途帧，关闭期间不得再入队/取出；重开后基线重置。
+    ProductionFrameQueue queue(4);
+    QVERIFY(queue.push(frame(1, 1)));
+    QVERIFY(queue.push(frame(2, 1)));
+    queue.close();
+    QVERIFY(queue.isClosed());
+    QCOMPARE(queue.stats().depth, 0);   // 关闭即排空
+
+    ProductionFrame out;
+    QVERIFY(!queue.take(&out));
+    QVERIFY(!queue.push(frame(3, 2)));
+    QCOMPARE(queue.stats().rejectedClosed, quint64(1));
+
+    queue.open();
+    QVERIFY(!queue.isClosed());
+    QVERIFY(queue.push(frame(10, 3)));
+    // 新会话基线已重置：2→10 不伪装成缺口。
+    QCOMPARE(queue.stats().gaps, quint64(0));
+    QVERIFY(queue.take(&out));
+    QCOMPARE(out.sequence, quint64(10));
 }
 
 void ProductionFrameQueueTest::capacityIsBoundedAndClearResets()

@@ -30,6 +30,7 @@ public:
         quint64 pushed = 0;       ///< 成功入队帧数
         quint64 taken = 0;        ///< 成功取出帧数
         quint64 rejectedFull = 0; ///< 队列满而拒绝的新帧数（不得当作已采集待处理）
+        quint64 rejectedClosed = 0; ///< 关闭期间拒绝的新帧数（采集已停止，不得静默接受）
         quint64 gaps = 0;         ///< 与上一已见帧号（含被拒绝的）之间的前向缺口，不重复计拒绝帧
         quint64 duplicates = 0;   ///< 重复/回退帧号次数
         quint64 sdkLostPackets = 0;
@@ -47,6 +48,10 @@ public:
     bool push(const ProductionFrame &frame)
     {
         QMutexLocker locker(&m_mutex);
+        if (m_closed) {
+            ++m_stats.rejectedClosed;
+            return false;
+        }
         // 缺口/重复先按“已见帧号”判定，再决定是否入队：被拒绝的帧同样是已见帧，
         // 既不能事后重复算缺口，也不能让跳变恰好落在拒绝帧上时被吞掉。
         bool forward = true;
@@ -79,6 +84,10 @@ public:
     bool take(ProductionFrame *out)
     {
         QMutexLocker locker(&m_mutex);
+        if (m_closed) {
+            m_stats.depth = 0;
+            return false;   // 关闭已排空：不得再交付任何在途帧
+        }
         if (m_frames.isEmpty()) {
             m_stats.depth = 0;
             return false;
@@ -127,6 +136,29 @@ public:
         return snapshot;
     }
 
+    /// 关闭采集：排空待处理帧并拒绝后续入队/取出，直到 open()。
+    /// 新会话从 open() 后重新建立帧号基线，不把跨会话帧号差算成缺口。
+    void close()
+    {
+        QMutexLocker locker(&m_mutex);
+        m_closed = true;
+        m_frames.clear();
+        m_lastSequence = 0;
+        m_lastSeenSequence = 0;
+        m_hasSeen = false;
+        m_stats.depth = 0;
+    }
+    void open()
+    {
+        QMutexLocker locker(&m_mutex);
+        m_closed = false;
+    }
+    bool isClosed() const
+    {
+        QMutexLocker locker(&m_mutex);
+        return m_closed;
+    }
+
     void clear()
     {
         QMutexLocker locker(&m_mutex);
@@ -143,6 +175,7 @@ private:
     quint64 m_lastSequence = 0;
     quint64 m_lastSeenSequence = 0;   ///< 含被拒绝帧的最后帧号（缺口判定用）
     bool m_hasSeen = false;
+    bool m_closed = false;
     Stats m_stats;
     QVector<ProductionFrame> m_frames;
 };
