@@ -145,6 +145,7 @@ private slots:
     void roundSummaryGoesThroughInjectedStoragePort();
     void roundStorageFailureSpillsToDisk();
     void roundStorageAndSpillFailureIsReported();
+    void corruptDatabaseFileIsRejectedAndSpilled();
     void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
     void rejectedPlanDoesNotConsumeRunRoundId();
     void recordNodeDirectWriteUsesCurrentRoundIdentity();
@@ -391,6 +392,51 @@ void ReliabilityRegressionTest::roundStorageAndSpillFailureIsReported()
             bothFailed = true;
     QVERIFY2(bothFailed, qPrintable(errors.join(QStringLiteral("\n"))));
     QVERIFY(!QFile::exists(FlowExecutor::spillFilePath(brokenDb)));
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::corruptDatabaseFileIsRejectedAndSpilled()
+{
+    // 文件损坏：SQLite 能打开文件但建表/查询失败 ⇒ initialize 必须失败，轮末仍落 JSONL。
+    QTemporaryDir corruptDir;
+    QVERIFY(corruptDir.isValid());
+    const QString corruptDb = corruptDir.filePath(QStringLiteral("corrupt.db"));
+    {
+        QFile file(corruptDb);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(QByteArray(4096, 'x')), qint64(4096));   // 不是 SQLite 头
+    }
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+    QVERIFY(!db->initialize(corruptDb));
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("corrupt-db"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCoreApplication::processEvents();
+
+    QVERIFY(QFile::exists(FlowExecutor::spillFilePath(corruptDb)));
+    bool hasSpillError = false;
+    for (const QString &e : errors)
+        if (e.contains(QStringLiteral("已落到")))
+            hasSpillError = true;
+    QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
     ex->setFlowScene(nullptr);
 }
 
