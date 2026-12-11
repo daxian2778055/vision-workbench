@@ -29,6 +29,7 @@ private slots:
     void gapsDuplicatesAndSdkLossAreSeparate();
     void capacityIsBoundedAndClearResets();
     void producerConsumerConservation();
+    void simulatedAcquisitionKeepsTriggerAssociation();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -134,6 +135,36 @@ void ProductionFrameQueueTest::producerConsumerConservation()
     QCOMPARE(stats.sdkLostPackets, sdkLost);
     QCOMPARE(stats.duplicates, quint64(0));
     QVERIFY(stats.rejectedFull > 0);   // 容量 2 必须真的制造过拒绝
+}
+
+void ProductionFrameQueueTest::simulatedAcquisitionKeepsTriggerAssociation()
+{
+    // 模拟采集适配层：帧号全局递增、触发号按轮递增、每轮 1..3 帧。
+    // 契约：FIFO 取出时 frameId/triggerId 必须与入队一一对应，不允许跨轮错配；
+    // 帧号连续时不得产生缺口/重复。这是离线数据面契约，不代表 MVS 真机时序。
+    ProductionFrameQueue queue(16);
+    QList<QPair<quint64, quint64>> expected;   // (frameId, triggerId)
+    quint64 frameId = 1;
+    for (quint64 round = 1; round <= 5; ++round) {
+        const int framesThisRound = int(round % 3) + 1;
+        for (int k = 0; k < framesThisRound; ++k) {
+            QVERIFY(queue.push(frame(frameId, round)));
+            expected.append({frameId, round});
+            ++frameId;
+        }
+    }
+    ProductionFrame out;
+    int taken = 0;
+    while (queue.take(&out)) {
+        QCOMPARE(out.sequence, expected[taken].first);
+        QCOMPARE(out.triggerId, expected[taken].second);
+        ++taken;
+    }
+    QCOMPARE(taken, expected.size());
+    const ProductionFrameQueue::Stats stats = queue.stats();
+    QCOMPARE(stats.pushed, quint64(expected.size()));
+    QCOMPARE(stats.gaps, quint64(0));        // 帧号连续
+    QCOMPARE(stats.duplicates, quint64(0));
 }
 
 void ProductionFrameQueueTest::capacityIsBoundedAndClearResets()
