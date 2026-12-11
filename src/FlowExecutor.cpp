@@ -3594,14 +3594,21 @@ void FlowExecutor::resetState()
 
     // 轮首钩子（2026-10-28）：让"按批次累计"的节点（流水线计数器等）在新一次执行开始时复位。
     // 放在 resetState 里而不是 executeNode 里——后者每帧都调，计数器会被清成 0。
-    if (m_scene) {
-        const QList<NodeBase *> all = m_scene->nodes();
-        for (NodeBase *n : all) {
-            if (n) {
-                // 启动清零不得与仍在收尾的旧 worker 或 GUI 自动预览重叠。
-                QMutexLocker nodeExecutionLocker(&n->executionMutex());
-                n->onRoundStart();
-                n->resetRoundState();
+    // OP-034：不读 m_scene，改借存活控制块取当值场景（块锁是叶子锁，锁序 m_mutex → 块锁 →
+    // 场景图锁）。调用方 startExecutionLocked 已持 m_mutex，故此处直接读 m_aliveBlock。
+    const std::shared_ptr<FlowSceneAliveBlock> block = m_aliveBlock;
+    if (block) {
+        FlowSceneAliveBlock::CaptureTicket ticket = block->acquireForCapture();
+        FlowScene *scene = ticket.alive() ? ticket.scene() : nullptr;
+        if (scene) {
+            const QList<NodeBase *> all = scene->nodes();
+            for (NodeBase *n : all) {
+                if (n) {
+                    // 启动清零不得与仍在收尾的旧 worker 或 GUI 自动预览重叠。
+                    QMutexLocker nodeExecutionLocker(&n->executionMutex());
+                    n->onRoundStart();
+                    n->resetRoundState();
+                }
             }
         }
     }
