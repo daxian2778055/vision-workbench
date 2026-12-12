@@ -91,7 +91,39 @@ private slots:
     void testCircleAndPoint();           // 圆与点族
     void testNoShapeThresholdAndGuards();// 无形状、阈值边界与两条守卫
     void testZoomPanFixture();           // OP-005：缩放/平移 ROI 夹具（独立手工期望）
+    void testWidgetImageRoundTripBound(); // OP-051：图像↔控件往返误差上界
 };
+
+void RoiGeometryTest::testWidgetImageRoundTripBound()
+{
+    // OP-051：widgetPosFromImage 取整（截断），因此往返误差不超过 1 个控件像素，
+    // 即 1/scale 个图像像素。负坐标与任意偏移同样成立。
+    RoiShape rect;
+    rect.type = RoiType::Rect;
+    rect.p1 = QPointF(10.4, 20.6);
+    rect.p2 = QPointF(110.2, 80.1);
+    const QVector<double> scales{0.5, 1.0, 2.0};
+    const QVector<QPointF> offsets{QPointF(0, 0), QPointF(-13.5, 7.25)};
+    for (const double scale : scales) {
+        for (const QPointF &offset : offsets) {
+            for (const RoiHandle handle : {RoiHandle::C0, RoiHandle::C1, RoiHandle::C2, RoiHandle::C3}) {
+                const QPointF imagePos = RoiGeometry::handleImagePos(rect, handle);
+                const QPoint widget = RoiGeometry::widgetPosFromImage(
+                    imagePos, scale, offset.x(), offset.y());
+                const QPointF back((widget.x() - offset.x()) / scale,
+                                   (widget.y() - offset.y()) / scale);
+                // 截断是逐轴误差 <1 个控件像素；欧氏距离上界是 sqrt(2)，不能按 1 断言。
+                const bool bounded = qAbs(back.x() - imagePos.x()) <= 1.0 / scale + 1e-9
+                    && qAbs(back.y() - imagePos.y()) <= 1.0 / scale + 1e-9;
+                QVERIFY2(bounded,
+                         qPrintable(QStringLiteral("scale=%1 h=%2 back=(%3,%4) img=(%5,%6)")
+                                        .arg(scale).arg(int(handle))
+                                        .arg(back.x()).arg(back.y())
+                                        .arg(imagePos.x()).arg(imagePos.y())));
+            }
+        }
+    }
+}
 
 void RoiGeometryTest::testRectHandlesMoveAndDrag()
 {
