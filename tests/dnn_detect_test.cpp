@@ -7,9 +7,14 @@
 #include <QString>
 
 #include "DnnDetectNode.h"
+#include "DnnNetCache.h"
 #include "DataObject.h"
 #include <opencv2/core.hpp>
 #include <opencv2/dnn.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 class DnnDetectTest : public QObject
 {
@@ -21,6 +26,7 @@ private slots:
     void testParseYoloLetterbox();  // letterbox 坐标映射（原图≠输入尺寸）
     void testSerialization();
     void testMissingModel();
+    void testNetCacheSingleFlightAndClear();
 };
 
 // 在 2D [N,C] 矩阵中写入一个框（C = 4 + numClasses）
@@ -144,6 +150,38 @@ void DnnDetectTest::testMissingModel()
     QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
              "缺模型时 moduleStatus 应为 false");
     QCOMPARE(node.getParam(QStringLiteral("detCount")).toInt(), 0);
+}
+
+void DnnDetectTest::testNetCacheSingleFlightAndClear()
+{
+    // 同一路径并发 acquire 只加载一次、返回同一条目；clear() 不影响已借出的条目。
+    std::atomic<int> loads{0};
+    DnnNetCache::setInjectionHook([&loads](const QString &) {
+        ++loads;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        return cv::dnn::Net();
+    });
+    DnnNetCache::clear();
+    const QString path = QStringLiteral("C:/fake/dnn-cache-test.onnx");
+    QVector<std::shared_ptr<DnnNetEntry>> entries(8);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&entries, i, path] {
+            QString error;
+            entries[i] = DnnNetCache::acquire(path, false, &error);
+        });
+    }
+    for (auto &thread : threads)
+        thread.join();
+    QCOMPARE(loads.load(), 1);   // 加载在 map 锁内 ⇒ 单飞
+    for (int i = 1; i < 8; ++i)
+        QVERIFY2(entries[i].get() == entries[0].get(), "同一路径并发应返回同一条目");
+    const auto borrowed = entries[0];
+    DnnNetCache::clear();
+    QCOMPARE(DnnNetCache::size(), 0);
+    QVERIFY(borrowed);
+    QCOMPARE(borrowed->absPath, path);   // 已借出的条目仍然有效
+    DnnNetCache::setInjectionHook({});
 }
 
 QTEST_MAIN(DnnDetectTest)
