@@ -97,6 +97,7 @@ private slots:
     void payloadAdapterKeepsOnlyRealRoundKeys();
     void summaryRecordUsesFinalPassedWithoutRewritingWorkpieceResult();
     void portExceptionsAndStaleReceiptsAreContained();
+    void sendTokenIdentity();
 };
 
 void RoundResultPortTest::sameRoundReachesEveryPort()
@@ -246,6 +247,34 @@ void RoundResultPortTest::portExceptionsAndStaleReceiptsAreContained()
     QVERIFY(wrongRound.sendFailed);
     QCOMPARE(wrongRound.diagnostics.size(), 1);
     QVERIFY(wrongRound.diagnostics.first().contains(QStringLiteral("roundId")));
+}
+
+void RoundResultPortTest::sendTokenIdentity()
+{
+    // 无轮次上下文的局部执行：不要求回执身份，也不得伪造身份。
+    SendToken local;
+    QVERIFY(!local.hasRoundIdentity());
+    QVERIFY(local.acceptsReceipt(RoundDelivery{}));
+
+    SendToken round;
+    round.runId = QStringLiteral("run-1");
+    round.roundId = 7;
+    QVERIFY(round.hasRoundIdentity());
+
+    RoundDelivery matching;
+    matching.runId = round.runId;
+    matching.roundId = round.roundId;
+    QVERIFY(round.acceptsReceipt(matching));
+
+    RoundDelivery wrongRun;
+    wrongRun.runId = QStringLiteral("run-2");
+    QVERIFY(!round.acceptsReceipt(wrongRun));
+    RoundDelivery wrongRound;
+    wrongRound.roundId = 8;
+    QVERIFY(!round.acceptsReceipt(wrongRound));
+
+    // 空回执不冒充错轮（与 dispatchRound 的“非零才校验”一致）。
+    QVERIFY(round.acceptsReceipt(RoundDelivery{}));
 }
 
 QTEST_GUILESS_MAIN(RoundResultPortTest)

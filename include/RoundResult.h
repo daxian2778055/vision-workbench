@@ -56,6 +56,26 @@ public:
                                   const std::shared_ptr<FlowRunContext> &flow) = 0;
 };
 
+/// 发送请求的轮次身份：随请求一起排队，用于把晚到的发送失败归属到发起它的那一轮。
+/// 局部/手工执行没有轮次上下文时保持空 runId 与 roundId=0，调用方不得伪造。
+struct SendToken {
+    const void *flow = nullptr;   ///< 运行上下文块地址（仅进程内记账键，不解引用）
+    QString runId;
+    quint64 roundId = 0;
+    bool hasRoundIdentity() const { return !runId.isEmpty() && roundId > 0; }
+    /// 回执是否属于本请求：无身份请求不要求回执身份（兼容局部执行）。
+    bool acceptsReceipt(const RoundDelivery &receipt) const
+    {
+        if (!hasRoundIdentity())
+            return true;
+        if (!receipt.runId.isEmpty() && receipt.runId != runId)
+            return false;
+        if (receipt.roundId != 0 && receipt.roundId != roundId)
+            return false;
+        return true;
+    }
+};
+
 struct RoundDispatchSummary {
     bool passed = false;       ///< 只来自入参 result.passed
     bool sendFailed = false;   ///< 只来自回执 sendFailed
