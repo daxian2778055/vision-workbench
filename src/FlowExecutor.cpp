@@ -1070,7 +1070,10 @@ void FlowExecutor::run()
             m_currentRoundId = roundSequence;
             m_currentRoundThreadId = QThread::currentThreadId();
         }
+        // 同一身份发布进运行上下文块：发送路径只持块，即可把失败归属到本轮（OP-042）。
+        m_runContext->setRoundIdentity(roundRunId, roundSequence);
         const auto clearCurrentRoundIdentity = qScopeGuard([this] {
+            m_runContext->setRoundIdentity(QString(), 0);
             QMutexLocker identityLock(&m_currentRoundIdentityMutex);
             m_currentRoundRunId.clear();
             m_currentRoundId = 0;

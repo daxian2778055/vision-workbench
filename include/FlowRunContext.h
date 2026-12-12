@@ -40,6 +40,17 @@ public:
     /// 标记上下文已建立（**执行器侧**写）。
     void markEstablished();
 
+    /// 本轮轮次身份：随上下文块传给发送路径，用于把晚到失败归属到发起轮。
+    /// 空 runId 或 roundId=0 表示没有轮次上下文（局部/手工执行），不得伪造。
+    struct RoundIdentity {
+        QString runId;
+        quint64 roundId = 0;
+        bool valid() const { return !runId.isEmpty() && roundId > 0; }
+    };
+    /// 执行器侧轮首发布、轮末清除；块锁为叶子锁，读取方不得在其内再取别的锁。
+    void setRoundIdentity(const QString &runId, quint64 roundId);
+    RoundIdentity roundIdentity() const;
+
     /// 请求取消（**算子侧唯一可写的动作**）：置停止并唤醒等待者。
     void requestStop();
 
@@ -51,6 +62,8 @@ private:
     std::atomic<ExecutionState> m_state{ExecutionState::Idle};
     std::atomic<FlowMode> m_flowMode{FlowMode::SoftwareTrigger};
     std::atomic<bool> m_established{false};
-    QMutex m_mutex;              // 叶子锁：持锁期间不得再取任何别的锁
+    mutable QMutex m_mutex;      // 叶子锁：持锁期间不得再取任何别的锁（const 读取轮次身份也要加锁）
     QWaitCondition m_waitCondition;
+    QString m_roundRunId;        // 受 m_mutex 保护（轮次身份）
+    quint64 m_roundId = 0;
 };

@@ -43,6 +43,19 @@ void FlowRunContext::markEstablished()
     m_established.store(true, std::memory_order_release);
 }
 
+void FlowRunContext::setRoundIdentity(const QString &runId, quint64 roundId)
+{
+    QMutexLocker locker(&m_mutex);
+    m_roundRunId = runId;
+    m_roundId = roundId;
+}
+
+FlowRunContext::RoundIdentity FlowRunContext::roundIdentity() const
+{
+    QMutexLocker locker(&m_mutex);
+    return RoundIdentity{m_roundRunId, m_roundId};
+}
+
 void FlowRunContext::requestStop()
 {
     setState(ExecutionState::Stopped);

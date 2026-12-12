@@ -46,6 +46,7 @@ class FlowRunContextTest : public QObject
 private slots:
     void testInitialValues();          // 初值与今天的执行器初值同
     void testStateAndModeRoundTrip();  // 状态与模式的读写
+    void testRoundIdentityDefaultsAndRoundTrip();  // OP-042：轮次身份发布/清除
     void testCrossThreadVisibility();  // 跨线程可见
     void testEstablishedFlag();        // 上下文存在性
     void testSleepWakesOnStop();       // 停则醒且返回假（红臂靶腿）
@@ -62,6 +63,22 @@ void FlowRunContextTest::testInitialValues()
     QCOMPARE(ctx.state(), ExecutionState::Idle);
     QCOMPARE(ctx.flowMode(), FlowMode::SoftwareTrigger);
     QVERIFY(!ctx.established());
+}
+
+void FlowRunContextTest::testRoundIdentityDefaultsAndRoundTrip()
+{
+    FlowRunContext ctx;
+    QVERIFY(!ctx.roundIdentity().valid());          // 默认无轮次上下文，不伪造
+    ctx.setRoundIdentity(QStringLiteral("run-1"), 3);
+    const auto identity = ctx.roundIdentity();
+    QVERIFY(identity.valid());
+    QCOMPARE(identity.runId, QStringLiteral("run-1"));
+    QCOMPARE(identity.roundId, quint64(3));
+    // 轮末清除：空 runId 或 0 都不算有效身份
+    ctx.setRoundIdentity(QString(), 0);
+    QVERIFY(!ctx.roundIdentity().valid());
+    ctx.setRoundIdentity(QStringLiteral("run-1"), 0);
+    QVERIFY(!ctx.roundIdentity().valid());
 }
 
 void FlowRunContextTest::testStateAndModeRoundTrip()
