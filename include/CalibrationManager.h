@@ -37,7 +37,9 @@ public:
     /// rejected 非空时逐条追加 "键 :: 原因"，供加载方把丢弃留痕（不影响装表结果）。
     void fromJson(const QJsonObject &json, QStringList *rejected = nullptr);
 
-    /// 6 元齐次作用于点；项数不是 6（过短或过长）一律不作用于点，原样透传
+    /// 6 元齐次作用于点；项数不是 6（过短或过长）一律不作用于点，原样透传。
+    /// **方向与单位由调用方约定**（例如位置修正把像素坐标映射到世界坐标）；
+    /// 管理器只存储与套用，不校验、不自动求逆，同名矩阵被不同方向复用时不会报错。
     static QPointF applyHomography(const QVector<double> &hom, double x, double y);
 
     /// U-28：两个消费端（坐标系换算／位置修正）**共用**这一份"取不到 6 元仿射"的原因拼装。
