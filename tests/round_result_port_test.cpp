@@ -98,6 +98,7 @@ private slots:
     void summaryRecordUsesFinalPassedWithoutRewritingWorkpieceResult();
     void portExceptionsAndStaleReceiptsAreContained();
     void sendTokenIdentity();
+    void localResultIgnoresReceiptIdentity();
 };
 
 void RoundResultPortTest::sameRoundReachesEveryPort()
@@ -275,6 +276,20 @@ void RoundResultPortTest::sendTokenIdentity()
 
     // 空回执不冒充错轮（与 dispatchRound 的“非零才校验”一致）。
     QVERIFY(round.acceptsReceipt(RoundDelivery{}));
+}
+
+void RoundResultPortTest::localResultIgnoresReceiptIdentity()
+{
+    // 局部/手工结果没有轮次身份：回执里的 runId/roundId 无可比对期望，不得误报发送失败。
+    RoundResult local;
+    local.flowName = QStringLiteral("local");
+    local.passed = true;
+    const auto summary = dispatchRound(local,
+        QVector<std::shared_ptr<IRoundOutputPort>>{
+            std::make_shared<MismatchedReceiptPort>(QStringLiteral("other-run"), 99)});
+    QVERIFY(summary.passed);
+    QVERIFY(!summary.sendFailed);
+    QVERIFY(summary.diagnostics.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(RoundResultPortTest)

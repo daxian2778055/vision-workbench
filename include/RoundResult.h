@@ -178,13 +178,16 @@ inline RoundDispatchSummary dispatchRound(
                 if (delivery.diagnostic.isEmpty())
                     summary.diagnostics.append(QStringLiteral("轮次输出端口未接受本轮结果"));
             }
-            if (!delivery.runId.isEmpty() && delivery.runId != result.runId) {
+            // 只有请求本身带轮次身份时才校验回执身份：局部/手工执行没有轮次，
+            // 任何回执都无可比对的期望（与 SendToken::acceptsReceipt 同一口径）。
+            const bool hasIdentity = !result.runId.isEmpty() && result.roundId > 0;
+            if (hasIdentity && !delivery.runId.isEmpty() && delivery.runId != result.runId) {
                 summary.sendFailed = true;
                 summary.diagnostics.append(QStringLiteral(
                     "输出回执 runId 与本轮不一致：expected=%1 actual=%2")
                     .arg(result.runId, delivery.runId));
             }
-            if (delivery.roundId != 0 && delivery.roundId != result.roundId) {
+            if (hasIdentity && delivery.roundId != 0 && delivery.roundId != result.roundId) {
                 summary.sendFailed = true;
                 summary.diagnostics.append(QStringLiteral(
                     "输出回执 roundId 与本轮不一致：expected=%1 actual=%2")
