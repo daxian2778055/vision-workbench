@@ -47,6 +47,7 @@ private slots:
     void testSubFlowConditionalBranchesStayInactiveAcrossRunsAndLocalExecution();
     void testTwoCallersIsolation();
     void testSharedUpstreamTwoCallersConvergeInPlanMode();
+    void testValidNestedSubFlowsExecuteAndRecompute();
     void testRecursionRejected();
     void testRecursionRejectedInLocalExecution();
     void testDeepNestingRejected();
@@ -1339,6 +1340,91 @@ void SubFlowTest::testSharedUpstreamTwoCallersConvergeInPlanMode()
         QCOMPARE(result.runCounts.value(m2->fullName()), 2);
         QCOMPARE(result.subflowSchedulingSkips.value(m1->fullName()), 0);
         QCOMPARE(result.subflowSchedulingSkips.value(m2->fullName()), 0);
+    }
+}
+
+void SubFlowTest::testValidNestedSubFlowsExecuteAndRecompute()
+{
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *source = addFormula(&scene, QStringLiteral("5"), QPointF(0, 0));
+        NodeBase *outerCaller = addCaller(&scene, QStringLiteral("外层加工"), QPointF(220, 0));
+        NodeBase *sink = addFormula(&scene, QStringLiteral("p0"), QPointF(440, 0));
+
+        NodeBase *innerEntry = addFormula(&scene, QStringLiteral("p0 * 2"), QPointF(0, 220));
+        NodeBase *innerExit = addFormula(&scene, QStringLiteral("p0 + 1"), QPointF(220, 220));
+        NodeBase *innerCaller = addCaller(&scene, QStringLiteral("内层翻倍"), QPointF(220, 440));
+        NodeBase *outerExit = addFormula(&scene, QStringLiteral("p0 * 3"), QPointF(440, 440));
+
+        QVERIFY(source && outerCaller && sink && innerEntry && innerExit
+                && innerCaller && outerExit);
+        connectNodes(&scene, source, outerCaller);
+        connectNodes(&scene, outerCaller, sink);
+        connectNodes(&scene, innerEntry, innerExit);
+        connectNodes(&scene, innerCaller, outerExit);
+
+        selectOnly(&scene, {innerEntry, innerExit});
+        QString definitionError;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("内层翻倍"), &definitionError),
+                 qPrintable(definitionError));
+        selectOnly(&scene, {innerCaller, outerExit});
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("外层加工"), &definitionError),
+                 qPrintable(definitionError));
+
+        const RoundResult first = runOneRound(&scene, planDriven);
+        QVERIFY2(first.errors.isEmpty(),
+                 qPrintable(QStringLiteral("plan=%1 errors=%2")
+                                .arg(planDriven).arg(first.errors.join(';'))));
+        QCOMPARE(readOutNumber(innerEntry), 10.0);
+        QCOMPARE(readOutNumber(innerExit), 11.0);
+        QCOMPARE(readOutNumber(outerExit), 33.0);
+        QCOMPARE(readOutNumber(sink), 33.0);
+        QCOMPARE(first.runCounts.value(source->fullName()), 1);
+        QCOMPARE(first.runCounts.value(outerCaller->fullName()), 1);
+        QCOMPARE(first.runCounts.value(innerCaller->fullName()), 1);
+        QCOMPARE(first.runCounts.value(innerEntry->fullName()), 1);
+        QCOMPARE(first.runCounts.value(innerExit->fullName()), 1);
+        QCOMPARE(first.runCounts.value(outerExit->fullName()), 1);
+        QCOMPARE(first.runCounts.value(sink->fullName()), 1);
+        QCOMPARE(first.subflowSchedulingSkips.value(innerEntry->fullName()), 0);
+        QCOMPARE(first.subflowSchedulingSkips.value(innerExit->fullName()), 0);
+        QCOMPARE(first.subflowSchedulingSkips.value(innerCaller->fullName()), 0);
+        QCOMPARE(first.subflowSchedulingSkips.value(outerExit->fullName()), 0);
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowName(QStringLiteral("NestedSubFlowLocal"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(planDriven);
+        exec->setStatsLogIntervalMs(0);
+        exec->setFlowScene(&scene);
+        QStringList errors;
+        QHash<NodeBase *, int> runs;
+        QObject::connect(exec, &FlowExecutor::executionError, exec,
+                         [&errors](const QString &message) { errors << message; },
+                         Qt::DirectConnection);
+        QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                         [&runs](QPointer<NodeBase> node, bool ok, quint64) {
+                             if (ok && node)
+                                 ++runs[node.data()];
+                         }, Qt::DirectConnection);
+
+        innerEntry->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 3"));
+        outerCaller->setInputData(0, source->getOutputData(0));
+        exec->executeUpTo(outerCaller);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("\n"))));
+        QCOMPARE(readOutNumber(innerEntry), 15.0);
+        QCOMPARE(readOutNumber(innerExit), 16.0);
+        QCOMPARE(readOutNumber(outerExit), 48.0);
+        QCOMPARE(runs.value(outerCaller), 1);
+        QCOMPARE(runs.value(innerCaller), 1);
+        QCOMPARE(runs.value(innerEntry), 1);
+        QCOMPARE(runs.value(innerExit), 1);
+        QCOMPARE(runs.value(outerExit), 1);
+        QCOMPARE(runs.value(sink), 0);
+        QCOMPARE(runs.value(source), 1);   // executeUpTo 会带上游；下游 sink 不执行
+
+        exec->setFlowScene(nullptr);
     }
 }
 
