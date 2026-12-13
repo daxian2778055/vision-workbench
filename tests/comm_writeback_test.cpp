@@ -244,6 +244,7 @@ private slots:
     void sendFailureUsesFrozenFlowKey();   // AH1：入队后上下文被另一流程覆盖也不能串桶
     void staleQueuedTcpSendIsDroppedAcrossUserReconnect();
     void plcResponseTimeoutRecoveryAndHalfOpenReconnect();
+    void plcWriteTimeoutReconnectsWithoutReplayingOldWrite();
 };
 
 void CommWritebackTest::testSendDataReachesSimulatedPlc()
@@ -4926,6 +4927,137 @@ void CommWritebackTest::plcResponseTimeoutRecoveryAndHalfOpenReconnect()
     QTest::qWait(1500);
     QCOMPARE(acceptedConnections, connectionsBeforeDisabledReconnect);
     QCOMPARE(closed.count(), closedBeforeDisabledReconnect + 1);
+}
+
+void CommWritebackTest::plcWriteTimeoutReconnectsWithoutReplayingOldWrite()
+{
+    // 状态容器必须先于 server 声明：server 析构时会删除子 socket 并发射 disconnected，
+    // 其 lambda 仍要访问 buffers；逆序析构会形成测试夹具自身的释放后使用。
+    QHash<QTcpSocket *, QByteArray> buffers;
+    QHash<int, int> writeCountsByConnection;
+    int acceptedConnections = 0;
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            QVERIFY(peer != nullptr);
+            const int connectionIndex = acceptedConnections++;
+            buffers.insert(peer, {});
+            writeCountsByConnection.insert(connectionIndex, 0);
+            QObject::connect(peer, &QTcpSocket::disconnected, peer, [&, peer] {
+                buffers.remove(peer);
+            });
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, connectionIndex] {
+                QByteArray &input = buffers[peer];
+                input += peer->readAll();
+                while (input.size() >= 12) {
+                    const quint16 length = (quint16(uchar(input.at(4))) << 8)
+                        | quint16(uchar(input.at(5)));
+                    const int frameSize = 6 + length;
+                    if (input.size() < frameSize)
+                        break;
+                    const QByteArray request = input.left(frameSize);
+                    input.remove(0, frameSize);
+                    if (request.size() < 12
+                        || (request.at(7) != 0x06 && request.at(7) != 0x10)) {
+                        continue;
+                    }
+                    ++writeCountsByConnection[connectionIndex];
+                    // 第一条连接始终不回写响应；第二条连接正常返回写回执。
+                    // 单寄存器写可能是 0x06（回显地址和值），多寄存器写为 0x10
+                    // （回显地址和数量）；两者的正常响应均为请求前 12 字节。
+                    if (connectionIndex == 0)
+                        continue;
+                    QByteArray response = request.left(12);
+                    response[4] = 0;
+                    response[5] = 6;   // 单元号 + 功能码 + 地址 2 + 数量 2
+                    peer->write(response);
+                    peer->flush();
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("PLC_WRITE_TIMEOUT");
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), true);
+    config.insert(QStringLiteral("reconnectInterval"), 500);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, QStringLiteral("PLC"), config));
+    auto *node = qobject_cast<PlcCommNode *>(cm->deviceNode(deviceName));
+    QVERIFY(node != nullptr);
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("ReadWrite");
+    reg.enabled = true;
+    node->setRegisters({reg});
+
+    QObject::connect(node, &CommunicationNodeBase::connectionOpened, node, [node] {
+        if (auto *client = node->findChild<QModbusTcpClient *>()) {
+            client->setTimeout(200);
+            client->setNumberOfRetries(0);
+        }
+    });
+    QSignalSpy closed(node, &CommunicationNodeBase::connectionClosed);
+    QSignalSpy communicationErrors(node, &CommunicationNodeBase::communicationError);
+    auto writeContext = std::make_shared<FlowRunContext>();
+    node->setSendFlowContext(writeContext);
+    const void *flowKey = writeContext.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(flowKey);
+    CommunicationNodeBase::resetRoundSendWriteFailures(flowKey);
+
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(node->isConnected());
+    QTRY_COMPARE(acceptedConnections, 1);
+
+    // 先制造一次读超时。若读、写共用连续计数，紧随其后的第一次写超时就会误拆链；
+    // 本断言要求两个方向各自达到两次连续超时。轮询周期为 60s，这里只手动发起一次。
+    QCOMPARE(node->syncRegistersNow(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        node->getParam(QStringLiteral("lastError")).toString().contains(
+            QStringLiteral("PLC 读取失败(地址0)")), 5000);
+    QCOMPARE(acceptedConnections, 1);
+    QCOMPARE(closed.count(), 0);
+
+    QVERIFY(node->writeRegister(0, 11));
+    QTRY_COMPARE_WITH_TIMEOUT(
+        CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(flowKey), 1, 5000);
+    QTest::qWait(800);   // 给错误的“读+写共享计数”留出排队拆链并被观察到的时间
+    QCOMPARE(acceptedConnections, 1);
+    QCOMPARE(closed.count(), 0);
+
+    QVERIFY(node->writeRegister(0, 22));
+    QTRY_COMPARE_WITH_TIMEOUT(
+        CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(flowKey), 2, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(acceptedConnections, 2, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(closed.count(), 1, 5000);
+    QTRY_VERIFY(node->isConnected());
+    bool writeHalfOpenMessageSeen = false;
+    for (const QList<QVariant> &arguments : communicationErrors) {
+        if (!arguments.isEmpty()
+            && arguments.first().toString().contains(QStringLiteral("连续写入超时"))) {
+            writeHalfOpenMessageSeen = true;
+            break;
+        }
+    }
+    QVERIFY(writeHalfOpenMessageSeen);
+
+    // 重建本身不得自动重放前两笔写；新连接只应看到随后显式发出的第三笔。
+    QTest::qWait(500);
+    QCOMPARE(writeCountsByConnection.value(0), 2);
+    QCOMPARE(writeCountsByConnection.value(1), 0);
+    QVERIFY(node->writeRegister(0, 33));
+    QTest::qWait(800);
+    QCOMPARE(writeCountsByConnection.value(0), 2);
+    QCOMPARE(writeCountsByConnection.value(1), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(flowKey), 2);
+    CommunicationNodeBase::resetSendWriteFailureCount(flowKey);
 }
 
 QTEST_MAIN(CommWritebackTest)

@@ -77,11 +77,13 @@ private:
     QString m_lastReadError;
     /// 发起读请求；返回 false 表示请求未发出（调用方需回滚 pendingQueue 条目）
     bool readRegister(int slaveAddr, int regAddr, int count);
-    /// 寄存器读回执（轮询/立即同步）参与半开判定；调用方必须持有 m_pollMutex。
-    /// 返回 true 表示已达到连续超时阈值，需要在本次回执栈结束后重建连接。
-    bool notePollReadResultLocked(bool timedOut);
+    /// 寄存器读/写回执分别参与半开判定；调用方必须持有 m_pollMutex。
+    /// 返回 true 表示该方向已达到连续超时阈值，需要在本次回执栈结束后重建连接。
+    bool noteDirectionResultLocked(bool timedOut, int &consecutiveTimeouts);
     /// 停止轮询并排队重建，避免在 reply 的 finished 信号栈内销毁其所属客户端。
-    void scheduleHalfOpenReconnect(const QPointer<QModbusClient> &requestClient);
+    /// directionText 为“读取”或“写入”，仅用于现场诊断。
+    void scheduleHalfOpenReconnect(const QPointer<QModbusClient> &requestClient,
+                                   const QString &directionText);
 
     QModbusClient *m_modbus = nullptr;
 
@@ -109,8 +111,9 @@ private:
     // 不一致才上报。选项名 writeVerify，与 autoReconnect 同级（节点参数，不在表单上）。
     bool m_writeVerify = false;
     int m_currentRegIdx = 0;
-    /// 当前连接上连续的轮询超时次数；成功或非超时错误均重新计数。
-    int m_consecutivePollTimeouts = 0;
+    /// 当前连接上读、写方向各自的连续超时次数；成功或非超时错误均重新计数。
+    int m_consecutiveReadTimeouts = 0;
+    int m_consecutiveWriteTimeouts = 0;
     /// 防止同一次半开重建被多个迟到回执重复触发。
     bool m_halfOpenReconnectPending = false;
 

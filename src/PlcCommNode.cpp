@@ -93,7 +93,8 @@ void PlcCommNode::closeConnection()
     {
         QMutexLocker locker(&m_pollMutex);
         m_pendingQueue.clear();
-        m_consecutivePollTimeouts = 0;
+        m_consecutiveReadTimeouts = 0;
+        m_consecutiveWriteTimeouts = 0;
         m_halfOpenReconnectPending = false;
     }
     if (m_reconnectTimer) m_reconnectTimer->stop();
@@ -204,6 +205,15 @@ bool PlcCommNode::writeRegister(int address, double value)
                 r2->deleteLater();
                 return;
             }
+            bool reconnectForHalfOpen = false;
+            {
+                QMutexLocker locker(&m_pollMutex);
+                reconnectForHalfOpen = noteDirectionResultLocked(
+                    r2->error() == QModbusDevice::TimeoutError,
+                    m_consecutiveWriteTimeouts);
+            }
+            if (reconnectForHalfOpen)
+                scheduleHalfOpenReconnect(requestClient, QStringLiteral("写入"));
             if (r2->error() != QModbusDevice::NoError) {
                 VFP_DEBUG << "PLC write error at address" << address << ":" << r2->errorString();
                 noteSendWriteFailure(
@@ -424,11 +434,12 @@ bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
                             break;
                         }
                     }
-                    reconnectForHalfOpen = notePollReadResultLocked(
-                        reply->error() == QModbusDevice::TimeoutError);
+                    reconnectForHalfOpen = noteDirectionResultLocked(
+                        reply->error() == QModbusDevice::TimeoutError,
+                        m_consecutiveReadTimeouts);
                 }
                 if (reconnectForHalfOpen)
-                    scheduleHalfOpenReconnect(requestClient);
+                    scheduleHalfOpenReconnect(requestClient, QStringLiteral("读取"));
                 if (reply->error() == QModbusDevice::NoError) {
                 // 只在"确实有读失败待复位"时清 lastError（r19 复核 P3）：
         // 无差别清会把最近一次**写**失败的文本也抹掉，诊断偏乐观。
@@ -492,36 +503,38 @@ bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
     return true;
 }
 
-bool PlcCommNode::notePollReadResultLocked(bool timedOut)
+bool PlcCommNode::noteDirectionResultLocked(bool timedOut, int &consecutiveTimeouts)
 {
     // closeConnection 可能同步中止其余 reply；这些内部回执不得解除重建守卫。
     if (m_halfOpenReconnectPending)
         return false;
     if (!timedOut) {
-        m_consecutivePollTimeouts = 0;
+        consecutiveTimeouts = 0;
         return false;
     }
     if (!m_connected || !m_modbus)
         return false;
 
-    ++m_consecutivePollTimeouts;
+    ++consecutiveTimeouts;
     // Qt 默认 1000ms 超时并内部重试 3 次。阈值 2 表示至少两个完整请求周期无响应，
     // 避免单次丢包就拆掉仍可恢复的连接；持续黑洞则不能只依赖 TCP 自身的 keepalive。
     constexpr int kHalfOpenTimeoutThreshold = 2;
-    if (m_consecutivePollTimeouts < kHalfOpenTimeoutThreshold)
+    if (consecutiveTimeouts < kHalfOpenTimeoutThreshold)
         return false;
 
     m_halfOpenReconnectPending = true;
-    m_consecutivePollTimeouts = 0;
+    consecutiveTimeouts = 0;
     return true;
 }
 
-void PlcCommNode::scheduleHalfOpenReconnect(const QPointer<QModbusClient> &requestClient)
+void PlcCommNode::scheduleHalfOpenReconnect(const QPointer<QModbusClient> &requestClient,
+                                            const QString &directionText)
 {
     if (!m_halfOpenReconnectPending)
         return;
     stopPolling();
-    emit communicationError(QStringLiteral("PLC 连续读取超时，判定连接可能已半开，即将重建连接"));
+    emit communicationError(QStringLiteral("PLC 连续%1超时，判定连接可能已半开，即将重建连接")
+                                .arg(directionText));
 
     // 排队到当前 reply finished 信号栈返回后再销毁旧客户端；若期间用户关闭/重开，
     // closeConnection 会清除 pending，且句柄比较也保证旧任务不会拆毁新连接。
@@ -545,7 +558,8 @@ void PlcCommNode::onModbusStateChanged(int state)
     if (state == QModbusDevice::ConnectedState) {
         {
             QMutexLocker locker(&m_pollMutex);
-            m_consecutivePollTimeouts = 0;
+            m_consecutiveReadTimeouts = 0;
+            m_consecutiveWriteTimeouts = 0;
             m_halfOpenReconnectPending = false;
         }
         m_everReallyConnected = true;   // 真正连上（S1）
@@ -559,7 +573,8 @@ void PlcCommNode::onModbusStateChanged(int state)
     } else if (state == QModbusDevice::UnconnectedState) {
         {
             QMutexLocker locker(&m_pollMutex);
-            m_consecutivePollTimeouts = 0;
+            m_consecutiveReadTimeouts = 0;
+            m_consecutiveWriteTimeouts = 0;
             m_halfOpenReconnectPending = false;
         }
         if (m_connected) {
