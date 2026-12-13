@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(VisionFlowPlatform VERSION 1.2.2)
+project(VisionFlowPlatform VERSION 1.2.3)
 
 # ---------------------------------------------------------------
 # 版本信息注入（#520）：程序内「关于」框与包内自识别要能说清"装的是哪一版"。

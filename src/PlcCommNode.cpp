@@ -14,6 +14,7 @@
 #include <QJsonObject>
 #include <QDataStream>
 #include <QMutexLocker>
+#include <QPointer>
 
 PlcCommNode::PlcCommNode(QObject *parent) : CommunicationNodeBase(parent)
 {
@@ -92,6 +93,8 @@ void PlcCommNode::closeConnection()
     {
         QMutexLocker locker(&m_pollMutex);
         m_pendingQueue.clear();
+        m_consecutivePollTimeouts = 0;
+        m_halfOpenReconnectPending = false;
     }
     if (m_reconnectTimer) m_reconnectTimer->stop();
 
@@ -195,7 +198,12 @@ bool PlcCommNode::writeRegister(int address, double value)
     if (reply) {
         // 回执处理抽成一份（K-2 同族修复）：原来 `isFinished()` 为真时只 deleteLater ——
         // "写完就断"使 reply 同步完成时，**错误上报与 S4 回读校验都被静默丢掉**（且仍返回 true）。
-        const auto handleWriteReply = [this, address, value, dataType, byteOrder](QModbusReply *r2) {
+        const QPointer<QModbusClient> requestClient = m_modbus;
+        const auto handleWriteReply = [this, address, value, dataType, byteOrder, requestClient](QModbusReply *r2) {
+            if (requestClient.isNull() || requestClient != m_modbus) {
+                r2->deleteLater();
+                return;
+            }
             if (r2->error() != QModbusDevice::NoError) {
                 VFP_DEBUG << "PLC write error at address" << address << ":" << r2->errorString();
                 noteSendWriteFailure(
@@ -228,7 +236,12 @@ void PlcCommNode::verifyWrittenValue(int address, double expected, const QString
     QModbusReply *r = m_modbus->sendReadRequest(readUnit, getParam(QStringLiteral("slaveAddress")).toInt());
     if (!r) return;
     // 一份处理逻辑，同步/异步两条路径共用（K-2：同步完成且**成功**的 reply 不得被误判成"读回失败"）
-    const auto handleVerifyReply = [this, address, expected, dataType, byteOrder](QModbusReply *reply) {
+    const QPointer<QModbusClient> requestClient = m_modbus;
+    const auto handleVerifyReply = [this, address, expected, dataType, byteOrder, requestClient](QModbusReply *reply) {
+        if (requestClient.isNull() || requestClient != m_modbus) {
+            reply->deleteLater();
+            return;
+        }
         if (reply->error() == QModbusDevice::NoError) {
                 // 只在"确实有读失败待复位"时清 lastError（r19 复核 P3）：
         // 无差别清会把最近一次**写**失败的文本也抹掉，诊断偏乐观。
@@ -394,8 +407,14 @@ bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
         return false;
     }
 
-    auto handler = [this, reply, regAddr]() {
+    QPointer<QModbusClient> requestClient = m_modbus;
+    auto handler = [this, reply, regAddr, requestClient]() {
+                if (requestClient.isNull() || requestClient != m_modbus) {
+                    reply->deleteLater();
+                    return;
+                }
                 int regIndex = -1;
+                bool reconnectForHalfOpen = false;
                 {
                     QMutexLocker locker(&m_pollMutex);
                     for (int i = 0; i < m_pendingQueue.size(); ++i) {
@@ -405,8 +424,11 @@ bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
                             break;
                         }
                     }
+                    reconnectForHalfOpen = notePollReadResultLocked(
+                        reply->error() == QModbusDevice::TimeoutError);
                 }
-
+                if (reconnectForHalfOpen)
+                    scheduleHalfOpenReconnect(requestClient);
                 if (reply->error() == QModbusDevice::NoError) {
                 // 只在"确实有读失败待复位"时清 lastError（r19 复核 P3）：
         // 无差别清会把最近一次**写**失败的文本也抹掉，诊断偏乐观。
@@ -470,9 +492,62 @@ bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
     return true;
 }
 
+bool PlcCommNode::notePollReadResultLocked(bool timedOut)
+{
+    // closeConnection 可能同步中止其余 reply；这些内部回执不得解除重建守卫。
+    if (m_halfOpenReconnectPending)
+        return false;
+    if (!timedOut) {
+        m_consecutivePollTimeouts = 0;
+        return false;
+    }
+    if (!m_connected || !m_modbus)
+        return false;
+
+    ++m_consecutivePollTimeouts;
+    // Qt 默认 1000ms 超时并内部重试 3 次。阈值 2 表示至少两个完整请求周期无响应，
+    // 避免单次丢包就拆掉仍可恢复的连接；持续黑洞则不能只依赖 TCP 自身的 keepalive。
+    constexpr int kHalfOpenTimeoutThreshold = 2;
+    if (m_consecutivePollTimeouts < kHalfOpenTimeoutThreshold)
+        return false;
+
+    m_halfOpenReconnectPending = true;
+    m_consecutivePollTimeouts = 0;
+    return true;
+}
+
+void PlcCommNode::scheduleHalfOpenReconnect(const QPointer<QModbusClient> &requestClient)
+{
+    if (!m_halfOpenReconnectPending)
+        return;
+    stopPolling();
+    emit communicationError(QStringLiteral("PLC 连续读取超时，判定连接可能已半开，即将重建连接"));
+
+    // 排队到当前 reply finished 信号栈返回后再销毁旧客户端；若期间用户关闭/重开，
+    // closeConnection 会清除 pending，且句柄比较也保证旧任务不会拆毁新连接。
+    QMetaObject::invokeMethod(this, [this, requestClient] {
+        if (!m_halfOpenReconnectPending || m_userClosed
+            || requestClient.isNull() || requestClient != m_modbus)
+            return;
+        // 走既有状态机：先报 connectionClosed 并停止轮询，再按 autoReconnect 决定是否重连。
+        // closeConnection 会清理 pending；随后 openConnection 再显式允许本次自动重连。
+        closeConnection();
+        if (getParam(QStringLiteral("autoReconnect")).toBool()) {
+            openConnection();
+        } else {
+            m_halfOpenReconnectPending = false;
+        }
+    }, Qt::QueuedConnection);
+}
+
 void PlcCommNode::onModbusStateChanged(int state)
 {
     if (state == QModbusDevice::ConnectedState) {
+        {
+            QMutexLocker locker(&m_pollMutex);
+            m_consecutivePollTimeouts = 0;
+            m_halfOpenReconnectPending = false;
+        }
         m_everReallyConnected = true;   // 真正连上（S1）
         if (!m_connected) {
             m_connected = true;
@@ -482,6 +557,11 @@ void PlcCommNode::onModbusStateChanged(int state)
         }
         if (m_reconnectTimer) m_reconnectTimer->stop();
     } else if (state == QModbusDevice::UnconnectedState) {
+        {
+            QMutexLocker locker(&m_pollMutex);
+            m_consecutivePollTimeouts = 0;
+            m_halfOpenReconnectPending = false;
+        }
         if (m_connected) {
             m_connected = false;
             m_everReallyConnected = false;   // L1：断线即复位"曾连上"，随后主动 close 不再二次上报

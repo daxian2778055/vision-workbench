@@ -243,6 +243,7 @@ private slots:
     void sendFailureGoesToFlowContext();   // P0：真实队列路径失败记入发起方流程桶
     void sendFailureUsesFrozenFlowKey();   // AH1：入队后上下文被另一流程覆盖也不能串桶
     void staleQueuedTcpSendIsDroppedAcrossUserReconnect();
+    void plcResponseTimeoutRecoveryAndHalfOpenReconnect();
 };
 
 void CommWritebackTest::testSendDataReachesSimulatedPlc()
@@ -4783,6 +4784,148 @@ void CommWritebackTest::staleQueuedTcpSendIsDroppedAcrossUserReconnect()
     QTRY_VERIFY_WITH_TIMEOUT(received.contains("FRESH-ACTION"), 3000);
     QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
     CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
+void CommWritebackTest::plcResponseTimeoutRecoveryAndHalfOpenReconnect()
+{
+    QHash<QTcpSocket *, QByteArray> inputBuffers;
+    QHash<QTcpSocket *, int> requestsPerConnection;
+    int droppedRequests = 0;
+    int recoveryBlackoutDrops = 0;
+    bool injectSecondBlackout = false;
+    bool blackoutLaterConnections = false;
+    QTcpServer blackout;
+    QVERIFY2(blackout.listen(QHostAddress::LocalHost, 0), qPrintable(blackout.errorString()));
+    int acceptedConnections = 0;
+    QObject::connect(&blackout, &QTcpServer::newConnection, &blackout, [&] {
+        if (!blackout.hasPendingConnections())
+            return;
+            QTcpSocket *peer = blackout.nextPendingConnection();
+            QVERIFY(peer != nullptr);
+            const int connectionIndex = acceptedConnections++;
+            inputBuffers.insert(peer, {});
+            requestsPerConnection.insert(peer, 0);
+            QObject::connect(peer, &QTcpSocket::disconnected, peer, [&, peer] {
+                inputBuffers.remove(peer);
+                requestsPerConnection.remove(peer);
+            });
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, connectionIndex] {
+                QByteArray &input = inputBuffers[peer];
+                input += peer->readAll();
+            // MBAP 7 字节 + PDU 5 字节（功能码 03 + 地址 2 + 数量 2）。
+            while (input.size() >= 12) {
+                const quint16 length = (quint16(uchar(input.at(4))) << 8)
+                    | quint16(uchar(input.at(5)));
+                const int frameSize = 6 + length;
+                if (input.size() < frameSize)
+                    break;
+                const QByteArray request = input.left(frameSize);
+                input.remove(0, frameSize);
+                const int requestIndex = ++requestsPerConnection[peer];
+                const bool firstSingleDrop = connectionIndex == 0 && requestIndex == 1;
+                const bool recoveryBlackout = connectionIndex == 0 && injectSecondBlackout
+                    && recoveryBlackoutDrops < 2;
+                const bool disabledReconnectBlackout = connectionIndex > 0
+                    && blackoutLaterConnections;
+                if ((firstSingleDrop || recoveryBlackout || disabledReconnectBlackout)
+                    && request.size() >= 12 && request.at(7) == 0x03) {
+                    ++droppedRequests;
+                    if (recoveryBlackout)
+                        ++recoveryBlackoutDrops;
+                    continue;
+                }
+                if (request.size() < 12 || request.at(7) != 0x03)
+                    continue;
+
+                const quint16 value = connectionIndex == 0 ? 42 : 84;
+
+                QByteArray response;
+                response.append(request.left(7));   // 事务号/协议号/长度稍后重写，保留单元号
+                response[4] = 0;
+                response[5] = 5;                    // 单元号 + 功能码 + 字节数 + 2 数据字节
+                response.append(char(0x03));
+                response.append(char(0x02));         // 1 个寄存器，共 2 字节
+                response.append(char(value >> 8));
+                response.append(char(value & 0xff));
+                peer->write(response);
+                peer->flush();
+            }
+        });
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("PLC_BLACKOUT");
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(blackout.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), true);
+    config.insert(QStringLiteral("reconnectInterval"), 500);
+    config.insert(QStringLiteral("pollInterval"), 50);
+    QVERIFY(cm->addDevice(deviceName, QStringLiteral("PLC"), config));
+    auto *node = qobject_cast<PlcCommNode *>(cm->deviceNode(deviceName));
+    QVERIFY(node != nullptr);
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("Read");
+    reg.enabled = true;
+    node->setRegisters({reg});
+
+    QSignalSpy closed(node, &CommunicationNodeBase::connectionClosed);
+    QObject::connect(node, &CommunicationNodeBase::connectionOpened, node, [node] {
+        if (auto *client = node->findChild<QModbusTcpClient *>()) {
+            client->setTimeout(200);       // 仅加速本机故障注入，不改生产默认 1000ms
+            client->setNumberOfRetries(0); // 每次轮询超时独立结算，不等待 Qt 内部 3 次重试
+        }
+    });
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY_WITH_TIMEOUT(node->isConnected(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(droppedRequests >= 1, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(node->registerCurrentValue(0), 42.0, 12000);
+    QCOMPARE(acceptedConnections, 1);
+    QCOMPARE(closed.count(), 0);
+    QVERIFY(node->isConnected());
+
+    // 恢复后再连续丢弃两个请求：若阈值大于 2，第三个请求会成功并清零计数，
+    // 因此该断言能区分“两次连续超时重建”与“偶然重试或始终不重建”。
+    injectSecondBlackout = true;
+    QTRY_COMPARE_WITH_TIMEOUT(recoveryBlackoutDrops, 2, 8000);
+    QTRY_COMPARE_WITH_TIMEOUT(acceptedConnections, 2, 20000);
+    QTRY_COMPARE_WITH_TIMEOUT(node->registerCurrentValue(0), 84.0, 8000);
+    QVERIFY(node->isConnected());
+    QTest::qWait(1500);
+    QCOMPARE(acceptedConnections, 2);
+    QCOMPARE(closed.count(), 1);
+
+    // 待重建任务尚未出队时主动关闭：旧任务必须因代次/守卫失效，不能把用户关闭又复活。
+    blackoutLaterConnections = true;
+    bool cancelObserved = false;
+    QMetaObject::Connection cancelOnScheduled = QObject::connect(
+        node, &CommunicationNodeBase::communicationError, node,
+        [node, &cancelObserved](const QString &text) {
+            if (text.contains(QStringLiteral("即将重建连接"))) {
+                cancelObserved = true;
+                node->closeConnection();
+            }
+        });
+    QTRY_VERIFY_WITH_TIMEOUT(cancelObserved, 12000);
+    QTest::qWait(1500);
+    QVERIFY(!node->isConnected());
+    QCOMPARE(acceptedConnections, 2);
+    QObject::disconnect(cancelOnScheduled);
+
+    // 手动重开后关闭自动重连：半开判定仍须让状态收敛为断开，但不得自行建立新连接。
+    node->setParam(QStringLiteral("autoReconnect"), false);
+    QVERIFY(node->openConnection());
+    QTRY_VERIFY_WITH_TIMEOUT(node->isConnected(), 3000);
+    const int connectionsBeforeDisabledReconnect = acceptedConnections;
+    const int closedBeforeDisabledReconnect = closed.count();
+    QTRY_COMPARE_WITH_TIMEOUT(closed.count(), closedBeforeDisabledReconnect + 1, 12000);
+    QVERIFY(!node->isConnected());
+    QTest::qWait(1500);
+    QCOMPARE(acceptedConnections, connectionsBeforeDisabledReconnect);
+    QCOMPARE(closed.count(), closedBeforeDisabledReconnect + 1);
 }
 
 QTEST_MAIN(CommWritebackTest)
