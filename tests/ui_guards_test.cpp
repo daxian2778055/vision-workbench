@@ -1587,9 +1587,10 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         f.close();
         return s;
     }();
-    QVERIFY2(cbHead.contains(QStringLiteral("emit sendRequested(data, frozen.runId, frozen.roundId, key);"))
+    QVERIFY2(cbHead.contains(QStringLiteral("emit sendRequested(data, frozen.runId, frozen.roundId, key, connectionGeneration);"))
              && cbSrc.contains(QStringLiteral("void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const QString &runId,"))
-             && cbSrc.contains(QStringLiteral("quint64 roundId, const void *flowKey)"))
+             && cbSrc.contains(QStringLiteral("quint64 roundId, const void *flowKey,"))
+             && cbSrc.contains(QStringLiteral("quint64 connectionGeneration)"))
              && cbSrc.contains(QStringLiteral("dropSendPending(flowKey, data.size())"))
              && cbSrc.contains(QStringLiteral("activeSendFlow()")),
              "异步发送的失败、轮次身份与 pending 必须随入队请求冻结");
@@ -1613,13 +1614,13 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(
                  QStringLiteral("bool requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx,"))
              && ahHead("include/CommunicationNodeBase.h").contains(
-                 QStringLiteral("emit sendRequested(data, frozen.runId, frozen.roundId, key);"))
+                 QStringLiteral("emit sendRequested(data, frozen.runId, frozen.roundId, key, connectionGeneration);"))
              && !ahHead("include/CommunicationNodeBase.h").contains(
                  QStringLiteral("const void *key = sendFlowContext();")),
              "异步发送不得从共享成员读取归属 key，轮次身份必须随入队信号冻结");
     // AH1c：排队请求必须持有上下文强引用，完成时释放
-    QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(QStringLiteral("retainSendContext(frozen, effective, data.size())"))
-             && cbSrc.contains(QStringLiteral("releaseSendContext(flowKey, data.size(), completedToken)"))
+    QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(QStringLiteral("retainSendContext(frozen, effective, data.size(), connectionGeneration)"))
+             && cbSrc.contains(QStringLiteral("releaseSendContext(flowKey, data.size(), requestToken, connectionGeneration)"))
              && cbSrc.contains(QStringLiteral("m_heldSendTokens[flow].append(token)"))
              && cbSrc.contains(QStringLiteral("tokens.value(i)"))
              && cbSrc.contains(QStringLiteral("s_liveSendContexts[flow] = ctx")),

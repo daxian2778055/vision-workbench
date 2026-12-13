@@ -242,6 +242,7 @@ private slots:
     void udpSendFailureIsCounted();
     void sendFailureGoesToFlowContext();   // P0：真实队列路径失败记入发起方流程桶
     void sendFailureUsesFrozenFlowKey();   // AH1：入队后上下文被另一流程覆盖也不能串桶
+    void staleQueuedTcpSendIsDroppedAcrossUserReconnect();
 };
 
 void CommWritebackTest::testSendDataReachesSimulatedPlc()
@@ -4725,6 +4726,63 @@ void CommWritebackTest::sendFailureUsesFrozenFlowKey()
     QCOMPARE(CommunicationNodeBase::pendingSendCount(keyB), 0);
     CommunicationNodeBase::resetSendWriteFailureCount(keyA);
     CommunicationNodeBase::resetSendWriteFailureCount(keyB);
+}
+
+void CommWritebackTest::staleQueuedTcpSendIsDroppedAcrossUserReconnect()
+{
+    QTcpServer plc;
+    QVERIFY2(plc.listen(QHostAddress::LocalHost, 0), qPrintable(plc.errorString()));
+    QTcpSocket *peer = nullptr;
+    QByteArray received;
+    QObject::connect(&plc, &QTcpServer::newConnection, &plc, [&] {
+        while (QTcpSocket *socket = plc.nextPendingConnection()) {
+            peer = socket;
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&] {
+                received += peer->readAll();
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("TCP_STALE_QUEUED");
+    DeviceCleanup cleanup{{deviceName}};
+    QVERIFY(cm->addDevice(deviceName, QStringLiteral("TCP"),
+                          tcpClientConfig(plc.serverPort())));
+    QVERIFY(cm->openDevice(deviceName));
+    auto *node = cm->deviceNode(deviceName);
+    QVERIFY(node != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(node->isConnected(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(peer != nullptr, 3000);
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    const QString runId = QStringLiteral("tcp-reconnect-round");
+    constexpr quint64 roundId = 91;
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    vfp::domain::SendToken token{key, runId, roundId};
+
+    // requestSend 只投递 queued 信号；紧接着主动关闭，使旧请求在处理前经历连接代次变化。
+    QVERIFY(node->requestSend(QByteArrayLiteral("STALE-ACTION"), ctx, token));
+    node->closeConnection();
+    QVERIFY(!node->isConnected());
+    QVERIFY(node->openConnection());
+    QTRY_VERIFY_WITH_TIMEOUT(node->isConnected(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(peer != nullptr && peer->state() == QAbstractSocket::ConnectedState,
+                              3000);
+    QTRY_COMPARE_WITH_TIMEOUT(CommunicationNodeBase::pendingSendCount(key), 0, 3000);
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+
+    QVERIFY2(!received.contains("STALE-ACTION"),
+             qPrintable(QStringLiteral("旧报文不得在重连后重发，实际收到：%1")
+                            .arg(QString::fromLatin1(received))));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, runId, roundId), 1);
+
+    // 新连接上的新请求仍可发送；它使用当前上下文，不继承旧请求的关闭代次。
+    QVERIFY2(cm->sendData(deviceName, QByteArrayLiteral("FRESH-ACTION")),
+             "重连后的新请求应成功入队");
+    QTRY_VERIFY_WITH_TIMEOUT(received.contains("FRESH-ACTION"), 3000);
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
 QTEST_MAIN(CommWritebackTest)

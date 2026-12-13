@@ -15,6 +15,12 @@ CommunicationNodeBase::CommunicationNodeBase(QObject *parent)
     // socket/串口 write 必须在节点所属线程（GUI 线程）执行，避免跨线程不安全访问
     connect(this, &CommunicationNodeBase::sendRequested,
             this, &CommunicationNodeBase::handleSendRequested, Qt::QueuedConnection);
+    // 关闭代次只识别“已连接请求入队后是否发生断链”。各协议只在真正连接过时发
+    // connectionClosed；未连接请求由 CommunicationManager 提前拒绝，不依赖这里。
+    // connectionOpened 不递增，避免“已置连接态、尚未发 opened”窗口中的新请求被误伤。
+    connect(this, &CommunicationNodeBase::connectionClosed, this, [this] {
+        m_connectionGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }, Qt::DirectConnection);
 }
 
 void CommunicationNodeBase::init()
@@ -186,7 +192,8 @@ void CommunicationNodeBase::dropSendPending(const void *flow, qsizetype bytes)
 }
 
 void CommunicationNodeBase::retainSendContext(const vfp::domain::SendToken &token,
-                                              const std::shared_ptr<FlowRunContext> &ctx, qsizetype bytes)
+                                              const std::shared_ptr<FlowRunContext> &ctx,
+                                              qsizetype bytes, quint64 connectionGeneration)
 {
     const void *flow = token.flow;
     // AH1g：无流程上下文的请求（key 为 nullptr）也要计入本地持有表，析构时才能销 pending。
@@ -194,6 +201,7 @@ void CommunicationNodeBase::retainSendContext(const vfp::domain::SendToken &toke
         QMutexLocker heldLocker(&m_heldKeysMutex);
         ++m_heldSendKeys[flow];
         m_heldSendTokens[flow].append(token);
+        m_heldSendGenerations[flow].append(connectionGeneration);
         m_heldSendBytes[flow] += bytes;
     }
     if (!flow || !ctx)
@@ -206,7 +214,8 @@ void CommunicationNodeBase::retainSendContext(const vfp::domain::SendToken &toke
 }
 
 void CommunicationNodeBase::releaseSendContext(const void *flow, qsizetype bytes,
-                                               const vfp::domain::SendToken &token)
+                                               const vfp::domain::SendToken &token,
+                                               quint64 connectionGeneration)
 {
     {
         QMutexLocker heldLocker(&m_heldKeysMutex);
@@ -215,11 +224,16 @@ void CommunicationNodeBase::releaseSendContext(const void *flow, qsizetype bytes
             return;
         auto tokens = m_heldSendTokens.find(flow);
         if (tokens != m_heldSendTokens.end()) {
+            auto generations = m_heldSendGenerations.find(flow);
             for (int i = 0; i < tokens->size(); ++i) {
-                if (tokens->at(i).flow == flow
+                const bool generationMatches = generations == m_heldSendGenerations.end()
+                    || (i < generations->size() && generations->at(i) == connectionGeneration);
+                if (generationMatches && tokens->at(i).flow == flow
                     && tokens->at(i).runId == token.runId
                     && tokens->at(i).roundId == token.roundId) {
                     tokens->removeAt(i);
+                    if (generations != m_heldSendGenerations.end() && i < generations->size())
+                        generations->removeAt(i);
                     break;
                 }
             }
@@ -229,6 +243,7 @@ void CommunicationNodeBase::releaseSendContext(const void *flow, qsizetype bytes
             m_heldSendKeys.erase(held);
             m_heldSendBytes.remove(flow);
             m_heldSendTokens.remove(flow);
+            m_heldSendGenerations.remove(flow);
         }
     }
     if (!flow)
@@ -255,6 +270,7 @@ CommunicationNodeBase::~CommunicationNodeBase()
         m_heldSendKeys.clear();
         heldBytes.swap(m_heldSendBytes);
         heldTokens.swap(m_heldSendTokens);
+        m_heldSendGenerations.clear();
     }
     // AH1f：排队事件随接收方销毁而丢弃，槽不会运行——必须替这些请求销掉 pending，
     // 否则相关流程的 waitSendDrain 永远超时、轮次持续判 NG。
@@ -302,17 +318,27 @@ bool CommunicationNodeBase::waitSendDrain(const void *flow, int timeoutMs)
 }
 
 void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const QString &runId,
-                                                 quint64 roundId, const void *flowKey)
+                                                 quint64 roundId, const void *flowKey,
+                                                 quint64 connectionGeneration)
 {
     // AH1：入队时冻结的 key 全程随事件走，绝不重读可能被别的流程覆盖的成员。
     m_activeSendFlow.store(flowKey, std::memory_order_release);
     m_activeSendRunId = runId;
     m_activeSendRoundId = roundId;
     m_handlingSend = true;
+    const vfp::domain::SendToken requestToken{flowKey, runId, roundId};
     try {
+        if (connectionGeneration != m_connectionGeneration.load(std::memory_order_acquire)) {
+            // 不做自动重放：请求可能是动作命令，无法确认旧连接是否已收到/执行。
+            // 按原轮身份记失败，由上层决定是否在新连接上重新发起业务操作。
+            recordSendFailure(requestToken);
+            emit communicationError(QStringLiteral(
+                "发送期间连接已断开或重建，旧报文已丢弃且未在新连接上重发"));
+        } else {
         // Keep the compatibility parameter update on the node's owning thread.
         setParam(QStringLiteral("sendData"), QString::fromLatin1(data));
         onSendRequested(data);                // 子类实现（串口/网络…）
+        }
     } catch (...) {
         noteSendWriteFailure(QStringLiteral("异步发送异常，报文未能完成本地写入"));
     }
@@ -321,8 +347,7 @@ void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const QS
     m_activeSendRunId.clear();
     m_activeSendRoundId = 0;
     dropSendPending(flowKey, data.size());     // 无论成败都销入队时的那条
-    vfp::domain::SendToken completedToken{flowKey, runId, roundId};
-    releaseSendContext(flowKey, data.size(), completedToken);  // AH1c：释放排队期间持有的上下文
+    releaseSendContext(flowKey, data.size(), requestToken, connectionGeneration);  // AH1c：释放排队期间持有的上下文
 }
 
 void CommunicationNodeBase::noteSendWriteFailure(const QString &why)

@@ -117,8 +117,10 @@ public:
             emit communicationError(QStringLiteral("发送队列已满或报文超过容量限制，未入队"));
             return false;
         }
-        retainSendContext(frozen, effective, data.size());
-        emit sendRequested(data, frozen.runId, frozen.roundId, key);
+        const quint64 connectionGeneration =
+            m_connectionGeneration.load(std::memory_order_acquire);
+        retainSendContext(frozen, effective, data.size(), connectionGeneration);
+        emit sendRequested(data, frozen.runId, frozen.roundId, key, connectionGeneration);
         return true;
     }
 
@@ -138,7 +140,7 @@ signals:
     /// 发送请求（跨线程安全：QueuedConnection 投递到节点所在线程）
     /// AH1：第二参数是入队时冻结的流程归属 key，异步结算只认它。
     void sendRequested(const QByteArray &data, const QString &runId,
-                       quint64 roundId, const void *flowKey);
+                       quint64 roundId, const void *flowKey, quint64 connectionGeneration);
 
 protected slots:
     /// 实际发送实现（子类覆盖：socket/串口 write）。默认空实现。
@@ -147,7 +149,8 @@ protected slots:
 private slots:
     /// 队列出口（r19 P2）：先跑子类的发送实现，再销掉一条 pending（用入队时的 key）
     void handleSendRequested(const QByteArray &data, const QString &runId,
-                             quint64 roundId, const void *flowKey);
+                             quint64 roundId, const void *flowKey,
+                             quint64 connectionGeneration);
 
 protected:
 
@@ -156,9 +159,10 @@ protected:
     static void dropSendPending(const void *flow, qsizetype bytes = 0);
     /// AH1c：排队请求持有上下文强引用，完成时按引用计数释放
     void retainSendContext(const vfp::domain::SendToken &token,
-                           const std::shared_ptr<FlowRunContext> &ctx, qsizetype bytes);
+                           const std::shared_ptr<FlowRunContext> &ctx, qsizetype bytes,
+                           quint64 connectionGeneration);
     void releaseSendContext(const void *flow, qsizetype bytes,
-                           const vfp::domain::SendToken &token);
+                           const vfp::domain::SendToken &token, quint64 connectionGeneration);
     /// 发送归属流程上下文的读取：优先用 sendData 传入的发起方上下文，
  /// 否则退回节点自身 ownerContext，都没有则落 nullptr 桶（非流程场景）。
  const void *sendFlowContext() const
@@ -175,11 +179,14 @@ protected:
  QHash<const void *, int> m_heldSendKeys;
  QHash<const void *, qsizetype> m_heldSendBytes;
  QHash<const void *, QList<vfp::domain::SendToken>> m_heldSendTokens;
+ QHash<const void *, QList<quint64>> m_heldSendGenerations;
  mutable QMutex m_heldKeysMutex;   ///< AH1e：多流程线程入队与节点线程结算并发读写同一张表
  std::shared_ptr<FlowRunContext> m_sendFlowContext;
  std::atomic<const void *> m_activeSendFlow{nullptr};
  QString m_activeSendRunId;
  quint64 m_activeSendRoundId = 0;
+ /// 连接关闭代次仅随 closed 递增；请求入队时冻结，队列出口拒绝断链前的旧报文。
+ std::atomic<quint64> m_connectionGeneration{0};
  bool m_handlingSend = false;   // 节点线程私有：nullptr 也是合法的冻结 key
  void noteSendWriteFailure(const QString &why);
     CommType m_commType;

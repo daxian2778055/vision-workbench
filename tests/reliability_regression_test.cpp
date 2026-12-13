@@ -170,6 +170,7 @@ private slots:
     void sendFailureIsAttributedToFrozenRound();
     void staleRoundSendFailureDoesNotFailNextRound();
     void sendDestructionAttributesDroppedRequestsToFrozenRound();
+    void queuedSendIsNotReplayedAfterConnectionReconnect();
     void sendQueueByteBudgetIsReleasedOnDestruction();
     void sendQueueGlobalLimit();
     void sendQueueConcurrentProducers();
@@ -1456,6 +1457,47 @@ void ReliabilityRegressionTest::sendDestructionAttributesDroppedRequestsToFrozen
         QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
     }
     QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, QStringLiteral("destroy-run"), 43), 0);
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
+void ReliabilityRegressionTest::queuedSendIsNotReplayedAfterConnectionReconnect()
+{
+    class ControlledConnectionNode final : public CommunicationNodeBase {
+    public:
+        bool openConnection() override { return true; }
+        void closeConnection() override {}
+        bool isConnected() const override { return true; }
+        int writes = 0;
+    protected:
+        void onSendRequested(const QByteArray &) override { ++writes; }
+    };
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    const QString runId = QStringLiteral("reconnect-run");
+    const quint64 roundId = 71;
+    const quint64 secondRoundId = 72;
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ControlledConnectionNode node;
+
+    vfp::domain::SendToken token{key, runId, roundId};
+    QVERIFY(node.requestSend("stale-action", ctx, token));
+    vfp::domain::SendToken secondToken{key, runId, secondRoundId};
+    QVERIFY(node.requestSend("stale-action-2", ctx, secondToken));
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 2);
+    // 模拟排队期间真实链路断开并完成重连。旧请求尚未写入，不能在新连接上自动重放。
+    emit node.connectionClosed();
+    emit node.connectionOpened();
+
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
+    QCOMPARE(node.writes, 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, runId, roundId), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, runId, secondRoundId), 1);
+
+    // 新连接建立后的新请求仍应正常发送，不能因旧请求被丢弃而永久禁用队列。
+    QVERIFY(node.requestSend("fresh-action", ctx));
+    QTRY_COMPARE(node.writes, 1);
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
     CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
