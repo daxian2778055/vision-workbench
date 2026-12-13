@@ -487,7 +487,7 @@ private:
     QElapsedTimer m_statsLogTimer;    /// 统计日志节流
     int m_statsLogIntervalMs = 60000; /// 统计日志间隔（ms），0=不输出
     bool m_roundHadFailure = false;
-    /// 轮首的发送失败计数快照（r19 P1-11）：轮末对比，增加即本轮判失败
+    /// 轮首的“无轮次身份”发送失败计数快照：轮末差值只覆盖局部/手工等无身份请求
     int m_sendFailuresAtRoundStart = 0;   /// 本轮是否出现失败节点（仅执行线程访问）
     /// AH2b：轮末排空超时时不推进基线；迟到失败留在已判 NG 的那一轮，不串到下一轮
     bool m_sendFailureBaselineDeferred = false;

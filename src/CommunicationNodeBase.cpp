@@ -37,6 +37,8 @@ namespace {
 // 由 reset 清理）。
 QMutex s_failMutex;
 QHash<const void *, int> s_sendWriteFailures;
+QHash<const void *, int> s_unattributedSendWriteFailures;
+QHash<QString, int> s_roundSendWriteFailures;   // key = flow|runId|roundId
 // AH1c：同一流程可能有多笔在途发送，按 key 记引用数并持有上下文，防止排队期间被销毁/地址复用。
 QMutex s_liveContextMutex;
 QHash<const void *, std::shared_ptr<FlowRunContext>> s_liveSendContexts;
@@ -49,10 +51,23 @@ QMutex s_pendingMutex;
 QWaitCondition s_pendingDrained;   // AG2：轮末排空改条件等待，不再 2ms 忙轮询
 }   // namespace
 
-int bumpFailure(const void *flow)
+QString roundFailureKey(const vfp::domain::SendToken &token)
+{
+    return QStringLiteral("%1|%2|%3")
+        .arg(reinterpret_cast<quintptr>(token.flow))
+        .arg(token.runId)
+        .arg(token.roundId);
+}
+
+void bumpTokenFailure(const vfp::domain::SendToken &token)
 {
     QMutexLocker<QMutex> locker(&s_failMutex);
-    return ++s_sendWriteFailures[flow];
+    ++s_sendWriteFailures[token.flow];
+    if (!token.hasRoundIdentity()) {
+        ++s_unattributedSendWriteFailures[token.flow];
+        return;   // 局部/手工发送不伪造轮次，只保留流程级与无身份增量计数
+    }
+    ++s_roundSendWriteFailures[roundFailureKey(token)];
 }
 
 }   // namespace
@@ -63,26 +78,70 @@ int CommunicationNodeBase::sendWriteFailureCount(const void *flow)
     return s_sendWriteFailures.value(flow, 0);
 }
 
-void CommunicationNodeBase::resetSendWriteFailureCount(const void *flow)
+int CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(const void *flow)
 {
     QMutexLocker<QMutex> locker(&s_failMutex);
-    if (flow)
-        s_sendWriteFailures.remove(flow);
-    else
-        s_sendWriteFailures.clear();
+    return s_unattributedSendWriteFailures.value(flow, 0);
 }
 
-void CommunicationNodeBase::recordSendFailure(const void *flow)
+void CommunicationNodeBase::resetSendWriteFailureCount(const void *flow)
 {
-    bumpFailure(flow);
+    {
+        QMutexLocker<QMutex> locker(&s_failMutex);
+        if (flow) {
+            s_sendWriteFailures.remove(flow);
+            s_unattributedSendWriteFailures.remove(flow);
+        } else {
+            s_sendWriteFailures.clear();
+            s_unattributedSendWriteFailures.clear();
+        }
+    }
+    // 总计数重置同时意味着测试/执行器隔离：该流程的轮次明细也不能残留。
+    resetRoundSendWriteFailures(flow);
+}
+
+int CommunicationNodeBase::sendWriteFailureCountForRound(const void *flow, const QString &runId,
+                                                         quint64 roundId)
+{
+    if (runId.isEmpty() || roundId == 0)
+        return 0;
+    vfp::domain::SendToken token;
+    token.flow = flow;
+    token.runId = runId;
+    token.roundId = roundId;
+    QMutexLocker<QMutex> locker(&s_failMutex);
+    return s_roundSendWriteFailures.value(roundFailureKey(token), 0);
+}
+
+void CommunicationNodeBase::resetRoundSendWriteFailures(const void *flow)
+{
+    QMutexLocker<QMutex> locker(&s_failMutex);
+    if (!flow) {
+        s_roundSendWriteFailures.clear();
+        return;
+    }
+    const QString prefix = QString::number(reinterpret_cast<quintptr>(flow)) + QLatin1Char('|');
+    for (auto it = s_roundSendWriteFailures.begin(); it != s_roundSendWriteFailures.end();) {
+        if (it.key().startsWith(prefix))
+            it = s_roundSendWriteFailures.erase(it);
+        else
+            ++it;
+    }
+}
+
+void CommunicationNodeBase::recordSendFailure(const vfp::domain::SendToken &token)
+{
+    bumpTokenFailure(token);
 }
 
 std::shared_ptr<CommunicationNodeBase::SendReservation>
-CommunicationNodeBase::reserveSend(const std::shared_ptr<FlowRunContext> &flow)
+CommunicationNodeBase::reserveSend(const std::shared_ptr<FlowRunContext> &flow,
+                                   const vfp::domain::SendToken &requestToken)
 {
-    auto guard = std::shared_ptr<SendReservation>(new SendReservation(flow));
-    if (!tryBumpSendPending(flow.get())) {
-        recordSendFailure(flow.get());
+    const vfp::domain::SendToken token = vfp::domain::SendToken::forRequest(flow, requestToken);
+    auto guard = std::shared_ptr<SendReservation>(new SendReservation(flow, token));
+    if (!tryBumpSendPending(token.flow)) {
+        recordSendFailure(token);
         return {};
     }
     guard->m_reserved = true;
@@ -93,8 +152,8 @@ CommunicationNodeBase::SendReservation::~SendReservation()
 {
     if (m_reserved) {
         if (!m_completed)
-            recordSendFailure(m_flow.get());
-        dropSendPending(m_flow.get());
+            recordSendFailure(m_token);
+        dropSendPending(m_token.flow);
     }
 }
 
@@ -126,13 +185,15 @@ void CommunicationNodeBase::dropSendPending(const void *flow, qsizetype bytes)
     }
 }
 
-void CommunicationNodeBase::retainSendContext(const void *flow,
+void CommunicationNodeBase::retainSendContext(const vfp::domain::SendToken &token,
                                               const std::shared_ptr<FlowRunContext> &ctx, qsizetype bytes)
 {
+    const void *flow = token.flow;
     // AH1g：无流程上下文的请求（key 为 nullptr）也要计入本地持有表，析构时才能销 pending。
     {
         QMutexLocker heldLocker(&m_heldKeysMutex);
         ++m_heldSendKeys[flow];
+        m_heldSendTokens[flow].append(token);
         m_heldSendBytes[flow] += bytes;
     }
     if (!flow || !ctx)
@@ -144,17 +205,30 @@ void CommunicationNodeBase::retainSendContext(const void *flow,
     }
 }
 
-void CommunicationNodeBase::releaseSendContext(const void *flow, qsizetype bytes)
+void CommunicationNodeBase::releaseSendContext(const void *flow, qsizetype bytes,
+                                               const vfp::domain::SendToken &token)
 {
     {
         QMutexLocker heldLocker(&m_heldKeysMutex);
         auto held = m_heldSendKeys.find(flow);
         if (held == m_heldSendKeys.end())
             return;
+        auto tokens = m_heldSendTokens.find(flow);
+        if (tokens != m_heldSendTokens.end()) {
+            for (int i = 0; i < tokens->size(); ++i) {
+                if (tokens->at(i).flow == flow
+                    && tokens->at(i).runId == token.runId
+                    && tokens->at(i).roundId == token.roundId) {
+                    tokens->removeAt(i);
+                    break;
+                }
+            }
+        }
         m_heldSendBytes[flow] -= bytes;
         if (--held.value() <= 0) {
             m_heldSendKeys.erase(held);
             m_heldSendBytes.remove(flow);
+            m_heldSendTokens.remove(flow);
         }
     }
     if (!flow)
@@ -174,17 +248,22 @@ CommunicationNodeBase::~CommunicationNodeBase()
     // AH1e：先在同一把锁下取出并清空本地引用表，避免结算线程再写它。
     QHash<const void *, int> held;
     QHash<const void *, qsizetype> heldBytes;
+    QHash<const void *, QList<vfp::domain::SendToken>> heldTokens;
     {
         QMutexLocker heldLocker(&m_heldKeysMutex);
         held = m_heldSendKeys;
         m_heldSendKeys.clear();
         heldBytes.swap(m_heldSendBytes);
+        heldTokens.swap(m_heldSendTokens);
     }
     // AH1f：排队事件随接收方销毁而丢弃，槽不会运行——必须替这些请求销掉 pending，
     // 否则相关流程的 waitSendDrain 永远超时、轮次持续判 NG。
     for (auto it = held.constBegin(); it != held.constEnd(); ++it) {
+        const QList<vfp::domain::SendToken> tokens = heldTokens.value(it.key());
         for (int i = 0; i < it.value(); ++i) {
-            recordSendFailure(it.key());
+            vfp::domain::SendToken token = tokens.value(i);
+            token.flow = it.key();
+            recordSendFailure(token);
             dropSendPending(it.key(), i == 0 ? heldBytes.value(it.key()) : 0);
         }
         QMutexLocker locker(&s_liveContextMutex);
@@ -222,10 +301,13 @@ bool CommunicationNodeBase::waitSendDrain(const void *flow, int timeoutMs)
     return true;
 }
 
-void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const void *flowKey)
+void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const QString &runId,
+                                                 quint64 roundId, const void *flowKey)
 {
     // AH1：入队时冻结的 key 全程随事件走，绝不重读可能被别的流程覆盖的成员。
     m_activeSendFlow.store(flowKey, std::memory_order_release);
+    m_activeSendRunId = runId;
+    m_activeSendRoundId = roundId;
     m_handlingSend = true;
     try {
         // Keep the compatibility parameter update on the node's owning thread.
@@ -236,15 +318,24 @@ void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const vo
     }
     m_handlingSend = false;
     m_activeSendFlow.store(nullptr, std::memory_order_release);
+    m_activeSendRunId.clear();
+    m_activeSendRoundId = 0;
     dropSendPending(flowKey, data.size());     // 无论成败都销入队时的那条
-    releaseSendContext(flowKey, data.size());  // AH1c：在途请求结算，释放排队期间持有的上下文
+    vfp::domain::SendToken completedToken{flowKey, runId, roundId};
+    releaseSendContext(flowKey, data.size(), completedToken);  // AH1c：释放排队期间持有的上下文
 }
 
 void CommunicationNodeBase::noteSendWriteFailure(const QString &why)
 {
     // 异步发送路径用活动 key；同步寄存器写入等没有活动发送时仍走原有归属回退。
     const void *key = activeSendFlow();
-    bumpFailure(m_handlingSend ? key : sendFlowContext());
+    vfp::domain::SendToken token;
+    token.flow = m_handlingSend ? key : sendFlowContext();
+    if (m_handlingSend) {
+        token.runId = m_activeSendRunId;
+        token.roundId = m_activeSendRoundId;
+    }
+    bumpTokenFailure(token);
     emit communicationError(why);
 }
 

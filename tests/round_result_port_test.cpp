@@ -276,6 +276,27 @@ void RoundResultPortTest::sendTokenIdentity()
 
     // 空回执不冒充错轮（与 dispatchRound 的“非零才校验”一致）。
     QVERIFY(round.acceptsReceipt(RoundDelivery{}));
+
+    auto flow = std::make_shared<FlowRunContext>();
+    flow->setRoundIdentity(QStringLiteral("current-run"), 3);
+    const SendToken frozen = SendToken::forRequest(flow);
+    QCOMPARE(frozen.flow, flow.get());
+    QCOMPARE(frozen.runId, QStringLiteral("current-run"));
+    QCOMPARE(frozen.roundId, quint64(3));
+
+    SendToken explicitOld;
+    explicitOld.runId = QStringLiteral("old-run");
+    explicitOld.roundId = 1;
+    const SendToken preserved = SendToken::forRequest(flow, explicitOld);
+    QCOMPARE(preserved.flow, flow.get());
+    QCOMPARE(preserved.runId, QStringLiteral("old-run"));
+    QCOMPARE(preserved.roundId, quint64(1));
+
+    SendToken explicitFlowOnly;
+    explicitFlowOnly.flow = flow.get();
+    const SendToken noFabrication = SendToken::forRequest(flow, explicitFlowOnly);
+    QVERIFY(noFabrication.runId.isEmpty());
+    QCOMPARE(noFabrication.roundId, quint64(0));
 }
 
 void RoundResultPortTest::localResultIgnoresReceiptIdentity()

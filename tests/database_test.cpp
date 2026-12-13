@@ -784,6 +784,42 @@ void DatabaseTest::testThreadConnectionFollowsDatabasePath()
     QVERIFY(probe.wait(15000));
     QCOMPARE(probe.firstRead, 1);
     QCOMPARE(probe.secondRead, 0);   // 指向新库：不得再读旧库
+
+    // 并发重叠窗口：初始化线程切换路径时，工作线程持续读取路径并查询。
+    // 路径快照必须让 databasePath()/threadDatabase() 不与 QString 写入竞争；
+    // 查询可能落在切换前或切换后的库，因此不断言行数，只要求接口安全返回。
+    std::atomic<bool> stop{false};
+    std::atomic<int> failures{0};
+    class ConcurrentProbe : public QThread
+    {
+    public:
+        std::atomic<bool> *stop = nullptr;
+        std::atomic<int> *failures = nullptr;
+    protected:
+        void run() override
+        {
+            const QDateTime from = QDateTime::currentDateTime().addYears(-1);
+            const QDateTime to = QDateTime::currentDateTime().addDays(1);
+            while (!stop->load(std::memory_order_acquire)) {
+                const QString path = AppDatabase::instance()->databasePath();
+                if (path.isEmpty())
+                    failures->fetch_add(1, std::memory_order_relaxed);
+                const auto rows = AppDatabase::instance()->queryOperationLogs(from, to);
+                Q_UNUSED(rows);
+                QThread::yieldCurrentThread();
+            }
+        }
+    } concurrent;
+    concurrent.stop = &stop;
+    concurrent.failures = &failures;
+    concurrent.start();
+    for (int i = 0; i < 6; ++i) {
+        if (!db->initialize(i % 2 == 0 ? pathA : pathB))
+            failures.fetch_add(1, std::memory_order_relaxed);
+    }
+    stop.store(true, std::memory_order_release);
+    QVERIFY(concurrent.wait(15000));
+    QCOMPARE(failures.load(), 0);
 }
 
 void DatabaseTest::testLegacyResultsSchemaMigratesWithoutRewritingHistory()

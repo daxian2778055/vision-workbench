@@ -68,7 +68,8 @@ TextDirectSendEvent::TextDirectSendEvent(const QString &id, const QString &devic
 {
 }
 
-bool TextDirectSendEvent::send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow)
+bool TextDirectSendEvent::send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow,
+                               const vfp::domain::SendToken &token)
 {
     if (!m_enabled) return false;
 
@@ -109,7 +110,7 @@ bool TextDirectSendEvent::send(const QVariant &data, const std::shared_ptr<FlowR
     // "We emit a signal that CommunicationManager connects to"，但没有任何接收者），
     // 且全仓库无人调用 send() ⇒ 配好的"发送事件"永远不会把数据发出去。
     auto *cm = CommunicationManager::instance();
-    const bool ok = cm->sendData(m_deviceName, text.toUtf8(), flow);
+    const bool ok = cm->sendData(m_deviceName, text.toUtf8(), flow, token);
     if (!ok) {
         qWarning() << QStringLiteral("TextDirectSendEvent: 发送未入队（请检查设备连接、发送支持与队列容量）：")
                    << m_eventId << m_deviceName;
@@ -245,13 +246,15 @@ QByteArray BytePackSendEvent::packData(const QVariant &source) const
     return result;
 }
 
-bool BytePackSendEvent::send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow)
+bool BytePackSendEvent::send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow,
+                             const vfp::domain::SendToken &token)
 {
     if (!m_enabled) return false;
 
     QByteArray packed = packData(data);
     if (packed.isEmpty()) {
-        CommunicationNodeBase::recordSendFailure(flow.get());
+        CommunicationNodeBase::recordSendFailure(
+            vfp::domain::SendToken::forRequest(flow, token));
         qWarning() << "BytePackSendEvent: invalid field layout/value; a round payload requires sourceKey" << m_eventId;
         emit sendCompleted(m_eventId, false);
         return false;
@@ -259,7 +262,7 @@ bool BytePackSendEvent::send(const QVariant &data, const std::shared_ptr<FlowRun
 
     // 同 TextDirectSendEvent：此前只 emit 信号，数据从未真正发出
     auto *cm = CommunicationManager::instance();
-    const bool ok = cm->sendData(m_deviceName, packed, flow);
+    const bool ok = cm->sendData(m_deviceName, packed, flow, token);
     if (!ok) {
         qWarning() << QStringLiteral("BytePackSendEvent: 发送未入队（请检查设备连接、发送支持与队列容量）：")
                    << m_eventId << m_deviceName;

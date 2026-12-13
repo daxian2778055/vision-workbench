@@ -10,6 +10,7 @@ class FlowRunContext;
 #include <QJsonObject>
 #include <QMutex>
 #include <QPointer>
+#include "RoundResult.h"
 
 class ReceiveEvent;
 class TextProtocolReceiveEvent;
@@ -81,17 +82,20 @@ public:
     /// 触发一个已配置的发送事件（按其模板/字段组装后真正发出）。
     /// true = 已入队（不是对端 ACK）。事件对象的读取/格式化须在管理器线程执行。
     bool fireSendEvent(const QString &id, const QVariant &data,
-                       const std::shared_ptr<FlowRunContext> &flow = {});
+                       const std::shared_ptr<FlowRunContext> &flow = {},
+                       const vfp::domain::SendToken &token = {});
     /// 触发已启用且流程绑定匹配的发送事件；空绑定兼容旧方案（全部流程）。
     /// 返回成功入队的条数：被禁用、设备未连接、事件不存在的都不计入
     /// （语义与 fireSendEvent 一致，"已启用"这一过滤天然成立，无需重复判断）。
     /// 线程约束同 fireSendEvent（管理器线程）：先取 ID 快照，再在锁外逐个调用。
     int fireEnabledSendEvents(const QVariant &data = QVariant(),
                               const std::shared_ptr<FlowRunContext> &flow = {},
-                              const QString &flowName = QString());
+                              const QString &flowName = QString(),
+                              const vfp::domain::SendToken &token = {});
     /// worker 安全入口：预留 pending 后排队到管理器线程；不阻塞 GUI，也不跨线程读事件。
     bool postEnabledSendEvents(const QVariant &data, const QString &flowName,
-                               const std::shared_ptr<FlowRunContext> &flow);
+                               const std::shared_ptr<FlowRunContext> &flow,
+                               const vfp::domain::SendToken &token = {});
     /// 用户重命名流程时保持上报绑定（空绑定仍为全流程）。
     void renameSendEventFlow(const QString &oldName, const QString &newName);
     bool removeSendEvent(const QString &id);
@@ -120,7 +124,8 @@ public:
     /// 自身 ownerContext 恒空，必须由调用方传入。
     /// true 表示请求已入队，不代表对端已确认；节点连接状态和实际写入在节点线程复核。
     bool sendData(const QString &deviceName, const QByteArray &data,
-                  const std::shared_ptr<FlowRunContext> &flow = std::shared_ptr<FlowRunContext>());
+                  const std::shared_ptr<FlowRunContext> &flow = std::shared_ptr<FlowRunContext>(),
+                  const vfp::domain::SendToken &token = {});
 
 signals:
     void deviceAdded(const QString &name, const QString &type);

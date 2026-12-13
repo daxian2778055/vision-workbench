@@ -2,6 +2,7 @@
 
 #include "HalconNode.h"
 #include "PortDataType.h"
+#include "RoundResult.h"
 #include <QHostAddress>
 #include <QThread>
 #include <QMutex>
@@ -20,12 +21,21 @@ public:
     /// 累计写失败次数，执行器在轮末据此把本轮判失败。
     /// flow 传 FlowRunContext 指针（流程隔离）；nullptr = 进程级兜底桶（r19 复核 P1-11）
     static int sendWriteFailureCount(const void *flow = nullptr);
+    /// 仅统计没有完整 runId/roundId 的失败；执行器的旧基线差值只消费这一口径，
+    /// 防止其他轮次迟到的具名失败通过流程总桶差值串入当前轮。
+    static int sendWriteFailureCountWithoutRoundIdentity(const void *flow = nullptr);
+    /// 指定轮次的异步写失败数。只统计带完整 runId/roundId 的请求；
+    /// 无轮次身份的请求进入流程总桶及“无身份失败”桶，不伪造轮次归属。
+    static int sendWriteFailureCountForRound(const void *flow, const QString &runId,
+                                             quint64 roundId);
+    /// 清空指定流程的全部轮次桶（执行器重建/测试隔离用）。
+    static void resetRoundSendWriteFailures(const void *flow);
     /// 排队中（已入队、尚未写完）的发送条数（r19 P2：轮末排空用）
     static int pendingSendCount(const void *flow = nullptr);
     /// 等本轮入队的发送全部落地（有界）；返回 true=已排空
     static bool waitSendDrain(const void *flow, int timeoutMs);
     static void resetSendWriteFailureCount(const void *flow = nullptr);
-    static void recordSendFailure(const void *flow);
+    static void recordSendFailure(const vfp::domain::SendToken &token);
 
     // 条数与字节预算在同一把锁下预留，超限不投递 queued signal。
     static constexpr int kMaxPendingSendsPerFlow = 128;
@@ -44,12 +54,17 @@ public:
         SendReservation &operator=(const SendReservation &) = delete;
     private:
         friend class CommunicationNodeBase;
-        explicit SendReservation(std::shared_ptr<FlowRunContext> flow) : m_flow(std::move(flow)) {}
+        explicit SendReservation(std::shared_ptr<FlowRunContext> flow,
+                                 const vfp::domain::SendToken &token)
+            : m_flow(std::move(flow)), m_token(token) {}
         std::shared_ptr<FlowRunContext> m_flow;
+        vfp::domain::SendToken m_token;
         bool m_reserved = false;
         bool m_completed = false;
     };
-    static std::shared_ptr<SendReservation> reserveSend(const std::shared_ptr<FlowRunContext> &flow);
+    static std::shared_ptr<SendReservation> reserveSend(
+        const std::shared_ptr<FlowRunContext> &flow,
+        const vfp::domain::SendToken &token = {});
     enum CommType {
         SERIAL,
         TCP_CLIENT,
@@ -87,20 +102,23 @@ public:
 
     /// 发送外部数据（由 CommunicationManager::sendData 触发，队列投递到节点线程执行）
     /// AH1b：ctx 必须显式传入，避免"先 set 再 request"两步之间被另一流程覆盖。
-    bool requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx)
+    bool requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx,
+                     const vfp::domain::SendToken &token = {})
     {
         // AH1d：ctx 缺省时也要保活 ownerContext，不能用空指针去 retain 一个非空 key。
         const std::shared_ptr<FlowRunContext> effective = ctx ? ctx : ownerContext();
-        const void *key = effective ? effective.get() : nullptr;
+        vfp::domain::SendToken frozen = vfp::domain::SendToken::forRequest(effective, token);
+        const void *key = frozen.flow ? frozen.flow : effective.get();
+        frozen.flow = key;
         // AH1c：排队期间持有上下文强引用，流程提前关闭也不会释放该对象；
         // 地址不会被新流程复用，待处理请求结算时再释放。
         if (!tryBumpSendPending(key, data.size())) {
-            recordSendFailure(key);
+            recordSendFailure(frozen);
             emit communicationError(QStringLiteral("发送队列已满或报文超过容量限制，未入队"));
             return false;
         }
-        retainSendContext(key, effective, data.size());
-        emit sendRequested(data, key);
+        retainSendContext(frozen, effective, data.size());
+        emit sendRequested(data, frozen.runId, frozen.roundId, key);
         return true;
     }
 
@@ -119,7 +137,8 @@ signals:
     void registerValueChanged(int address, const QByteArray &value, const QString &dataType);
     /// 发送请求（跨线程安全：QueuedConnection 投递到节点所在线程）
     /// AH1：第二参数是入队时冻结的流程归属 key，异步结算只认它。
-    void sendRequested(const QByteArray &data, const void *flowKey);
+    void sendRequested(const QByteArray &data, const QString &runId,
+                       quint64 roundId, const void *flowKey);
 
 protected slots:
     /// 实际发送实现（子类覆盖：socket/串口 write）。默认空实现。
@@ -127,7 +146,8 @@ protected slots:
 
 private slots:
     /// 队列出口（r19 P2）：先跑子类的发送实现，再销掉一条 pending（用入队时的 key）
-    void handleSendRequested(const QByteArray &data, const void *flowKey);
+    void handleSendRequested(const QByteArray &data, const QString &runId,
+                             quint64 roundId, const void *flowKey);
 
 protected:
 
@@ -135,8 +155,10 @@ protected:
     static bool tryBumpSendPending(const void *flow, qsizetype bytes = 0);
     static void dropSendPending(const void *flow, qsizetype bytes = 0);
     /// AH1c：排队请求持有上下文强引用，完成时按引用计数释放
-    void retainSendContext(const void *flow, const std::shared_ptr<FlowRunContext> &ctx, qsizetype bytes);
-    void releaseSendContext(const void *flow, qsizetype bytes);
+    void retainSendContext(const vfp::domain::SendToken &token,
+                           const std::shared_ptr<FlowRunContext> &ctx, qsizetype bytes);
+    void releaseSendContext(const void *flow, qsizetype bytes,
+                           const vfp::domain::SendToken &token);
     /// 发送归属流程上下文的读取：优先用 sendData 传入的发起方上下文，
  /// 否则退回节点自身 ownerContext，都没有则落 nullptr 桶（非流程场景）。
  const void *sendFlowContext() const
@@ -152,9 +174,12 @@ protected:
  /// AH1d：本节点仍持有的排队 key（析构时统一释放，防止接收方销毁导致槽不运行）
  QHash<const void *, int> m_heldSendKeys;
  QHash<const void *, qsizetype> m_heldSendBytes;
+ QHash<const void *, QList<vfp::domain::SendToken>> m_heldSendTokens;
  mutable QMutex m_heldKeysMutex;   ///< AH1e：多流程线程入队与节点线程结算并发读写同一张表
  std::shared_ptr<FlowRunContext> m_sendFlowContext;
  std::atomic<const void *> m_activeSendFlow{nullptr};
+ QString m_activeSendRunId;
+ quint64 m_activeSendRoundId = 0;
  bool m_handlingSend = false;   // 节点线程私有：nullptr 也是合法的冻结 key
  void noteSendWriteFailure(const QString &why);
     CommType m_commType;

@@ -21,7 +21,8 @@ vfp::domain::RoundDelivery CommunicationRoundOutputPort::deliver(
     }
     // 与既有 reportHandler 同一入队点：机器键由冻结 RoundResult 生成，不另拼 payload。
     delivery.accepted = m_manager->postEnabledSendEvents(
-        vfp::domain::machineValues(result), result.flowName, flow);
+        vfp::domain::machineValues(result), result.flowName, flow,
+        vfp::domain::SendToken{flow.get(), result.runId, result.roundId});
     if (!delivery.accepted)
         delivery.diagnostic = QStringLiteral("轮次结果未能入队通信发送");
     return delivery;

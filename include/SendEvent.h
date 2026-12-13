@@ -7,6 +7,7 @@
 #include <QVariant>
 #include <QJsonObject>
 #include <memory>
+#include "RoundResult.h"
 
 class FlowRunContext;
 
@@ -37,7 +38,8 @@ public:
     void setFlowName(const QString &name) { m_flowName = name; }
 
     /// true 仅表示已入队，不代表本地写入完成，更不代表对端 ACK。
-    virtual bool send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow = {}) = 0;
+    virtual bool send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow = {},
+                      const vfp::domain::SendToken &token = {}) = 0;
 
     virtual QJsonObject toJson() const;
     virtual void fromJson(const QJsonObject &json);
@@ -67,7 +69,8 @@ public:
     void setSuffix(const QString &suffix) { m_suffix = suffix; }
     QString suffix() const { return m_suffix; }
 
-    bool send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow = {}) override;
+    bool send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow = {},
+              const vfp::domain::SendToken &token = {}) override;
 
     QJsonObject toJson() const override;
     void fromJson(const QJsonObject &json) override;
@@ -102,7 +105,8 @@ public:
     void clearFields();
     QList<BytePackField> fields() const { return m_fields; }
 
-    bool send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow = {}) override;
+    bool send(const QVariant &data, const std::shared_ptr<FlowRunContext> &flow = {},
+              const vfp::domain::SendToken &token = {}) override;
 
     QJsonObject toJson() const override;
     void fromJson(const QJsonObject &json) override;

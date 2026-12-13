@@ -1587,11 +1587,12 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         f.close();
         return s;
     }();
-    QVERIFY2(cbHead.contains(QStringLiteral("emit sendRequested(data, key)"))
-             && cbSrc.contains(QStringLiteral("void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const void *flowKey)"))
+    QVERIFY2(cbHead.contains(QStringLiteral("emit sendRequested(data, frozen.runId, frozen.roundId, key);"))
+             && cbSrc.contains(QStringLiteral("void CommunicationNodeBase::handleSendRequested(const QByteArray &data, const QString &runId,"))
+             && cbSrc.contains(QStringLiteral("quint64 roundId, const void *flowKey)"))
              && cbSrc.contains(QStringLiteral("dropSendPending(flowKey, data.size())"))
              && cbSrc.contains(QStringLiteral("activeSendFlow()")),
-             "异步发送的失败与 pending 必须记到入队时冻结的流程 key");
+             "异步发送的失败、轮次身份与 pending 必须随入队请求冻结");
     const QString cmSrc2 = []() {
         QFile f(QStringLiteral(SRC_DIR "/src/CommunicationManager.cpp"));
         f.open(QIODevice::ReadOnly | QIODevice::Text);
@@ -1599,9 +1600,9 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         f.close();
         return s;
     }();
-    QVERIFY2(cmSrc2.contains(QStringLiteral("node->requestSend(data, flow)"))
+    QVERIFY2(cmSrc2.contains(QStringLiteral("node->requestSend(data, flow, frozen)"))
              && !cmSrc2.contains(QStringLiteral("node->setSendFlowContext(flow)")),
-             "sendData 必须把流程上下文随请求显式传入，不能先写共享成员再入队");
+             "sendData 必须把流程上下文与冻结轮次身份随请求显式传入，不能先写共享成员再入队");
     const auto ahHead = [](const char *path) {
         QFile f(QStringLiteral(SRC_DIR "/") + QString::fromLatin1(path));
         f.open(QIODevice::ReadOnly | QIODevice::Text);
@@ -1610,13 +1611,17 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
         return s;
     };
     QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(
-                 QStringLiteral("bool requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx)"))
+                 QStringLiteral("bool requestSend(const QByteArray &data, const std::shared_ptr<FlowRunContext> &ctx,"))
+             && ahHead("include/CommunicationNodeBase.h").contains(
+                 QStringLiteral("emit sendRequested(data, frozen.runId, frozen.roundId, key);"))
              && !ahHead("include/CommunicationNodeBase.h").contains(
                  QStringLiteral("const void *key = sendFlowContext();")),
-             "异步发送不得从共享成员读取归属 key");
+             "异步发送不得从共享成员读取归属 key，轮次身份必须随入队信号冻结");
     // AH1c：排队请求必须持有上下文强引用，完成时释放
-    QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(QStringLiteral("retainSendContext(key, effective, data.size())"))
-             && cbSrc.contains(QStringLiteral("releaseSendContext(flowKey, data.size())"))
+    QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(QStringLiteral("retainSendContext(frozen, effective, data.size())"))
+             && cbSrc.contains(QStringLiteral("releaseSendContext(flowKey, data.size(), completedToken)"))
+             && cbSrc.contains(QStringLiteral("m_heldSendTokens[flow].append(token)"))
+             && cbSrc.contains(QStringLiteral("tokens.value(i)"))
              && cbSrc.contains(QStringLiteral("s_liveSendContexts[flow] = ctx")),
              "排队期间必须保持流程上下文存活，防止关闭流程后旧指针悬空/地址复用");
     QVERIFY2(ahHead("include/CommunicationNodeBase.h").contains(
@@ -1647,6 +1652,11 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && feSrc.contains(QStringLiteral("if (!sendDrained)"))
              && feSrc.contains(QStringLiteral("轮末发送排空超时")),
              "轮末排空超时必须判 NG，不能把未完成的异步写入记成通过");
+    QVERIFY2(feSrc.contains(QStringLiteral("sendWriteFailureCountForRound("))
+             && feSrc.contains(QStringLiteral("roundRunId, roundSequence"))
+             && feSrc.contains(QStringLiteral("sendWriteFailureCountWithoutRoundIdentity(m_runContext.get())"))
+             && feSrc.contains(QStringLiteral("resetRoundSendWriteFailures(m_runContext.get())")),
+             "具名失败必须按本轮身份读取，旧轮桶在轮首回收；无身份失败单独走基线差值");
     QVERIFY2(ahHead("include/FlowExecutor.h").contains(QStringLiteral("m_sendFailureBaselineDeferred"))
              && feSrc.contains(QStringLiteral("if (sendDrained) {"))
              && feSrc.contains(QStringLiteral("m_sendFailureBaselineDeferred = false;")),
@@ -1782,7 +1792,7 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     const QString commManagerSrc = agSrc("src/CommunicationManager.cpp");
     QVERIFY2(ahHead("include/CommunicationManager.h").contains(QStringLiteral("QPointer<CommunicationNodeBase>> m_devices"))
              && commManagerSrc.contains(QStringLiteral("const auto info = m_deviceInfos.constFind(deviceName);"))
-             && commManagerSrc.contains(QStringLiteral("queued = node->requestSend(data, flow);"))
+             && commManagerSrc.contains(QStringLiteral("queued = node->requestSend(data, flow, frozen);"))
              && commManagerSrc.contains(
                     QStringLiteral("info->isConnected && node->isConnected()"))
              && !commManagerSrc.contains(QStringLiteral("node->setParam(QStringLiteral(\"sendData\")")),

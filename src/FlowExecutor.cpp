@@ -52,6 +52,9 @@ FlowExecutor::FlowExecutor()
     , m_scene(nullptr)
     , m_runContext(std::make_shared<FlowRunContext>())
 {
+    // 新上下文可能复用刚销毁执行器的地址；先清掉同 key 的遗留诊断/轮次计数。
+    // 必须在任何新发送之前完成，且不能在旧执行器析构时清理，否则在途回执会重新建桶。
+    CommunicationNodeBase::resetSendWriteFailureCount(m_runContext.get());
     qRegisterMetaType<FlowRoundSnapshot>();
     qRegisterMetaType<QPointer<NodeBase>>("QPointer<NodeBase>");   // AC3：跨线程节点弱句柄
     s_currentInstance = this;
@@ -448,7 +451,7 @@ bool FlowExecutor::drainDeferredSendBeforeRound(QString *errorMessage)
             return false;
         }
         reconcileSendFailureBaseline(m_sendFailureBaselineDeferred, true,
-                                     CommunicationNodeBase::sendWriteFailureCount(m_runContext.get()),
+                                     CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(m_runContext.get()),
                                      &m_sendFailuresAtRoundStart, &m_sendFailureBaselineDeferred);
         return true;
     }
@@ -464,7 +467,7 @@ bool FlowExecutor::drainDeferredSendBeforeRound(QString *errorMessage)
         return false;
     }
     reconcileSendFailureBaseline(m_sendFailureBaselineDeferred, drained,
-                                 CommunicationNodeBase::sendWriteFailureCount(m_runContext.get()),
+                                 CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(m_runContext.get()),
                                  &m_sendFailuresAtRoundStart, &m_sendFailureBaselineDeferred);
     return true;
 }
@@ -540,7 +543,7 @@ FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked(QString *errorMess
                             controlSignalSession());
     }
     reconcileSendFailureBaseline(m_sendFailureBaselineDeferred, startDrained,
-                                 CommunicationNodeBase::sendWriteFailureCount(m_runContext.get()),
+                                 CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(m_runContext.get()),
                                  &m_sendFailuresAtRoundStart, &m_sendFailureBaselineDeferred);
     m_roundAborted = false;
     {
@@ -1070,6 +1073,9 @@ void FlowExecutor::run()
             m_currentRoundId = roundSequence;
             m_currentRoundThreadId = QThread::currentThreadId();
         }
+        // 每轮只保留本轮读取所需的轮次桶；旧轮迟到失败之后若又重建旧键，
+        // 由下一轮的清理再次回收，避免按轮哈希随运行轮数无限增长。
+        CommunicationNodeBase::resetRoundSendWriteFailures(m_runContext.get());
         // 同一身份发布进运行上下文块：发送路径只持块，即可把失败归属到本轮（OP-042）。
         m_runContext->setRoundIdentity(roundRunId, roundSequence);
         const auto clearCurrentRoundIdentity = qScopeGuard([this] {
@@ -1335,13 +1341,20 @@ void FlowExecutor::run()
             emit executionError(QStringLiteral("轮末发送排空超时（2000ms），存在未完成的异步写入，本轮判 NG"),
                                 workerSession);
         }
-        const int sendFailures =
-            CommunicationNodeBase::sendWriteFailureCount(m_runContext.get()) - m_sendFailuresAtRoundStart;
-        // 消费完就推进快照（r19 P1-11 复核）：原快照只在 startExecution 取一次，连续模式下
-        // 第一次失败之后每一轮都差值 >0 → 永久判 NG，还要被别的流程连累。每轮只看自己这一窗。
-        // AH2g：deferred 只在旧轮未排空时置位，该情形已在轮首跳过本轮；这里正常推进即可。
+        const int roundSendFailures =
+            CommunicationNodeBase::sendWriteFailureCountForRound(
+                m_runContext.get(), roundRunId, roundSequence);
+        // 无身份发送单独累计，只用基线差值统计本轮新增；具名失败严格按本轮身份读取。
+        // 不能从包含所有轮次的流程总桶做差值，否则旧轮在新轮途中迟到的失败会串入新轮。
+        const int unattributedFailures = qMax(
+            0, CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(m_runContext.get())
+                   - m_sendFailuresAtRoundStart);
+        const int sendFailures = roundSendFailures + unattributedFailures;
+        // 排空成功才推进无身份基线；超时保留旧基线并置 deferred，
+        // 下一轮启动前必须排空、重取基线，迟到失败因此不会重复计入后续轮。
         if (sendDrained) {
-            m_sendFailuresAtRoundStart = CommunicationNodeBase::sendWriteFailureCount(m_runContext.get());
+            m_sendFailuresAtRoundStart =
+                CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(m_runContext.get());
             m_sendFailureBaselineDeferred = false;
         }
 
@@ -2381,11 +2394,37 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             }
             // 不在这里直接落库：按轮缓冲，轮末用**单个事务**批量提交（见 run() 中的轮末刷新）。
             // 连续模式下"每节点一次自动提交"是主要固定开销（40 节点 = 40 次提交/轮）。
-            // RecordNode 例外：它在 execute() 内已即时写库（带轮次身份），这里不再追加通用行，
-            // 否则一次执行落两行（自定义 nodeName 与 fullName 各一条，recordId 不同无法幂等合并）。
-            // 与 RecordNode.cpp 的既定注释一致：它不并入执行器轮末批次。
-            if (qobject_cast<RecordNode *>(node)) {
-                m_nodeRecordWritten = true;   // 已由节点自身落库
+            // RecordNode 成功时已即时写库，这里不再追加通用行，否则一次执行落两行。
+            // 若即时写入失败，则接管其原始记录到轮末批次；未进入 run() 的失败仍补通用 NG 行。
+            if (RecordNode *recordNode = qobject_cast<RecordNode *>(node)) {
+                if (recordNode->directWriteStatus() == RecordNode::DirectWriteStatus::Written) {
+                    m_nodeRecordWritten = true;   // 已确认由节点自身写入，不追加重复通用行
+                } else if (recordNode->directWriteStatus()
+                           == RecordNode::DirectWriteStatus::Failed) {
+                    // 即时写库失败：原始记录转入唯一轮末批次，复用重试与 JSONL 兜底。
+                    // 沿用节点生成的 recordId；若首次请求其实已提交，严格唯一约束会让重试失败，
+                    // 随后进入 JSONL 兜底与幂等重放，不会产生重复行。
+                    const QList<InspectionRecord> failedRecords =
+                        recordNode->failedDirectWriteRecords();
+                    for (const InspectionRecord &record : failedRecords)
+                        appendPendingResult(record);
+                    m_nodeRecordWritten = true;   // 已接管到 pending；异常出口不得再补通用 NG 行
+                    if (!success) {
+                        AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
+                            QStringLiteral("\u68C0\u6D4B\u8BB0\u5F55\u5199\u5165\u5931\u8D25: %1")
+                                .arg(node->name()));
+                    }
+                } else {
+                    // 未进入 run()（例如必填输入缺失）：没有发生即时写入，按普通失败补通用 NG 行。
+                    appendPendingResult(InspectionRecord{
+                        0, flowName, node->fullName(), success, resultVal, QDateTime(),
+                        QUuid::createUuid().toString(QUuid::WithoutBraces)});
+                    m_nodeRecordWritten = true;
+                    if (!success) {
+                        AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
+                            QStringLiteral("\u7B97\u5B50\u6267\u884C\u5931\u8D25: %1").arg(node->name()));
+                    }
+                }
             } else {
                 appendPendingResult(InspectionRecord{ 0, flowName, node->fullName(), success,
                                                       resultVal, QDateTime(),
@@ -3262,13 +3301,17 @@ void FlowExecutor::collectSubFlowBodies(const QList<SubFlowDef> &defs, const QLi
                     }
                 }
             }
-            // 文本引用 {模块号.参数} 同样是依赖：被引用成员必须先执行，否则下游先跑
-            // 会以“本轮尚无有效字段”显式失败。只加成员之间的边；外部模块不在本定义内。
+            // 逻辑输入槽绑定与文本引用都决定本轮数据/参数来源。只加成员之间的边；
+            // 外部模块不在本定义内，缺失/自绑定由既有执行校验处理，不能静默忽略。
             QHash<int, NodeBase *> memberByModule;
             for (NodeBase *m : usable)
                 memberByModule.insert(m->moduleId(), m);
             for (NodeBase *m : usable) {
-                for (int sourceModuleId : referencedModuleIds(m)) {
+                QSet<int> sourceModuleIds = referencedModuleIds(m);
+                const QMap<int, NodeBase::InputBinding> bindings = m->inputBindings();
+                for (const NodeBase::InputBinding &binding : bindings)
+                    sourceModuleIds.insert(binding.sourceModuleId);
+                for (int sourceModuleId : sourceModuleIds) {
                     NodeBase *from = memberByModule.value(sourceModuleId, nullptr);
                     if (from && from != m) {
                         adj[from].append(m);
@@ -3632,7 +3675,7 @@ void FlowExecutor::reconcileSendFailureBaseline(bool deferred, bool drained, int
         return;
     // AH2e：无论是否 deferred/排空成功，轮首必须以当前计数重取基线并清掉 deferred。
     // 沿用旧基线会让上一轮的迟到失败在本轮差值里再算一次；排空超时本轮已有告警。
-    // 真正区分"哪一轮的失败"需要按请求附轮次 ID，属后续架构项；这里先保证不重复记账。
+    // 具名失败已改由按轮身份桶结算；这里的基线只用于无身份的局部/手工发送。
     Q_UNUSED(deferred);
     Q_UNUSED(drained);
     *baseline = currentCount;

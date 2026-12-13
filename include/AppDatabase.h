@@ -5,6 +5,7 @@
 #include <QList>
 #include "FeatureIndex.h"
 #include <QDateTime>
+#include <QMutex>
 #include <QSqlDatabase>
 
 #include <atomic>
@@ -149,8 +150,9 @@ public:
                                                   int limit = 500,
                                                   const QString &userFilter = QString()) const;
 
-    /// \u83B7\u53D6\u6570\u636E\u5E93\u8DEF\u5F84
-    QString databasePath() const { return m_dbPath; }
+    /// 获取数据库路径的线程安全副本。initialize() 可能在工作线程存活期间重开/切库，
+    /// 调用方不得把返回值与随后的 threadDatabase() 内部路径读取假定为同一快照。
+    QString databasePath() const;
 
     /// 最近一次数据库失败的诊断文本（初始化 / 建表 / 写入与读取失败时写入；成功路径不清空，
     /// 因为「上一轮写失败」正是下一轮排查要看的现场信息）。
@@ -239,7 +241,10 @@ private:
     mutable QString m_lastDatabaseError;   ///< 最近一次失败诊断（由 s_dbMutex 保护的调用方写）
     /// initialize() 成功的硬门槛：失败后所有写/读路径必须拒绝，不能"日志报失败但照常落库"。
     std::atomic<bool> m_initialized{false};
+    /// 保护 m_dbPath 与 m_ownerThread 的跨线程快照。该锁只短暂持有，
+    /// 不得在其下执行 SQL、打开连接或调用 noteFailure（锁序：写锁/连接锁 → 路径锁）。
+    mutable QMutex m_pathMutex;
     QString m_dbPath;
-    QSqlDatabase m_db;          ///< 初始化线程（主线程）持有的连接
-    QThread *m_ownerThread = nullptr;  ///< 创建 m_db 的线程
+    QSqlDatabase m_db;          ///< 初始化线程复用的主连接；重初始化与获取由 s_connMutex 保护
+    QThread *m_ownerThread = nullptr;
 };

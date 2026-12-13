@@ -127,9 +127,16 @@ AppDatabase *AppDatabase::instance()
     return inst;
 }
 
+QString AppDatabase::databasePath() const
+{
+    QMutexLocker pathLocker(&m_pathMutex);
+    return m_dbPath;
+}
+
 QString AppDatabase::failureText(const QString &op, const QString &stage,
                                  const QSqlDatabase &db, const QString &driverReason) const
 {
+    const QString pathSnapshot = databasePath();
     // label=value 片段拼接而非模板 + arg()：诊断串里要放库路径与驱动原文，
     // 它们一旦含 "%N" 就会被后续 arg 吃掉（先代入的值成了后一个占位符的替换源）。
     const QStringList fields = {
@@ -137,8 +144,8 @@ QString AppDatabase::failureText(const QString &op, const QString &stage,
         QStringLiteral("stage=") + stage,
         QStringLiteral("conn=") + db.connectionName(),
         db.isOpen() ? QStringLiteral("open=yes") : QStringLiteral("open=no"),
-        m_dbPath.isEmpty() ? QStringLiteral("db=(空：initialize 未成功)")
-                           : QStringLiteral("db=") + m_dbPath,
+        pathSnapshot.isEmpty() ? QStringLiteral("db=(空：initialize 未成功)")
+                               : QStringLiteral("db=") + pathSnapshot,
         driverReason.isEmpty() ? QStringLiteral("driver=(驱动未给出原因)")
                                : QStringLiteral("driver=") + driverReason,
     };
@@ -271,6 +278,12 @@ bool AppDatabase::initialize(const QString &dbPath)
     // "日志报失败但写入照常"的窗口（旧库唯一索引迁移失败尤其危险：
     // 重放的 ON CONFLICT 依赖该索引，缺索引会让幂等静默失效）。
     m_initialized.store(false, std::memory_order_release);
+    {
+        // 重配置/迁移期间不发布主连接归属：原归属线程也改走独立连接，
+        // 避免在 PRAGMA/建表途中复制正在使用的 m_db。成功末尾再发布。
+        QMutexLocker pathLocker(&m_pathMutex);
+        m_ownerThread = nullptr;
+    }
     auto initFailureGuard = qScopeGuard([this] {
         m_initialized.store(false, std::memory_order_release);
         if (m_db.isOpen())
@@ -280,33 +293,47 @@ bool AppDatabase::initialize(const QString &dbPath)
         // 写入口由 m_initialized 拒绝（threadDatabase 返回空句柄）。
     });
 
-    if (!dbPath.isEmpty()) {
-        m_dbPath = dbPath;
-    } else {
+    QString selectedPath = dbPath;
+    if (selectedPath.isEmpty()) {
         // Default: <app>/data/visionflow.db
         QString appDir = QCoreApplication::applicationDirPath();
         QDir dir(appDir + QStringLiteral("/data"));
         if (!dir.exists()) {
             dir.mkpath(QStringLiteral("."));
         }
-        m_dbPath = dir.absoluteFilePath(QStringLiteral("visionflow.db"));
+        selectedPath = dir.absoluteFilePath(QStringLiteral("visionflow.db"));
+    }
+    {
+        // 与 databasePath()/threadDatabase() 的路径快照同步；锁内只复制 QString。
+        QMutexLocker pathLocker(&m_pathMutex);
+        m_dbPath = selectedPath;
     }
 
-    if (QSqlDatabase::contains(QStringLiteral("visionflow_conn"))) {
-        m_db = QSqlDatabase::database(QStringLiteral("visionflow_conn"));
-    } else {
-        m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("visionflow_conn"));
+    {
+        // Qt 的连接注册表整体非线程安全：与 threadDatabase()/finished 清理共用连接锁。
+        // 锁序仍为写锁 → 连接锁 → 路径锁；不在此锁内执行建表或 PRAGMA。
+        QMutexLocker connLocker(&s_connMutex);
+        if (QSqlDatabase::contains(QStringLiteral("visionflow_conn"))) {
+            m_db = QSqlDatabase::database(QStringLiteral("visionflow_conn"));
+        } else {
+            m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("visionflow_conn"));
+        }
     }
-    // 显式重新初始化到另一个路径时，先关闭仍打开的主连接；否则 setDatabaseName
-    // 对已打开连接不会可靠切换文件，后续“迁移/查询”可能仍落在旧库上。
-    if (m_db.isOpen())
-        m_db.close();
-    m_db.setDatabaseName(m_dbPath);
-    m_ownerThread = QThread::currentThread();   // 记录主连接归属的线程
-
-    if (!m_db.open()) {
-        noteFailure(QStringLiteral("initialize"), m_db, m_db.lastError().text(), QStringLiteral("open"));
-        return false;
+    {
+        QMutexLocker connLocker(&s_connMutex);
+        // 显式重新初始化到另一个路径时，先关闭仍打开的主连接；否则 setDatabaseName
+        // 对已打开连接不会可靠切换文件，后续“迁移/查询”可能仍落在旧库上。
+        if (m_db.isOpen())
+            m_db.close();
+        m_db.setDatabaseName(selectedPath);
+        if (!m_db.open()) {
+            noteFailure(QStringLiteral("initialize"), m_db, m_db.lastError().text(), QStringLiteral("open"));
+            return false;
+        }
+    }
+    {
+        QMutexLocker pathLocker(&m_pathMutex);
+        m_ownerThread = QThread::currentThread();
     }
     // 建表/迁移期间允许本线程经 threadDatabase() 取连接；失败由守卫统一撤销。
     // 并发的写入口被 s_writeMutex 串行化，初始化结束前拿不到锁。
@@ -328,8 +355,13 @@ bool AppDatabase::initialize(const QString &dbPath)
     if (!createTables()) {
         return false;   // 具体哪条语句失败已由 createTables 逐条记录
     }
+    {
+        // 建表/迁移完成后才允许初始化线程复用主连接。
+        QMutexLocker pathLocker(&m_pathMutex);
+        m_ownerThread = QThread::currentThread();
+    }
 
-    VFP_DEBUG << "AppDatabase initialized at:" << m_dbPath;
+    VFP_DEBUG << "AppDatabase initialized at:" << selectedPath;
     initFailureGuard.dismiss();   // 成功：保留连接与路径
     m_initialized.store(true, std::memory_order_release);
     return true;
@@ -341,10 +373,19 @@ QSqlDatabase AppDatabase::threadDatabase() const
     // 写入"成功"却随进程消失。返回无效句柄，既有 prepare/open 诊断自然报 open=no。
     if (!m_initialized.load(std::memory_order_acquire))
         return QSqlDatabase();
-    // Qt 的连接注册表不是线程安全的；这里只锁取连接这一段（P1-2 拆锁）
+    // Qt 的连接注册表不是线程安全的；这里只锁取连接这一段（P1-2 拆锁）。
+    // 连接锁 → 路径锁的顺序与 databasePath() 的单独路径锁不构成环。
     QMutexLocker connLocker(&s_connMutex);
-    // 初始化线程（主线程）直接复用已打开的 m_db，避免多开一条无用连接
-    if (m_ownerThread && m_ownerThread == QThread::currentThread() && m_db.isValid())
+    QString pathSnapshot;
+    QThread *ownerThread = nullptr;
+    {
+        QMutexLocker pathLocker(&m_pathMutex);
+        pathSnapshot = m_dbPath;
+        ownerThread = m_ownerThread;
+    }
+    // 初始化线程复用主连接，保持既有连接名与“手动关闭主连接”故障注入语义。
+    // 只能在确定归属后复制；initialize 的重配置与这里同持 s_connMutex，避免并发改 m_db。
+    if (ownerThread && ownerThread == QThread::currentThread() && m_db.isValid())
         return m_db;
 
     // 其余线程（如 FlowExecutor 工作线程）各自持有一条独立连接。
@@ -353,12 +394,12 @@ QSqlDatabase AppDatabase::threadDatabase() const
     // 避免跨线程 retarget 一个可能正在被使用的连接。
     const QString name = QStringLiteral("visionflow_conn_%1_%2")
                              .arg(reinterpret_cast<quintptr>(QThread::currentThreadId()))
-                             .arg(qHash(m_dbPath), 0, 16);
+                             .arg(qHash(pathSnapshot), 0, 16);
     if (QSqlDatabase::contains(name))
         return QSqlDatabase::database(name);
 
     QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-    db.setDatabaseName(m_dbPath);
+    db.setDatabaseName(pathSnapshot);
     if (!db.open()) {
         // 打开失败不能把"未打开的句柄"留在 Qt 连接注册表里（r19 P2）：注册表按线程名 contains
         // 命中后会一直返回这条坏连接，本线程**再也不重试**——库里一旦恢复可用也写不进去。

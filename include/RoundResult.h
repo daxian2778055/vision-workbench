@@ -63,6 +63,36 @@ struct SendToken {
     QString runId;
     quint64 roundId = 0;
     bool hasRoundIdentity() const { return !runId.isEmpty() && roundId > 0; }
+    /// 在请求入队时冻结身份；异步真正写入时不得再读取 FlowRunContext 的当前轮次
+    /// （那时它可能已被清除或属于下一轮）。
+    static SendToken fromFlow(const std::shared_ptr<FlowRunContext> &flow)
+    {
+        SendToken token;
+        token.flow = flow.get();
+        if (flow) {
+            const auto identity = flow->roundIdentity();
+            token.runId = identity.runId;
+            token.roundId = identity.roundId;
+        }
+        return token;
+    }
+    /// 请求入口统一补全：显式 token 优先，绝不用上下文的新轮次覆盖它。
+    /// 只有流程 key 与轮次身份都未提供时，才从 flow 读取当前身份；
+    /// 只提供 runId/roundId 时补上 flow key，只提供流程 key 时保持无身份语义。
+    static SendToken forRequest(const std::shared_ptr<FlowRunContext> &flow,
+                                const SendToken &token = {})
+    {
+        SendToken frozen = token;
+        if (!frozen.flow && flow) {
+            frozen.flow = flow.get();
+            if (frozen.runId.isEmpty() && frozen.roundId == 0) {
+                const auto identity = flow->roundIdentity();
+                frozen.runId = identity.runId;
+                frozen.roundId = identity.roundId;
+            }
+        }
+        return frozen;
+    }
     /// 回执是否属于本请求：无身份请求不要求回执身份（兼容局部执行）。
     bool acceptsReceipt(const RoundDelivery &receipt) const
     {

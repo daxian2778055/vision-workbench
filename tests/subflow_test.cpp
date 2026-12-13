@@ -40,6 +40,8 @@ private slots:
     void testFailedControlNodeLocalExecutionStopsDownstream();
     void testLocalExecutionCollectsSubFlowDefinitions();
     void testIncrementalExecutionInsideSubFlowUsesInternalTopology();
+    void testSubFlowMemberOrderUsesSubscriptionDependencies();
+    void testSubFlowMemberOrderUsesLogicalInputBindings();
     void testLocalExecutionSchedulesLoopBodyOncePerIteration();
     void testLocalExecutionInsideSubFlowLoopUsesInternalDependencies();
     void testSubFlowConditionalBranchesStayInactiveAcrossRunsAndLocalExecution();
@@ -102,6 +104,31 @@ void selectOnly(FlowScene *scene, const QList<NodeBase *> &nodes)
         if (NodeGraphicsItem *item = scene->getGraphicsItemForNode(n))
             item->setSelected(true);
     }
+}
+
+bool overrideSubFlowMemberOrder(FlowScene *scene, const QString &name,
+                                const QList<int> &memberIds)
+{
+    QJsonObject extras = scene->extrasToJson();
+    QJsonArray definitions = extras.value(QStringLiteral("subFlows")).toArray();
+    bool found = false;
+    for (int i = 0; i < definitions.size(); ++i) {
+        QJsonObject definition = definitions.at(i).toObject();
+        if (definition.value(QStringLiteral("name")).toString() != name)
+            continue;
+        QJsonArray members;
+        for (int id : memberIds)
+            members.append(id);
+        definition.insert(QStringLiteral("members"), members);
+        definitions.replace(i, definition);
+        found = true;
+        break;
+    }
+    if (!found)
+        return false;
+    extras.insert(QStringLiteral("subFlows"), definitions);
+    scene->extrasFromJson(extras);
+    return true;
 }
 
 struct RoundResult {
@@ -872,6 +899,143 @@ void registerTwoInputMergeProbe()
 }
 
 } // namespace
+
+void SubFlowTest::testSubFlowMemberOrderUsesSubscriptionDependencies()
+{
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *gen = addFormula(&scene, QStringLiteral("5"), QPointF(0, 0));
+        NodeBase *caller = addCaller(&scene, QStringLiteral("订阅排序"), QPointF(220, 0));
+        NodeBase *sink = addDelay(&scene, QPointF(440, 0));
+        NodeBase *entry = addFormula(&scene, QStringLiteral("p0 + 1"), QPointF(0, 220));
+        NodeBase *consumer = addFormula(&scene, QStringLiteral("1"), QPointF(220, 140));
+        NodeBase *producer = addFormula(&scene, QStringLiteral("p0 * 2"), QPointF(220, 320));
+        NodeBase *merge = addNodeById(&scene, QStringLiteral("TwoInputMergeProbeNode"),
+                                      QPointF(480, 220));
+        QVERIFY(gen && caller && sink && entry && consumer && producer && merge);
+        connectNodes(&scene, gen, caller);
+        connectNodes(&scene, caller, sink);
+
+        // 入口分别驱动两个分支；消费者与生产者之间没有画布连线。
+        QVERIFY(scene.createConnection(entry->outputPorts().first(),
+                                       consumer->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(entry->outputPorts().first(),
+                                       producer->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(consumer->outputPorts().first(),
+                                       merge->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(producer->outputPorts().first(),
+                                       merge->inputPorts()[1], true));
+        consumer->setParam(QStringLiteral("expression"), QStringLiteral("1"));
+        consumer->setParam(QStringLiteral("__sub__expression"),
+                           QStringLiteral("{%1.value}").arg(producer->moduleId()));
+        producer->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 2"));
+
+        selectOnly(&scene, {entry, consumer, producer, merge});
+        QString error;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("订阅排序"), &error),
+                 qPrintable(error));
+
+        // 固定一个对消费者不利的保存顺序：拓扑排序必须仅凭 __sub__ 把生产者提前。
+        SubFlowDef definition = scene.subFlowByName(QStringLiteral("订阅排序"));
+        QCOMPARE(definition.input, entry->moduleId());
+        QCOMPARE(definition.output, merge->moduleId());
+        definition.members = {entry->moduleId(), consumer->moduleId(),
+                             producer->moduleId(), merge->moduleId()};
+        QJsonObject extras = scene.extrasToJson();
+        QJsonArray subFlows = extras.value(QStringLiteral("subFlows")).toArray();
+        for (int i = 0; i < subFlows.size(); ++i) {
+            QJsonObject item = subFlows.at(i).toObject();
+            if (item.value(QStringLiteral("name")).toString() == definition.name) {
+                item.insert(QStringLiteral("members"), definition.toJson().value(QStringLiteral("members")));
+                subFlows.replace(i, item);
+            }
+        }
+        extras.insert(QStringLiteral("subFlows"), subFlows);
+        scene.extrasFromJson(extras);
+        QCOMPARE(scene.subFlowByName(QStringLiteral("订阅排序")).members,
+                 definition.members);
+
+        const RoundResult result = runOneRound(&scene, planDriven);
+        QVERIFY2(result.errors.isEmpty(),
+                 qPrintable(QStringLiteral("planDriven=%1 errors=%2")
+                                .arg(planDriven).arg(result.errors.join(QStringLiteral("|")))));
+        QVERIFY2(result.lastByNode.value(producer->fullName(), false), "生产者未成功执行");
+        QVERIFY2(result.lastByNode.value(consumer->fullName(), false),
+                 "消费者未成功执行：子流程排序必须纳入 __sub__ 依赖");
+        QCOMPARE(readOutNumber(producer), 12.0);
+        QCOMPARE(readOutNumber(consumer), 12.0);
+
+        // 局部“从此执行”：生产者的新参数必须连带重算 __sub__ 消费者，
+        // 不能只沿画布出边把汇合节点纳入下游。
+        auto executorToken = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *executor = executorToken->executor();
+        QStringList localErrors;
+        QObject::connect(executor, &FlowExecutor::executionError, executor,
+                         [&localErrors](const QString &message) { localErrors << message; },
+                         Qt::DirectConnection);
+        executor->setFlowName(QStringLiteral("SubFlowSubscriptionLocal"));
+        executor->setFlowMode(FlowMode::SoftwareTrigger);
+        executor->setStatsLogIntervalMs(0);
+        executor->setFlowScene(&scene);
+        producer->setInputData(0, entry->getOutputData(0));
+        producer->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 3"));
+        executor->executeFrom(producer);
+        QVERIFY2(localErrors.isEmpty(), qPrintable(localErrors.join(QStringLiteral("\n"))));
+        QCOMPARE(readOutNumber(producer), 18.0);
+        QCOMPARE(readOutNumber(consumer), 18.0);
+        QCOMPARE(consumer->getParam(QStringLiteral("__sub__expression")).toString(),
+                 QStringLiteral("{%1.value}").arg(producer->moduleId()));
+        executor->setFlowScene(nullptr);
+    }
+}
+
+void SubFlowTest::testSubFlowMemberOrderUsesLogicalInputBindings()
+{
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *gen = addFormula(&scene, QStringLiteral("5"), QPointF(0, 0));
+        NodeBase *caller = addCaller(&scene, QStringLiteral("逻辑槽排序"), QPointF(220, 0));
+        NodeBase *sink = addDelay(&scene, QPointF(440, 0));
+        NodeBase *entry = addFormula(&scene, QStringLiteral("p0 + 1"), QPointF(0, 220));
+        NodeBase *consumer = addFormula(&scene, QStringLiteral("p0 + p1"), QPointF(220, 140));
+        NodeBase *producer = addFormula(&scene, QStringLiteral("p0 * 2"), QPointF(220, 320));
+        NodeBase *merge = addNodeById(&scene, QStringLiteral("TwoInputMergeProbeNode"),
+                                      QPointF(480, 220));
+        QVERIFY(gen && caller && sink && entry && consumer && producer && merge);
+        connectNodes(&scene, gen, caller);
+        connectNodes(&scene, caller, sink);
+        QVERIFY(scene.createConnection(entry->outputPorts().first(),
+                                       consumer->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(entry->outputPorts().first(),
+                                       producer->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(consumer->outputPorts().first(),
+                                       merge->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(producer->outputPorts().first(),
+                                       merge->inputPorts()[1], true));
+
+        const int p1Slot = 1;   // FormulaNode：0 为真实 p0 端口，1 为逻辑 p1 槽。
+        QCOMPARE(consumer->logicalInputPortCount(), 4);
+        consumer->setInputBinding(p1Slot, producer->moduleId(), 0);
+
+        selectOnly(&scene, {entry, consumer, producer, merge});
+        QString error;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("逻辑槽排序"), &error),
+                 qPrintable(error));
+        QVERIFY(overrideSubFlowMemberOrder(&scene, QStringLiteral("逻辑槽排序"),
+                                           {entry->moduleId(), consumer->moduleId(),
+                                            producer->moduleId(), merge->moduleId()}));
+
+        const RoundResult result = runOneRound(&scene, planDriven);
+        QVERIFY2(result.errors.isEmpty(),
+                 qPrintable(QStringLiteral("planDriven=%1 errors=%2")
+                                .arg(planDriven).arg(result.errors.join(QStringLiteral("|")))));
+        QCOMPARE(readOutNumber(entry), 6.0);
+        QCOMPARE(readOutNumber(producer), 12.0);
+        QCOMPARE(readOutNumber(consumer), 18.0);
+        QCOMPARE(consumer->inputBindings().value(p1Slot).sourceModuleId,
+                 producer->moduleId());
+    }
+}
 
 void SubFlowTest::testLocalExecutionSchedulesLoopBodyOncePerIteration()
 {

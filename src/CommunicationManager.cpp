@@ -735,8 +735,10 @@ bool CommunicationManager::closeDevice(const QString &name)
 }
 
 bool CommunicationManager::sendData(const QString &deviceName, const QByteArray &data,
-                                    const std::shared_ptr<FlowRunContext> &flow)
+                                    const std::shared_ptr<FlowRunContext> &flow,
+                                    const vfp::domain::SendToken &token)
 {
+    const vfp::domain::SendToken frozen = vfp::domain::SendToken::forRequest(flow, token);
     bool connected = false;
     bool supported = false;
     bool queued = false;
@@ -752,14 +754,14 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
                 supported = true;
                 // Keep removal from scheduling destruction until requestSend has posted
                 // its self-targeted queued signal. The node destructor settles dropped sends.
-                queued = node->requestSend(data, flow);
+                queued = node->requestSend(data, flow, frozen);
             } else if (connected) {
                 supported = false;
             }
         }
     }
     if (!connected) {
-        CommunicationNodeBase::recordSendFailure(flow.get());
+        CommunicationNodeBase::recordSendFailure(frozen);
         return false;
     }
 
@@ -767,7 +769,7 @@ bool CommunicationManager::sendData(const QString &deviceName, const QByteArray 
     // onSendRequested 的空实现 → 静默 no-op：上层以为回写成功、设备其实什么都没收到。
     // 这里提前失败并留痕，让调用方（如「发送数据」算子）能正确上报失败。
     if (!supported) {
-        CommunicationNodeBase::recordSendFailure(flow.get());
+        CommunicationNodeBase::recordSendFailure(frozen);
         qWarning() << QStringLiteral("CommunicationManager: 该设备不支持原始字节发送"
                                      "（Modbus/PLC 请使用写寄存器）：")
                    << deviceName;
@@ -856,19 +858,21 @@ SendEvent *CommunicationManager::sendEvent(const QString &id) const
 }
 
 bool CommunicationManager::fireSendEvent(const QString &id, const QVariant &data,
-                                          const std::shared_ptr<FlowRunContext> &flow)
+                                          const std::shared_ptr<FlowRunContext> &flow,
+                                          const vfp::domain::SendToken &token)
 {
     // 注意：必须在锁外调用 send()——send 内部会回调 sendData，而 sendData 会重新进入
     // 本锁（非递归锁），持锁调用会自死锁。
     SendEvent *ev = sendEvent(id);
     if (!ev)
         return false;
-    return ev->send(data, flow);
+    return ev->send(data, flow, token);
 }
 
 int CommunicationManager::fireEnabledSendEvents(const QVariant &data,
                                                 const std::shared_ptr<FlowRunContext> &flow,
-                                                const QString &flowName)
+                                                const QString &flowName,
+                                                const vfp::domain::SendToken &token)
 {
     // 「每轮结束自动上报」的落点。先取 ID 快照（sendEventIds 内部短暂持锁），
     // 再在锁外逐个调用 fireSendEvent——原因同 fireSendEvent 的注释：
@@ -880,7 +884,7 @@ int CommunicationManager::fireEnabledSendEvents(const QVariant &data,
         if (!event || !event->enabled()
             || (!event->flowName().isEmpty() && event->flowName() != flowName))
             continue;
-        if (fireSendEvent(id, data, flow)) {
+        if (fireSendEvent(id, data, flow, token)) {
             ++sent;
         }
     }
@@ -888,23 +892,32 @@ int CommunicationManager::fireEnabledSendEvents(const QVariant &data,
 }
 
 bool CommunicationManager::postEnabledSendEvents(const QVariant &data, const QString &flowName,
-                                                  const std::shared_ptr<FlowRunContext> &flow)
+                                                  const std::shared_ptr<FlowRunContext> &flow,
+                                                  const vfp::domain::SendToken &token)
 {
     {
         QMutexLocker locker(&m_mutex);
         if (m_sendEvents.isEmpty())
             return true;
     }
-    auto reservation = CommunicationNodeBase::reserveSend(flow);
+    const vfp::domain::SendToken frozenToken = vfp::domain::SendToken::forRequest(flow, token);
+    auto reservation = CommunicationNodeBase::reserveSend(flow, frozenToken);
     if (!reservation)
         return false;
     // 不用 BlockingQueuedConnection：GUI 收尾可能正在 join worker。
     // reservation 在入队前已计数，worker 的轮末排空不会越过尚未处理的上报任务。
-    return QMetaObject::invokeMethod(this, [this, data, flowName, flow, reservation] {
+    // Qt functor 只捕获可排队的标量/字符串，SendToken 在 lambda 内重建。
+    const void *frozenFlowKey = frozenToken.flow;
+    const QString frozenRunId = frozenToken.runId;
+    const quint64 frozenRoundId = frozenToken.roundId;
+    return QMetaObject::invokeMethod(this, [this, data, flowName, flow, frozenFlowKey,
+                                            frozenRunId, frozenRoundId, reservation] {
+        const vfp::domain::SendToken requestToken{
+            frozenFlowKey, frozenRunId, frozenRoundId};
         try {
-            fireEnabledSendEvents(data, flow, flowName);
+            fireEnabledSendEvents(data, flow, flowName, requestToken);
         } catch (...) {
-            CommunicationNodeBase::recordSendFailure(flow.get());
+            CommunicationNodeBase::recordSendFailure(requestToken);
             qWarning() << "Automatic round report failed" << flowName;
         }
         reservation->complete();

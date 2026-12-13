@@ -35,6 +35,7 @@ public:
         quint64 duplicates = 0;   ///< 重复/回退帧号次数
         quint64 sdkLostPackets = 0;
         int depth = 0;            ///< 当前待处理帧数（快照）
+        quint64 generation = 0;   ///< 统计纪元；clear() 递增，用于拒绝跨纪元健康差值
     };
 
     /// capacity 限制为 1..64，防止误配置导致无界内存；非正值回退 1，超过 64 钳到 64。
@@ -109,6 +110,9 @@ public:
     /// 轮内帧健康：与轮首快照做差。任一满拒绝/缺口/重复/SDK 丢包都不得判 OK。
     /// 供采集适配层在轮末决定本轮判定；本类不接入执行器，也不改写 passed。
     struct RoundFrameHealth {
+        /// since 与当前统计是否属于同一纪元。clear() 会归零累计计数，
+        /// 旧快照不能继续做无符号差值；失效时 ok 必为 false。
+        bool baselineValid = true;
         bool ok = false;
         quint64 rejected = 0;
         quint64 gaps = 0;
@@ -119,6 +123,15 @@ public:
     {
         QMutexLocker locker(&m_mutex);
         RoundFrameHealth health;
+        if (since.generation != m_statsGeneration
+            || m_stats.rejectedFull < since.rejectedFull
+            || m_stats.gaps < since.gaps
+            || m_stats.duplicates < since.duplicates
+            || m_stats.sdkLostPackets < since.sdkLostPackets) {
+            health.baselineValid = false;
+            health.ok = false;
+            return health;
+        }
         health.rejected = m_stats.rejectedFull - since.rejectedFull;
         health.gaps = m_stats.gaps - since.gaps;
         health.duplicates = m_stats.duplicates - since.duplicates;
@@ -133,6 +146,7 @@ public:
         QMutexLocker locker(&m_mutex);
         Stats snapshot = m_stats;
         snapshot.depth = m_frames.size();
+        snapshot.generation = m_statsGeneration;
         return snapshot;
     }
 
@@ -167,11 +181,13 @@ public:
         m_lastSeenSequence = 0;
         m_hasSeen = false;
         m_stats = Stats();
+        m_stats.generation = ++m_statsGeneration;
     }
 
 private:
     mutable QMutex m_mutex;
     int m_capacity = 1;
+    quint64 m_statsGeneration = 0;   ///< clear() 递增；用于识别跨统计纪元的轮首快照
     quint64 m_lastSequence = 0;
     quint64 m_lastSeenSequence = 0;   ///< 含被拒绝帧的最后帧号（缺口判定用）
     bool m_hasSeen = false;

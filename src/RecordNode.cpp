@@ -28,12 +28,18 @@ void RecordNode::init()
 
 bool RecordNode::process()
 {
+    // 每次执行先撤销上一轮的即时写库结论；若输入守卫在 run() 之前失败，
+    // 执行器看到的仍是 NotAttempted，不能沿用上一轮的 Written。
+    m_directWriteStatus = DirectWriteStatus::NotAttempted;
+    m_failedDirectWriteRecords.clear();
     // W-2：空载不得绿灯——结果必须由「检测结果」端口算出，统一走基类数据端口契约
     return processDataOutputs();
 }
 
 void RecordNode::run(bool /*autoSwitch*/)
 {
+    m_directWriteStatus = DirectWriteStatus::NotAttempted;
+    m_failedDirectWriteRecords.clear();
     // 参数唯一来源：本轮各取一次（局部快照）——避免逐次加锁，并保证"写入数据库的值"与"输出端口的值"一致
     const QString flowName = getParam(QStringLiteral("flowName")).toString();
     const QString nodeName = getParam(QStringLiteral("nodeName")).toString();
@@ -54,8 +60,8 @@ void RecordNode::run(bool /*autoSwitch*/)
     // 现在按本仓判红契约处理：moduleStatus=false + lastError 原因，由基类作废输出、
     // 执行器把原因推给结果面板/CSV（见 include/NodeResultFields.h 的 U-18 口径）。
     // 轮次身份由执行器在首个节点前发布；脱离执行器的预览/手工/局部执行返回空值，
-    // 数据库写 NULL，不能把这些行伪造成某一轮检测。RecordNode 仍是独立即时写入，
-    // 不并入执行器轮末批次，也不改变其“写库失败立即判节点失败”的既有语义。
+    // 数据库写 NULL，不能把这些行伪造成某一轮检测。成功时不并入执行器轮末批次；
+    // 失败时保留原始记录，由执行器转入轮末重试/JSONL 兜底。
     QString runId;
     quint64 roundId = 0;
     if (FlowExecutor *executor = ownerExecutor()) {
@@ -63,15 +69,22 @@ void RecordNode::run(bool /*autoSwitch*/)
         runId = identity.runId;
         roundId = identity.roundId;
     }
-    if (!AppDatabase::instance()->saveInspectionResult(flowName, nodeName, passed, valueStr,
-                                                       runId, roundId,
-                                                       QUuid::createUuid().toString(QUuid::WithoutBraces))) {
+    const QString recordId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const bool saved = AppDatabase::instance()->saveInspectionResult(
+        flowName, nodeName, passed, valueStr, runId, roundId, recordId);
+    if (!saved) {
+        m_directWriteStatus = DirectWriteStatus::Failed;
+        // 保留与即时写入完全相同的业务字段和 recordId；轮末重试沿用同一 ID。
+        // 若首次请求实际已提交，唯一约束会阻止重复行，失败批次再由 JSONL 幂等重放收口。
+        m_failedDirectWriteRecords.append(InspectionRecord{
+            0, flowName, nodeName, passed, valueStr, QDateTime(), recordId, runId, roundId});
         m_params[QStringLiteral("moduleStatus")] = false;
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("检测结果未写入数据库(%1/%2): %3")
                 .arg(flowName, nodeName, AppDatabase::instance()->lastDatabaseError());
         return;
     }
+    m_directWriteStatus = DirectWriteStatus::Written;
 
     auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::Bool, QVariant(passed));
     setOutputData(0, obj);

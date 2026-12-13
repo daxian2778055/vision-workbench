@@ -35,6 +35,7 @@ private slots:
     void producerConsumerConservation();
     void simulatedAcquisitionKeepsTriggerAssociation();
     void roundHealthForbidsOkOnOverflow();
+    void roundHealthRejectsStaleBaselineAfterClear();
     void previewAndProductionAreIndependent();
     void closeDrainsAndRejectsUntilReopen();
     void closeWhileProducerInFlightRejects();
@@ -206,6 +207,30 @@ void ProductionFrameQueueTest::roundHealthForbidsOkOnOverflow()
     const auto quietBefore = queue.stats();
     const auto quiet = queue.roundHealthSince(quietBefore);
     QVERIFY(quiet.ok);   // 无异常轮才允许判 OK
+}
+
+void ProductionFrameQueueTest::roundHealthRejectsStaleBaselineAfterClear()
+{
+    ProductionFrameQueue queue(2);
+    QVERIFY(queue.push(frame(1, 1)));
+    QVERIFY(queue.push(frame(2, 1)));
+    QVERIFY(!queue.push(frame(3, 1)));   // 制造非零 rejectedFull 快照
+    const auto before = queue.stats();
+    const auto generation = before.generation;
+    QCOMPARE(before.rejectedFull, quint64(1));
+
+    queue.clear();
+    QCOMPARE(queue.stats().generation, generation + 1);
+    const auto stale = queue.roundHealthSince(before);
+    QVERIFY(!stale.baselineValid);
+    QVERIFY(!stale.ok);   // 基线失效必须显式失败，不能回绕成虚假计数或假 OK
+    QCOMPARE(stale.rejected, quint64(0));
+    QCOMPARE(stale.gaps, quint64(0));
+
+    const auto freshBefore = queue.stats();
+    const auto fresh = queue.roundHealthSince(freshBefore);
+    QVERIFY(fresh.baselineValid);
+    QVERIFY(fresh.ok);
 }
 
 void ProductionFrameQueueTest::previewAndProductionAreIndependent()

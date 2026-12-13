@@ -149,6 +149,7 @@ private slots:
     void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
     void rejectedPlanDoesNotConsumeRunRoundId();
     void recordNodeDirectWriteUsesCurrentRoundIdentity();
+    void recordNodeFailedDirectWriteIsRetriedThroughRoundBatch();
     void queuedRoundsKeepTheirOwnValues();
     void concurrentFlowsKeepTheirOwnVariables();
     void failedRoundDoesNotReportUnexecutedNodes();
@@ -166,6 +167,9 @@ private slots:
     void reportHandlerRejectionIsNg();
     void roundOutputPortRejectionIsNg();
     void sendQueueHasBoundedCapacity();
+    void sendFailureIsAttributedToFrozenRound();
+    void staleRoundSendFailureDoesNotFailNextRound();
+    void sendDestructionAttributesDroppedRequestsToFrozenRound();
     void sendQueueByteBudgetIsReleasedOnDestruction();
     void sendQueueGlobalLimit();
     void sendQueueConcurrentProducers();
@@ -634,6 +638,101 @@ void ReliabilityRegressionTest::recordNodeDirectWriteUsesCurrentRoundIdentity()
     }
     QVERIFY2(foundLocal, "局部执行后未找到独立的 RecordNode 行");
 
+    executor->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::recordNodeFailedDirectWriteIsRetriedThroughRoundBatch()
+{
+    // 审查回归：RecordNode 即时写库失败不等于“已经落库”。原始记录必须转入轮末批次，
+    // 由存储端口重试/落 JSONL；成功路径仍不得再追加一条 fullName 通用行。
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDatabase = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+
+    QTemporaryDir blockerDir;
+    QVERIFY(blockerDir.isValid());
+    const QString blocker = blockerDir.filePath(QStringLiteral("not-a-directory"));
+    {
+        QFile file(blocker);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("x") == 1);
+    }
+    const QString brokenPath = blocker + QStringLiteral("/sub/visionflow.db");
+    QVERIFY(!db->initialize(brokenPath));
+
+    class CaptureSink final : public vfp::ports::IRoundInspectionSink {
+    public:
+        bool flushRoundRecords(const vfp::domain::RoundResult &, const QString &,
+                               const QList<InspectionRecord> &records, QString *) override
+        {
+            batches.append(records);
+            return true;
+        }
+        QList<QList<InspectionRecord>> batches;
+    } sink;
+
+    FlowScene scene;
+    RoundTextSourceNode *source = addTextSource(scene, 31);
+    auto *recorder = new RecordNode;
+    recorder->setModuleId(32);
+    recorder->setName(QStringLiteral("失败记录"));
+    recorder->init();
+    recorder->setParam(QStringLiteral("flowName"), QStringLiteral("record-write-failure"));
+    recorder->setParam(QStringLiteral("nodeName"), QStringLiteral("record-custom-name"));
+    scene.adoptNode(recorder, QPointF(400, 0));
+    QVERIFY(scene.createConnection(source->outputPorts().first(),
+                                   recorder->inputPorts().first(), true));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *executor = token->executor();
+    executor->setFlowScene(&scene);
+    executor->setFlowName(QStringLiteral("record-write-failure"));
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+    executor->setStatsLogIntervalMs(0);
+    executor->setInspectionSink(&sink);
+
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCOMPARE(recorder->directWriteStatus(), RecordNode::DirectWriteStatus::Failed);
+    QCOMPARE(sink.batches.size(), 1);
+
+    const QList<InspectionRecord> &batch = sink.batches.first();
+    int customRows = 0;
+    int genericRows = 0;
+    InspectionRecord failedRecord;
+    for (const InspectionRecord &record : batch) {
+        if (record.nodeName == QStringLiteral("record-custom-name")) {
+            ++customRows;
+            failedRecord = record;
+        } else if (record.nodeName == recorder->fullName()) {
+            ++genericRows;
+        }
+    }
+    QCOMPARE(customRows, 1);
+    QCOMPARE(genericRows, 0);
+    QVERIFY(!failedRecord.recordId.isEmpty());
+    QCOMPARE(failedRecord.value, QStringLiteral("record-value"));
+    QVERIFY(!failedRecord.runId.isEmpty());
+    QVERIFY(failedRecord.roundId > 0);
+
+    // 局部执行没有轮次身份，但失败记录仍须进入同一交付点，不能因 currentRoundIdentity 为空丢失。
+    sink.batches.clear();
+    executor->executeUpTo(recorder);
+    QCOMPARE(sink.batches.size(), 1);
+    int localCustomRows = 0;
+    for (const InspectionRecord &record : sink.batches.first()) {
+        if (record.nodeName == QStringLiteral("record-custom-name")) {
+            ++localCustomRows;
+            QVERIFY(record.runId.isEmpty());
+            QCOMPARE(record.roundId, quint64(0));
+            QVERIFY(!record.recordId.isEmpty());
+        }
+    }
+    QCOMPARE(localCustomRows, 1);
     executor->setFlowScene(nullptr);
 }
 
@@ -1193,6 +1292,171 @@ void ReliabilityRegressionTest::sendQueueHasBoundedCapacity()
     QVERIFY(node.requestSend("capacity recovered", a));
     QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(a.get()), 0);
     CommunicationNodeBase::resetSendWriteFailureCount(a.get());
+}
+
+void ReliabilityRegressionTest::sendFailureIsAttributedToFrozenRound()
+{
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    CommunicationNodeBase::resetRoundSendWriteFailures(key);
+
+    vfp::domain::SendToken first;
+    first.flow = key;
+    first.runId = QStringLiteral("run-A");
+    first.roundId = 1;
+
+    SendProbeNode node;
+    node.failWrites = true;
+    QVERIFY(node.requestSend("first", ctx, first));
+    QTRY_COMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, first.runId, 1), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, first.runId, 2), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    // 模拟 GUI 延迟执行时上下文已切到第二轮：失败仍归请求入队时冻结的第一轮。
+    ctx->setRoundIdentity(QStringLiteral("run-A"), 2);
+    QVERIFY(node.requestSend("second", ctx, first));
+    QTRY_COMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, first.runId, 1), 2);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, first.runId, 2), 0);
+
+    // 无身份请求只进流程总桶，不能伪造到当前轮。
+    ctx->setRoundIdentity(QString(), 0);
+    QVERIFY(node.requestSend("local", ctx));
+    QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, first.runId, 1), 2);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 3);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 1);
+
+    // 上报预留在入队时冻结第二轮；即使上下文随后进入第三轮，未完成析构也不能记错轮。
+    ctx->setRoundIdentity(QStringLiteral("run-A"), 2);
+    auto reservation = CommunicationNodeBase::reserveSend(ctx);
+    QVERIFY(reservation);
+    ctx->setRoundIdentity(QStringLiteral("run-A"), 3);
+    reservation.reset();
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, first.runId, 2), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, first.runId, 3), 0);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    CommunicationNodeBase::resetRoundSendWriteFailures(key);
+}
+
+void ReliabilityRegressionTest::staleRoundSendFailureDoesNotFailNextRound()
+{
+    FlowScene scene;
+    addCounter(scene, 9);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *executor = token->executor();
+    executor->setFlowScene(&scene);
+    executor->setFlowName(QStringLiteral("round-send-attribution"));
+    executor->setFlowMode(FlowMode::SoftwareTrigger);
+    executor->setStatsLogIntervalMs(0);
+
+    QString firstRunId;
+    quint64 firstRoundId = 0;
+    QString activeInjectionRunId;
+    quint64 activeInjectionRoundId = 0;
+    int observedRoundIndex = 0;
+    const void *contextKey = nullptr;
+    QObject::connect(executor, &FlowExecutor::nodeExecuted, executor,
+                     [&](NodeBase *, bool, quint64) {
+        const auto identity = executor->currentRoundIdentity();
+        if (identity.runId.isEmpty() || identity.roundId == 0)
+            return;
+        const auto context = FlowExecutor::currentContext();
+        contextKey = context.get();
+        if (activeInjectionRoundId != identity.roundId
+            || activeInjectionRunId != identity.runId) {
+            activeInjectionRunId = identity.runId;
+            activeInjectionRoundId = identity.roundId;
+            ++observedRoundIndex;
+            if (firstRunId.isEmpty()) {
+                firstRunId = identity.runId;
+                firstRoundId = identity.roundId;
+            } else {
+                if (observedRoundIndex == 2) {
+                    // 第二轮执行途中才收到第一轮的异步写失败：不得计入第二轮总桶差值。
+                    vfp::domain::SendToken oldFailure;
+                    oldFailure.flow = contextKey;
+                    oldFailure.runId = firstRunId;
+                    oldFailure.roundId = firstRoundId;
+                    CommunicationNodeBase::recordSendFailure(oldFailure);
+                    return;
+                }
+                vfp::domain::SendToken current;
+                current.flow = contextKey;
+                current.runId = identity.runId;
+                current.roundId = identity.roundId;
+                CommunicationNodeBase::recordSendFailure(current);
+            }
+        }
+    }, Qt::DirectConnection);
+
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    auto first = qvariant_cast<FlowRoundSnapshot>(rounds.at(0).at(0));
+    QVERIFY(first.algorithmPassed);
+    QVERIFY(first.passed);   // 失败在第一轮结束后才迟到，不能改写已冻结的首轮快照
+    QCOMPARE(first.roundResult.runId, firstRunId);
+    QCOMPARE(first.roundResult.roundId, firstRoundId);
+
+    // 模拟第一轮请求在轮末 baseline 推进后才异步失败：身份仍属于第一轮。
+    vfp::domain::SendToken lateFirst;
+    lateFirst.flow = contextKey;
+    lateFirst.runId = firstRunId;
+    lateFirst.roundId = firstRoundId;
+    CommunicationNodeBase::recordSendFailure(lateFirst);
+
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QTRY_COMPARE(rounds.count(), 2);
+    auto second = qvariant_cast<FlowRoundSnapshot>(rounds.at(1).at(0));
+    QVERIFY(second.algorithmPassed);
+    QVERIFY2(second.passed, "第一轮迟到失败不得在第二轮总桶差值中重复记账");
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 contextKey, firstRunId, firstRoundId), 1);
+
+    // 第三轮注入本轮自身失败，必须仍判 NG，不能因改为按轮归属而漏报。
+    QCOMPARE(executor->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(executor->wait(10000));
+    QTRY_COMPARE(rounds.count(), 3);
+    auto third = qvariant_cast<FlowRoundSnapshot>(rounds.at(2).at(0));
+    QVERIFY(third.algorithmPassed);
+    QVERIFY(!third.passed);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 contextKey, third.roundResult.runId, third.roundResult.roundId), 1);
+
+    CommunicationNodeBase::resetRoundSendWriteFailures(contextKey);
+    CommunicationNodeBase::resetSendWriteFailureCount(contextKey);
+    executor->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::sendDestructionAttributesDroppedRequestsToFrozenRound()
+{
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    {
+        SendProbeNode node;
+        vfp::domain::SendToken first{key, QStringLiteral("destroy-run"), 41};
+        vfp::domain::SendToken second{key, QStringLiteral("destroy-run"), 42};
+        QVERIFY(node.requestSend("first", ctx, first));
+        QVERIFY(node.requestSend("second", ctx, second));
+        // 不处理队列事件：节点析构时两笔请求随排队事件丢弃，必须保留各自轮次身份。
+    }
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, QStringLiteral("destroy-run"), 41), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, QStringLiteral("destroy-run"), 42), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+    QCOMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
+    {
+        SendProbeNode completedNode;
+        vfp::domain::SendToken completed{key, QStringLiteral("destroy-run"), 43};
+        QVERIFY(completedNode.requestSend("completed", ctx, completed));
+        QTRY_COMPARE(CommunicationNodeBase::pendingSendCount(key), 0);
+    }
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(key, QStringLiteral("destroy-run"), 43), 0);
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
 void ReliabilityRegressionTest::sendQueueByteBudgetIsReleasedOnDestruction()
