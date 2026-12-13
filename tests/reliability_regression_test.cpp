@@ -30,6 +30,7 @@
 #include "DataObject.h"
 #include "FlowExecutor.h"
 #include "RoundResult.h"
+#include "ProductionCaptureAdapter.h"
 #include "FlowExecutorToken.h"
 #include "FlowScene.h"
 #include "ProjectManager.h"
@@ -143,6 +144,9 @@ private slots:
     }
     void cleanupTestCase() { AppDatabase::instance()->initialize(QString()); }
     void roundSummaryGoesThroughInjectedStoragePort();
+    void executorCapturePortSettlesEachRound();
+    void executorCaptureFailureMakesFinalNg();
+    void executorCaptureBeginFailureSkipsNodes();
     void roundStorageFailureSpillsToDisk();
     void roundStorageAndSpillFailureIsReported();
     void corruptDatabaseFileIsRejectedAndSpilled();
@@ -307,6 +311,205 @@ void ReliabilityRegressionTest::roundSummaryGoesThroughInjectedStoragePort()
 
     ex->setInspectionSink(nullptr);
     ex->setFlowScene(nullptr);
+}
+
+namespace {
+class MemoryRoundSink final : public vfp::ports::IRoundInspectionSink {
+public:
+    bool flushRoundRecords(const vfp::domain::RoundResult &round, const QString &,
+                           const QList<InspectionRecord> &records, QString *) override
+    {
+        rounds.append(round);
+        batches.append(records);
+        return true;
+    }
+    QList<vfp::domain::RoundResult> rounds;
+    QList<QList<InspectionRecord>> batches;
+};
+
+class SimulatedCapturePort final : public vfp::domain::IRoundCapturePort {
+public:
+    SimulatedCapturePort(quint64 expectedFrames, quint64 deliveredFrames)
+        : m_queue(8), m_adapter(m_queue, QStringLiteral("CAM_EXEC")),
+          m_expectedFrames(expectedFrames), m_deliveredFrames(deliveredFrames)
+    {
+    }
+
+    bool beginCaptureRound(const vfp::domain::RoundCaptureContext &context,
+                           QString *detail) override
+    {
+        begins.append(context);
+        vfp::domain::ProductionCaptureAdapter::CaptureContext capture;
+        capture.runId = context.runId;
+        capture.roundId = context.roundId;
+        capture.triggerId = context.roundId * 10;   // 仅模拟触发号，不冒充 GTM/MVS 已分配
+        if (!m_adapter.beginRound(capture)) {
+            if (detail) *detail = QStringLiteral("模拟采集 begin 失败");
+            return false;
+        }
+        m_adapter.setExpectedFrames(m_expectedFrames);
+        for (quint64 i = 0; i < m_deliveredFrames; ++i) {
+            ProductionFrame frame;
+            frame.sequence = ++m_sequence;
+            frame.triggerId = capture.triggerId;
+            frame.runId = capture.runId;
+            frame.roundId = capture.roundId;
+            frame.bytes = QByteArray(4, char(i + 1));
+            if (!m_adapter.acceptFrame(frame))
+                return false;
+        }
+        return true;
+    }
+
+    bool finishCaptureRound(vfp::domain::RoundResult &result) override
+    {
+        const auto settlement = m_adapter.finishRound(result);
+        finishes.append(settlement);
+        return settlement.ok;
+    }
+
+    void cancelCaptureRound() override { ++cancels; }
+
+    QList<vfp::domain::RoundCaptureContext> begins;
+    QList<vfp::domain::ProductionCaptureAdapter::RoundSettlement> finishes;
+    int cancels = 0;
+
+private:
+    ProductionFrameQueue m_queue;
+    vfp::domain::ProductionCaptureAdapter m_adapter;
+    quint64 m_expectedFrames = 1;
+    quint64 m_deliveredFrames = 1;
+    quint64 m_sequence = 0;
+};
+}
+
+void ReliabilityRegressionTest::executorCapturePortSettlesEachRound()
+{
+    FlowScene scene;
+    RoundCounterNode *counter = addCounter(scene, 41);
+    MemoryRoundSink sink;
+    auto capture = std::make_shared<SimulatedCapturePort>(1, 1);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("capture-port"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(capture);
+
+    for (int round = 1; round <= 2; ++round) {
+        QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+        QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(ex->wait(10000));
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(capture->begins.size(), round);
+        QCOMPARE(capture->finishes.size(), round);
+        QCOMPARE(capture->begins.last().roundId, quint64(1));   // 每次 startExecution 都是新 run
+        QCOMPARE(capture->begins.last().runId, sink.rounds.last().runId);
+        QCOMPARE(capture->finishes.last().identityMatched, true);
+        QCOMPARE(capture->finishes.last().ok, true);
+        const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+        QVERIFY(snapshot.algorithmPassed);
+        QVERIFY(snapshot.roundResult.finalPassed);
+        QCOMPARE(sink.rounds.last().roundId, quint64(1));
+        QVERIFY(sink.rounds.last().finalPassed);
+        QCOMPARE(sink.batches.last().last().value, QStringLiteral("OK"));
+    }
+    QCOMPARE(counter->executionSuccess(), true);
+    QCOMPARE(capture->cancels, 0);
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::executorCaptureFailureMakesFinalNg()
+{
+    FlowScene scene;
+    addCounter(scene, 43);
+    MemoryRoundSink sink;
+    auto capture = std::make_shared<SimulatedCapturePort>(2, 1);   // 应到 2，实际 1
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("capture-missing-frame"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(capture);
+
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(finished.count(), 1);
+    QCOMPARE(capture->finishes.size(), 1);
+    QVERIFY(!capture->finishes.first().ok);
+    QCOMPARE(capture->finishes.first().missingFrames, quint64(1));
+
+    const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(snapshot.algorithmPassed);
+    QVERIFY(snapshot.roundResult.passed);
+    QVERIFY(!snapshot.roundResult.finalPassed);
+    QVERIFY(!snapshot.passed);
+    QVERIFY(!snapshot.roundResult.diagnostics.filter(QStringLiteral("少收到有效关联帧")).isEmpty());
+    QCOMPARE(sink.rounds.size(), 1);
+    QVERIFY(sink.rounds.first().passed);   // 采集故障不改写算法/工件判定
+    QVERIFY(!sink.rounds.first().finalPassed);
+    QCOMPARE(sink.batches.first().last().nodeName, kRoundSummaryNodeName);
+    QCOMPARE(sink.batches.first().last().value, QStringLiteral("NG"));
+
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::executorCaptureBeginFailureSkipsNodes()
+{
+    class RejectingCapture final : public vfp::domain::IRoundCapturePort {
+    public:
+        bool beginCaptureRound(const vfp::domain::RoundCaptureContext &,
+                               QString *detail) override
+        {
+            ++begins;
+            if (detail) *detail = QStringLiteral("模拟相机未就绪");
+            return false;
+        }
+        bool finishCaptureRound(vfp::domain::RoundResult &) override
+        {
+            ++finishes;
+            return true;
+        }
+        void cancelCaptureRound() override { ++cancels; }
+        int begins = 0;
+        int finishes = 0;
+        int cancels = 0;
+    };
+
+    FlowScene scene;
+    RoundCounterNode *counter = addCounter(scene, 42);
+    MemoryRoundSink sink;
+    auto capture = std::make_shared<RejectingCapture>();
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("capture-begin-fail"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(capture);
+
+    QSignalSpy errors(ex, &FlowExecutor::executionError);
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_VERIFY(errors.count() >= 1);
+    QTRY_COMPARE(finished.count(), 1);   // 半截轮可发中止快照供 UI 收口，但不写整轮汇总
+    QVERIFY(finished.at(0).at(0).value<FlowRoundSnapshot>().aborted);
+    QCOMPARE(capture->begins, 1);
+    QCOMPARE(capture->finishes, 0);
+    QCOMPARE(capture->cancels, 0);   // 未成功 begin，不得调用 cancel
+    QCOMPARE(sink.rounds.size(), 0);
+    QCOMPARE(counter->getParam(QStringLiteral("result")).toInt(), 0);   // 节点未被调度执行
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
 }
 
 void ReliabilityRegressionTest::roundStorageFailureSpillsToDisk()

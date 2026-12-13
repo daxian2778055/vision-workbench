@@ -1086,6 +1086,46 @@ void FlowExecutor::run()
             m_currentRoundThreadId = nullptr;
         });
 
+        std::shared_ptr<vfp::domain::IRoundCapturePort> capturePort;
+        {
+            QMutexLocker captureLock(&m_capturePortMutex);
+            capturePort = m_roundCapturePort;
+        }
+        bool captureRoundBegun = false;
+        bool roundCanExecute = true;
+        if (capturePort) {
+            vfp::domain::RoundCaptureContext captureContext;
+            captureContext.runId = roundRunId;
+            captureContext.roundId = roundSequence;
+            captureContext.flowName = roundFlowName;
+            QString captureError;
+            bool begun = false;
+            try {
+                begun = capturePort->beginCaptureRound(captureContext, &captureError);
+            } catch (const std::exception &error) {
+                captureError = QStringLiteral("采集轮首端口异常：%1")
+                                   .arg(QString::fromLocal8Bit(error.what()));
+            } catch (...) {
+                captureError = QStringLiteral("采集轮首端口抛出未知异常");
+            }
+            if (!begun) {
+                roundCanExecute = false;
+                m_roundHadFailure = true;
+                m_roundAborted = true;
+                if (captureError.isEmpty())
+                    captureError = QStringLiteral("采集会话未能建立，本轮不继续执行");
+                emit executionError(QStringLiteral("流程 %1：%2").arg(roundFlowName, captureError),
+                                    workerSession);
+            } else {
+                captureRoundBegun = true;
+            }
+        }
+        const auto captureCancelGuard = qScopeGuard([&] {
+            if (captureRoundBegun && capturePort) {
+                try { capturePort->cancelCaptureRound(); } catch (...) {}
+            }
+        });
+
         VFP_EXEC_DEBUG << "Sorted nodes count:" << sortedNodes.size();
 
         // 每轮执行前构建激活集合。计划后端只覆盖无分支 DAG，计划中的每个节点都应按拓扑序
@@ -1142,7 +1182,7 @@ void FlowExecutor::run()
             lastExecuted = n;
         }
 
-        for (int i = 0; i < sortedNodes.size(); i++) {
+        for (int i = 0; roundCanExecute && i < sortedNodes.size(); i++) {
             NodeBase *node = sortedNodes[i];
             // 循环体节点由所属 LoopNode 统一调度执行，主遍历不再重复执行（P3）
             if (m_loopBodyNodes.contains(node)) {
@@ -1283,6 +1323,33 @@ void FlowExecutor::run()
             roundRunId, roundSequence, snapshot.flowName, snapshot.algorithmPassed,
             snapshot.aborted, snapshot.payload, {}, snapshot.moduleVars);
         snapshot.roundResult.executorSequence = executorSequence;
+        if (captureRoundBegun && capturePort) {
+            if (m_roundAborted) {
+                // 人为停止/abandoned：半截流程不做缺帧结算，也不写整轮 OK 汇总。
+                try { capturePort->cancelCaptureRound(); } catch (...) {}
+                captureRoundBegun = false;
+            } else {
+                bool captureHealthy = false;
+                try {
+                    captureHealthy = capturePort->finishCaptureRound(snapshot.roundResult);
+                } catch (const std::exception &error) {
+                    snapshot.roundResult.diagnostics.append(
+                        QStringLiteral("采集轮末端口异常：%1")
+                            .arg(QString::fromLocal8Bit(error.what())));
+                } catch (...) {
+                    snapshot.roundResult.diagnostics.append(
+                        QStringLiteral("采集轮末端口抛出未知异常"));
+                }
+                if (!captureHealthy) {
+                    snapshot.roundResult.finalPassed = false;
+                    m_roundHadFailure = true;
+                }
+                captureRoundBegun = false;   // finish 已结束会话，作用域守卫不得再 cancel
+            }
+        }
+        // 输出端口在发送排空之前消费同一份结果：先给当前执行/采集判定，
+        // 轮末发送结算后再用包含通信失败的最终值更新汇总与快照。
+        snapshot.roundResult.finalPassed = !m_roundHadFailure && !m_roundAborted;
         RoundReportHandler reportHandler;
         QVector<std::shared_ptr<vfp::domain::IRoundOutputPort>> outputPorts;
         {

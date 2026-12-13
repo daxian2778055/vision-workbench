@@ -1,11 +1,13 @@
 // OP-041：生产 FIFO 纯数据契约。无相机/SDK/UI 依赖。
 #include <QtTest/QtTest>
 
-#include "ProductionFrameQueue.h"
+#include "ProductionCaptureAdapter.h"
 #include "LatestFrameQueue.h"
+#include "RoundSummaryRecord.h"
 
 #include <atomic>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -39,6 +41,14 @@ private slots:
     void previewAndProductionAreIndependent();
     void closeDrainsAndRejectsUntilReopen();
     void closeWhileProducerInFlightRejects();
+    void closedRejectionForbidsOk();
+    void closeReopenInvalidatesPreviousRoundBaseline();
+    void captureRoundAssociatesFramesAndKeepsFinalPassed();
+    void captureFaultsForbidRoundOk();
+    void captureRejectsLateCrossRoundFrames();
+    void freeRunningSequenceGapIsNotTriggerLoss();
+    void concurrentCallbacksPreserveConservation();
+    void closeRacingAtEnqueueIsRejectedWithoutDelivery();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -325,6 +335,419 @@ void ProductionFrameQueueTest::capacityIsBoundedAndClearResets()
     QCOMPARE(cleared.sdkLostPackets, quint64(0));
     QCOMPARE(cleared.depth, 0);
     QVERIFY(oversized.push(frame(1, 0)));   // clear 后帧号基线也重置
+}
+
+void ProductionFrameQueueTest::closedRejectionForbidsOk()
+{
+    // 关闭期间的迟到回调不是“没有帧”：它被拒绝后必须显式失败，不能让旧轮以空队列报 OK。
+    ProductionFrameQueue queue(2);
+    queue.close();
+    const auto before = queue.stats();   // 关闭动作本身另由跨会话用例判定基线失效
+    QVERIFY(!queue.push(frame(1, 1)));
+    queue.close();   // 重复关闭保持幂等，不得用新纪元掩盖这次关闭期拒绝
+
+    const auto health = queue.roundHealthSince(before);
+    QVERIFY(health.baselineValid);
+    QVERIFY(!health.ok);
+    QCOMPARE(health.rejected, quint64(1));
+    QCOMPARE(health.gaps, quint64(0));
+    QCOMPARE(health.duplicates, quint64(0));
+}
+
+void ProductionFrameQueueTest::closeReopenInvalidatesPreviousRoundBaseline()
+{
+    // 停止/重开建立新的采集会话。主动关闭本身不伪装成丢件，但旧轮快照不得跨会话
+    // 与新统计继续做差；即使关闭期间没有任何迟到帧，也必须判 baselineValid=false。
+    ProductionFrameQueue queue(2);
+    QVERIFY(queue.push(frame(10, 1)));
+    const auto beforeClose = queue.stats();
+    const quint64 oldGeneration = beforeClose.generation;
+
+    queue.close();
+    QCOMPARE(queue.stats().generation, oldGeneration + 1);
+    const auto closedHealth = queue.roundHealthSince(beforeClose);
+    QVERIFY(!closedHealth.baselineValid);
+    QVERIFY(!closedHealth.ok);
+
+    const auto beforeReopen = queue.stats();
+    queue.open();
+    QCOMPARE(queue.stats().generation, oldGeneration + 2);
+    const auto reopenedHealth = queue.roundHealthSince(beforeReopen);
+    QVERIFY(!reopenedHealth.baselineValid);
+    QVERIFY(!reopenedHealth.ok);
+    queue.open();   // 重复 open 不改变会话纪元，也不让随后的新基线失效
+    QCOMPARE(queue.stats().generation, oldGeneration + 2);
+
+    // 新会话只接受新基线；帧号从 100 开始也不得与关闭前的 10 拼成缺口。
+    const auto freshBefore = queue.stats();
+    QVERIFY(queue.push(frame(100, 2)));
+    QCOMPARE(queue.stats().gaps, quint64(0));
+    const auto fresh = queue.roundHealthSince(freshBefore);
+    QVERIFY(fresh.baselineValid);
+    QVERIFY(fresh.ok);
+}
+
+void ProductionFrameQueueTest::captureRoundAssociatesFramesAndKeepsFinalPassed()
+{
+    ProductionFrameQueue queue(4);
+    vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_SIM"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext context;
+    context.runId = QStringLiteral("RUN_A");
+    context.roundId = 7;
+    context.triggerId = 70;
+    QVERIFY(capture.beginRound(context));
+    capture.setExpectedFrames(2);
+
+    ProductionFrame first = frame(101, 70);
+    first.runId = context.runId;
+    first.roundId = context.roundId;
+    ProductionFrame second = frame(102, 70);
+    second.runId = context.runId;
+    second.roundId = context.roundId;
+    QVERIFY(capture.acceptFrame(first));
+    QVERIFY(capture.acceptFrame(second));
+
+    ProductionFrame out;
+    QVERIFY(capture.takeFrame(&out));
+    QCOMPARE(out.sequence, quint64(101));
+    QCOMPARE(out.runId, context.runId);
+    QVERIFY(capture.takeFrame(&out));
+    QCOMPARE(out.sequence, quint64(102));
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    const auto settlement = capture.finishRound(result);
+    QVERIFY(settlement.ok);
+    QVERIFY(settlement.acceptedBaseline);
+    QVERIFY(settlement.identityMatched);
+    QCOMPARE(settlement.missingFrames, quint64(0));
+    QVERIFY(result.finalPassed);
+    QVERIFY(result.diagnostics.isEmpty());
+    QCOMPARE(vfp::domain::roundSummaryRecord(result).passed, true);
+    QCOMPARE(vfp::domain::roundSummaryRecord(result).value, QStringLiteral("OK"));
+
+    // 工件 NG 不能因采集链正常而被改写为 OK；采集适配器只增加失败，不负责翻盘。
+    QVERIFY(capture.beginRound(context));
+    result.roundId = context.roundId;
+    result.passed = false;
+    result.finalPassed = false;
+    ProductionFrame next = first;
+    next.sequence = 103;   // 同一采集会话跨轮帧号继续递增，不能复用上一轮 101
+    capture.setExpectedFrames(1);
+    QVERIFY(capture.acceptFrame(next));
+    const auto ngSettlement = capture.finishRound(result);
+    QVERIFY(ngSettlement.ok);
+    QVERIFY(!result.passed);
+    QVERIFY(!result.finalPassed);
+    QCOMPARE(vfp::domain::roundSummaryRecord(result).value, QStringLiteral("NG"));
+}
+
+void ProductionFrameQueueTest::captureFaultsForbidRoundOk()
+{
+    struct FaultCase {
+        QString name;
+        int expectedFrames;
+        QVector<ProductionFrame> frames;
+        quint64 sdkLost = 0;
+        QString diagnosticPart;
+    };
+
+    const auto makeFrame = [](quint64 sequence, quint64 trigger, quint64 round = 7) {
+        ProductionFrame f = frame(sequence, trigger);
+        f.runId = QStringLiteral("RUN_A");
+        f.roundId = round;
+        return f;
+    };
+
+    QVector<FaultCase> cases;
+    cases.push_back({QStringLiteral("missing"), 2, {makeFrame(1, 70)}, 0,
+                     QStringLiteral("少收到有效关联帧 1 帧")});
+    cases.push_back({QStringLiteral("gap"), 2, {makeFrame(1, 70), makeFrame(3, 70)}, 0,
+                     QStringLiteral("前向缺口 1 帧")});
+    cases.push_back({QStringLiteral("duplicate"), 2, {makeFrame(1, 70), makeFrame(1, 70)}, 0,
+                     QStringLiteral("重复或回退 1 次")});
+    cases.push_back({QStringLiteral("wrong-trigger"), 1, {makeFrame(1, 71)}, 0,
+                     QStringLiteral("错关联 1 次")});
+    cases.push_back({QStringLiteral("sdk-loss"), 1, {makeFrame(1, 70)}, 2,
+                     QStringLiteral("SDK 显式丢包 2 帧")});
+
+    for (const FaultCase &testCase : cases) {
+        ProductionFrameQueue queue(4);
+        vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_SIM"));
+        vfp::domain::ProductionCaptureAdapter::CaptureContext context;
+        context.runId = QStringLiteral("RUN_A");
+        context.roundId = 7;
+        context.triggerId = 70;
+        QVERIFY2(capture.beginRound(context), qPrintable(testCase.name));
+        capture.setExpectedFrames(quint64(testCase.expectedFrames));
+        for (const ProductionFrame &f : testCase.frames)
+            capture.acceptFrame(f);
+        if (testCase.sdkLost > 0)
+            queue.noteSdkLostPackets(testCase.sdkLost);
+
+        vfp::domain::RoundResult result;
+        result.runId = context.runId;
+        result.roundId = context.roundId;
+        result.passed = true;
+        result.finalPassed = true;
+        const auto settlement = capture.finishRound(result);
+        QVERIFY2(!settlement.ok, qPrintable(testCase.name));
+        QVERIFY2(!result.finalPassed, qPrintable(testCase.name));
+        QVERIFY2(result.passed, qPrintable(testCase.name));   // 采集故障不改写工件算法值
+        QVERIFY2(!result.diagnostics.filter(testCase.diagnosticPart).isEmpty(),
+                 qPrintable(testCase.name + QStringLiteral(": ")
+                            + result.diagnostics.join(QLatin1Char(';'))));
+        QCOMPARE(vfp::domain::roundSummaryRecord(result).passed, false);
+        QCOMPARE(vfp::domain::roundSummaryRecord(result).value, QStringLiteral("NG"));
+    }
+
+    // 容量 1 + 两帧：第二帧满拒绝，不得覆盖第一帧或仍报 OK。
+    ProductionFrameQueue fullQueue(1);
+    vfp::domain::ProductionCaptureAdapter fullCapture(fullQueue, QStringLiteral("CAM_FULL"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext fullContext;
+    fullContext.runId = QStringLiteral("RUN_A");
+    fullContext.roundId = 7;
+    fullContext.triggerId = 70;
+    QVERIFY(fullCapture.beginRound(fullContext));
+    fullCapture.setExpectedFrames(2);
+    QVERIFY(fullCapture.acceptFrame(makeFrame(1, 70)));
+    QVERIFY(!fullCapture.acceptFrame(makeFrame(2, 70)));
+    vfp::domain::RoundResult fullResult;
+    fullResult.runId = fullContext.runId;
+    fullResult.roundId = fullContext.roundId;
+    fullResult.passed = true;
+    fullResult.finalPassed = true;
+    const auto fullSettlement = fullCapture.finishRound(fullResult);
+    QVERIFY(!fullSettlement.ok);
+    QCOMPARE(fullSettlement.rejected, quint64(1));
+    QVERIFY(!fullResult.finalPassed);
+    ProductionFrame kept;
+    QVERIFY(fullQueue.take(&kept));
+    QCOMPARE(kept.sequence, quint64(1));
+
+    // 硬触发后未声明应到帧数：即使队列为空，也不能把“没有帧”当成健康轮。
+    ProductionFrameQueue unplannedQueue(2);
+    vfp::domain::ProductionCaptureAdapter unplanned(unplannedQueue, QStringLiteral("CAM_PLAN"));
+    QVERIFY(unplanned.beginRound(fullContext));
+    vfp::domain::RoundResult unplannedResult;
+    unplannedResult.runId = fullContext.runId;
+    unplannedResult.roundId = fullContext.roundId;
+    unplannedResult.finalPassed = true;
+    const auto unplannedSettlement = unplanned.finishRound(unplannedResult);
+    QVERIFY(!unplannedSettlement.ok);
+    QVERIFY(!unplannedResult.finalPassed);
+    QVERIFY(!unplannedResult.diagnostics.filter(QStringLiteral("未声明有效的应到帧数")).isEmpty());
+}
+
+void ProductionFrameQueueTest::captureRejectsLateCrossRoundFrames()
+{
+    ProductionFrameQueue queue(4);
+    vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_SIM"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext first;
+    first.runId = QStringLiteral("RUN_A");
+    first.roundId = 1;
+    first.triggerId = 10;
+    QVERIFY(capture.beginRound(first));
+    capture.setExpectedFrames(1);
+
+    ProductionFrame lateOtherRun = frame(1, 10);
+    lateOtherRun.runId = QStringLiteral("RUN_OLD");
+    lateOtherRun.roundId = 1;
+    ProductionFrame lateOtherRound = lateOtherRun;
+    lateOtherRound.runId = first.runId;
+    lateOtherRound.roundId = 99;   // 明确属于另一轮，而不是未知 roundId=0
+    QVERIFY(!capture.acceptFrame(lateOtherRun));
+    QVERIFY(!capture.acceptFrame(lateOtherRound));
+    ProductionFrame firstCurrent = frame(1, 10);
+    firstCurrent.runId = first.runId;
+    firstCurrent.roundId = first.roundId;
+    QVERIFY(capture.acceptFrame(firstCurrent));
+
+    vfp::domain::RoundResult firstResult;
+    firstResult.runId = first.runId;
+    firstResult.roundId = first.roundId;
+    firstResult.passed = true;
+    firstResult.finalPassed = true;
+    const auto firstSettlement = capture.finishRound(firstResult);
+    QVERIFY(firstSettlement.ok);   // 已确认属于其他轮的迟到帧不得污染当前轮
+    QCOMPARE(firstSettlement.staleLateFrames, quint64(2));
+    QCOMPARE(firstSettlement.wrongAssociation, quint64(0));
+
+    vfp::domain::ProductionCaptureAdapter::CaptureContext second = first;
+    second.roundId = 2;
+    second.triggerId = 20;
+    QVERIFY(capture.beginRound(second));
+    capture.setExpectedFrames(1);
+    ProductionFrame stale = frame(2, 10);
+    stale.runId = first.runId;
+    stale.roundId = first.roundId;
+    QVERIFY(!capture.acceptFrame(stale));   // 上一轮迟到回调不得写入第二轮队列
+    ProductionFrame current = frame(3, 20);
+    current.runId = second.runId;
+    current.roundId = second.roundId;
+    QVERIFY(capture.acceptFrame(current));
+
+    vfp::domain::RoundResult secondResult;
+    secondResult.runId = second.runId;
+    secondResult.roundId = second.roundId;
+    secondResult.passed = true;
+    secondResult.finalPassed = true;
+    const auto secondSettlement = capture.finishRound(secondResult);
+    QVERIFY(secondSettlement.ok);   // 上一轮迟到帧被隔离并计数，但不判坏第二轮
+    QCOMPARE(secondSettlement.staleLateFrames, quint64(1));
+    QCOMPARE(secondSettlement.wrongAssociation, quint64(0));
+    QCOMPARE(queue.stats().pushed, quint64(2));
+
+    // 结果身份与采集轮次不一致时，不允许把采集健康结算到另一轮。
+    QVERIFY(capture.beginRound(second));
+    capture.setExpectedFrames(1);
+    vfp::domain::RoundResult mismatched = secondResult;
+    mismatched.roundId = 99;
+    const auto mismatchSettlement = capture.finishRound(mismatched);
+    QVERIFY(!mismatchSettlement.identityMatched);
+    QVERIFY(!mismatchSettlement.ok);
+    QVERIFY(!mismatched.finalPassed);
+}
+
+void ProductionFrameQueueTest::freeRunningSequenceGapIsNotTriggerLoss()
+{
+    ProductionFrameQueue queue(4);
+    vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_FREE"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext context;
+    context.runId = QStringLiteral("RUN_A");
+    context.roundId = 3;
+    context.requireTriggerAssociation = false;
+    QVERIFY(capture.beginRound(context));
+
+    ProductionFrame f1 = frame(50, 0);
+    f1.runId = context.runId;
+    f1.roundId = context.roundId;
+    ProductionFrame f2 = frame(58, 0);   // 自由运行跳号不能直接解释为触发丢件
+    f2.runId = context.runId;
+    f2.roundId = context.roundId;
+    QVERIFY(capture.acceptFrame(f1));
+    QVERIFY(capture.acceptFrame(f2));
+    QCOMPARE(queue.stats().gaps, quint64(7));
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    const auto settlement = capture.finishRound(result);
+    QVERIFY(settlement.ok);
+    QVERIFY(result.finalPassed);
+}
+
+void ProductionFrameQueueTest::concurrentCallbacksPreserveConservation()
+{
+    constexpr int kProducerCount = 4;
+    constexpr int kFramesPerProducer = 250;
+    ProductionFrameQueue queue(64);
+    vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_MT"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext context;
+    context.runId = QStringLiteral("RUN_MT");
+    context.roundId = 1;
+    context.triggerId = 1;
+    QVERIFY(capture.beginRound(context));
+    capture.setExpectedFrames(kProducerCount * kFramesPerProducer);
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> producers;
+    for (int producer = 0; producer < kProducerCount; ++producer) {
+        producers.emplace_back([&, producer] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (int i = 0; i < kFramesPerProducer; ++i) {
+                // 每个生产者使用独立号段，避免把并发乱序误算成缺口/重复；
+                // 本用例只验证适配器计数与 FIFO 守恒，不模拟 SDK 全局帧号。
+                ProductionFrame f = frame(quint64(producer * 10000 + i + 1), 1);
+                f.runId = context.runId;
+                f.roundId = context.roundId;
+                capture.acceptFrame(f);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != kProducerCount)
+        std::this_thread::yield();
+    start.store(true, std::memory_order_release);
+    for (auto &producer : producers)
+        producer.join();
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    const auto settlement = capture.finishRound(result);
+    QVERIFY(!settlement.ok);   // 满队列/并发乱序显式判坏，不得因线程安全而吞掉生产异常
+    QVERIFY(!result.finalPassed);
+    QCOMPARE(settlement.missingFrames, quint64(0));   // 被拒绝帧已经到达，不重复算缺帧
+    QCOMPARE(queue.stats().pushed, quint64(64));
+    QCOMPARE(queue.stats().rejectedFull,
+             quint64(kProducerCount * kFramesPerProducer - 64));
+    QCOMPARE(queue.stats().pushed + queue.stats().rejectedFull,
+             quint64(kProducerCount * kFramesPerProducer));
+    QCOMPARE(queue.stats().depth, 64);   // 容量上限生效，旧帧未被覆盖
+}
+
+void ProductionFrameQueueTest::closeRacingAtEnqueueIsRejectedWithoutDelivery()
+{
+    class BlockingQueue final : public ProductionFrameQueue {
+    public:
+        using ProductionFrameQueue::ProductionFrameQueue;
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        bool push(const ProductionFrame &f) override
+        {
+            entered.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            return ProductionFrameQueue::push(f);
+        }
+    } queue(4);
+
+    vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_CLOSE"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext context;
+    context.runId = QStringLiteral("RUN_CLOSE");
+    context.roundId = 1;
+    context.triggerId = 1;
+    QVERIFY(capture.beginRound(context));
+    ProductionFrame f = frame(1, 1);
+    f.runId = context.runId;
+    f.roundId = context.roundId;
+
+    std::atomic<bool> accepted{true};
+    std::thread callback([&] {
+        accepted.store(capture.acceptFrame(f), std::memory_order_release);
+    });
+    while (!queue.entered.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    // 回调已通过适配器身份检查并进入入队边界；此时 close 排空并关闭队列。
+    queue.close();
+    queue.release.store(true, std::memory_order_release);
+    callback.join();
+    QVERIFY(!accepted.load(std::memory_order_acquire));
+    QCOMPARE(queue.stats().depth, 0);
+    QCOMPARE(queue.stats().pushed, quint64(0));
+    QCOMPARE(queue.stats().rejectedClosed, quint64(1));
+    ProductionFrame out;
+    QVERIFY(!queue.take(&out));
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.finalPassed = true;
+    const auto settlement = capture.finishRound(result);
+    QVERIFY(!settlement.ok);   // close 推进纪元，旧轮基线必须失效，不能假 OK
+    QVERIFY(!settlement.acceptedBaseline);
+    QVERIFY(!result.finalPassed);
 }
 
 QTEST_MAIN(ProductionFrameQueueTest)

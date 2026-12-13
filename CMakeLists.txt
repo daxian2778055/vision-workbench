@@ -589,6 +589,9 @@ set(HEADERS
     include/ExecutionPlan.h
     include/PlanNodeFactory.h
     include/RoundResult.h
+    include/RoundCapturePort.h
+    include/ProductionFrameQueue.h
+    include/ProductionCaptureAdapter.h
     include/RoundResultOutput.h
     include/CommunicationRoundOutputPort.h
     include/RoundSummaryRecord.h
@@ -1727,12 +1730,30 @@ if(MSVC)
                   RegisterValueParseTest NodeStateBodyTest FinsTest LatestFrameQueueTest)
     if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
         # path_list_prepend 由 CMake 负责插入并处理平台路径分隔符，避免在
-        # ENVIRONMENT 值里嵌套分号导致列表被错误拆分
+        # ENVIRONMENT 值里嵌套分号导致列表被错误拆分。
         set_tests_properties(${VFP_TESTS} PROPERTIES
             ENVIRONMENT "QT_PLUGIN_PATH=${VFP_DEPLOY_DIR}"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${VFP_DEPLOY_DIR}")
+        if(EXISTS "${HALCON_ROOT}/bin/x64-win64")
+            # 本机 A/B：dist 前置时 HALCON 加载器在依赖初始化阶段反复 Access violation，
+            # 大量 vfp_core 测试在创建结果文件前退出；官方 bin 前置后同一 NodeCoreTest
+            # 91/91、CommWritebackTest 92/92、OpencvNodesTest 通过。只调整 CTest 进程
+            # 搜索顺序，不改产品部署；未安装 HALCON 的便携测试环境仍只使用 dist。
+            # GUI/特殊套件不在 VFP_TESTS 清单中，故对当前目录全部测试追加，并保留它们
+            # 已有的 Qt/OpenCV PATH 项；最后追加的 HALCON 项在最终 PATH 中最靠前。
+            get_property(_vfp_all_tests DIRECTORY PROPERTY TESTS)
+            if(_vfp_all_tests)
+                set_property(TEST ${_vfp_all_tests} APPEND PROPERTY
+                    ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:${HALCON_ROOT}/bin/x64-win64")
+            endif()
+        endif()
     else()
+        set(_vfp_test_path "${VFP_DEPLOY_DIR}")
+        if(EXISTS "${HALCON_ROOT}/bin/x64-win64")
+            set(_vfp_test_path "${HALCON_ROOT}/bin/x64-win64;${_vfp_test_path}")
+        endif()
         set_tests_properties(${VFP_TESTS} PROPERTIES
-            ENVIRONMENT "QT_PLUGIN_PATH=${VFP_DEPLOY_DIR};PATH=${VFP_DEPLOY_DIR}")
+            ENVIRONMENT "QT_PLUGIN_PATH=${VFP_DEPLOY_DIR};PATH=${_vfp_test_path}")
     endif()
 endif()

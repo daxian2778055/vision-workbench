@@ -6,6 +6,7 @@
 // 当前不接入 MVS 采图回调；触发号/轮次/SDK 帧号的关联由后续采集适配层负责。
 
 #include <QByteArray>
+#include <QString>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QVector>
@@ -16,6 +17,7 @@ struct ProductionFrame {
     quint64 sequence = 0;      ///< SDK/采集层帧号；0 是否合法由适配层约定，本类只比较顺序
     quint64 triggerId = 0;     ///< 可选触发关联；0 表示尚未关联，不在本类伪造触发号
     quint64 roundId = 0;       ///< 可选轮次关联；0 表示尚未关联，由采集适配层按触发上下文填写
+    QString runId;             ///< 可选运行会话身份；与 roundId 一起防止跨 run 晚回调串轮
     QByteArray bytes;          ///< 自有帧缓冲，入队时随值移动/复制，不共享 SDK 缓冲所有权
     int width = 0;
     int height = 0;
@@ -30,7 +32,7 @@ public:
         quint64 pushed = 0;       ///< 成功入队帧数
         quint64 taken = 0;        ///< 成功取出帧数
         quint64 rejectedFull = 0; ///< 队列满而拒绝的新帧数（不得当作已采集待处理）
-        quint64 rejectedClosed = 0; ///< 关闭期间拒绝的新帧数（采集已停止，不得静默接受）
+        quint64 rejectedClosed = 0; ///< 关闭期间拒绝的新帧数；计入 roundHealth 的 rejected，不得静默报 OK
         quint64 gaps = 0;         ///< 与上一已见帧号（含被拒绝的）之间的前向缺口，不重复计拒绝帧
         quint64 duplicates = 0;   ///< 重复/回退帧号次数
         quint64 sdkLostPackets = 0;
@@ -44,9 +46,11 @@ public:
     {
         m_frames.reserve(m_capacity);
     }
+    virtual ~ProductionFrameQueue() = default;   // 允许测试派生；禁止经基类裸删除派生对象的 UB
 
     /// 满队列返回 false 且不覆盖旧帧；调用方必须把 false 转成显式生产异常。
-    bool push(const ProductionFrame &frame)
+    /// virtual 仅供模拟采集源在入队边界注入受控调度/close 竞争；生产调用直接走本实现。
+    virtual bool push(const ProductionFrame &frame)
     {
         QMutexLocker locker(&m_mutex);
         if (m_closed) {
@@ -107,14 +111,14 @@ public:
         m_stats.sdkLostPackets += count;
     }
 
-    /// 轮内帧健康：与轮首快照做差。任一满拒绝/缺口/重复/SDK 丢包都不得判 OK。
+    /// 轮内帧健康：与轮首快照做差。任一满拒绝/关闭期拒绝/缺口/重复/SDK 丢包都不得判 OK。
     /// 供采集适配层在轮末决定本轮判定；本类不接入执行器，也不改写 passed。
     struct RoundFrameHealth {
         /// since 与当前统计是否属于同一纪元。clear() 会归零累计计数，
         /// 旧快照不能继续做无符号差值；失效时 ok 必为 false。
         bool baselineValid = true;
         bool ok = false;
-        quint64 rejected = 0;
+        quint64 rejected = 0;   ///< 满队列拒绝与关闭期拒绝之和
         quint64 gaps = 0;
         quint64 duplicates = 0;
         quint64 sdkLost = 0;
@@ -125,6 +129,7 @@ public:
         RoundFrameHealth health;
         if (since.generation != m_statsGeneration
             || m_stats.rejectedFull < since.rejectedFull
+            || m_stats.rejectedClosed < since.rejectedClosed
             || m_stats.gaps < since.gaps
             || m_stats.duplicates < since.duplicates
             || m_stats.sdkLostPackets < since.sdkLostPackets) {
@@ -132,7 +137,8 @@ public:
             health.ok = false;
             return health;
         }
-        health.rejected = m_stats.rejectedFull - since.rejectedFull;
+        health.rejected = (m_stats.rejectedFull - since.rejectedFull)
+                        + (m_stats.rejectedClosed - since.rejectedClosed);
         health.gaps = m_stats.gaps - since.gaps;
         health.duplicates = m_stats.duplicates - since.duplicates;
         health.sdkLost = m_stats.sdkLostPackets - since.sdkLostPackets;
@@ -150,11 +156,28 @@ public:
         return snapshot;
     }
 
+    /// 开始一轮新的采集观测：原子取得累计统计快照并重置“上一已见帧号”。
+    /// 累计 gaps/duplicates 不清零，旧轮差值不受影响；本轮首帧不与上一轮末帧
+    /// 拼接跨轮缺口，旧轮迟到帧被适配层隔离后也不会造成虚假的本轮跳号。
+    Stats beginRoundMeasurement()
+    {
+        QMutexLocker locker(&m_mutex);
+        m_hasSeen = false;
+        m_lastSeenSequence = 0;
+        Stats snapshot = m_stats;
+        snapshot.depth = m_frames.size();
+        snapshot.generation = m_statsGeneration;
+        return snapshot;
+    }
+
     /// 关闭采集：排空待处理帧并拒绝后续入队/取出，直到 open()。
+    /// 真实的开→关切换推进统计纪元，使旧轮基线显式失效；重复 close 不推进。
     /// 新会话从 open() 后重新建立帧号基线，不把跨会话帧号差算成缺口。
     void close()
     {
         QMutexLocker locker(&m_mutex);
+        if (!m_closed)
+            ++m_statsGeneration;
         m_closed = true;
         m_frames.clear();
         m_lastSequence = 0;
@@ -162,9 +185,12 @@ public:
         m_hasSeen = false;
         m_stats.depth = 0;
     }
+    /// 真实的关→开切换同样推进纪元：关闭前的轮首快照不能与新会话继续做差。
     void open()
     {
         QMutexLocker locker(&m_mutex);
+        if (m_closed)
+            ++m_statsGeneration;
         m_closed = false;
     }
     bool isClosed() const

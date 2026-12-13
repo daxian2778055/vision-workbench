@@ -1,7 +1,8 @@
 #pragma once
 
 #include "InspectionRecord.h"   // 待落库的结果缓冲按值存放（瘦头：不再把 QtSql 牵进执行器）
-#include "RoundResult.h"        // OP-022：轮末冻结的纯值结果（vfp_domain，仅 QtCore）
+#include "RoundResult.h"             // OP-022：轮末冻结的纯值结果（vfp_domain，仅 QtCore）
+#include "RoundCapturePort.h"        // OP-041：受控采集会话边界
 #include "RoundResultOutput.h"  // OP-022：轮末持久化端口
 
 #include <QObject>
@@ -98,6 +99,13 @@ public:
     /// OP-022：注入轮末记录持久化端口；空指针恢复默认 AppDatabase 适配器。
     /// 必须在 worker 启动前设置；端口实现由应用层持有，执行器不管理其生命周期。
     void setInspectionSink(vfp::ports::IRoundInspectionSink *sink) { m_inspectionSink = sink; }
+
+    /// OP-041：注入受控采集会话端口；空指针关闭本轮采集结算。必须在 worker 启动前设置，
+    /// 端口实现由应用层持有，shared_ptr 仅保证本轮调用期间端口对象存活。
+    void setRoundCapturePort(std::shared_ptr<vfp::domain::IRoundCapturePort> port) {
+        QMutexLocker locker(&m_capturePortMutex);
+        m_roundCapturePort = std::move(port);
+    }
 
     /// 落库失败兜底（2026-10-30 r19 P1-1）：批次绝不静默丢——重试后仍失败就落 JSONL。
     /// 落盘路径与库同目录（inspection-spill.jsonl），现场可直接发回开发。
@@ -611,6 +619,8 @@ private:
     quint64 m_currentRoundId = 0;
     Qt::HANDLE m_currentRoundThreadId = nullptr;
     QMutex m_reportHandlerMutex;
+    QMutex m_capturePortMutex;
+    std::shared_ptr<vfp::domain::IRoundCapturePort> m_roundCapturePort;
     RoundReportHandler m_roundReportHandler;
     /// OP-022：轮末输出端口；非空时轮末只走它（与 handler 不并行，单副作用入口）。
     QVector<std::shared_ptr<vfp::domain::IRoundOutputPort>> m_roundOutputPorts;

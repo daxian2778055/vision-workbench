@@ -518,7 +518,10 @@ M1_DOMAIN_HEADERS = [
     os.path.join("include", "GraphDocument.h"),
     os.path.join("include", "ExecutionPlan.h"),
     os.path.join("include", "RoundResult.h"),
+    os.path.join("include", "RoundCapturePort.h"),
     os.path.join("include", "RoundSummaryRecord.h"),
+    os.path.join("include", "ProductionFrameQueue.h"),
+    os.path.join("include", "ProductionCaptureAdapter.h"),
 ]
 M1_GUI_INCLUDE_RX = re.compile(
     r'^\s*#include\s*[<"](?:[A-Za-z_][\w]*/)*(?:QWidget|QGraphicsScene|QGraphicsView|'
