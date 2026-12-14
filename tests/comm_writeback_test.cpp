@@ -257,11 +257,14 @@ private slots:
     void modbusStaleClientReplyCannotConsumeNewConnectionPending();
     void modbusStaleCoilReplyIsIgnoredAfterReconnect();
     void modbusStaleVerifyReplyIsIgnoredAfterReconnect();
+    void plcReadErrorReplyClearsPending();
+    void modbusReadErrorReplyClearsPending();
 
 private:
     void verifyDuplicateFinishedIsolation(const QString &protocol);
     void verifyFailedReadDispatchRollback(const QString &protocol);
     void verifyStaleClientReplyIsolation(const QString &protocol);
+    void verifyReadErrorReplyClearsPending(const QString &protocol);
 };
 
 void CommWritebackTest::testSendDataReachesSimulatedPlc()
@@ -5923,6 +5926,99 @@ void CommWritebackTest::modbusStaleVerifyReplyIsIgnoredAfterReconnect()
     QVERIFY2(errSpy.isEmpty(),
              errSpy.isEmpty() ? "" : qPrintable(errSpy.last().at(0).toString()));
     retainFilter.release();
+}
+
+void CommWritebackTest::verifyReadErrorReplyClearsPending(const QString &protocol)
+{
+    // 读回执带协议异常（Modbus exception）也是“这一笔结束了”：
+    // pending 必须移除，否则轮询入口的 !isEmpty 检查会让读取永久冻结。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int requestCount = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    if (request.size() < 12 || request.at(7) != 0x03)
+                        continue;
+                    ++requestCount;
+                    QByteArray response = request.left(6);
+                    response.append(request.at(6));   // unit
+                    if (requestCount == 1) {
+                        response[4] = 0;
+                        response[5] = 3;              // unit + 功能码 + 异常码
+                        response.append(char(0x83));  // 0x03 | 0x80：异常回执
+                        response.append(char(0x02));  // 非法数据地址
+                    } else {
+                        response[4] = 0;
+                        response[5] = 5;              // unit + 功能码 + 字节数 + 2 字节数据
+                        response.append(char(0x03));
+                        response.append(char(0x02));
+                        response.append(char(0x00));
+                        response.append(char(84));
+                    }
+                    peer->write(response);
+                    peer->flush();
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("READ_ERR_%1").arg(protocol);
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 50);
+    QVERIFY(cm->addDevice(deviceName, protocol, config));
+    CommunicationNodeBase *base = cm->deviceNode(deviceName);
+    QVERIFY(base != nullptr);
+    auto *plc = qobject_cast<PlcCommNode *>(base);
+    auto *modbus = qobject_cast<ModbusNode *>(base);
+    QVERIFY(plc || modbus);
+
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("Read");
+    reg.enabled = true;
+    if (plc)
+        plc->setRegisters({reg});
+    else
+        modbus->setRegisters({reg});
+
+    QSignalSpy errSpy(base, &CommunicationNodeBase::communicationError);
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(base->isConnected());
+
+    // 第一笔异常回执被上报；pending 清理后第二笔轮询必须发出并成功写入 84。
+    QTRY_COMPARE_WITH_TIMEOUT(requestCount, 2, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        plc ? plc->registers().first().currentValue : modbus->registers().first().currentValue,
+        84.0, 5000);
+    QVERIFY2(errSpy.count() >= 1, "协议异常必须上报，不能静默");
+}
+
+void CommWritebackTest::plcReadErrorReplyClearsPending()
+{
+    verifyReadErrorReplyClearsPending(QStringLiteral("PLC"));
+}
+
+void CommWritebackTest::modbusReadErrorReplyClearsPending()
+{
+    verifyReadErrorReplyClearsPending(QStringLiteral("Modbus"));
 }
 
 QTEST_MAIN(CommWritebackTest)

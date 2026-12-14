@@ -139,6 +139,8 @@ private slots:
 
     // r19 P2：feature_samples 原先不在保留清理的表里，BLOB 只涨不消
     void purgeAlsoCoversFeatureSamples();
+    void testFailedInitializeIsFailClosedAndRecoverable();
+    void testCommittedDataSurvivesWalSnapshotWithoutCleanClose();
 
 private:
     QTemporaryDir m_tempDir;
@@ -1608,6 +1610,51 @@ void DatabaseTest::testOperationLogUserFilterPushedDown()
     QVERIFY2(only.size() < all.size(), "用户过滤须下推到 SQL，不能先截断再内存过滤");
     for (const OperationLogRecord &r : only)
         QCOMPARE(r.user, QStringLiteral("audit_user_b"));
+}
+
+void DatabaseTest::testFailedInitializeIsFailClosedAndRecoverable()
+{
+    // 外部路径不可用（这里是目录而非数据库文件）：初始化必须显式失败，
+    // 失败后写入必须被拒绝（不能“日志报失败但照常写”），恢复到可用路径后重新工作。
+    AppDatabase *db = AppDatabase::instance();
+    const QString goodPath = m_tempDir.filePath(QStringLiteral("test.db"));
+    QVERIFY(!db->initialize(m_tempDir.path()));
+    // 失败也不得清空路径：轮末记录交付要靠它把失败批次落 JSONL 兜底。
+    QCOMPARE(db->databasePath(), m_tempDir.path());
+    QCOMPARE(db->addAlarm(QStringLiteral("initFailProbe"), QStringLiteral("Error"),
+                          QStringLiteral("must be rejected")), -1);
+    QVERIFY(db->initialize(goodPath));
+    QVERIFY(db->addAlarm(QStringLiteral("initFailProbe"), QStringLiteral("Error"),
+                         QStringLiteral("recovered")) > 0);
+}
+
+void DatabaseTest::testCommittedDataSurvivesWalSnapshotWithoutCleanClose()
+{
+    // 崩溃恢复口径：不做干净关闭，只把 db + -wal（+ -shm）原样拷走，
+    // 重新打开副本后已提交记录必须还在。任何“备份”若漏掉 WAL 就会丢已提交数据。
+    AppDatabase *db = AppDatabase::instance();
+    const QString srcPath = m_tempDir.filePath(QStringLiteral("test.db"));
+    const QString marker = QStringLiteral("wal_snapshot_probe");
+    QVERIFY(db->saveInspectionResult(marker, QStringLiteral("node"), true,
+                                     QStringLiteral("1"), QStringLiteral("run-wal"), 3));
+
+    QTemporaryDir restoreDir;
+    QVERIFY(restoreDir.isValid());
+    const QString restored = restoreDir.filePath(QStringLiteral("restored.db"));
+    QVERIFY(QFile::copy(srcPath, restored));
+    for (const QString &suffix : {QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+        if (QFile::exists(srcPath + suffix))
+            QVERIFY(QFile::copy(srcPath + suffix, restored + suffix));
+    }
+
+    QVERIFY(db->initialize(restored));
+    const QList<InspectionRecord> rows = db->queryResults(
+        QDateTime::currentDateTime().addYears(-1), QDateTime::currentDateTime().addYears(1),
+        500, marker);
+    QVERIFY2(!rows.isEmpty(), "db+WAL 快照重开后已提交记录丢失");
+
+    // 还原测试套件的共享库，后续用例不受影响。
+    QVERIFY(db->initialize(srcPath));
 }
 
 QTEST_MAIN(DatabaseTest)

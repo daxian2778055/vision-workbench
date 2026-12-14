@@ -151,6 +151,7 @@ private slots:
     void loopBodyHonorsConditionalInPlanMode();
     void executeFromUnselectedBranchRecomputesStart();
     void descriptorContractForAllRegisteredNodes();
+    void serializationRoundTripForAllRegisteredNodes();
     void skippedBranchReferenceFailsExplicitly();
     void roundSnapshotCarriesTypedModuleVars();
     void roundStartFatalErrorsTerminateWorker();
@@ -855,6 +856,82 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
     // 线程契约是迁移所需：至少要有声明，不能全靠 Unspecified。
     QVERIFY(withExecutionThread > 0);
     QCOMPARE(withDescription, checked);
+}
+
+void Op023DiffReportTest::serializationRoundTripForAllRegisteredNodes()
+{
+    // OP-054 序列化证据：每个在册算子的 toJson 必须能被同类型 fromJson 原样读回。
+    // 一次收集全部失败再断言，避免第一个失败掩盖其余算子的不对称。
+    const NodeRegistry &registry = NodeRegistry::instance();
+    QStringList failures;
+    int checked = 0;
+    for (const QString &group : registry.groups()) {
+        for (const NodeRegistration *reg : registry.byGroup(group)) {
+            std::unique_ptr<NodeBase> node(registry.createById(reg->id, nullptr));
+            if (!node) {
+                failures << reg->id + QStringLiteral(":create");
+                continue;
+            }
+            node->init();   // 与真实场景创建一致；createById 本身不初始化
+            // 先对声明参数写探针，再按类型扰动当前已有参数值：
+            // 避免“默认值恰好相同”掩盖真实的保存/恢复不对称。
+            const NodeDescriptor descriptor = registry.describeById(reg->id);
+            for (const ParamSpec &p : descriptor.params) {
+                QVariant probe;
+                switch (p.type) {
+                case ParamType::Int: probe = 1; break;
+                case ParamType::Double: probe = 1.5; break;
+                case ParamType::Bool: probe = true; break;
+                case ParamType::Enum: probe = 0; break;
+                default: probe = QStringLiteral("probe"); break;
+                }
+                node->setParam(p.name, probe);
+            }
+            const QJsonObject seeded = node->toJson().value(QStringLiteral("params")).toObject();
+            for (auto it = seeded.begin(); it != seeded.end(); ++it) {
+                const QJsonValue v = it.value();
+                if (v.isString())
+                    node->setParam(it.key(), v.toString() + QStringLiteral("-probe"));
+                else if (v.isBool())
+                    node->setParam(it.key(), !v.toBool());
+                else if (v.isDouble())
+                    node->setParam(it.key(), v.toDouble() + 1.0);
+            }
+            const QJsonObject before = node->toJson();
+            std::unique_ptr<NodeBase> copy(registry.createById(reg->id, nullptr));
+            if (!copy) {
+                failures << reg->id + QStringLiteral(":create-copy");
+                continue;
+            }
+            copy->init();
+            copy->fromJson(before);
+            const QJsonObject after = copy->toJson();
+            // 只比配置参数：name/moduleId/position 等是实例身份，本来就会不同。
+            // 判定方向：加载不得**丢失或改写**任何已保存参数（多出运行期/按需参数另行记录）。
+            const QJsonObject beforeParams = before.value(QStringLiteral("params")).toObject();
+            const QJsonObject afterParams = after.value(QStringLiteral("params")).toObject();
+            QStringList dropped;
+            for (auto it = beforeParams.begin(); it != beforeParams.end(); ++it) {
+                if (afterParams.value(it.key()) != it.value())
+                    dropped << it.key();
+            }
+            if (!dropped.isEmpty())
+                failures << reg->id + QLatin1Char('{') + dropped.join(QLatin1Char(','))
+                                + QLatin1Char('}');
+            QStringList extra;
+            for (auto it = afterParams.begin(); it != afterParams.end(); ++it) {
+                if (!beforeParams.contains(it.key()))
+                    extra << it.key();
+            }
+            if (!extra.isEmpty())
+                qInfo().noquote() << QStringLiteral("[OP054] extra-after-load %1: %2")
+                                         .arg(reg->id, extra.join(QLatin1Char(',')));
+            ++checked;
+        }
+    }
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral(", "))));
+    QVERIFY2(checked >= 70, qPrintable(QString::number(checked)));
+    qInfo().noquote() << QStringLiteral("[OP054] serializationRoundTrip=%1").arg(checked);
 }
 
 void Op023DiffReportTest::executeFromUnselectedBranchRecomputesStart()

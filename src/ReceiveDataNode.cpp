@@ -242,6 +242,13 @@ void ReceiveDataNode::updateParamPanel(QWidget *panel)
 QJsonObject ReceiveDataNode::toJson() const
 {
     QJsonObject obj = HalconNode::toJson();
+    // 运行期字段不落盘：lastData/lastDataAgeMs/lastDataTs 是本次连接的报文快照，
+    // fromJson 会明确 invalidate 它们；保存只会把旧报文留在方案文件里。
+    QJsonObject params = obj.value(QStringLiteral("params")).toObject();
+    params.remove(QStringLiteral("lastData"));
+    params.remove(QStringLiteral("lastDataAgeMs"));
+    params.remove(QStringLiteral("lastDataTs"));
+    obj[QStringLiteral("params")] = params;
     // 顶层键保留（老读取方兼容），值一律取自参数表（唯一来源）
     obj[QStringLiteral("deviceName")] = QJsonValue::fromVariant(getParam(QStringLiteral("deviceName")));
     obj[QStringLiteral("filterPattern")] =

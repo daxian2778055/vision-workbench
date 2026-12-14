@@ -193,6 +193,7 @@ private slots:
     void loopbackFinsTcpRead();
     void loopbackFinsTcpWrite();
     void loopbackFinsTcpSplitAndCoalescedResponses();
+    void loopbackFinsTcpDirtyFrameRecovers();
     void loopbackFinsTcpWriteTimeoutDropsHalfOpenLink();
     void loopbackFinsTcpWriteTimeoutReconnects();
     void loopbackFinsUdpRead();
@@ -747,6 +748,80 @@ void FinsTest::loopbackFinsTcpWriteTimeoutReconnects()
     QTRY_COMPARE_WITH_TIMEOUT(servedWrites, 1, 3000);
     QTest::qWait(300);
     QCOMPARE(writeTimeouts, 1);
+
+    node.closeConnection();
+}
+
+void FinsTest::loopbackFinsTcpDirtyFrameRecovers()
+{
+    // 脏帧（magic 非法且已满 16 字节）必须整段丢弃并继续；否则缓冲永久失步，后续正常帧永远解析不到。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int readCount = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        QTcpSocket *cli = server.nextPendingConnection();
+        auto buffer = QSharedPointer<QByteArray>::create();
+        QObject::connect(cli, &QTcpSocket::readyRead, cli, [&, cli, buffer] {
+            *buffer += cli->readAll();
+            for (;;) {
+                quint32 length = 0;
+                quint32 command = 0;
+                quint32 errorCode = 0;
+                int headerBytes = 0;
+                if (!mockParseTcpFrame(*buffer, &length, &command, &errorCode, &headerBytes))
+                    break;
+                if (headerBytes > buffer->size())
+                    break;
+                const QByteArray frame = buffer->left(headerBytes);
+                const QByteArray data = frame.mid(16, int(length) - 8);
+                buffer->remove(0, headerBytes);
+                if (command == 0x00000000u) {
+                    cli->write(mockTcpFrame(0x00000001u, 0u,
+                                            QByteArray::fromHex("0000000100000002")));
+                    cli->flush();
+                } else if (command == 0x00000002u) {
+                    ++readCount;
+                    if (readCount == 1) {
+                        // 20+ 字节非 FINS 垃圾：满足“已满帧头”判据，触发整段丢弃；
+                        // 30ms 后为同一笔读请求补发正常帧，证明丢弃后缓冲能重新对齐。
+                        cli->write(QByteArray("GARBAGE-NOT-A-FINS-FRAME", 24));
+                        cli->flush();
+                        const QByteArray response = mockTcpFrame(0x00000002u, 0u,
+                                                                finsReadResponse(data));
+                        QTimer::singleShot(30, cli, [cli, response] {
+                            cli->write(response);
+                            cli->flush();
+                        });
+                    } else {
+                        cli->write(mockTcpFrame(0x00000002u, 0u, finsReadResponse(data)));
+                        cli->flush();
+                    }
+                }
+            }
+        });
+    });
+
+    FinsCommNode node(FinsCommNode::FinsTcp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.serverPort()));
+    node.setParam(QStringLiteral("pollInterval"), 50);
+    node.setParam(QStringLiteral("timeoutMs"), 500);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    QSignalSpy valueSpy(&node, &CommunicationNodeBase::registerValueChanged);
+    QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(node.openConnection());
+    QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 3000);
+    // 脏帧被丢弃并上报；之后轮询继续，正常帧把值带回。
+    QTRY_VERIFY_WITH_TIMEOUT(valueSpy.count() >= 1, 5000);
+    QCOMPARE(node.registerCurrentValue(100), 4660.0);
+    QVERIFY2(!errorSpy.isEmpty(), "脏帧必须上报，不能静默丢弃");
 
     node.closeConnection();
 }

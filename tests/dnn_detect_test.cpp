@@ -31,6 +31,7 @@ private slots:
     void testNetCacheSingleFlightAndClear();
     void testNetCacheCapacityAndBorrowedRetention();
     void testNetCacheReloadsWhenModelFileChanges();
+    void testNetCacheDoesNotCacheFailedLoad();
 };
 
 // 在 2D [N,C] 矩阵中写入一个框（C = 4 + numClasses）
@@ -260,6 +261,10 @@ void DnnDetectTest::testNetCacheReloadsWhenModelFileChanges()
     QCOMPARE(loads, 1);
     QVERIFY(DnnNetCache::acquire(path, false, &error).get() == first.get());   // 未变：命中
     QCOMPARE(loads, 1);
+    // 同一文件的非规范写法必须归一化到同一条目（键用真实落点，不是原始字符串）。
+    QVERIFY(DnnNetCache::acquire(dir.filePath(QStringLiteral("./model.onnx")), false, &error)
+                .get() == first.get());
+    QCOMPARE(loads, 1);
 
     // 同大小、只改 mtime：键含 mtime，必须重新加载并摘掉旧条目。
     QVERIFY(file.open(QIODevice::ReadWrite));
@@ -282,6 +287,42 @@ void DnnDetectTest::testNetCacheReloadsWhenModelFileChanges()
     QVERIFY(third.get() != second.get());
     QCOMPARE(DnnNetCache::size(), 1);
 
+    DnnNetCache::setInjectionHook({});
+    DnnNetCache::clear();
+}
+
+void DnnDetectTest::testNetCacheDoesNotCacheFailedLoad()
+{
+    // 加载失败不得留下可命中的坏条目：否则修好模型文件后仍会一直拿到空网络。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    DnnNetCache::setInjectionHook({});
+    DnnNetCache::clear();
+    QString error;
+
+    // 文件不存在。
+    QVERIFY(!DnnNetCache::acquire(dir.filePath(QStringLiteral("missing.onnx")), false, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(DnnNetCache::size(), 0);
+
+    // 文件存在但不是合法 ONNX：解析失败。
+    const QString badPath = dir.filePath(QStringLiteral("bad.onnx"));
+    QFile bad(badPath);
+    QVERIFY(bad.open(QIODevice::WriteOnly));
+    bad.write("this is not an onnx model");
+    bad.close();
+    QVERIFY(!DnnNetCache::acquire(badPath, false, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(DnnNetCache::size(), 0);   // 失败不缓存
+
+    // 同一个键再取一次仍会重新尝试（不是命中坏条目）；用注入钩子证明走到了加载。
+    int loads = 0;
+    DnnNetCache::setInjectionHook([&loads](const QString &) {
+        ++loads;
+        return cv::dnn::Net();
+    });
+    QVERIFY(DnnNetCache::acquire(badPath, false, &error));
+    QCOMPARE(loads, 1);
     DnnNetCache::setInjectionHook({});
     DnnNetCache::clear();
 }
