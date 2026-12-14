@@ -9,6 +9,7 @@
 #include <QMutex>
 #include <QRecursiveMutex>
 #include <QPointer>
+#include <QSet>
 
 /// PLC 通信节点 — 基于 Modbus TCP 实现（绝大多数 PLC 均支持 Modbus TCP）
 /// 支持品牌：Siemens S7-1200/1500、Mitsubishi、Omron、Keyence、Panasonic 等
@@ -46,7 +47,8 @@ public:
     /// S4 段③：回读同地址（宽类型读 2 字）并按同一 dataType/byteOrder 解析后比对。
     /// 不一致 / 读回失败 → emit communicationError；仅当 writeVerify 开启时被 writeRegister 调用。
     void verifyWrittenValue(int address, double expected, const QString &dataType,
-                            const QString &byteOrder);
+                            const QString &byteOrder,
+                            const vfp::domain::SendToken &token);
 
     /// 获取寄存器当前解析后的值（供 UI 实时显示）
     double registerCurrentValue(int address) const;
@@ -88,6 +90,9 @@ private:
                                    const QString &directionText);
 
     QModbusClient *m_modbus = nullptr;
+    /// 已处理过首次 finished 的写 reply：重复/重放完成不得再次记账或触发回读。
+    /// reply 销毁时移除指针；只比较地址，不在销毁回调中解引用。
+    QSet<QObject *> m_settledWriteReplies;
 
     // 自动重连
     // S1 残留收口（通信类第 15 类）：autoReconnect / reconnectInterval / writeVerify /

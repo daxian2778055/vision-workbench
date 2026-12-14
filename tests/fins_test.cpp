@@ -195,6 +195,7 @@ private slots:
     void loopbackFinsTcpSplitAndCoalescedResponses();
     void loopbackFinsTcpDirtyFrameRecovers();
     void loopbackFinsTcpWriteTimeoutDropsHalfOpenLink();
+    void loopbackFinsTcpRemoteDisconnectFailsPendingWrites();
     void loopbackFinsTcpWriteTimeoutReconnects();
     void loopbackFinsUdpRead();
     void loopbackFinsUdpLateResponseUsesRequestSid();
@@ -202,6 +203,8 @@ private slots:
     void loopbackFinsUdpWriteFailureIsAttributedToFrozenRound();
     void loopbackFinsUdpWriteSidExhaustion();
     void loopbackFinsUdpConcurrentWriteResponsesOutOfOrder();
+    void writeRejectionIsAttributedToFrozenRound();
+    void writeSendFailureIsCountedOnce();
     void finsConfigDialogRoundTrip();
 };
 
@@ -673,6 +676,85 @@ void FinsTest::loopbackFinsTcpWriteTimeoutDropsHalfOpenLink()
     CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
+void FinsTest::loopbackFinsTcpRemoteDisconnectFailsPendingWrites()
+{
+    // 与“本地超时后主动 dropLink”不同：这是 PLC/网络侧先关闭连接，节点走
+    // onTcpDisconnected。两条断链路径必须有同一失败归属口径，不能只清计时器，
+    // 让两笔已发出、永远等不到回执的写在轮次里静默消失。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int writeCount = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        QTcpSocket *cli = server.nextPendingConnection();
+        if (!cli)
+            return;
+        auto buffer = QSharedPointer<QByteArray>::create();
+        QObject::connect(cli, &QTcpSocket::readyRead, cli, [&, cli, buffer] {
+            *buffer += cli->readAll();
+            for (;;) {
+                quint32 length = 0;
+                quint32 command = 0;
+                quint32 errorCode = 0;
+                int headerBytes = 0;
+                if (!mockParseTcpFrame(*buffer, &length, &command, &errorCode, &headerBytes))
+                    break;
+                if (headerBytes > buffer->size())
+                    break;
+                const QByteArray data = buffer->mid(16, int(length) - 8);
+                buffer->remove(0, headerBytes);
+                if (command == 0x00000000u) {
+                    cli->write(mockTcpFrame(0x00000001u, 0u,
+                                            QByteArray::fromHex("0000000100000002")));
+                    cli->flush();
+                } else if (command == 0x00000002u && requestMc(data) == 0x0102u) {
+                    ++writeCount;
+                    if (writeCount == 2)
+                        cli->disconnectFromHost();   // 远端 FIN：不回任何写回执
+                }
+            }
+        });
+    });
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-fins-remote-close"), 9);
+
+    FinsCommNode node(FinsCommNode::FinsTcp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.serverPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("timeoutMs"), 5000);   // 让远端断开先于本地写超时发生
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    node.setSendFlowContext(ctx);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    QSignalSpy closedSpy(&node, &CommunicationNodeBase::connectionClosed);
+    QVERIFY(node.openConnection());
+    QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 3000);
+
+    QVERIFY(node.writeRegister(100, 11));
+    QVERIFY(node.writeRegister(100, 22));
+    QTRY_COMPARE_WITH_TIMEOUT(writeCount, 2, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(closedSpy.count(), 1, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(!node.isConnected(), 3000);
+
+    // 两笔在途写都必须归到发起时的第 9 轮；随后迟到的本地超时不得重复计数。
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-remote-close"), 9), 2);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+    QTest::qWait(100);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-remote-close"), 9), 2);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
 void FinsTest::loopbackFinsTcpWriteTimeoutReconnects()
 {
     // 写超时断链后按配置自动重连：新连接重新握手，随后写恢复可用。
@@ -1131,6 +1213,11 @@ void FinsTest::loopbackFinsUdpWriteSidExhaustion()
     node.setParam(QStringLiteral("pollInterval"), 60000);
     node.setParam(QStringLiteral("timeoutMs"), 60000);   // 只测容量，不让超时干扰
     node.setParam(QStringLiteral("autoReconnect"), false);
+    auto capacityCtx = std::make_shared<FlowRunContext>();
+    const void *capacityKey = capacityCtx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(capacityKey);
+    capacityCtx->setRoundIdentity(QStringLiteral("run-fins-sid-capacity"), 74);
+    node.setSendFlowContext(capacityCtx);
     FinsRegisterItem reg;
     reg.area = QStringLiteral("DM");
     reg.address = 100;
@@ -1144,10 +1231,12 @@ void FinsTest::loopbackFinsUdpWriteSidExhaustion()
                  qPrintable(QStringLiteral("第 %1 笔应能分配 SID").arg(i)));
     QTRY_COMPARE_WITH_TIMEOUT(writes.size(), 255, 5000);
 
-    // 第 256 笔：没有可用的非 0 SID，必须拒绝而不是复用仍在途的 SID。
+    // 第 256 笔：没有可用的非 0 SID，必须拒绝而不是复用仍在途的 SID，且记一次本轮失败。
     QVERIFY(!node.writeRegister(100, 999));
     QVERIFY(!errorSpy.isEmpty());
     QVERIFY(errorSpy.last().at(0).toString().contains(QStringLiteral("无法分配 SID")));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 capacityKey, QStringLiteral("run-fins-sid-capacity"), 74), 1);
 
     // 乱序回执中间一笔：该 SID 的计时器取消并释放，新请求可再次发出。
     const int middle = 127;
@@ -1161,6 +1250,7 @@ void FinsTest::loopbackFinsUdpWriteSidExhaustion()
     QTRY_COMPARE_WITH_TIMEOUT(writes.size(), 256, 2000);
 
     node.closeConnection();
+    CommunicationNodeBase::resetSendWriteFailureCount(capacityKey);
 }
 
 void FinsTest::loopbackFinsUdpConcurrentWriteResponsesOutOfOrder()
@@ -1221,6 +1311,81 @@ void FinsTest::loopbackFinsUdpConcurrentWriteResponsesOutOfOrder()
     QCOMPARE(errorSpy.count(), 1);
 
     node.closeConnection();
+}
+
+void FinsTest::writeRejectionIsAttributedToFrozenRound()
+{
+    // 未连接时写请求未发出：返回 false 的同时必须有可归属的轮次失败，
+    // 不能只在界面日志里报错而让本轮 SendToken 失败桶保持 0。
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-fins-reject"), 71);
+
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setSendFlowContext(ctx);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(!node.writeRegister(100, 1));
+    QCOMPARE(errSpy.count(), 0);   // 既有“未连接静默 false”契约，本轮不额外造日志
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-reject"), 71), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-reject"), 72), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    // 地址未登记属于配置错误，仍保持原行为：有 communicationError，但不新增通信失败账。
+    QVERIFY(!node.writeRegister(999, 1));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-reject"), 71), 1);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
+void FinsTest::writeSendFailureIsCountedOnce()
+{
+    // 已通过 isConnected 检查、但 sendFinsFrame 失败（测试在连接后移除 UDP socket）。
+    // 该笔尚未登记写计时器，不能因后续清理/断链再记一次。
+    QUdpSocket server;
+    QVERIFY2(server.bind(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-fins-send-fail"), 73);
+
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.localPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    node.setSendFlowContext(ctx);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+    QVERIFY(node.openConnection());
+
+    // 保持 UDP 句柄打开，只让发送时的目标地址解析失败：稳定命中 sendFinsFrame 返回 false。
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("not-a-literal-address"));
+    QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(!node.writeRegister(100, 1));
+    QCOMPARE(errSpy.count(), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-send-fail"), 73), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    node.closeConnection();
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-send-fail"), 73), 1);
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
 void FinsTest::finsConfigDialogRoundTrip()

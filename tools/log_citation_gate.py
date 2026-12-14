@@ -168,10 +168,14 @@ CITE = re.compile(u"日志\\s+([A-Za-z0-9_./\\\\-]+\\.(?:txt|log))")
 # `git show fc12294:docs/对标差距推进计划.md | sed -n '4510p'`) writes that citation as a RANGE
 # (u38_A1..A10.raw.txt) standing for ten individually present files, so no single file has that name.
 # It is frozen rather than judged because rewriting a table header is not what this gate is for.
-# 2026-12-14 refresh: the seven entries after it were HOSTRC_BASELINE host-shaped citations whose
-# git-ignored scratch files (build/g2_probe, build/g3_probe, root ci_e2e*.txt) were removed by a
-# clean build on this machine. They cannot be re-verified, so --emit-baseline moved them here; the
-# set of excused citations is unchanged in kind and nothing new is excused.
+# 2026-12-14 refresh: six entries were HOSTRC_BASELINE host-shaped citations whose git-ignored
+# scratch files (build/g2_probe, build/g3_probe, root ci_e2e*.txt) were removed by a clean build on
+# this machine; the seventh new missing entry is the old G3 gate-sweep log
+# build/g3_probe/gates_pre_splice.txt, which existed at the earlier baseline emission and therefore
+# was not in MISSING_BASELINE then. --emit-baseline moved all seven into MISSING_BASELINE. Thus the
+# pair moved 1+14 -> 8+8: total excused citations grew 15 -> 16 by the one G3 log; no citation
+# introduced after this refresh is excused. Review before pasting: this is a disclosed baseline
+# expansion for one pre-existing G3 citation, not a claim that the total stayed unchanged.
 MISSING_BASELINE = (
     "build/g2_probe/probe_A1_inventory_red.txt",
     "build/g3_probe/ci_e2e_328.txt",
@@ -236,8 +240,9 @@ HOST_RC_LINE = re.compile(r"\[HOST-RC\] inner=\S+ ci_exit_code=-?\d+ wrapper_exi
 # that went red at a STATIC step before tools/ci_host_run.ps1 existed, so their code was never written.
 # Replace only by re-running that command; the direction judged is ADDED, so every replacement after
 # this one can only shrink the list. It has grown exactly once -- the 11 -> 14 re-emission above --
-# and shrank to 8 on 2026-12-14 when seven scratch logs were removed by a clean build on this
-# machine (they moved to MISSING_BASELINE; total excused citations did not grow).
+# and shrank to 8 on 2026-12-14 when six scratch logs were removed by a clean build on this
+# machine (they moved to MISSING_BASELINE). A seventh missing G3 gate-sweep log had been present
+# at the old emission and is newly listed in MISSING_BASELINE; see the disclosure there.
 HOSTRC_BASELINE = (
     "build/u21_probe/ci_final.txt",
     "build/u28_probe/ci_run1.log",

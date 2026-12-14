@@ -1932,11 +1932,19 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     };
     const QString mbNodeSrc = readSrc("src/ModbusNode.cpp");
     const QString plcNodeSrc = readSrc("src/PlcCommNode.cpp");
-    QVERIFY2(mbNodeSrc.count(QStringLiteral("noteSendWriteFailure")) >= 7
-             && mbNodeSrc.contains(QStringLiteral("地址越界")),
-             "Modbus 写失败与 65535 越界必须记账");
-    QVERIFY2(plcNodeSrc.count(QStringLiteral("noteSendWriteFailure")) >= 5,
-             "PLC 写失败必须记账");
+    QVERIFY2(mbNodeSrc.count(QStringLiteral("noteSendWriteFailure"))
+                 + mbNodeSrc.count(QStringLiteral("recordSendFailure")) >= 7
+             && mbNodeSrc.contains(QStringLiteral("地址越界"))
+             && mbNodeSrc.count(QStringLiteral("recordSendFailure(requestToken)")) >= 2
+             && mbNodeSrc.contains(QStringLiteral("requestClient != m_modbus"))
+             && mbNodeSrc.contains(QStringLiteral("m_settledWriteReplies.insert(r2)"))
+             && mbNodeSrc.contains(QStringLiteral("Modbus写线圈失败")),
+             "Modbus 写失败与 65535 越界必须记账；寄存器/线圈异步写须冻结轮次、校验 client 代次且只结算一次");
+    QVERIFY2(plcNodeSrc.count(QStringLiteral("noteSendWriteFailure"))
+                 + plcNodeSrc.count(QStringLiteral("recordSendFailure")) >= 5
+             && plcNodeSrc.contains(QStringLiteral("recordSendFailure(requestToken)"))
+             && plcNodeSrc.contains(QStringLiteral("m_settledWriteReplies.insert(r2)")),
+             "PLC 写失败必须记账；异步写回执须冻结轮次且同一 reply 只结算一次");
     // ㉗ 轮 E：焦点守卫按设备切换放行 + 最大化沿父子链隐藏兄弟
     QVERIFY2(cdSrc.contains(QStringLiteral("const bool deviceChanged = (selectedName != m_lastEchoedDevice)"))
              && cdSrc.contains(QStringLiteral("if (focus && !deviceChanged)"))

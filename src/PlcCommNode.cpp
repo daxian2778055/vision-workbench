@@ -188,6 +188,8 @@ bool PlcCommNode::writeRegister(int address, double value)
         noteSendWriteFailure(QStringLiteral("PLC写寄存器失败:设备未连接"));
         return false;
     }
+    // 写请求发出前冻结轮次：finished 可能在数秒后、甚至下一轮才到达。
+    const vfp::domain::SendToken requestToken = currentSendToken();
 
     QModbusDataUnit writeUnit(QModbusDataUnit::HoldingRegisters, address, words.size());
     for (int i = 0; i < words.size(); ++i)
@@ -200,7 +202,15 @@ bool PlcCommNode::writeRegister(int address, double value)
         // 回执处理抽成一份（K-2 同族修复）：原来 `isFinished()` 为真时只 deleteLater ——
         // "写完就断"使 reply 同步完成时，**错误上报与 S4 回读校验都被静默丢掉**（且仍返回 true）。
         const QPointer<QModbusClient> requestClient = m_modbus;
-        const auto handleWriteReply = [this, address, value, dataType, byteOrder, requestClient](QModbusReply *r2) {
+        const auto handleWriteReply = [this, address, value, dataType, byteOrder, requestClient,
+                                       requestToken](QModbusReply *r2) {
+            // 先登记再处理：首次回调内同步触发的重复 finished 也不能二次结算。
+            if (m_settledWriteReplies.contains(r2))
+                return;
+            m_settledWriteReplies.insert(r2);
+            connect(r2, &QObject::destroyed, this, [this, r2] {
+                m_settledWriteReplies.remove(r2);
+            });
             if (requestClient.isNull() || requestClient != m_modbus) {
                 r2->deleteLater();
                 return;
@@ -216,12 +226,14 @@ bool PlcCommNode::writeRegister(int address, double value)
                 scheduleHalfOpenReconnect(requestClient, QStringLiteral("写入"));
             if (r2->error() != QModbusDevice::NoError) {
                 VFP_DEBUG << "PLC write error at address" << address << ":" << r2->errorString();
-                noteSendWriteFailure(
-                    QStringLiteral("PLC\u5199\u5BC4\u5B58\u5668\u5931\u8D25(\u5730\u5740%1):%2")
+                recordSendFailure(requestToken);
+                emit communicationError(
+                    QStringLiteral("PLC写寄存器失败(地址%1):%2")
                         .arg(address).arg(r2->errorString()));
             } else if (getParam(QStringLiteral("writeVerify")).toBool()) {
-                // S4 段③：回读比对（段①②=已发出写 + 从站回执 OK；仅选项开启时执行）
-                verifyWrittenValue(address, value, dataType, byteOrder);
+                // S4 段③：回读比对（段①②=已发出写 + 从站回执 OK；仅选项开启时执行）。
+                // 回读是这笔写的后果校验，必须沿用写请求的轮次身份。
+                verifyWrittenValue(address, value, dataType, byteOrder, requestToken);
             }
             r2->deleteLater();
         };
@@ -238,7 +250,8 @@ bool PlcCommNode::writeRegister(int address, double value)
 }
 
 void PlcCommNode::verifyWrittenValue(int address, double expected, const QString &dataType,
-                                     const QString &byteOrder)
+                                     const QString &byteOrder,
+                                     const vfp::domain::SendToken &token)
 {
     if (!m_modbus) return;
     const int wordCount = RegisterByteOrder::wordCountForType(dataType);   // M-4：宽度判定单一来源
@@ -247,7 +260,14 @@ void PlcCommNode::verifyWrittenValue(int address, double expected, const QString
     if (!r) return;
     // 一份处理逻辑，同步/异步两条路径共用（K-2：同步完成且**成功**的 reply 不得被误判成"读回失败"）
     const QPointer<QModbusClient> requestClient = m_modbus;
-    const auto handleVerifyReply = [this, address, expected, dataType, byteOrder, requestClient](QModbusReply *reply) {
+    const auto handleVerifyReply = [this, address, expected, dataType, byteOrder, requestClient,
+                                    token](QModbusReply *reply) {
+        if (m_settledWriteReplies.contains(reply))
+            return;
+        m_settledWriteReplies.insert(reply);
+        connect(reply, &QObject::destroyed, this, [this, reply] {
+            m_settledWriteReplies.remove(reply);
+        });
         if (requestClient.isNull() || requestClient != m_modbus) {
             reply->deleteLater();
             return;
@@ -273,12 +293,16 @@ void PlcCommNode::verifyWrittenValue(int address, double expected, const QString
             const double actual = RegisterByteOrder::parseRawToValue(
                 RegisterByteOrder::assembleRegisterBytes(words, byteOrder), dataType, byteOrder);
             if (!RegisterByteOrder::valueMatches(expected, actual, dataType)) {
-                noteSendWriteFailure(QStringLiteral("PLC回写校验失败(地址%1):期望%2 实读%3")
-                                         .arg(address).arg(expected).arg(actual));
+                recordSendFailure(token);
+                emit communicationError(
+                    QStringLiteral("PLC回写校验失败(地址%1):期望%2 实读%3")
+                        .arg(address).arg(expected).arg(actual));
             }
         } else {
-            noteSendWriteFailure(QStringLiteral("PLC回写校验读回失败(地址%1):%2")
-                                     .arg(address).arg(reply->errorString()));
+            recordSendFailure(token);
+            emit communicationError(
+                QStringLiteral("PLC回写校验读回失败(地址%1):%2")
+                    .arg(address).arg(reply->errorString()));
         }
         reply->deleteLater();
     };

@@ -259,12 +259,29 @@ private slots:
     void modbusStaleVerifyReplyIsIgnoredAfterReconnect();
     void plcReadErrorReplyClearsPending();
     void modbusReadErrorReplyClearsPending();
+    void plcWriteFailureUsesFrozenRoundIdentity();
+    void modbusWriteFailureUsesFrozenRoundIdentity();
+    void plcWriteVerifyFailureUsesFrozenRoundIdentity();
+    void modbusWriteVerifyFailureUsesFrozenRoundIdentity();
+    void modbusStaleWriteReplyIsIgnoredAfterReconnect();
+    void plcDuplicateWriteFinishedIsIgnored();
+    void modbusDuplicateWriteFinishedIsIgnored();
+    void plcWriteSuccessCannotBeReplayedAsFailure();
+    void modbusWriteSuccessCannotBeReplayedAsFailure();
+    void modbusCoilWriteFailureUsesFrozenRound();
+    void modbusDuplicateCoilWriteFinishedIsIgnored();
+    void modbusStaleCoilWriteReplyIsIgnoredAfterReconnect();
+    void coilWriteRejectionsUseFrozenRound();
 
 private:
     void verifyDuplicateFinishedIsolation(const QString &protocol);
     void verifyFailedReadDispatchRollback(const QString &protocol);
     void verifyStaleClientReplyIsolation(const QString &protocol);
     void verifyReadErrorReplyClearsPending(const QString &protocol);
+    void verifyWriteFailureFrozenRoundIdentity(const QString &protocol);
+    void verifyWriteVerifyFailureFrozenRoundIdentity(const QString &protocol);
+    void verifyDuplicateWriteFinishedIsIgnored(const QString &protocol, bool successFirst);
+    void verifyCoilWriteReplyHandling(int scenario);
 };
 
 void CommWritebackTest::testSendDataReachesSimulatedPlc()
@@ -6019,6 +6036,677 @@ void CommWritebackTest::plcReadErrorReplyClearsPending()
 void CommWritebackTest::modbusReadErrorReplyClearsPending()
 {
     verifyReadErrorReplyClearsPending(QStringLiteral("Modbus"));
+}
+
+void CommWritebackTest::verifyWriteFailureFrozenRoundIdentity(const QString &protocol)
+{
+    // 异步写回执到达时，节点的共享回退上下文可能已属于下一轮。失败必须记到
+    // writeRegister 发起时冻结的轮次，不能污染新轮，也不能落入无身份桶。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int writeRequests = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    if (request.size() >= 8 && request.at(7) == 0x06)
+                        ++writeRequests;   // 保持黑洞：由测试直接注入失败回执，不等网络超时
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("WRITE_FROZEN_%1").arg(protocol);
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, protocol, config));
+    CommunicationNodeBase *base = cm->deviceNode(deviceName);
+    QVERIFY(base != nullptr);
+    auto *plc = qobject_cast<PlcCommNode *>(base);
+    auto *modbus = qobject_cast<ModbusNode *>(base);
+    QVERIFY(plc || modbus);
+
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("ReadWrite");
+    reg.enabled = true;
+    if (plc)
+        plc->setRegisters({reg});
+    else
+        modbus->setRegisters({reg});
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-write-freeze"), 41);
+    base->setSendFlowContext(ctx);
+
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(base->isConnected());
+    QModbusClient *client = base->findChildren<QModbusClient *>().first();
+    QVERIFY(client != nullptr);
+    client->setTimeout(10000);
+    client->setNumberOfRetries(0);
+
+    QVERIFY(plc ? plc->writeRegister(0, 11) : modbus->writeRegister(0, 11));
+    QTRY_COMPARE(writeRequests, 1);
+    QModbusReply *reply = nullptr;
+    QTRY_VERIFY([&] {
+        for (QModbusReply *candidate : client->findChildren<QModbusReply *>()) {
+            if (!candidate->isFinished()) {
+                reply = candidate;
+                return true;
+            }
+        }
+        return false;
+    }());
+    QVERIFY(reply != nullptr);
+
+    // 模拟下一轮已经开始，再投递第 41 轮那笔写的失败。
+    // setError 会把 reply 置为完成并发射 finished，不得再手动 emit 一次。
+    ctx->setRoundIdentity(QStringLiteral("run-write-freeze"), 42);
+    reply->setError(QModbusDevice::TimeoutError, QStringLiteral("injected write timeout"));
+
+    QTRY_COMPARE_WITH_TIMEOUT(
+        CommunicationNodeBase::sendWriteFailureCountForRound(
+            key, QStringLiteral("run-write-freeze"), 41), 1, 2000);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-write-freeze"), 42), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
+void CommWritebackTest::plcWriteFailureUsesFrozenRoundIdentity()
+{
+    verifyWriteFailureFrozenRoundIdentity(QStringLiteral("PLC"));
+}
+
+void CommWritebackTest::modbusWriteFailureUsesFrozenRoundIdentity()
+{
+    verifyWriteFailureFrozenRoundIdentity(QStringLiteral("Modbus"));
+}
+
+void CommWritebackTest::verifyWriteVerifyFailureFrozenRoundIdentity(const QString &protocol)
+{
+    // 写回执成功后才发起的回读校验，是同一笔写的后续：其失败仍归写发起轮次。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int verifyReadRequests = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    if (request.size() < 8)
+                        continue;
+                    if (request.at(7) == 0x06) {
+                        peer->write(request);   // 写成功，触发 writeVerify 回读
+                        peer->flush();
+                    } else if (request.at(7) == 0x03) {
+                        ++verifyReadRequests;   // 回读保持黑洞，由测试注入错误
+                    }
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("VERIFY_FROZEN_%1").arg(protocol);
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, protocol, config));
+    CommunicationNodeBase *base = cm->deviceNode(deviceName);
+    QVERIFY(base != nullptr);
+    auto *plc = qobject_cast<PlcCommNode *>(base);
+    auto *modbus = qobject_cast<ModbusNode *>(base);
+    QVERIFY(plc || modbus);
+
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("ReadWrite");
+    reg.enabled = true;
+    if (plc) {
+        plc->setRegisters({reg});
+        plc->setParam(QStringLiteral("writeVerify"), true);
+    } else {
+        modbus->setRegisters({reg});
+        modbus->setParam(QStringLiteral("writeVerify"), true);
+    }
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-verify-freeze"), 43);
+    base->setSendFlowContext(ctx);
+
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(base->isConnected());
+    QModbusClient *client = base->findChildren<QModbusClient *>().first();
+    QVERIFY(client != nullptr);
+    client->setTimeout(10000);
+    client->setNumberOfRetries(0);
+
+    QVERIFY(plc ? plc->writeRegister(0, 11) : modbus->writeRegister(0, 11));
+    QTRY_COMPARE(verifyReadRequests, 1);
+    QModbusReply *verifyReply = nullptr;
+    QTRY_VERIFY([&] {
+        for (QModbusReply *candidate : client->findChildren<QModbusReply *>()) {
+            if (!candidate->isFinished()) {
+                verifyReply = candidate;
+                return true;
+            }
+        }
+        return false;
+    }());
+    QVERIFY(verifyReply != nullptr);
+    RetainDeferredDeleteFilter retainFilter;
+    verifyReply->installEventFilter(&retainFilter);
+
+    ctx->setRoundIdentity(QStringLiteral("run-verify-freeze"), 44);
+    {
+        QSignalBlocker blocker(verifyReply);
+        verifyReply->setError(QModbusDevice::ReplyAbortedError,
+                              QStringLiteral("injected verify read failure"));
+    }
+    emit verifyReply->finished();   // 第一次完成：归第 43 轮
+    QTRY_COMPARE_WITH_TIMEOUT(
+        CommunicationNodeBase::sendWriteFailureCountForRound(
+            key, QStringLiteral("run-verify-freeze"), 43), 1, 2000);
+
+    emit verifyReply->finished();   // 同一回读 reply 的重复完成不得再次记账
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-verify-freeze"), 43), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-verify-freeze"), 44), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    retainFilter.release();
+}
+
+void CommWritebackTest::plcWriteVerifyFailureUsesFrozenRoundIdentity()
+{
+    verifyWriteVerifyFailureFrozenRoundIdentity(QStringLiteral("PLC"));
+}
+
+void CommWritebackTest::modbusWriteVerifyFailureUsesFrozenRoundIdentity()
+{
+    verifyWriteVerifyFailureFrozenRoundIdentity(QStringLiteral("Modbus"));
+}
+
+void CommWritebackTest::modbusStaleWriteReplyIsIgnoredAfterReconnect()
+{
+    // 与轮询读、线圈读、回读校验同族：旧 client 的写 finished 不得在新连接上
+    // 记失败、触发回读或清/改当前状态。这里只验证失败记账与错误信号。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int writeRequests = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    if (request.size() >= 8 && request.at(7) == 0x06)
+                        ++writeRequests;   // 两连接均不回写响应
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("STALE_WRITE_Modbus");
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, QStringLiteral("Modbus"), config));
+    auto *modbus = qobject_cast<ModbusNode *>(cm->deviceNode(deviceName));
+    QVERIFY(modbus != nullptr);
+
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("ReadWrite");
+    reg.enabled = true;
+    modbus->setRegisters({reg});
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-stale-write"), 45);
+    modbus->setSendFlowContext(ctx);
+
+    RetainDeferredDeleteFilter retainFilter;
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(modbus->isConnected());
+    QModbusClient *oldClient = modbus->findChildren<QModbusClient *>().first();
+    QVERIFY(oldClient != nullptr);
+    oldClient->setTimeout(10000);
+    oldClient->setNumberOfRetries(0);
+    oldClient->installEventFilter(&retainFilter);
+
+    QVERIFY(modbus->writeRegister(0, 11));
+    QTRY_COMPARE(writeRequests, 1);
+    QModbusReply *oldWriteReply = nullptr;
+    QTRY_VERIFY([&] {
+        for (QModbusReply *candidate : oldClient->findChildren<QModbusReply *>()) {
+            if (!candidate->isFinished()) {
+                oldWriteReply = candidate;
+                return true;
+            }
+        }
+        return false;
+    }());
+    QVERIFY(oldWriteReply != nullptr);
+    oldWriteReply->installEventFilter(&retainFilter);
+
+    modbus->closeConnection();
+    QVERIFY(!modbus->isConnected());
+    QTest::qWait(10);
+    QVERIFY(retainFilter.retained.contains(oldClient));
+    QVERIFY(retainFilter.retained.contains(oldWriteReply));
+
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(modbus->isConnected());
+    ctx->setRoundIdentity(QStringLiteral("run-stale-write"), 46);
+    // 主动关闭时 client 可能已同步中止旧 reply 并记一次失败；那属于关闭路径，
+    // 在重连后清零。本用例只验证“重连后重放旧 finished”不再产生任何新账/错误。
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    QSignalSpy errSpy(modbus, &CommunicationNodeBase::communicationError);
+    oldWriteReply->setError(QModbusDevice::TimeoutError,
+                            QStringLiteral("injected stale write failure"));
+    emit oldWriteReply->finished();   // 重复 finished：旧 client 代次检查必须先拒绝
+    QCoreApplication::processEvents();
+
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-stale-write"), 45), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-stale-write"), 46), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+    QVERIFY2(errSpy.isEmpty(), errSpy.isEmpty() ? "" : qPrintable(errSpy.last().at(0).toString()));
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    retainFilter.release();
+}
+
+void CommWritebackTest::verifyDuplicateWriteFinishedIsIgnored(const QString &protocol,
+                                                              bool successFirst)
+{
+    // QModbusReply 的完成信号可能因中止/重放而重复投递。同一笔写只能结算一次：
+    // failure→success 不得触发回读；success→failure 不得重复记失败/报错。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int writeRequests = 0;
+    int verifyReadRequests = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    if (request.size() >= 8 && request.at(7) == 0x06)
+                        ++writeRequests;   // 网络保持黑洞，完成事件全部由测试注入
+                    else if (request.size() >= 8 && request.at(7) == 0x03)
+                        ++verifyReadRequests;   // 只计数；回读结果不由网络返回
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("DUP_WRITE_%1").arg(protocol);
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, protocol, config));
+    CommunicationNodeBase *base = cm->deviceNode(deviceName);
+    QVERIFY(base != nullptr);
+    auto *plc = qobject_cast<PlcCommNode *>(base);
+    auto *modbus = qobject_cast<ModbusNode *>(base);
+    QVERIFY(plc || modbus);
+
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("ReadWrite");
+    reg.enabled = true;
+    if (plc) {
+        plc->setRegisters({reg});
+        plc->setParam(QStringLiteral("writeVerify"), true);
+    } else {
+        modbus->setRegisters({reg});
+        modbus->setParam(QStringLiteral("writeVerify"), true);
+    }
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-dup-write"), 51);
+    base->setSendFlowContext(ctx);
+
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(base->isConnected());
+    QModbusClient *client = base->findChildren<QModbusClient *>().first();
+    QVERIFY(client != nullptr);
+    client->setTimeout(10000);
+    client->setNumberOfRetries(0);
+    QSignalSpy errSpy(base, &CommunicationNodeBase::communicationError);
+    RetainDeferredDeleteFilter retainFilter;
+
+    // 每例只发一笔：首次结果由 successFirst 决定，随后把同一 reply 改成相反结果并重放。
+    QVERIFY(plc ? plc->writeRegister(0, 11) : modbus->writeRegister(0, 11));
+    QTRY_COMPARE(writeRequests, 1);
+    QModbusReply *writeReply = nullptr;
+    QTRY_VERIFY([&] {
+        for (QModbusReply *candidate : client->findChildren<QModbusReply *>()) {
+            if (!candidate->isFinished()) {
+                writeReply = candidate;
+                return true;
+            }
+        }
+        return false;
+    }());
+    QVERIFY(writeReply != nullptr);
+    writeReply->installEventFilter(&retainFilter);
+
+    int failuresAfterFirst = 0;
+    int errorsAfterFirst = 0;
+    if (successFirst) {
+        {
+            QSignalBlocker blocker(writeReply);
+            writeReply->setResult(QModbusDataUnit(QModbusDataUnit::HoldingRegisters, 0,
+                                                  QVector<quint16>{11}));
+            writeReply->setError(QModbusDevice::NoError, QString());
+            writeReply->setFinished(true);
+        }
+        emit writeReply->finished();   // 第一次完成：成功并触发一次回读
+        QTest::qWait(20);
+        QCOMPARE(verifyReadRequests, 1);
+        failuresAfterFirst = CommunicationNodeBase::sendWriteFailureCountForRound(
+            key, QStringLiteral("run-dup-write"), 51);
+        errorsAfterFirst = errSpy.count();
+        {
+            QSignalBlocker blocker(writeReply);
+            writeReply->setError(QModbusDevice::TimeoutError,
+                                 QStringLiteral("injected duplicate failure"));
+        }
+    } else {
+        {
+            QSignalBlocker blocker(writeReply);
+            writeReply->setError(QModbusDevice::TimeoutError,
+                                 QStringLiteral("injected first failure"));
+        }
+        emit writeReply->finished();   // 第一次完成：失败并记一次账
+        QTRY_COMPARE_WITH_TIMEOUT(
+            CommunicationNodeBase::sendWriteFailureCountForRound(
+                key, QStringLiteral("run-dup-write"), 51), 1, 2000);
+        failuresAfterFirst = 1;
+        errorsAfterFirst = errSpy.count();
+        {
+            QSignalBlocker blocker(writeReply);
+            writeReply->setResult(QModbusDataUnit(QModbusDataUnit::HoldingRegisters, 0,
+                                                  QVector<quint16>{11}));
+            writeReply->setError(QModbusDevice::NoError, QString());
+            writeReply->setFinished(true);
+        }
+    }
+
+    emit writeReply->finished();   // 第二次完成：必须被一次性守卫忽略
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-dup-write"), 51), failuresAfterFirst);
+    QCOMPARE(errSpy.count(), errorsAfterFirst);
+    QCOMPARE(verifyReadRequests, successFirst ? 1 : 0);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    retainFilter.release();
+}
+
+void CommWritebackTest::plcDuplicateWriteFinishedIsIgnored()
+{
+    verifyDuplicateWriteFinishedIsIgnored(QStringLiteral("PLC"), false);
+}
+
+void CommWritebackTest::modbusDuplicateWriteFinishedIsIgnored()
+{
+    verifyDuplicateWriteFinishedIsIgnored(QStringLiteral("Modbus"), false);
+}
+
+void CommWritebackTest::plcWriteSuccessCannotBeReplayedAsFailure()
+{
+    verifyDuplicateWriteFinishedIsIgnored(QStringLiteral("PLC"), true);
+}
+
+void CommWritebackTest::modbusWriteSuccessCannotBeReplayedAsFailure()
+{
+    verifyDuplicateWriteFinishedIsIgnored(QStringLiteral("Modbus"), true);
+}
+
+void CommWritebackTest::verifyCoilWriteReplyHandling(int scenario)
+{
+    // scenario 0：异步失败归发起轮；1：成功后的重复失败忽略；2：重连后旧 client 回执忽略。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int coilWriteRequests = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    // 0x05 = Write Single Coil。保持黑洞，完成事件由测试确定性注入。
+                    if (request.size() >= 8 && request.at(7) == 0x05)
+                        ++coilWriteRequests;
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("COIL_WRITE_GUARD_%1").arg(scenario);
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, QStringLiteral("Modbus"), config));
+    auto *modbus = qobject_cast<ModbusNode *>(cm->deviceNode(deviceName));
+    QVERIFY(modbus != nullptr);
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-coil-write"), 61);
+    modbus->setSendFlowContext(ctx);
+
+    RetainDeferredDeleteFilter retainFilter;
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(modbus->isConnected());
+    QModbusClient *client = modbus->findChildren<QModbusClient *>().first();
+    QVERIFY(client != nullptr);
+    client->setTimeout(10000);
+    client->setNumberOfRetries(0);
+    if (scenario == 2)
+        client->installEventFilter(&retainFilter);
+
+    QVERIFY(modbus->writeCoil(3, true));
+    QTRY_COMPARE(coilWriteRequests, 1);
+    QModbusReply *reply = nullptr;
+    QTRY_VERIFY([&] {
+        for (QModbusReply *candidate : client->findChildren<QModbusReply *>()) {
+            if (!candidate->isFinished()) {
+                reply = candidate;
+                return true;
+            }
+        }
+        return false;
+    }());
+    QVERIFY(reply != nullptr);
+    // 三个场景都要重放/延迟投递同一 reply，统一保活，防止首次回调 deleteLater 后悬空。
+    reply->installEventFilter(&retainFilter);
+
+    if (scenario == 2) {
+        modbus->closeConnection();
+        QVERIFY(!modbus->isConnected());
+        QTest::qWait(10);
+        QVERIFY(retainFilter.retained.contains(client));
+        QVERIFY(retainFilter.retained.contains(reply));
+        QVERIFY(cm->openDevice(deviceName));
+        QTRY_VERIFY(modbus->isConnected());
+        ctx->setRoundIdentity(QStringLiteral("run-coil-write"), 62);
+        CommunicationNodeBase::resetSendWriteFailureCount(key);
+    } else if (scenario == 1) {
+        {
+            QSignalBlocker blocker(reply);
+            reply->setError(QModbusDevice::NoError, QString());
+            reply->setFinished(true);
+        }
+        emit reply->finished();   // 第一次完成：成功
+        QTest::qWait(20);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-coil-write"), 61), 0);
+    } else {
+        ctx->setRoundIdentity(QStringLiteral("run-coil-write"), 62);
+    }
+
+    QSignalSpy errSpy(modbus, &CommunicationNodeBase::communicationError);
+    {
+        QSignalBlocker blocker(reply);
+        reply->setError(QModbusDevice::TimeoutError, QStringLiteral("injected coil write failure"));
+    }
+    emit reply->finished();
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+
+    if (scenario == 0) {
+        QTRY_COMPARE_WITH_TIMEOUT(
+            CommunicationNodeBase::sendWriteFailureCountForRound(
+                key, QStringLiteral("run-coil-write"), 61), 1, 2000);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-coil-write"), 62), 0);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+    } else {
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-coil-write"), 61), 0);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-coil-write"), 62), 0);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+        QVERIFY2(errSpy.isEmpty(),
+                 errSpy.isEmpty() ? "" : qPrintable(errSpy.last().at(0).toString()));
+    }
+
+    // 先显式拆设备再清计数，避免 cleanup 的关闭中止又产生一笔后置失败。
+    cm->closeDevice(deviceName);
+    cm->removeDevice(deviceName);
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    retainFilter.release();
+}
+
+void CommWritebackTest::modbusCoilWriteFailureUsesFrozenRound()
+{
+    verifyCoilWriteReplyHandling(0);
+}
+
+void CommWritebackTest::modbusDuplicateCoilWriteFinishedIsIgnored()
+{
+    verifyCoilWriteReplyHandling(1);
+}
+
+void CommWritebackTest::modbusStaleCoilWriteReplyIsIgnoredAfterReconnect()
+{
+    verifyCoilWriteReplyHandling(2);
+}
+
+void CommWritebackTest::coilWriteRejectionsUseFrozenRound()
+{
+    // 同步拒绝与寄存器写同口径：返回 false 的同时记一次发起轮次失败。
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-coil-reject"), 81);
+
+    ModbusNode node;
+    node.init();
+    node.setSendFlowContext(ctx);
+
+    QVERIFY(!node.writeCoil(-1, true));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-coil-reject"), 81), 1);
+
+    QVERIFY(!node.setLocalCoilValue(65536, true));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-coil-reject"), 81), 2);
+
+    QVERIFY(!node.writeCoil(3, true));   // 未连接
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-coil-reject"), 81), 3);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
 QTEST_MAIN(CommWritebackTest)

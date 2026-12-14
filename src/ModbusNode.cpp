@@ -385,19 +385,31 @@ bool ModbusNode::setLocalRegisterValue(int address, double value)
 
 bool ModbusNode::setLocalCoilValue(int address, bool on)
 {
-    if (address < 0 || address > 65535) return false;
     if (m_role == MODBUS_SERVER && m_modbusServer) {
+        if (address < 0 || address > 65535) {
+            recordSendFailure(currentSendToken());
+            return false;
+        }
         return m_modbusServer->setData(QModbusDataUnit::Coils,
                                        static_cast<quint16>(address), on ? 1 : 0);
     }
-    // 客户端模式：作为写请求发给外部设备（与 setLocalRegisterValue 同构想）
+    // 客户端模式：作为写请求发给外部设备（与 setLocalRegisterValue 同构想）。
+    // 地址校验与失败记账统一由 writeCoil 负责，避免两个入口重复计数。
     return writeCoil(address, on);
 }
 
 bool ModbusNode::writeCoil(int address, bool on)
 {
-    if (address < 0 || address > 65535) return false;
-    if (!m_connected || !m_modbus) return false;
+    // 与寄存器写同口径：同步拒绝也按当前发起上下文记账；异步路径复用同一 token。
+    const vfp::domain::SendToken requestToken = currentSendToken();
+    if (address < 0 || address > 65535) {
+        recordSendFailure(requestToken);
+        return false;
+    }
+    if (!m_connected || !m_modbus) {
+        recordSendFailure(requestToken);
+        return false;
+    }
 
     QModbusDataUnit writeUnit(QModbusDataUnit::Coils, address, 1);
     writeUnit.setValue(0, on ? 1 : 0);
@@ -405,13 +417,28 @@ bool ModbusNode::writeCoil(int address, bool on)
     // 从站号唯一来源：参数表（与 writeRegister 同口径）
     QModbusReply *reply = m_modbus->sendWriteRequest(
         writeUnit, getParam(QStringLiteral("slaveAddress")).toInt());
-    if (!reply) return false;
+    if (!reply) {
+        recordSendFailure(requestToken);
+        return false;
+    }
 
     // 回执处理与 writeRegister 同款（K-2 同族）：错误必须上报 communicationError，
     // 且同步完成 / 异步完成两条路径共用同一份处理，避免"写完就断"时静默丢弃。
-    const auto handleReply = [this, address](QModbusReply *r) {
+    const QPointer<QModbusClient> requestClient = m_modbus;
+    const auto handleReply = [this, address, requestClient, requestToken](QModbusReply *r) {
+        if (m_settledWriteReplies.contains(r))
+            return;
+        m_settledWriteReplies.insert(r);
+        connect(r, &QObject::destroyed, this, [this, r] {
+            m_settledWriteReplies.remove(r);
+        });
+        if (requestClient.isNull() || requestClient != m_modbus) {
+            r->deleteLater();
+            return;
+        }
         if (r->error() != QModbusDevice::NoError) {
             VFP_DEBUG << "Modbus coil write error at address" << address << ":" << r->errorString();
+            recordSendFailure(requestToken);
             emit communicationError(QStringLiteral("Modbus写线圈失败(地址%1):%2")
                                         .arg(address).arg(r->errorString()));
         }
@@ -846,6 +873,8 @@ bool ModbusNode::writeRegister(int address, double value)
         noteSendWriteFailure(QStringLiteral("Modbus写寄存器失败:设备未连接"));
         return false;
     }
+    // 写请求发出前冻结轮次；回执可能晚于本轮，不能读回调时的新轮上下文。
+    const vfp::domain::SendToken requestToken = currentSendToken();
 
     QModbusDataUnit writeUnit(QModbusDataUnit::HoldingRegisters, address, words.size());
     for (int i = 0; i < words.size(); ++i)
@@ -857,15 +886,30 @@ bool ModbusNode::writeRegister(int address, double value)
     if (reply) {
         // 回执处理抽成一份（K-2 同族修复）：原来 `isFinished()` 为真时只 deleteLater ——
         // "写完就断"使 reply 同步完成时，**错误上报与 S4 回读校验都被静默丢掉**（且仍返回 true）。
-        const auto handleWriteReply = [this, address, value, dataType, byteOrder](QModbusReply *r2) {
+        const QPointer<QModbusClient> requestClient = m_modbus;
+        const auto handleWriteReply = [this, address, value, dataType, byteOrder, requestClient,
+                                       requestToken](QModbusReply *r2) {
+            // 同一 reply 的 finished 可能由中止、queued 信号或测试重放再次投递。
+            // 先登记再处理：首次回调内同步触发的重复 finished 也不能二次结算。
+            if (m_settledWriteReplies.contains(r2))
+                return;
+            m_settledWriteReplies.insert(r2);
+            connect(r2, &QObject::destroyed, this, [this, r2] {
+                m_settledWriteReplies.remove(r2);
+            });
+            if (requestClient.isNull() || requestClient != m_modbus) {
+                r2->deleteLater();
+                return;
+            }
             if (r2->error() == QModbusDevice::NoError) {
                 VFP_DEBUG << "Modbus write success at address" << address;
                 // S4 段③：回读比对（段①②=已发出写 + 从站回执 OK；仅选项开启时执行）
                 if (getParam(QStringLiteral("writeVerify")).toBool())
-                    verifyWrittenValue(address, value, dataType, byteOrder);
+                    verifyWrittenValue(address, value, dataType, byteOrder, requestToken);
             } else {
                 VFP_DEBUG << "Modbus write error at address" << address << ":" << r2->errorString();
-                noteSendWriteFailure(
+                recordSendFailure(requestToken);
+                emit communicationError(
                     QStringLiteral("Modbus写寄存器失败(地址%1):%2")
                         .arg(address).arg(r2->errorString()));
             }
@@ -884,7 +928,8 @@ bool ModbusNode::writeRegister(int address, double value)
 }
 
 void ModbusNode::verifyWrittenValue(int address, double expected, const QString &dataType,
-                                    const QString &byteOrder)
+                                    const QString &byteOrder,
+                                    const vfp::domain::SendToken &token)
 {
     if (!m_modbus) return;
     const int wordCount = RegisterByteOrder::wordCountForType(dataType);   // M-4：宽度判定单一来源
@@ -896,7 +941,13 @@ void ModbusNode::verifyWrittenValue(int address, double expected, const QString 
     const QPointer<QModbusClient> requestClient = m_modbus;
     // 一份处理逻辑，同步/异步两条路径共用（K-2：同步完成且**成功**的 reply 不得被误判成"读回失败"）
     const auto handleVerifyReply = [this, address, expected, dataType, byteOrder,
-                                    requestClient](QModbusReply *reply) {
+                                    requestClient, token](QModbusReply *reply) {
+        if (m_settledWriteReplies.contains(reply))
+            return;
+        m_settledWriteReplies.insert(reply);
+        connect(reply, &QObject::destroyed, this, [this, reply] {
+            m_settledWriteReplies.remove(reply);
+        });
         if (requestClient.isNull() || requestClient != m_modbus) {
             reply->deleteLater();
             return;
@@ -919,12 +970,16 @@ void ModbusNode::verifyWrittenValue(int address, double expected, const QString 
             const double actual = RegisterByteOrder::parseRawToValue(
                 RegisterByteOrder::assembleRegisterBytes(words, byteOrder), dataType, byteOrder);
             if (!RegisterByteOrder::valueMatches(expected, actual, dataType)) {
-                noteSendWriteFailure(QStringLiteral("Modbus回写校验失败(地址%1):期望%2 实读%3")
-                                         .arg(address).arg(expected).arg(actual));
+                recordSendFailure(token);
+                emit communicationError(
+                    QStringLiteral("Modbus回写校验失败(地址%1):期望%2 实读%3")
+                        .arg(address).arg(expected).arg(actual));
             }
         } else {
-            noteSendWriteFailure(QStringLiteral("Modbus回写校验读回失败(地址%1):%2")
-                                     .arg(address).arg(reply->errorString()));
+            recordSendFailure(token);
+            emit communicationError(
+                QStringLiteral("Modbus回写校验读回失败(地址%1):%2")
+                    .arg(address).arg(reply->errorString()));
         }
         reply->deleteLater();
     };

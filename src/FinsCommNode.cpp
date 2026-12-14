@@ -318,6 +318,11 @@ void FinsCommNode::onTcpDisconnected()
     m_requestPending = false;
     m_pendingIndex = -1;
     m_pendingSid = 0;
+    // 远端 FIN/RST 或链路错误：与本地超时后的 dropLink 同口径，在清表前把
+    // 已发出、不可能再收到回执的写按各自冻结身份记失败。主动 closeConnection
+    // 不经过这里（它先清空 m_tcp，旧 socket 信号过不了身份校验），不会重复记账。
+    for (const PendingWrite &write : m_writeTimers)
+        recordSendFailure(write.token);
     clearWriteTimeouts();
     m_handshakeDone = false;
     m_rxBuffer.clear();
@@ -683,12 +688,16 @@ bool FinsCommNode::writeRegister(int address, double value)
             "FINS 写寄存器失败：地址 %1 未在寄存器表中登记（无法确定存储区/数据类型）").arg(address));
         return false;
     }
-    if (!isConnected())
-        return false;   // 未连接：调用方据返回值显式失败（不静默排队）
-    if (m_transport == FinsTcp && !m_handshakeDone)
+    if (!isConnected()) {
+        recordSendFailure(currentSendToken());
+        return false;   // 未连接：调用方据返回值显式失败，同时进入轮次失败桶
+    }
+    if (m_transport == FinsTcp && !m_handshakeDone) {
+        recordSendFailure(currentSendToken());
         return false;
+    }
     if (address < 0 || address > 0xFFFF)
-        return false;
+        return false;   // 已由寄存器表/地址校验覆盖的防御分支，不新增通信账
 
     const FinsRegisterItem &reg = m_registers.at(idx);
     const quint16 area = Fins::areaCode(reg.area);
@@ -706,8 +715,11 @@ bool FinsCommNode::writeRegister(int address, double value)
         return false;
     }
 
+    // 发送前冻结一次：同步拒绝、发送失败与后续异步回执/超时都使用同一身份。
+    const vfp::domain::SendToken requestToken = currentSendToken();
     const quint8 requestSid = allocateRequestSid();
     if (requestSid == 0) {
+        recordSendFailure(requestToken);
         emit communicationError(QStringLiteral("FINS 写请求无法分配 SID：在途请求已达 255 笔"));
         return false;
     }
@@ -715,9 +727,12 @@ bool FinsCommNode::writeRegister(int address, double value)
                                            Fins::writeMemoryParams(area, quint16(address),
                                                                    quint16(wc), payload),
                                            requestSid);
-    if (!sendFinsFrame(frame))
+    if (!sendFinsFrame(frame)) {
+        // 该 SID 尚未登记到 m_writeTimers；这里记一次即可，不能再由断链清理补记。
+        recordSendFailure(requestToken);
         return false;
-    armWriteTimeout(requestSid, currentSendToken());
+    }
+    armWriteTimeout(requestSid, requestToken);
     // 返回值只表示"请求已发出"；PLC 回执 endCode 非 0 或超时经 communicationError 上报，
     // 并按发起时冻结的身份记入轮次失败计数。
     return true;
