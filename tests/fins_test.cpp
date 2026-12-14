@@ -200,6 +200,7 @@ private slots:
     void loopbackFinsUdpWriteTimeoutAndLateResponseIdentity();
     void loopbackFinsUdpWriteFailureIsAttributedToFrozenRound();
     void loopbackFinsUdpWriteSidExhaustion();
+    void loopbackFinsUdpConcurrentWriteResponsesOutOfOrder();
     void finsConfigDialogRoundTrip();
 };
 
@@ -1083,6 +1084,66 @@ void FinsTest::loopbackFinsUdpWriteSidExhaustion()
                                    ? QStringLiteral("no error captured")
                                    : errorSpy.last().at(0).toString()));
     QTRY_COMPARE_WITH_TIMEOUT(writes.size(), 256, 2000);
+
+    node.closeConnection();
+}
+
+void FinsTest::loopbackFinsUdpConcurrentWriteResponsesOutOfOrder()
+{
+    // 两笔写同时在途，只回执第二笔：匹配必须按 SID，而不是按发送先后。
+    // 若按先后误配，剩下的计时器会是第二笔，超时消息里的 SID 就能指出差异。
+    QUdpSocket server;
+    QVERIFY2(server.bind(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    QList<QByteArray> writes;
+    QList<QHostAddress> senders;
+    QList<quint16> senderPorts;
+    QObject::connect(&server, &QUdpSocket::readyRead, &server, [&] {
+        while (server.hasPendingDatagrams()) {
+            const QNetworkDatagram dg = server.receiveDatagram(65535);
+            if (!dg.isValid())
+                break;
+            if (requestMc(dg.data()) != 0x0102)
+                continue;
+            writes.append(dg.data());
+            senders.append(dg.senderAddress());
+            senderPorts.append(dg.senderPort());
+        }
+    });
+
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.localPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("timeoutMs"), 120);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(node.openConnection());
+    QVERIFY(node.writeRegister(100, 11));
+    QVERIFY(node.writeRegister(100, 22));
+    QTRY_COMPARE_WITH_TIMEOUT(writes.size(), 2, 3000);
+    const quint8 firstSid = quint8(writes.at(0).at(9));
+    const quint8 secondSid = quint8(writes.at(1).at(9));
+    QVERIFY(firstSid != secondSid);
+
+    // 只回第二笔：第一笔的计时器必须保持，超时消息里的 SID 是第一笔。
+    server.writeDatagram(finsWriteResponse(writes.at(1)), senders.at(1), senderPorts.at(1));
+    QTRY_COMPARE_WITH_TIMEOUT(errorSpy.count(), 1, 3000);
+    const QString timeoutText = errorSpy.last().at(0).toString();
+    QVERIFY2(timeoutText.contains(QStringLiteral("SID=%1").arg(firstSid)),
+             qPrintable(timeoutText));
+    QVERIFY2(!timeoutText.contains(QStringLiteral("SID=%1").arg(secondSid)),
+             qPrintable(timeoutText));
+
+    // 已回执的第二笔不得再超时。
+    QTest::qWait(200);
+    QCOMPARE(errorSpy.count(), 1);
 
     node.closeConnection();
 }

@@ -779,9 +779,29 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
     int withResults = 0;
     int withVisualPorts = 0;
     int withExecutionThread = 0;
+    int withDescription = 0;
+    QSet<QString> knownIds;
+    for (const QString &group : registry.groups()) {
+        for (const NodeRegistration *reg : registry.byGroup(group))
+            knownIds.insert(reg->id);
+    }
+    QHash<QString, QString> aliasOwner;
     for (const QString &group : registry.groups()) {
         for (const NodeRegistration *reg : registry.byGroup(group)) {
             QVERIFY(reg);
+            // 工厂必须可创建：注册一行却造不出节点，工具箱与文件加载都会静默缺项。
+            QVERIFY2(bool(reg->factory), qPrintable(reg->id));
+            // 别名是旧文件/拖放的兼容入口，必须全局唯一且不得遮蔽真实类型 ID，
+            // 否则 createByName 的解析结果取决于遍历顺序。
+            for (const QString &alias : reg->aliases) {
+                QVERIFY2(!alias.isEmpty(), qPrintable(reg->id));
+                QVERIFY2(!knownIds.contains(alias) || alias == reg->id,
+                         qPrintable(reg->id + QLatin1Char(':') + alias));
+                QVERIFY2(!aliasOwner.contains(alias),
+                         qPrintable(reg->id + QLatin1Char(':') + alias
+                                    + QLatin1String(" <- ") + aliasOwner.value(alias)));
+                aliasOwner.insert(alias, reg->id);
+            }
             const NodeDescriptor d = registry.describeById(reg->id);
             QVERIFY2(!d.id.isEmpty(), qPrintable(reg->id));
             QCOMPARE(d.id, reg->id);
@@ -791,17 +811,36 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                 QVERIFY2(!p.name.isEmpty(), qPrintable(reg->id));
                 QVERIFY2(!paramNames.contains(p.name), qPrintable(reg->id + QLatin1Char(':') + p.name));
                 paramNames.insert(p.name);
+                // 结构契约：枚举必须有候选值；声明范围就必须两端有效且下界不大于上界。
+                if (p.type == ParamType::Enum) {
+                    QVERIFY2(!p.enumValues.isEmpty(),
+                             qPrintable(reg->id + QLatin1Char(':') + p.name));
+                }
+                if (p.hasRange) {
+                    QVERIFY2(p.minValue.isValid() && p.maxValue.isValid(),
+                             qPrintable(reg->id + QLatin1Char(':') + p.name));
+                    QVERIFY2(p.minValue.toDouble() <= p.maxValue.toDouble(),
+                             qPrintable(reg->id + QLatin1Char(':') + p.name));
+                }
             }
             QSet<QString> resultKeys;
             for (const NodeResultField &field : d.results) {
                 QVERIFY2(!field.key.isEmpty(), qPrintable(reg->id));
                 QVERIFY2(!resultKeys.contains(field.key), qPrintable(reg->id + QLatin1Char(':') + field.key));
                 resultKeys.insert(field.key);
+                // 结果字段必须有显示名；分组可以带 %1 序号占位，也可以是静态标签
+                //（ResultTablePanel 对两者都支持），这里不强制占位。
+                QVERIFY2(!field.label.isEmpty(), qPrintable(reg->id + QLatin1Char(':') + field.key));
+                QVERIFY(field.decimals >= -1);
             }
             QVERIFY(d.inputPortCount >= 0);
             QVERIFY(d.outputPortCount >= 0);
             QVERIFY(d.inputSlotCount >= 0);
+            // 帮助文本与注册表同源：每个在册算子都必须有非空简介（模块箱悬停/模块窗帮助共用）。
+            QVERIFY2(!reg->description.isEmpty(), qPrintable(reg->id));
+            QVERIFY2(!reg->description.trimmed().isEmpty(), qPrintable(reg->id));
             ++checked;
+            ++withDescription;
             if (!d.params.isEmpty()) ++withParams;
             if (!d.results.isEmpty()) ++withResults;
             if (d.inputPortCount + d.outputPortCount > 0) ++withVisualPorts;
@@ -810,11 +849,12 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
     }
     // 下限防止枚举悄悄变空；当前注册 79 个。
     QVERIFY2(checked >= 70, qPrintable(QString::number(checked)));
-    qInfo().noquote() << QStringLiteral("[OP050] registered=%1 params=%2 results=%3 visualPorts=%4 executionThread=%5")
+    qInfo().noquote() << QStringLiteral("[OP050] registered=%1 params=%2 results=%3 visualPorts=%4 executionThread=%5 description=%6")
                              .arg(checked).arg(withParams).arg(withResults)
-                             .arg(withVisualPorts).arg(withExecutionThread);
+                             .arg(withVisualPorts).arg(withExecutionThread).arg(withDescription);
     // 线程契约是迁移所需：至少要有声明，不能全靠 Unspecified。
     QVERIFY(withExecutionThread > 0);
+    QCOMPARE(withDescription, checked);
 }
 
 void Op023DiffReportTest::executeFromUnselectedBranchRecomputesStart()

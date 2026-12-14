@@ -5,6 +5,8 @@
 #include <QVector>
 #include <QJsonObject>
 #include <QString>
+#include <QFile>
+#include <QTemporaryDir>
 
 #include "DnnDetectNode.h"
 #include "DnnNetCache.h"
@@ -28,6 +30,7 @@ private slots:
     void testMissingModel();
     void testNetCacheSingleFlightAndClear();
     void testNetCacheCapacityAndBorrowedRetention();
+    void testNetCacheReloadsWhenModelFileChanges();
 };
 
 // 在 2D [N,C] 矩阵中写入一个框（C = 4 + numClasses）
@@ -227,6 +230,57 @@ void DnnDetectTest::testNetCacheCapacityAndBorrowedRetention()
     tenth.reset();
     QVERIFY(DnnNetCache::acquire(QStringLiteral("C:/fake/cap-10.onnx"), false, &error));
     QCOMPARE(DnnNetCache::size(), 8);
+
+    DnnNetCache::setInjectionHook({});
+    DnnNetCache::clear();
+}
+
+void DnnDetectTest::testNetCacheReloadsWhenModelFileChanges()
+{
+    // 现场换模型：同路径文件的时间或大小变化必须重新加载，不能静默沿用旧网络。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("model.onnx"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("v1");
+    const QDateTime firstTime = QDateTime::currentDateTime().addSecs(-120);
+    QVERIFY(file.setFileTime(firstTime, QFileDevice::FileModificationTime));
+    file.close();
+
+    int loads = 0;
+    DnnNetCache::setInjectionHook([&loads](const QString &) {
+        ++loads;
+        return cv::dnn::Net();
+    });
+    DnnNetCache::clear();
+    QString error;
+    auto first = DnnNetCache::acquire(path, false, &error);
+    QVERIFY2(first, qPrintable(error));
+    QCOMPARE(loads, 1);
+    QVERIFY(DnnNetCache::acquire(path, false, &error).get() == first.get());   // 未变：命中
+    QCOMPARE(loads, 1);
+
+    // 同大小、只改 mtime：键含 mtime，必须重新加载并摘掉旧条目。
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QVERIFY(file.setFileTime(firstTime.addSecs(60), QFileDevice::FileModificationTime));
+    file.close();
+    auto second = DnnNetCache::acquire(path, false, &error);
+    QVERIFY2(second, qPrintable(error));
+    QCOMPARE(loads, 2);
+    QVERIFY(second.get() != first.get());
+    QCOMPARE(DnnNetCache::size(), 1);
+
+    // 只改大小（mtime 保持）：键含大小，同样必须重新加载。
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("v2-longer");
+    QVERIFY(file.setFileTime(firstTime.addSecs(60), QFileDevice::FileModificationTime));
+    file.close();
+    auto third = DnnNetCache::acquire(path, false, &error);
+    QVERIFY2(third, qPrintable(error));
+    QCOMPARE(loads, 3);
+    QVERIFY(third.get() != second.get());
+    QCOMPARE(DnnNetCache::size(), 1);
 
     DnnNetCache::setInjectionHook({});
     DnnNetCache::clear();

@@ -34,6 +34,7 @@ private slots:
     void testUnknownTypeZero();         // 未知类型按零值
     void testPairingWithAssemble();     // 与装配段严格配对（往返口径）
     void testUint32AboveIntMax();       // > INT_MAX 的无符号值不得被 qRound(int) 截断
+    void testRoundTripAllTypesAndByteOrders();  // 类型 × 字节序 全矩阵往返
 };
 
 void RegisterValueParseTest::testInt16SignedAndUnsigned()
@@ -140,6 +141,42 @@ void RegisterValueParseTest::testUint32AboveIntMax()
     QCOMPARE(parsed, big);
     QVERIFY(RegisterByteOrder::valueMatches(big, parsed, QStringLiteral("uint32")));
     QVERIFY(!RegisterByteOrder::valueMatches(big, -1.0, QStringLiteral("uint32")));
+}
+
+void RegisterValueParseTest::testRoundTripAllTypesAndByteOrders()
+{
+    // 写路径（disassemble）与读路径（assemble+parse）必须在全部类型 × 4 种字节序上互逆：
+    // 任何一组不互逆都意味着“写下去的值读回来不一样”，且不会报错。
+    struct Case {
+        const char *type;
+        double value;
+        bool exact;   // 整型必须精确；float 用 valueMatches 的容差
+    };
+    const Case cases[] = {
+        {"int16", -12345.0, true},
+        {"uint16", 54321.0, true},
+        {"int32", -123456789.0, true},
+        {"uint32", 3456789012.0, true},
+        {"float", 123.456, false},
+    };
+    const QString orders[] = {QStringLiteral("ABCD"), QStringLiteral("BADC"),
+                              QStringLiteral("CDAB"), QStringLiteral("DCBA")};
+    for (const Case &c : cases) {
+        const QString type = QString::fromLatin1(c.type);
+        for (const QString &order : orders) {
+            QVector<quint16> words;
+            QVERIFY2(RegisterByteOrder::disassembleValueToWords(c.value, type, order, words),
+                     qPrintable(type + QLatin1Char('/') + order));
+            QCOMPARE(words.size(), RegisterByteOrder::wordCountForType(type));
+            const QByteArray raw = RegisterByteOrder::assembleRegisterBytes(words, order);
+            const double parsed = RegisterByteOrder::parseRawToValue(raw, type, order);
+            QVERIFY2(RegisterByteOrder::valueMatches(c.value, parsed, type),
+                     qPrintable(QStringLiteral("%1/%2 parsed=%3")
+                                    .arg(type, order).arg(parsed, 0, 'g', 10)));
+            if (c.exact)
+                QCOMPARE(parsed, c.value);
+        }
+    }
 }
 
 QTEST_MAIN(RegisterValueParseTest)

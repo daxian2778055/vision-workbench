@@ -256,6 +256,7 @@ private slots:
     void plcStaleClientReplyCannotConsumeNewConnectionPending();
     void modbusStaleClientReplyCannotConsumeNewConnectionPending();
     void modbusStaleCoilReplyIsIgnoredAfterReconnect();
+    void modbusStaleVerifyReplyIsIgnoredAfterReconnect();
 
 private:
     void verifyDuplicateFinishedIsolation(const QString &protocol);
@@ -5828,6 +5829,99 @@ void CommWritebackTest::modbusStaleCoilReplyIsIgnoredAfterReconnect()
     QCOMPARE(coilSpy.at(0).at(0).toInt(), 3);
     QCOMPARE(coilSpy.at(0).at(1).toBool(), true);
 
+    retainFilter.release();
+}
+
+void CommWritebackTest::modbusStaleVerifyReplyIsIgnoredAfterReconnect()
+{
+    // 回写校验（写后回读）的读回回执同样必须绑定发起时的 client 代次：
+    // 关闭/重开之后旧 reply 的完成事件不得被当成当前连接的失败上报。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int writeRequests = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    if (request.size() < 12)
+                        continue;
+                    if (request.at(7) == 0x06) {   // 写单寄存器：立即成功回执
+                        ++writeRequests;
+                        peer->write(request);
+                        peer->flush();
+                    }
+                    // 0x03 回读校验：保持黑洞，让 reply 停在在途状态
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("STALE_VERIFY_Modbus");
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, QStringLiteral("Modbus"), config));
+    auto *modbus = qobject_cast<ModbusNode *>(cm->deviceNode(deviceName));
+    QVERIFY(modbus != nullptr);
+
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("ReadWrite");
+    reg.enabled = true;
+    modbus->setRegisters({reg});
+    modbus->setParam(QStringLiteral("writeVerify"), true);
+
+    RetainDeferredDeleteFilter retainFilter;
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(modbus->isConnected());
+    QModbusClient *oldClient = modbus->findChildren<QModbusClient *>().first();
+    oldClient->setTimeout(10000);
+    oldClient->setNumberOfRetries(0);
+    oldClient->installEventFilter(&retainFilter);
+
+    QVERIFY(modbus->writeRegister(0, 123));
+    QTRY_COMPARE(writeRequests, 1);
+    QModbusReply *oldVerifyReply = nullptr;
+    QTRY_VERIFY([&] {
+        for (QModbusReply *r : oldClient->findChildren<QModbusReply *>()) {
+            if (!r->isFinished()) {
+                oldVerifyReply = r;
+                return true;
+            }
+        }
+        return false;
+    }());
+    QVERIFY(oldVerifyReply);
+    oldVerifyReply->installEventFilter(&retainFilter);
+
+    modbus->closeConnection();
+    QVERIFY(!modbus->isConnected());
+    QTest::qWait(10);
+    QVERIFY(retainFilter.retained.contains(oldClient));
+    QVERIFY(retainFilter.retained.contains(oldVerifyReply));
+
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(modbus->isConnected());
+    QSignalSpy errSpy(modbus, &CommunicationNodeBase::communicationError);
+    emit oldVerifyReply->finished();
+    QCoreApplication::processEvents();
+    QVERIFY2(errSpy.isEmpty(),
+             errSpy.isEmpty() ? "" : qPrintable(errSpy.last().at(0).toString()));
     retainFilter.release();
 }
 
