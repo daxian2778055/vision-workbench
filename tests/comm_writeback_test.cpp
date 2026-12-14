@@ -255,6 +255,7 @@ private slots:
     void modbusFailedReadDispatchRollsBackPending();
     void plcStaleClientReplyCannotConsumeNewConnectionPending();
     void modbusStaleClientReplyCannotConsumeNewConnectionPending();
+    void modbusStaleCoilReplyIsIgnoredAfterReconnect();
 
 private:
     void verifyDuplicateFinishedIsolation(const QString &protocol);
@@ -5521,6 +5522,44 @@ void CommWritebackTest::modbusFailedReadDispatchRollsBackPending()
     verifyFailedReadDispatchRollback(QStringLiteral("Modbus"));
 }
 
+/// 测试专用：扣留 QModbusClient/QModbusReply 的 DeferredDelete，使旧连接代次对象
+/// 在新连接建立后仍存活，从而能重放其 finished 信号。析构时按 reply→client 顺序释放。
+class RetainDeferredDeleteFilter final : public QObject {
+public:
+    QSet<QObject *> retained;
+    ~RetainDeferredDeleteFilter() override { release(); }
+    void release()
+    {
+        // 提前 QVERIFY 返回时也释放旧代次；先 reply 后 client，避免重复删除子对象。
+        const QList<QObject *> objects = retained.values();
+        for (QObject *object : objects) {
+            if (!qobject_cast<QModbusReply *>(object))
+                continue;
+            retained.remove(object);
+            object->removeEventFilter(this);
+            delete object;
+        }
+        for (QObject *object : objects) {
+            if (!qobject_cast<QModbusClient *>(object) || !retained.contains(object))
+                continue;
+            retained.remove(object);
+            object->removeEventFilter(this);
+            delete object;
+        }
+        retained.clear();
+    }
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::DeferredDelete
+            && (qobject_cast<QModbusClient *>(watched)
+                || qobject_cast<QModbusReply *>(watched))) {
+            retained.insert(watched);
+            return true;   // 仅测试：保活旧 client/reply，供跨连接 finished 重放
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+
 void CommWritebackTest::verifyStaleClientReplyIsolation(const QString &protocol)
 {
     QTcpServer server;
@@ -5580,41 +5619,7 @@ void CommWritebackTest::verifyStaleClientReplyIsolation(const QString &protocol)
     else
         modbus->setRegisters({reg});
 
-    class RetainDeferredDeleteFilter final : public QObject {
-    public:
-        QSet<QObject *> retained;
-        ~RetainDeferredDeleteFilter() override { release(); }
-        void release()
-        {
-            // 提前 QVERIFY 返回时也释放旧代次；先 reply 后 client，避免重复删除子对象。
-            const QList<QObject *> objects = retained.values();
-            for (QObject *object : objects) {
-                if (!qobject_cast<QModbusReply *>(object))
-                    continue;
-                retained.remove(object);
-                object->removeEventFilter(this);
-                delete object;
-            }
-            for (QObject *object : objects) {
-                if (!qobject_cast<QModbusClient *>(object) || !retained.contains(object))
-                    continue;
-                retained.remove(object);
-                object->removeEventFilter(this);
-                delete object;
-            }
-            retained.clear();
-        }
-        bool eventFilter(QObject *watched, QEvent *event) override
-        {
-            if (event->type() == QEvent::DeferredDelete
-                && (qobject_cast<QModbusClient *>(watched)
-                    || qobject_cast<QModbusReply *>(watched))) {
-                retained.insert(watched);
-                return true;   // 仅测试：保活旧 client/reply，供跨连接 finished 重放
-            }
-            return QObject::eventFilter(watched, event);
-        }
-    } retainFilter;
+    RetainDeferredDeleteFilter retainFilter;
 
     QVERIFY(cm->openDevice(deviceName));
     QTRY_VERIFY(base->isConnected());
@@ -5708,6 +5713,122 @@ void CommWritebackTest::plcStaleClientReplyCannotConsumeNewConnectionPending()
 void CommWritebackTest::modbusStaleClientReplyCannotConsumeNewConnectionPending()
 {
     verifyStaleClientReplyIsolation(QStringLiteral("Modbus"));
+}
+
+void CommWritebackTest::modbusStaleCoilReplyIsIgnoredAfterReconnect()
+{
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int requestCount = 0;
+    QByteArray secondRequest;
+    QPointer<QTcpSocket> secondPeer;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            auto input = QSharedPointer<QByteArray>::create();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer, input] {
+                *input += peer->readAll();
+                while (input->size() >= 12) {
+                    const quint16 length = (quint16(uchar(input->at(4))) << 8)
+                        | quint16(uchar(input->at(5)));
+                    const int frameSize = 6 + length;
+                    if (input->size() < frameSize)
+                        break;
+                    const QByteArray request = input->left(frameSize);
+                    input->remove(0, frameSize);
+                    if (request.size() < 12 || request.at(7) != 0x01)   // 读线圈
+                        continue;
+                    ++requestCount;
+                    if (requestCount == 2) {
+                        secondRequest = request;
+                        secondPeer = peer;
+                    }
+                }
+            });
+        }
+    });
+
+    auto *cm = CommunicationManager::instance();
+    const QString deviceName = QStringLiteral("STALE_COIL_Modbus");
+    DeviceCleanup cleanup{{deviceName}};
+    QJsonObject config = tcpClientConfig(server.serverPort());
+    config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+    config.insert(QStringLiteral("autoReconnect"), false);
+    config.insert(QStringLiteral("pollInterval"), 60000);
+    QVERIFY(cm->addDevice(deviceName, QStringLiteral("Modbus"), config));
+    CommunicationNodeBase *base = cm->deviceNode(deviceName);
+    QVERIFY(base != nullptr);
+    auto *modbus = qobject_cast<ModbusNode *>(base);
+    QVERIFY(modbus != nullptr);
+
+    RetainDeferredDeleteFilter retainFilter;
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(base->isConnected());
+    const auto initialClients = base->findChildren<QModbusClient *>();
+    QCOMPARE(initialClients.size(), 1);
+    QModbusClient *oldClient = initialClients.first();
+    oldClient->setTimeout(10000);
+    oldClient->setNumberOfRetries(0);
+    oldClient->installEventFilter(&retainFilter);
+
+    QSignalSpy coilSpy(modbus, &ModbusNode::coilStateRead);
+    QSignalSpy errSpy(modbus, &CommunicationNodeBase::communicationError);
+    QVERIFY(modbus->readCoil(3));
+    QTRY_COMPARE(requestCount, 1);
+    const auto oldReplies = oldClient->findChildren<QModbusReply *>();
+    QCOMPARE(oldReplies.size(), 1);
+    QModbusReply *oldReply = oldReplies.first();
+    QVERIFY(!oldReply->isFinished());
+    oldReply->installEventFilter(&retainFilter);
+
+    base->closeConnection();
+    QVERIFY(!base->isConnected());
+    QTest::qWait(10);   // 让事件循环派发 DeferredDelete；processEvents 不保证处理该类事件。
+    QVERIFY(retainFilter.retained.contains(oldClient));
+    QVERIFY(retainFilter.retained.contains(oldReply));
+
+    QVERIFY(cm->openDevice(deviceName));
+    QTRY_VERIFY(base->isConnected());
+    QModbusClient *newClient = nullptr;
+    for (QModbusClient *candidate : base->findChildren<QModbusClient *>()) {
+        if (candidate != oldClient) {
+            newClient = candidate;
+            break;
+        }
+    }
+    QVERIFY(newClient != nullptr);
+    newClient->setTimeout(10000);
+    newClient->setNumberOfRetries(0);
+
+    QVERIFY(modbus->readCoil(3));
+    QTRY_COMPARE(requestCount, 2);
+    QTRY_VERIFY(!secondPeer.isNull());
+    // 关闭期间旧 reply 可能已同步完成并留下记录；清掉后再重放，只看旧代次是否串入。
+    coilSpy.clear();
+    errSpy.clear();
+    emit oldReply->finished();
+    QCoreApplication::processEvents();
+    QVERIFY2(coilSpy.isEmpty(), "旧 client 的线圈回执不得当作当前连接的值上报");
+    QVERIFY2(errSpy.isEmpty(), "旧 client 的错误不得记到当前连接");
+
+    QMetaObject::invokeMethod(secondPeer.data(), [peer = secondPeer, request = secondRequest] {
+        if (peer.isNull())
+            return;
+        QByteArray response = request.left(6);
+        response[4] = 0;
+        response[5] = 4;                    // unit + function + byteCount + 1 字节数据
+        response.append(request.at(6));     // unit id
+        response.append(char(0x01));        // function：读线圈
+        response.append(char(0x01));        // byte count
+        response.append(char(0x01));        // 线圈 3 = on
+        peer->write(response);
+        peer->flush();
+    }, Qt::QueuedConnection);
+    QTRY_COMPARE_WITH_TIMEOUT(coilSpy.size(), 1, 5000);
+    QCOMPARE(coilSpy.at(0).at(0).toInt(), 3);
+    QCOMPARE(coilSpy.at(0).at(1).toBool(), true);
+
+    retainFilter.release();
 }
 
 QTEST_MAIN(CommWritebackTest)

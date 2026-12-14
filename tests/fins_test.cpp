@@ -192,9 +192,12 @@ private slots:
     void codecValueRoundTrip();
     void loopbackFinsTcpRead();
     void loopbackFinsTcpWrite();
+    void loopbackFinsTcpSplitAndCoalescedResponses();
+    void loopbackFinsTcpWriteTimeoutDropsHalfOpenLink();
     void loopbackFinsUdpRead();
     void loopbackFinsUdpLateResponseUsesRequestSid();
     void loopbackFinsUdpWriteTimeoutAndLateResponseIdentity();
+    void loopbackFinsUdpWriteFailureIsAttributedToFrozenRound();
     void finsConfigDialogRoundTrip();
 };
 
@@ -485,6 +488,187 @@ void FinsTest::loopbackFinsTcpWrite()
     QVERIFY(!node.isConnected());
 }
 
+void FinsTest::loopbackFinsTcpSplitAndCoalescedResponses()
+{
+    // 真机 TCP 会拆包/粘包：握手响应与读响应按半包发送，两笔写响应合并成一次写。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+
+    int finsReadCount = 0;
+    QList<QByteArray> pendingWriteResponses;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        QTcpSocket *cli = server.nextPendingConnection();
+        auto buffer = QSharedPointer<QByteArray>::create();
+        QObject::connect(cli, &QTcpSocket::readyRead, cli, [&, cli, buffer] {
+            *buffer += cli->readAll();
+            for (;;) {
+                quint32 length = 0;
+                quint32 command = 0;
+                quint32 errorCode = 0;
+                int headerBytes = 0;
+                if (!mockParseTcpFrame(*buffer, &length, &command, &errorCode, &headerBytes))
+                    break;
+                if (headerBytes > buffer->size())
+                    break;   // 半包
+                const QByteArray frame = buffer->left(headerBytes);
+                const QByteArray data = frame.mid(16, int(length) - 8);
+                buffer->remove(0, headerBytes);
+                if (command == 0x00000000u) {
+                    // 握手响应拆成 7 字节 + 其余：7 < 16 字节帧头，覆盖“帧头半包”。
+                    const QByteArray resp = mockTcpFrame(
+                        0x00000001u, 0u, QByteArray::fromHex("0000000100000002"));
+                    cli->write(resp.left(7));
+                    cli->flush();
+                    QTimer::singleShot(20, cli, [cli, rest = resp.mid(7)] {
+                        cli->write(rest);
+                        cli->flush();
+                    });
+                } else if (command == 0x00000002u) {
+                    if (requestMc(data) == 0x0102u) {
+                        // 两笔写响应先攒着，收齐后一次写出（粘包）。
+                        pendingWriteResponses.append(
+                            mockTcpFrame(0x00000002u, 0u, finsWriteResponse(data)));
+                        if (pendingWriteResponses.size() == 2) {
+                            cli->write(pendingWriteResponses.at(0) + pendingWriteResponses.at(1));
+                            cli->flush();
+                            pendingWriteResponses.clear();
+                        }
+                    } else {
+                        ++finsReadCount;
+                        const QByteArray resp =
+                            mockTcpFrame(0x00000002u, 0u, finsReadResponse(data));
+                        if (finsReadCount == 1) {
+                            // 读响应在 payload 末尾拆开：帧头完整、数据半包。
+                            const int cut = resp.size() - 2;
+                            cli->write(resp.left(cut));
+                            cli->flush();
+                            QTimer::singleShot(20, cli, [cli, rest = resp.mid(cut)] {
+                                cli->write(rest);
+                                cli->flush();
+                            });
+                        } else {
+                            cli->write(resp);
+                            cli->flush();
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    FinsCommNode node(FinsCommNode::FinsTcp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.serverPort()));
+    node.setParam(QStringLiteral("pollInterval"), 50);
+    node.setParam(QStringLiteral("timeoutMs"), 500);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters(QList<FinsRegisterItem>{reg});
+
+    QSignalSpy valueSpy(&node, &CommunicationNodeBase::registerValueChanged);
+    QList<quint8> timedOutWriteSids;
+    QObject::connect(&node, &CommunicationNodeBase::communicationError, &node,
+                     [&timedOutWriteSids](const QString &text) {
+        if (!text.contains(QStringLiteral("FINS 写请求超时")))
+            return;
+        static const QRegularExpression sidPattern(QStringLiteral("SID=(\\d+)"));
+        const QRegularExpressionMatch match = sidPattern.match(text);
+        if (match.hasMatch())
+            timedOutWriteSids.append(quint8(match.captured(1).toUInt()));
+    });
+
+    QVERIFY(node.openConnection());
+    // 握手半包（7 字节帧头）后仍须完成握手并进入轮询。
+    QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 3000);
+    // 读响应 payload 半包后仍须解析出 0x1234。
+    QTRY_VERIFY_WITH_TIMEOUT(valueSpy.count() >= 1, 3000);
+    QCOMPARE(node.registerCurrentValue(100), 4660.0);
+
+    // 两笔写同时在途；服务端把两帧回执合并成一次写。若只解析第一帧，
+    // 第二笔的独立计时器会在超时窗口后触发。
+    QVERIFY(node.writeRegister(100, 11));
+    QVERIFY(node.writeRegister(100, 22));
+    QTest::qWait(700);
+    QVERIFY2(timedOutWriteSids.isEmpty(),
+             qPrintable(QStringLiteral("粘包中的第二笔写回执未被消费，超时 SID 数=%1")
+                            .arg(timedOutWriteSids.size())));
+
+    node.closeConnection();
+    QVERIFY(!node.isConnected());
+}
+
+void FinsTest::loopbackFinsTcpWriteTimeoutDropsHalfOpenLink()
+{
+    // 无寄存器轮询驱动（poll 60s）：写回执是唯一能发现死链的信号。
+    // 握手正常后对写请求一律黑洞，第一笔写超时必须断开半开链路，
+    // 并在途的第二笔写按冻结身份补记失败。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        QTcpSocket *cli = server.nextPendingConnection();
+        auto buffer = QSharedPointer<QByteArray>::create();
+        QObject::connect(cli, &QTcpSocket::readyRead, cli, [buffer, cli] {
+            *buffer += cli->readAll();
+            for (;;) {
+                quint32 length = 0;
+                quint32 command = 0;
+                quint32 errorCode = 0;
+                int headerBytes = 0;
+                if (!mockParseTcpFrame(*buffer, &length, &command, &errorCode, &headerBytes))
+                    break;
+                if (headerBytes > buffer->size())
+                    break;
+                buffer->remove(0, headerBytes);
+                if (command == 0x00000000u) {
+                    cli->write(mockTcpFrame(0x00000001u, 0u,
+                                            QByteArray::fromHex("0000000100000002")));
+                    cli->flush();
+                }
+                // 写请求保持黑洞：不回复
+            }
+        });
+    });
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-fins-tcp"), 3);
+
+    FinsCommNode node(FinsCommNode::FinsTcp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.serverPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("timeoutMs"), 120);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    node.setSendFlowContext(ctx);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    QSignalSpy closedSpy(&node, &CommunicationNodeBase::connectionClosed);
+    QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(node.openConnection());
+    QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 3000);
+
+    QVERIFY(node.writeRegister(100, 11));
+    QVERIFY(node.writeRegister(100, 22));
+    QTRY_VERIFY_WITH_TIMEOUT(!node.isConnected(), 3000);
+    QCOMPARE(closedSpy.count(), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-tcp"), 3), 2);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+    QVERIFY(errSpy.count() >= 1);
+
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
 void FinsTest::loopbackFinsUdpRead()
 {
     QUdpSocket server;
@@ -683,6 +867,82 @@ void FinsTest::loopbackFinsUdpWriteTimeoutAndLateResponseIdentity()
     QCOMPARE(timedOutSids.size(), 2);
     QCOMPARE(node.registerCurrentValue(100), 0.0);
     node.closeConnection();
+}
+
+void FinsTest::loopbackFinsUdpWriteFailureIsAttributedToFrozenRound()
+{
+    QUdpSocket server;
+    QVERIFY2(server.bind(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    QList<QByteArray> writes;
+    QObject::connect(&server, &QUdpSocket::readyRead, &server, [&] {
+        while (server.hasPendingDatagrams()) {
+            const QNetworkDatagram dg = server.receiveDatagram(65535);
+            if (!dg.isValid())
+                break;
+            if (requestMc(dg.data()) != 0x0102)
+                continue;
+            writes.append(dg.data());
+            // 第三笔写回执 endCode=0x0001（被 PLC 拒绝）；前两笔保持黑洞等超时。
+            if (writes.size() == 3) {
+                QByteArray rejected = finsWriteResponse(dg.data());
+                rejected[12] = char(0x00);
+                rejected[13] = char(0x01);
+                server.writeDatagram(rejected, dg.senderAddress(), dg.senderPort());
+            }
+        }
+    });
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-fins"), 5);
+
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.localPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("timeoutMs"), 120);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    node.setSendFlowContext(ctx);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(node.openConnection());
+    node.setRegisters({reg});   // 轮询已按 60s 启动，测试期不混入读超时
+
+    // 第一笔：写超时。失败归属发起时的第 5 轮。
+    QVERIFY(node.writeRegister(100, 11));
+    QTRY_COMPARE_WITH_TIMEOUT(errorSpy.count(), 1, 2000);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins"), 5), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins"), 6), 0);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    // 第二笔：上下文已切到第 6 轮；超时归第 6 轮，不串回第 5 轮。
+    ctx->setRoundIdentity(QStringLiteral("run-fins"), 6);
+    QVERIFY(node.writeRegister(100, 22));
+    QTRY_COMPARE_WITH_TIMEOUT(errorSpy.count(), 2, 2000);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins"), 6), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins"), 5), 1);
+
+    // 第三笔：PLC 回执 endCode 非 0 同属这一笔写的失败，归第 7 轮。
+    ctx->setRoundIdentity(QStringLiteral("run-fins"), 7);
+    QVERIFY(node.writeRegister(100, 33));
+    QTRY_COMPARE_WITH_TIMEOUT(errorSpy.count(), 3, 2000);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins"), 7), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins"), 6), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    node.closeConnection();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
 void FinsTest::finsConfigDialogRoundTrip()

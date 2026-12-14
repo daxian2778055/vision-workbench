@@ -380,24 +380,24 @@ void FinsCommNode::onRequestTimeout()
 
 void FinsCommNode::clearWriteTimeouts()
 {
-    const auto timers = m_writeTimers;
+    const auto pending = m_writeTimers;
     m_writeTimers.clear();
-    for (QTimer *timer : timers) {
-        if (!timer)
+    for (const PendingWrite &write : pending) {
+        if (!write.timer)
             continue;
-        timer->stop();
-        timer->deleteLater();
+        write.timer->stop();
+        write.timer->deleteLater();
     }
 }
 
-void FinsCommNode::armWriteTimeout(quint8 sid)
+void FinsCommNode::armWriteTimeout(quint8 sid, const vfp::domain::SendToken &token)
 {
     if (m_writeTimers.contains(sid))
         return;
     auto *timer = new QTimer(this);
     timer->setSingleShot(true);
     connect(timer, &QTimer::timeout, this, [this, sid] { onWriteTimeout(sid); });
-    m_writeTimers.insert(sid, timer);
+    m_writeTimers.insert(sid, PendingWrite{timer, token});
     timer->start(getParam(QStringLiteral("timeoutMs")).toInt());
 }
 
@@ -419,13 +419,23 @@ quint8 FinsCommNode::allocateRequestSid()
 
 void FinsCommNode::onWriteTimeout(quint8 sid)
 {
-    QTimer *timer = m_writeTimers.take(sid);
-    if (!timer)
+    auto it = m_writeTimers.find(sid);
+    if (it == m_writeTimers.end())
         return;   // 已收到匹配回执或链路已清理：忽略重复超时
-    timer->deleteLater();
+    const PendingWrite write = it.value();
+    m_writeTimers.erase(it);
+    if (write.timer)
+        write.timer->deleteLater();
+    // 轮次失败归属用发起时冻结的身份：超时回调时上下文可能已切到下一轮。
+    recordSendFailure(write.token);
     emit communicationError(QStringLiteral("FINS 写请求超时（SID=%1，%2 ms 内未收到响应）")
                                 .arg(sid)
                                 .arg(getParam(QStringLiteral("timeoutMs")).toInt()));
+    if (m_transport == FinsTcp) {
+        // 与读超时同口径：TCP 写超时视为链路不健康（半开），断开并按配置重连。
+        // 无寄存器轮询时，写回执是唯一能发现死链的驱动。
+        dropLink(QString());
+    }
 }
 
 void FinsCommNode::onReconnectTimeout()
@@ -446,6 +456,10 @@ void FinsCommNode::dropLink(const QString &why)
     m_requestPending = false;
     m_pendingIndex = -1;
     m_pendingSid = 0;
+    // 链路已坏：仍在途的写请求不可能再收到回执，按各自冻结身份逐笔记失败。
+    // closeConnection/openConnection 直接 clearWriteTimeouts，不经过这里，不会误记。
+    for (const PendingWrite &write : m_writeTimers)
+        recordSendFailure(write.token);
     clearWriteTimeouts();
     m_handshakeDone = false;
     m_rxBuffer.clear();
@@ -619,16 +633,19 @@ void FinsCommNode::handleFinsResponse(const QByteArray &finsFrame)
         auto timerIt = m_writeTimers.find(writeSid);
         if (timerIt == m_writeTimers.end())
             return;   // 超时/关闭后的迟到回执或未知 SID：不得误报为当前写结果
-        QTimer *timer = timerIt.value();
+        const PendingWrite write = timerIt.value();
         m_writeTimers.erase(timerIt);
-        if (timer) {
-            timer->stop();
-            timer->deleteLater();
+        if (write.timer) {
+            write.timer->stop();
+            write.timer->deleteLater();
         }
-        if (endCode != 0)
+        if (endCode != 0) {
+            // 被 PLC 拒绝同样是这一笔写的失败：按发起时冻结的身份归属轮次。
+            recordSendFailure(write.token);
             emit communicationError(QStringLiteral("FINS 写寄存器被拒（SID=%1）：endCode=0x%2")
                                         .arg(writeSid)
                                         .arg(endCode, 4, 16, QChar('0')));
+        }
         return;
     }
 
@@ -700,8 +717,9 @@ bool FinsCommNode::writeRegister(int address, double value)
                                            requestSid);
     if (!sendFinsFrame(frame))
         return false;
-    armWriteTimeout(requestSid);
-    // 返回值只表示"请求已发出"；PLC 回执 endCode 非 0 或超时经 communicationError 上报
+    armWriteTimeout(requestSid, currentSendToken());
+    // 返回值只表示"请求已发出"；PLC 回执 endCode 非 0 或超时经 communicationError 上报，
+    // 并按发起时冻结的身份记入轮次失败计数。
     return true;
 }
 

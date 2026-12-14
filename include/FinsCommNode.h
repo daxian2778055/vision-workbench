@@ -61,7 +61,8 @@ public:
     /// 写寄存器（0x0102 Memory Area Write）。按该地址登记项的 area/dataType 组帧。
     /// @return 只表示"请求是否已发出"：false = 未发出（未连接/未完成握手/地址未登记/
     ///         类型不支持）；true = 已发出。**不表示写入成功**——PLC 回执里的 endCode
-    ///         非 0 或超时一律经 communicationError 上报（与 ModbusNode 同口径）。
+    ///         非 0 或超时一律经 communicationError 上报（与 ModbusNode 同口径），
+    ///         并按发起时冻结的轮次身份记失败；TCP 写超时同时断开疑似半开链路。
     bool writeRegister(int address, double value);
 
     /// 当前解析值（供 UI 实时显示）
@@ -94,8 +95,8 @@ private:
     void dropLink(const QString &why);
     /// 停止并删除全部写请求超时计时器；只在关闭/断链等代次结束场景调用。
     void clearWriteTimeouts();
-    /// 为已成功发出的写请求登记独立超时；同一 SID 不允许重复登记。
-    void armWriteTimeout(quint8 sid);
+    /// 为已成功发出的写请求登记独立超时与发起时的归属身份；同一 SID 不允许重复登记。
+    void armWriteTimeout(quint8 sid, const vfp::domain::SendToken &token);
     /// 分配非 0 且不与当前读/写在途请求冲突的 SID。
     quint8 allocateRequestSid();
 
@@ -121,7 +122,13 @@ private:
     int m_pendingIndex = -1;            ///< 在途读请求对应的寄存器项下标
     quint8 m_pendingSid = 0;            ///< 当前在途读请求的 FINS 服务 ID
     quint8 m_nextRequestSid = 0;        ///< 读写共用单调 SID；0 保留，分配时跳过
-    QHash<quint8, QTimer *> m_writeTimers; ///< 每笔已发出写请求的独立超时守卫
+    /// 每笔已发出写请求的独立超时守卫；token 冻结发起时的流程/轮次归属，
+    /// 超时结算按它记失败，不读回调时的当前轮。
+    struct PendingWrite {
+        QTimer *timer = nullptr;
+        vfp::domain::SendToken token;
+    };
+    QHash<quint8, PendingWrite> m_writeTimers;
 
     bool m_userClosed = false;          ///< 用户主动关闭：不触发自动重连
 

@@ -435,7 +435,13 @@ bool ModbusNode::readCoil(int address)
         readUnit, getParam(QStringLiteral("slaveAddress")).toInt());
     if (!reply) return false;
 
-    const auto handleReply = [this, address](QModbusReply *r) {
+    // 关闭/重连后旧客户端的回执不得把旧线圈状态当成当前值上报。
+    const QPointer<QModbusClient> requestClient = m_modbus;
+    const auto handleReply = [this, address, requestClient](QModbusReply *r) {
+        if (requestClient.isNull() || requestClient != m_modbus) {
+            r->deleteLater();
+            return;
+        }
         if (r->error() == QModbusDevice::NoError) {
             const QModbusDataUnit du = r->result();
             emit coilStateRead(address, du.valueCount() > 0 && du.value(0) != 0);
@@ -886,8 +892,15 @@ void ModbusNode::verifyWrittenValue(int address, double expected, const QString 
     QModbusReply *r = m_modbus->sendReadRequest(
         readUnit, getParam(QStringLiteral("slaveAddress")).toInt());
     if (!r) return;
+    // 关闭/重连后旧客户端的读回回执不得清掉新连接的错误，也不得把旧失败记进当前轮。
+    const QPointer<QModbusClient> requestClient = m_modbus;
     // 一份处理逻辑，同步/异步两条路径共用（K-2：同步完成且**成功**的 reply 不得被误判成"读回失败"）
-    const auto handleVerifyReply = [this, address, expected, dataType, byteOrder](QModbusReply *reply) {
+    const auto handleVerifyReply = [this, address, expected, dataType, byteOrder,
+                                    requestClient](QModbusReply *reply) {
+        if (requestClient.isNull() || requestClient != m_modbus) {
+            reply->deleteLater();
+            return;
+        }
         if (reply->error() == QModbusDevice::NoError) {
                 // 只在"确实有读失败待复位"时清 lastError（r19 复核 P3）：
         // 无差别清会把最近一次**写**失败的文本也抹掉，诊断偏乐观。

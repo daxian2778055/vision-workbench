@@ -172,6 +172,15 @@ protected:
      if (auto ctx = ownerContext()) return ctx.get();
      return nullptr;
  }
+    /// 冻结当前发送归属（流程 key + 轮次身份）：异步回执/超时结算必须使用发起时的
+    /// 身份，不得在回调时重读可能已切到下一轮的 FlowRunContext（与 SendToken::fromFlow 同口径）。
+    vfp::domain::SendToken currentSendToken() const
+    {
+        QMutexLocker locker(&m_sendContextMutex);
+        const std::shared_ptr<FlowRunContext> ctx =
+            m_sendFlowContext ? m_sendFlowContext : ownerContext();
+        return vfp::domain::SendToken::fromFlow(ctx);
+    }
  /// AH1: active key during async send; write failures use it instead of rereading a mutable member.
  const void *activeSendFlow() const { return m_activeSendFlow.load(std::memory_order_acquire); }
  mutable QMutex m_sendContextMutex;
