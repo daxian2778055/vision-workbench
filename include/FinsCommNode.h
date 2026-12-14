@@ -10,6 +10,7 @@
 #include <QByteArray>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QHash>
 #include <QList>
 #include <QString>
 #include <QTcpSocket>
@@ -79,6 +80,7 @@ private slots:
     void onTcpDisconnected();
     void onUdpReadyRead();
     void onRequestTimeout();
+    void onWriteTimeout(quint8 sid);
     void onReconnectTimeout();
 
 private:
@@ -90,6 +92,12 @@ private:
     bool sendReadForIndex(int index);
     /// 链路已坏：清 pending、拆 socket、（按配置）排重连
     void dropLink(const QString &why);
+    /// 停止并删除全部写请求超时计时器；只在关闭/断链等代次结束场景调用。
+    void clearWriteTimeouts();
+    /// 为已成功发出的写请求登记独立超时；同一 SID 不允许重复登记。
+    void armWriteTimeout(quint8 sid);
+    /// 分配非 0 且不与当前读/写在途请求冲突的 SID。
+    quint8 allocateRequestSid();
 
     quint8 destinationNode() const;
     quint8 sourceNode() const;
@@ -111,6 +119,9 @@ private:
     int m_pollIndex = 0;                ///< 轮询游标（轮转，始终只压一个在途请求）
     bool m_requestPending = false;
     int m_pendingIndex = -1;            ///< 在途读请求对应的寄存器项下标
+    quint8 m_pendingSid = 0;            ///< 当前在途读请求的 FINS 服务 ID
+    quint8 m_nextRequestSid = 0;        ///< 读写共用单调 SID；0 保留，分配时跳过
+    QHash<quint8, QTimer *> m_writeTimers; ///< 每笔已发出写请求的独立超时守卫
 
     bool m_userClosed = false;          ///< 用户主动关闭：不触发自动重连
 

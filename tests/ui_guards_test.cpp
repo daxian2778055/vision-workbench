@@ -1549,13 +1549,21 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     const int pp = pcSrc.indexOf(QStringLiteral("void PlcCommNode::onPollTimeout"));
     const int ppEnd = pcSrc.indexOf(QStringLiteral("bool PlcCommNode::readRegister"), pp);
     const QString ppBody = pcSrc.mid(pp, ppEnd - pp);
-    QVERIFY2(ppBody.contains(QStringLiteral("if (!dispatch)"))
-             && ppBody.contains(QStringLiteral("readRegister"))
-             && ppBody.contains(QStringLiteral("reportReadFailure"))
-             && ppBody.indexOf(QStringLiteral("if (!dispatch)"))
-                < ppBody.indexOf(QStringLiteral("readRegister"))
-             && ppBody.count(QStringLiteral("m_pollMutex")) == 3,
-             "PLC 轮询只两处短锁引用（出锁后 I/O 与回滚各一），不持锁跨网络/下游回调");
+    const int dispatchExit = ppBody.indexOf(QStringLiteral("if (!dispatch)"));
+    const int readCall = ppBody.indexOf(QStringLiteral("readRegister("), dispatchExit);
+    const int failureReport = ppBody.indexOf(QStringLiteral("reportReadFailure"), readCall);
+    const int locker = ppBody.indexOf(QStringLiteral("QMutexLocker locker(&m_pollMutex)"));
+    const int lockedBlockEnd = ppBody.indexOf(QLatin1Char('}'), locker);
+    QVERIFY2(dispatchExit > 0 && readCall > dispatchExit && failureReport > readCall
+             && locker >= 0 && lockedBlockEnd > locker && lockedBlockEnd < dispatchExit,
+             "PLC 轮询只在 dispatch 前短锁查表/入队，readRegister 与失败回调必须在锁外");
+    const int discardStart = pcSrc.indexOf(QStringLiteral("void PlcCommNode::discardPendingRead"));
+    const int discardEnd = pcSrc.indexOf(QStringLiteral("bool PlcCommNode::noteDirectionResultLocked"),
+                                         discardStart);
+    const QString discardBody = pcSrc.mid(discardStart, discardEnd - discardStart);
+    QVERIFY2(discardStart > ppEnd
+             && discardBody.contains(QStringLiteral("m_pendingQueue[i].requestId == requestId")),
+             "请求未发出时必须按 requestId 回滚，不能误删同地址的其他在途读");
     // ⑱ 常量时间比较：长度差不得截断到 8 位
     QFile ri(QStringLiteral(SRC_DIR "/src/RuntimeInterface.cpp"));
     QVERIFY2(ri.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 RuntimeInterface.cpp");

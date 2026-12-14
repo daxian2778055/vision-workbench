@@ -94,6 +94,7 @@ bool FinsCommNode::openConnection()
     m_pollIndex = 0;
     m_requestPending = false;
     m_pendingIndex = -1;
+    m_pendingSid = 0;
     if (m_reconnectTimer)
         m_reconnectTimer->stop();
 
@@ -187,6 +188,8 @@ void FinsCommNode::closeConnection()
         m_reconnectTimer->stop();
     m_requestPending = false;
     m_pendingIndex = -1;
+    m_pendingSid = 0;
+    clearWriteTimeouts();
     m_handshakeDone = false;
     m_rxBuffer.clear();
 
@@ -314,6 +317,8 @@ void FinsCommNode::onTcpDisconnected()
         m_requestTimer->stop();
     m_requestPending = false;
     m_pendingIndex = -1;
+    m_pendingSid = 0;
+    clearWriteTimeouts();
     m_handshakeDone = false;
     m_rxBuffer.clear();
 
@@ -364,12 +369,63 @@ void FinsCommNode::onRequestTimeout()
         return;
     m_requestPending = false;
     m_pendingIndex = -1;
+    m_pendingSid = 0;
     emit communicationError(QStringLiteral("FINS 请求超时（%1 ms 内未收到响应）")
                                 .arg(getParam(QStringLiteral("timeoutMs")).toInt()));
     if (m_transport == FinsTcp) {
         // 超时视为链路不健康：断开并按配置重连（UDP 无连接，清 pending 后继续轮询即可）
         dropLink(QString());
     }
+}
+
+void FinsCommNode::clearWriteTimeouts()
+{
+    const auto timers = m_writeTimers;
+    m_writeTimers.clear();
+    for (QTimer *timer : timers) {
+        if (!timer)
+            continue;
+        timer->stop();
+        timer->deleteLater();
+    }
+}
+
+void FinsCommNode::armWriteTimeout(quint8 sid)
+{
+    if (m_writeTimers.contains(sid))
+        return;
+    auto *timer = new QTimer(this);
+    timer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, this, [this, sid] { onWriteTimeout(sid); });
+    m_writeTimers.insert(sid, timer);
+    timer->start(getParam(QStringLiteral("timeoutMs")).toInt());
+}
+
+quint8 FinsCommNode::allocateRequestSid()
+{
+    // 8 位 SID 会回绕；在极端高频场景下不能分配给仍在途的读/写请求。
+    for (int attempt = 0; attempt < 255; ++attempt) {
+        ++m_nextRequestSid;
+        if (m_nextRequestSid == 0)
+            continue;
+        if (m_requestPending && m_nextRequestSid == m_pendingSid)
+            continue;
+        if (m_writeTimers.contains(m_nextRequestSid))
+            continue;
+        return m_nextRequestSid;
+    }
+    return 0;   // 255 个非 0 SID 全部在途：调用方不得发送无法区分的新请求
+}
+
+void FinsCommNode::onWriteTimeout(quint8 sid)
+{
+    QTimer *timer = m_writeTimers.take(sid);
+    if (!timer)
+        return;   // 已收到匹配回执或链路已清理：忽略重复超时
+    timer->deleteLater();
+    emit communicationError(QStringLiteral("FINS 写请求超时（SID=%1，%2 ms 内未收到响应）")
+                                .arg(sid)
+                                .arg(getParam(QStringLiteral("timeoutMs")).toInt()));
 }
 
 void FinsCommNode::onReconnectTimeout()
@@ -389,6 +445,8 @@ void FinsCommNode::dropLink(const QString &why)
         m_requestTimer->stop();
     m_requestPending = false;
     m_pendingIndex = -1;
+    m_pendingSid = 0;
+    clearWriteTimeouts();
     m_handshakeDone = false;
     m_rxBuffer.clear();
 
@@ -451,13 +509,19 @@ bool FinsCommNode::sendReadForIndex(int index)
     if (area == 0 || wc <= 0)
         return false;
 
+    const quint8 requestSid = allocateRequestSid();
+    if (requestSid == 0) {
+        emit communicationError(QStringLiteral("FINS 读请求无法分配 SID：在途请求已达 255 笔"));
+        return false;
+    }
     const QByteArray frame = Fins::command(kCmdMemoryRead, destinationNode(), sourceNode(),
                                            Fins::readMemoryParams(area, quint16(reg.address),
-                                                                  quint16(wc)));
+                                                                  quint16(wc)), requestSid);
     if (!sendFinsFrame(frame))
         return false;
     m_requestPending = true;
     m_pendingIndex = index;
+    m_pendingSid = requestSid;
     if (m_requestTimer)
         m_requestTimer->start(getParam(QStringLiteral("timeoutMs")).toInt());
     return true;
@@ -508,22 +572,27 @@ void FinsCommNode::handleFinsResponse(const QByteArray &finsFrame)
 {
     quint16 endCode = 0;
     QByteArray data;
+    quint8 responseSid = 0;
 
-    if (Fins::parseResponse(finsFrame, kCmdMemoryRead, &endCode, &data)) {
+    if (Fins::parseResponse(finsFrame, kCmdMemoryRead, &endCode, &data, &responseSid)) {
+        // 必须先核对身份再停表/清 pending：上一轮超时后的迟到 SID 不得取消
+        // 当前请求的超时兜底，也不得把旧数据写到当前寄存器行。
+        if (!m_requestPending || responseSid != m_pendingSid)
+            return;
         if (m_requestTimer)
             m_requestTimer->stop();
-        const bool hadPending = m_requestPending;
         const int idx = m_pendingIndex;
         m_requestPending = false;
         m_pendingIndex = -1;
+        m_pendingSid = 0;
 
         if (endCode != 0) {
             emit communicationError(QStringLiteral("FINS 读寄存器失败：endCode=0x%1")
                                         .arg(endCode, 4, 16, QChar('0')));
             return;
         }
-        if (!hadPending || idx < 0 || idx >= m_registers.size())
-            return;   // 迟到响应（超时已判失败）：丢弃，不把旧值当新值上报
+        if (idx < 0 || idx >= m_registers.size())
+            return;   // 理论上的状态损坏防御：不得越界访问寄存器表
 
         FinsRegisterItem &reg = m_registers[idx];
         const int wc = Fins::wordCount(reg.dataType);
@@ -545,9 +614,20 @@ void FinsCommNode::handleFinsResponse(const QByteArray &finsFrame)
         return;
     }
 
-    if (Fins::parseResponse(finsFrame, kCmdMemoryWrite, &endCode, &data)) {
+    quint8 writeSid = 0;
+    if (Fins::parseResponse(finsFrame, kCmdMemoryWrite, &endCode, &data, &writeSid)) {
+        auto timerIt = m_writeTimers.find(writeSid);
+        if (timerIt == m_writeTimers.end())
+            return;   // 超时/关闭后的迟到回执或未知 SID：不得误报为当前写结果
+        QTimer *timer = timerIt.value();
+        m_writeTimers.erase(timerIt);
+        if (timer) {
+            timer->stop();
+            timer->deleteLater();
+        }
         if (endCode != 0)
-            emit communicationError(QStringLiteral("FINS 写寄存器被拒：endCode=0x%1")
+            emit communicationError(QStringLiteral("FINS 写寄存器被拒（SID=%1）：endCode=0x%2")
+                                        .arg(writeSid)
                                         .arg(endCode, 4, 16, QChar('0')));
         return;
     }
@@ -609,11 +689,20 @@ bool FinsCommNode::writeRegister(int address, double value)
         return false;
     }
 
+    const quint8 requestSid = allocateRequestSid();
+    if (requestSid == 0) {
+        emit communicationError(QStringLiteral("FINS 写请求无法分配 SID：在途请求已达 255 笔"));
+        return false;
+    }
     const QByteArray frame = Fins::command(kCmdMemoryWrite, destinationNode(), sourceNode(),
                                            Fins::writeMemoryParams(area, quint16(address),
-                                                                   quint16(wc), payload));
-    // 返回值只表示"请求已发出"；PLC 回执 endCode 非 0 经 communicationError 上报
-    return sendFinsFrame(frame);
+                                                                   quint16(wc), payload),
+                                           requestSid);
+    if (!sendFinsFrame(frame))
+        return false;
+    armWriteTimeout(requestSid);
+    // 返回值只表示"请求已发出"；PLC 回执 endCode 非 0 或超时经 communicationError 上报
+    return true;
 }
 
 void FinsCommNode::setRegisters(const QList<FinsRegisterItem> &regs)

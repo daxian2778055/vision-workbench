@@ -325,13 +325,17 @@ int PlcCommNode::syncRegistersNow()
         if (!reg.enabled) continue;
         const int wordCount = RegisterByteOrder::wordCountForType(reg.dataType);
         PendingRead pr;
-        pr.slaveAddr = slaveAddress;
-        pr.regAddr = reg.address;
-        pr.count = wordCount;
-        pr.regIndex = idx;
-        m_pendingQueue.append(pr);
-        if (!readRegister(slaveAddress, reg.address, wordCount)) {
-            m_pendingQueue.removeLast();
+        {
+            QMutexLocker locker(&m_pollMutex);
+            pr.requestId = ++m_nextReadRequestId;
+            pr.slaveAddr = slaveAddress;
+            pr.regAddr = reg.address;
+            pr.count = wordCount;
+            pr.regIndex = idx;
+            m_pendingQueue.append(pr);
+        }
+        if (!readRegister(slaveAddress, reg.address, wordCount, pr.requestId)) {
+            discardPendingRead(pr.requestId);
             continue;
         }
         ++issued;
@@ -378,6 +382,7 @@ void PlcCommNode::onPollTimeout()
             const int regCount = byteCount / 2;
             const int slaveAddress = getParam(QStringLiteral("slaveAddress")).toInt();
 
+            pr.requestId = ++m_nextReadRequestId;
             pr.slaveAddr = slaveAddress;
             pr.regAddr = reg.address;
             pr.count = regCount;
@@ -394,18 +399,14 @@ void PlcCommNode::onPollTimeout()
         return;
     // 网络 I/O 与失败上报放锁外：readRegister 走 sendReadRequest（发 Modbus 请求），
     // reportReadFailure 内部会 emit communicationError（下游同步槽可能回取本锁）。
-    if (!readRegister(pr.slaveAddr, pr.regAddr, pr.count)) {
-        {
-            QMutexLocker locker(&m_pollMutex);
-            if (!m_pendingQueue.isEmpty() && m_pendingQueue.last().regIndex == pr.regIndex)
-                m_pendingQueue.removeLast();
-        }
+    if (!readRegister(pr.slaveAddr, pr.regAddr, pr.count, pr.requestId)) {
+        discardPendingRead(pr.requestId);
         VFP_DEBUG << "PLC read dispatch failed at address" << pr.regAddr;
         reportReadFailure(QStringLiteral("PLC 读取失败(地址%1)").arg(failedAddress));
     }
 }
 
-bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
+bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count, quint64 requestId)
 {
     if (!m_modbus) return false;
 
@@ -418,25 +419,35 @@ bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
     }
 
     QPointer<QModbusClient> requestClient = m_modbus;
-    auto handler = [this, reply, regAddr, requestClient]() {
+    auto handler = [this, reply, regAddr, requestClient, requestId]() {
                 if (requestClient.isNull() || requestClient != m_modbus) {
                     reply->deleteLater();
                     return;
                 }
                 int regIndex = -1;
+                bool requestKnown = false;
                 bool reconnectForHalfOpen = false;
                 {
                     QMutexLocker locker(&m_pollMutex);
                     for (int i = 0; i < m_pendingQueue.size(); ++i) {
-                        if (m_pendingQueue[i].regAddr == regAddr) {
+                        if (m_pendingQueue[i].requestId == requestId) {
                             regIndex = m_pendingQueue[i].regIndex;
                             m_pendingQueue.removeAt(i);
+                            requestKnown = true;
                             break;
                         }
                     }
-                    reconnectForHalfOpen = noteDirectionResultLocked(
-                        reply->error() == QModbusDevice::TimeoutError,
-                        m_consecutiveReadTimeouts);
+                    // 关闭/重建已清空 pending 后才到的回执不属于当前请求代际：
+                    // 不得消费同地址的新请求，也不得改变当前连接的超时计数。
+                    if (requestKnown) {
+                        reconnectForHalfOpen = noteDirectionResultLocked(
+                            reply->error() == QModbusDevice::TimeoutError,
+                            m_consecutiveReadTimeouts);
+                    }
+                }
+                if (!requestKnown) {
+                    reply->deleteLater();
+                    return;
                 }
                 if (reconnectForHalfOpen)
                     scheduleHalfOpenReconnect(requestClient, QStringLiteral("读取"));
@@ -501,6 +512,17 @@ bool PlcCommNode::readRegister(int slaveAddr, int regAddr, int count)
     else
         connect(reply, &QModbusReply::finished, this, handler);
     return true;
+}
+
+void PlcCommNode::discardPendingRead(quint64 requestId)
+{
+    QMutexLocker locker(&m_pollMutex);
+    for (int i = 0; i < m_pendingQueue.size(); ++i) {
+        if (m_pendingQueue[i].requestId == requestId) {
+            m_pendingQueue.removeAt(i);
+            return;
+        }
+    }
 }
 
 bool PlcCommNode::noteDirectionResultLocked(bool timedOut, int &consecutiveTimeouts)

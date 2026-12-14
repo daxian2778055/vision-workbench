@@ -13,6 +13,7 @@
 #include <QSignalBlocker>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QPointer>
 #include <QJsonObject>
 #include <QDataStream>
 
@@ -605,13 +606,14 @@ int ModbusNode::syncRegistersNow()
         if (!reg.enabled) continue;
         const int wordCount = RegisterByteOrder::wordCountForType(reg.dataType);
         PendingRead pr;
+        pr.requestId = ++m_nextReadRequestId;
         pr.slaveAddr = slaveAddress;
         pr.regAddr = reg.address;
         pr.count = wordCount;
         pr.regIndex = idx;
         m_pendingQueue.append(pr);
-        if (!readRegister(slaveAddress, reg.address, wordCount)) {
-            m_pendingQueue.removeLast();
+        if (!readRegister(slaveAddress, reg.address, wordCount, pr.requestId)) {
+            discardPendingRead(pr.requestId);
             continue;
         }
         ++issued;
@@ -658,16 +660,17 @@ void ModbusNode::onPollTimeout()
         const int slaveAddress = getParam(QStringLiteral("slaveAddress")).toInt();
 
         PendingRead pr;
+        pr.requestId = ++m_nextReadRequestId;
         pr.slaveAddr = slaveAddress;
         pr.regAddr = reg.address;
         pr.count = regCount;
         pr.regIndex = idx;
 
         m_pendingQueue.append(pr);
-        if (!readRegister(slaveAddress, reg.address, regCount)) {
-            // 请求未能发出（离线/忙）：立刻回滚队列条目——否则 pendingQueue 非空会让
+        if (!readRegister(slaveAddress, reg.address, regCount, pr.requestId)) {
+            // 请求未能发出（离线/忙）：立刻按 ID 回滚队列条目——否则 pendingQueue 非空会让
             // 后续每次轮询都在入口处直接 return（轮询永久冻结且无任何报警）
-            m_pendingQueue.removeLast();
+            discardPendingRead(pr.requestId);
             VFP_DEBUG << "Modbus read dispatch failed at address" << reg.address;
             reportReadFailure(QStringLiteral("Modbus 读取失败(地址%1)").arg(reg.address));
         }
@@ -678,7 +681,7 @@ void ModbusNode::onPollTimeout()
     }
 }
 
-bool ModbusNode::readRegister(int slaveAddr, int regAddr, int count)
+bool ModbusNode::readRegister(int slaveAddr, int regAddr, int count, quint64 requestId)
 {
     if (!m_modbus) return false;
 
@@ -690,15 +693,28 @@ bool ModbusNode::readRegister(int slaveAddr, int regAddr, int count)
         return false;
     }
 
-    auto handler = [this, reply, regAddr]() {
-                // 查找对应的待处理项
+    const QPointer<QModbusClient> requestClient = m_modbus;
+    auto handler = [this, reply, regAddr, requestClient, requestId]() {
+                // 关闭/重连后旧客户端的回执不得操作新连接的 pending 或寄存器状态。
+                if (requestClient.isNull() || requestClient != m_modbus) {
+                    reply->deleteLater();
+                    return;
+                }
+                // 只消费本次请求 ID；找不到说明 close 已清空队列或请求已回滚，
+                // 不能按同地址误删另一笔新请求。
                 int regIndex = -1;
+                bool requestKnown = false;
                 for (int i = 0; i < m_pendingQueue.size(); ++i) {
-                    if (m_pendingQueue[i].regAddr == regAddr) {
+                    if (m_pendingQueue[i].requestId == requestId) {
                         regIndex = m_pendingQueue[i].regIndex;
                         m_pendingQueue.removeAt(i);
+                        requestKnown = true;
                         break;
                     }
+                }
+                if (!requestKnown) {
+                    reply->deleteLater();
+                    return;
                 }
 
                 if (reply->error() == QModbusDevice::NoError) {
@@ -747,6 +763,16 @@ bool ModbusNode::readRegister(int slaveAddr, int regAddr, int count)
     else
         connect(reply, &QModbusReply::finished, this, handler);
     return true;
+}
+
+void ModbusNode::discardPendingRead(quint64 requestId)
+{
+    for (int i = 0; i < m_pendingQueue.size(); ++i) {
+        if (m_pendingQueue[i].requestId == requestId) {
+            m_pendingQueue.removeAt(i);
+            return;
+        }
+    }
 }
 
 void ModbusNode::onModbusStateChanged(int state)

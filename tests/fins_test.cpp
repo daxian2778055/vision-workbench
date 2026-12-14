@@ -16,6 +16,7 @@
 #include <QLineEdit>
 #include <QNetworkDatagram>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTableWidget>
@@ -192,6 +193,8 @@ private slots:
     void loopbackFinsTcpRead();
     void loopbackFinsTcpWrite();
     void loopbackFinsUdpRead();
+    void loopbackFinsUdpLateResponseUsesRequestSid();
+    void loopbackFinsUdpWriteTimeoutAndLateResponseIdentity();
     void finsConfigDialogRoundTrip();
 };
 
@@ -292,6 +295,9 @@ void FinsTest::codecReadWriteFrames()
     QCOMPARE(readFrame, QByteArray::fromHex("800002000000000000000101820000640002"));
     QCOMPARE(readFrame.size(), 18);
     QCOMPARE(readFrame.left(10), QByteArray::fromHex("80000200000000000000"));
+    const QByteArray identifiedRead = Fins::command(
+        0x0101u, 0x00, 0x00, Fins::readMemoryParams(Fins::DM, 100, 2), 0x7F);
+    QCOMPARE(quint8(identifiedRead.at(9)), quint8(0x7F));
 
     // 写 DM100 一个字、值 0x1234（20 字节）：MC=0102，区 8200，地址 0064，字数 0001，值 1234
     const QByteArray writeFrame = Fins::command(
@@ -308,6 +314,9 @@ void FinsTest::codecReadWriteFrames()
     QVERIFY(Fins::parseResponse(response, 0x0101u, &endCode, &data));
     QCOMPARE(endCode, quint16(0));
     QCOMPARE(data, QByteArray::fromHex("1234"));
+    quint8 responseSid = 0xFF;
+    QVERIFY(Fins::parseResponse(response, 0x0101u, &endCode, &data, &responseSid));
+    QCOMPARE(responseSid, quint8(0x00));
 
     // 命令码不符 / 帧过短：拒绝
     QVERIFY(!Fins::parseResponse(response, 0x0102u, &endCode, &data));
@@ -455,14 +464,17 @@ void FinsTest::loopbackFinsTcpWrite()
     QVERIFY(node.writeRegister(100, 0x1234));
     QTRY_VERIFY_WITH_TIMEOUT(state->writeFrameCount >= 1, 3000);
     // 期望按 W342 逐字节独立硬编码，刻意不调用 Fins::command / writeMemoryParams：
-    //   80 00 02 00 02 00 00 01 00 00  (ICF..SID；DA1=2/SA1=1 来自握手响应)
+    //   80 00 02 00 02 00 00 01 00 SS  (ICF..SID；DA1=2/SA1=1，SS 为非 0 请求 SID)
     //   01 02                          (MC：Memory Area Write)
     //   82 00 00 64 00 01 12 34       (DM100 / 1 字 / 值 0x1234，全部大端)
     const QByteArray expectedWrite = QByteArray::fromHex(
         "80000200020000010000" "0102" "8200006400011234");
     QCOMPARE(expectedWrite.size(), 20);
-    QCOMPARE(state->lastWriteFrame, expectedWrite);
     QCOMPARE(state->lastWriteFrame.size(), 20);
+    QVERIFY(quint8(state->lastWriteFrame.at(9)) != 0);
+    QByteArray expectedWriteWithSid = expectedWrite;
+    expectedWriteWithSid[9] = state->lastWriteFrame.at(9);
+    QCOMPARE(state->lastWriteFrame, expectedWriteWithSid);
 
     // 未登记地址：请求不发出，且原因经 communicationError 上报（不静默返回 false）
     const int errorsBefore = errSpy.count();
@@ -531,6 +543,146 @@ void FinsTest::loopbackFinsUdpRead()
 
     node.closeConnection();
     QVERIFY(!node.isConnected());
+}
+
+void FinsTest::loopbackFinsUdpLateResponseUsesRequestSid()
+{
+    QUdpSocket server;
+    QVERIFY2(server.bind(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+
+    QList<QByteArray> requests;
+    QList<QHostAddress> senders;
+    QList<quint16> senderPorts;
+    QObject::connect(&server, &QUdpSocket::readyRead, &server, [&] {
+        while (server.hasPendingDatagrams()) {
+            const QNetworkDatagram dg = server.receiveDatagram(65535);
+            if (!dg.isValid())
+                break;
+            requests.append(dg.data());
+            senders.append(dg.senderAddress());
+            senderPorts.append(dg.senderPort());
+        }
+    });
+
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.localPort()));
+    node.setParam(QStringLiteral("pollInterval"), 20);
+    node.setParam(QStringLiteral("timeoutMs"), 120);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    QSignalSpy valueSpy(&node, &CommunicationNodeBase::registerValueChanged);
+    QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(node.openConnection());
+    QTRY_COMPARE(requests.size(), 1);
+
+    // 第一笔超时后才允许第二笔发出；UDP 超时不拆链，正好覆盖跨轮迟到响应。
+    QTRY_COMPARE_WITH_TIMEOUT(requests.size(), 2, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() >= 1, 1000);
+    QCOMPARE(node.registerCurrentValue(100), 0.0);
+
+    QByteArray oldResponse = finsReadResponse(requests.at(0));
+    oldResponse[14] = 0x00;
+    oldResponse[15] = 0x2A;   // 旧轮真值 42
+    server.writeDatagram(oldResponse, senders.at(0), senderPorts.at(0));
+    QTest::qWait(30);
+
+    // 旧 SID 不得清掉第二笔 pending，也不得把旧轮数据写到当前寄存器。
+    QCOMPARE(valueSpy.count(), 0);
+    QCOMPARE(node.registerCurrentValue(100), 0.0);
+
+    QByteArray currentResponse = finsReadResponse(requests.at(1));
+    currentResponse[14] = 0x00;
+    currentResponse[15] = 0x54;   // 当前轮真值 84
+    server.writeDatagram(currentResponse, senders.at(1), senderPorts.at(1));
+    QTRY_COMPARE_WITH_TIMEOUT(valueSpy.count(), 1, 2000);
+    QCOMPARE(node.registerCurrentValue(100), 84.0);
+    QCOMPARE(valueSpy.at(0).at(1).toByteArray(), QByteArray::fromHex("0054"));
+
+    node.closeConnection();
+}
+
+void FinsTest::loopbackFinsUdpWriteTimeoutAndLateResponseIdentity()
+{
+    QUdpSocket server;
+    QVERIFY2(server.bind(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    QList<QByteArray> writes;
+    QList<QHostAddress> senders;
+    QList<quint16> senderPorts;
+    QObject::connect(&server, &QUdpSocket::readyRead, &server, [&] {
+        while (server.hasPendingDatagrams()) {
+            const QNetworkDatagram dg = server.receiveDatagram(65535);
+            if (!dg.isValid())
+                break;
+            const QByteArray frame = dg.data();
+            if (requestMc(frame) != 0x0102)
+                continue;
+            writes.append(frame);
+            senders.append(dg.senderAddress());
+            senderPorts.append(dg.senderPort());
+            // 前两笔保持黑洞；第三笔立即正常回执，用于验证当前 SID 能取消超时。
+            if (writes.size() == 3) {
+                server.writeDatagram(finsWriteResponse(frame), dg.senderAddress(),
+                                     dg.senderPort());
+            }
+        }
+    });
+
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.localPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("timeoutMs"), 120);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    QList<quint8> timedOutSids;
+    QObject::connect(&node, &CommunicationNodeBase::communicationError, &node,
+                     [&](const QString &text) {
+        if (!text.contains(QStringLiteral("FINS 写请求超时")))
+            return;
+        static const QRegularExpression sidPattern(QStringLiteral("SID=(\\d+)"));
+        const QRegularExpressionMatch match = sidPattern.match(text);
+        if (match.hasMatch())
+            timedOutSids.append(quint8(match.captured(1).toUInt()));
+    });
+    QVERIFY(node.openConnection());
+    // 轮询定时器已按 60s 启动；此时再给写路径提供登记表，避免测试期混入读超时。
+    node.setRegisters({reg});
+    QVERIFY(node.writeRegister(100, 11));
+    QTRY_COMPARE(writes.size(), 1);
+    const quint8 firstSid = quint8(writes.at(0).at(9));
+    QTRY_COMPARE_WITH_TIMEOUT(timedOutSids.size(), 1, 2000);
+    QCOMPARE(timedOutSids.at(0), firstSid);
+
+    QVERIFY(node.writeRegister(100, 22));
+    QTRY_COMPARE(writes.size(), 2);
+    const quint8 secondSid = quint8(writes.at(1).at(9));
+    QVERIFY(secondSid != firstSid);
+
+    // 第二笔在途时重放第一笔成功响应：未知 SID 必须被忽略，不能取消第二笔计时。
+    server.writeDatagram(finsWriteResponse(writes.at(0)), senders.at(0), senderPorts.at(0));
+    QTRY_COMPARE_WITH_TIMEOUT(timedOutSids.size(), 2, 2000);
+    QCOMPARE(timedOutSids.at(1), secondSid);
+
+    // 第三笔及时收到匹配 SID 的成功回执；等待超过一个超时窗口也不得再报超时。
+    QVERIFY(node.writeRegister(100, 33));
+    QTRY_COMPARE(writes.size(), 3);
+    const quint8 thirdSid = quint8(writes.at(2).at(9));
+    QVERIFY(thirdSid != firstSid && thirdSid != secondSid);
+    QTest::qWait(250);
+    QCOMPARE(timedOutSids.size(), 2);
+    QCOMPARE(node.registerCurrentValue(100), 0.0);
+    node.closeConnection();
 }
 
 void FinsTest::finsConfigDialogRoundTrip()

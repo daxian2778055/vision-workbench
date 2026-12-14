@@ -76,7 +76,9 @@ private:
     void reportReadFailure(const QString &text);
     QString m_lastReadError;
     /// 发起读请求；返回 false 表示请求未发出（调用方需回滚 pendingQueue 条目）
-    bool readRegister(int slaveAddr, int regAddr, int count);
+    bool readRegister(int slaveAddr, int regAddr, int count, quint64 requestId);
+    /// 请求未发出时按 ID 回滚 pending，避免误删同地址的其他在途请求。
+    void discardPendingRead(quint64 requestId);
     /// 寄存器读/写回执分别参与半开判定；调用方必须持有 m_pollMutex。
     /// 返回 true 表示该方向已达到连续超时阈值，需要在本次回执栈结束后重建连接。
     bool noteDirectionResultLocked(bool timedOut, int &consecutiveTimeouts);
@@ -117,7 +119,9 @@ private:
     /// 防止同一次半开重建被多个迟到回执重复触发。
     bool m_halfOpenReconnectPending = false;
 
+    quint64 m_nextReadRequestId = 0;
     struct PendingRead {
+        quint64 requestId = 0;
         int slaveAddr;
         int regAddr;
         int count;

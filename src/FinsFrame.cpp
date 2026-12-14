@@ -110,7 +110,8 @@ QByteArray frameSend(const QByteArray &finsFrame)
     return tcpHeader(0x00000002u, 0u, finsFrame);
 }
 
-QByteArray command(quint16 commandCode, quint8 da1, quint8 sa1, const QByteArray &params)
+QByteArray command(quint16 commandCode, quint8 da1, quint8 sa1, const QByteArray &params,
+                   quint8 sid)
 {
     QByteArray f;
     f.reserve(12 + params.size());
@@ -123,7 +124,7 @@ QByteArray command(quint16 commandCode, quint8 da1, quint8 sa1, const QByteArray
     f.append(char(0x00));   // SNA（源网络号）
     f.append(char(sa1));    // SA1（源节点号）
     f.append(char(0x00));   // SA2（源单元号）
-    f.append(char(0x00));   // SID（服务 ID）
+    f.append(char(sid));    // SID（服务 ID）：请求与响应原样回填，用于匹配跨轮回执
     appendU16(f, commandCode);
     f.append(params);
     return f;
@@ -151,13 +152,15 @@ QByteArray writeMemoryParams(quint16 area, quint16 address, quint16 count,
 }
 
 bool parseResponse(const QByteArray &finsFrame, quint16 expectedCommand,
-                   quint16 *endCode, QByteArray *data)
+                   quint16 *endCode, QByteArray *data, quint8 *sid)
 {
     // 12 字节头部（ICF..SID + 命令码）+ 至少 2 字节 endCode
     if (finsFrame.size() < 14)
         return false;
     if (readU16(finsFrame, 10) != expectedCommand)
         return false;
+    if (sid)
+        *sid = quint8(finsFrame.at(9));
     if (endCode)
         *endCode = readU16(finsFrame, 12);
     if (data)

@@ -125,7 +125,9 @@ private:
     void reportReadFailure(const QString &text);
     QString m_lastReadError;
     /// 发起读请求；返回 false 表示请求未发出（调用方需回滚 pendingQueue 条目）
-    bool readRegister(int slaveAddr, int regAddr, int count);
+    bool readRegister(int slaveAddr, int regAddr, int count, quint64 requestId);
+    /// 请求未发出时按 ID 回滚，避免误删同地址的其他在途请求。
+    void discardPendingRead(quint64 requestId);
     void syncServerRegisters();
     void applyRoleParam(const QString &mode);
 
@@ -171,7 +173,9 @@ private:
     // 当前正在读取的索引
     int m_currentRegIdx = 0;
 
+    quint64 m_nextReadRequestId = 0;
     struct PendingRead {
+        quint64 requestId = 0;
         int slaveAddr;
         int regAddr;
         int count;

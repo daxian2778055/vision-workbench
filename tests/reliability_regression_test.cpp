@@ -146,6 +146,7 @@ private slots:
     void roundSummaryGoesThroughInjectedStoragePort();
     void executorCapturePortSettlesEachRound();
     void executorCaptureFailureMakesFinalNg();
+    void executorCaptureAbortCancelsWithoutFinish();
     void executorCaptureBeginFailureSkipsNodes();
     void roundStorageFailureSpillsToDisk();
     void roundStorageAndSpillFailureIsReported();
@@ -459,6 +460,35 @@ void ReliabilityRegressionTest::executorCaptureFailureMakesFinalNg()
     ex->setFlowScene(nullptr);
     ex->setRoundCapturePort(nullptr);
     ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::executorCaptureAbortCancelsWithoutFinish()
+{
+    FlowScene scene;
+    addCounter(scene, 44);
+    MemoryRoundSink sink;
+    auto capture = std::make_shared<SimulatedCapturePort>(1, 1);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("capture-abort"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(capture);
+    connect(ex, &FlowExecutor::nodeExecutionStarted, ex,
+            [ex](NodeBase *) { ex->stopExecution(); }, Qt::DirectConnection);
+
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(finished.count(), 1);
+    const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(snapshot.aborted);
+    QVERIFY(!snapshot.passed);
+    QCOMPARE(capture->begins.size(), 1);
+    QCOMPARE(capture->finishes.size(), 0);   // 半截轮不做缺帧/健康结算
+    QCOMPARE(capture->cancels, 1);
+    QCOMPARE(sink.rounds.size(), 0);          // 中止轮不写整轮汇总批次
 }
 
 void ReliabilityRegressionTest::executorCaptureBeginFailureSkipsNodes()

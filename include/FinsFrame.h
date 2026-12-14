@@ -50,9 +50,10 @@ bool parseNodeAddressResponse(const QByteArray &payload, quint32 *clientNode, qu
 QByteArray frameSend(const QByteArray &finsFrame);
 
 // ---- FINS 帧 ----
-/// ICF=0x80, RSV=0, GCT=0x02, DNA=0, DA1, DA2=0, SNA=0, SA1, SA2=0, SID=0,
+/// ICF=0x80, RSV=0, GCT=0x02, DNA=0, DA1, DA2=0, SNA=0, SA1, SA2=0, SID（默认 0）,
 /// 命令码(2 字节大端), 参数区
-QByteArray command(quint16 commandCode, quint8 da1, quint8 sa1, const QByteArray &params);
+QByteArray command(quint16 commandCode, quint8 da1, quint8 sa1, const QByteArray &params,
+                   quint8 sid = 0);
 
 /// 存储区读参数：区码(2) + 起始地址(2) + 字数(2)，均大端
 QByteArray readMemoryParams(quint16 area, quint16 address, quint16 count);
@@ -62,9 +63,10 @@ QByteArray writeMemoryParams(quint16 area, quint16 address, quint16 count,
                              const QByteArray &valuesBigEndian);
 
 /// 解析 FINS 响应：校验 12 字节头部（ICF..SID + 命令码）与期望命令码一致，
-/// 返回 endCode（第一个参数，2 字节大端）与其余数据。帧过短 / 命令码不符返回 false。
+/// 返回 endCode（第一个参数，2 字节大端）与其余数据；sid 可选返回第 9 字节服务 ID。
+/// 帧过短 / 命令码不符返回 false。
 bool parseResponse(const QByteArray &finsFrame, quint16 expectedCommand,
-                   quint16 *endCode, QByteArray *data);
+                   quint16 *endCode, QByteArray *data, quint8 *sid = nullptr);
 
 // ---- 值编解码（大端） ----
 QByteArray encodeWords(const QVector<quint16> &words);
