@@ -194,10 +194,12 @@ private slots:
     void loopbackFinsTcpWrite();
     void loopbackFinsTcpSplitAndCoalescedResponses();
     void loopbackFinsTcpWriteTimeoutDropsHalfOpenLink();
+    void loopbackFinsTcpWriteTimeoutReconnects();
     void loopbackFinsUdpRead();
     void loopbackFinsUdpLateResponseUsesRequestSid();
     void loopbackFinsUdpWriteTimeoutAndLateResponseIdentity();
     void loopbackFinsUdpWriteFailureIsAttributedToFrozenRound();
+    void loopbackFinsUdpWriteSidExhaustion();
     void finsConfigDialogRoundTrip();
 };
 
@@ -669,6 +671,85 @@ void FinsTest::loopbackFinsTcpWriteTimeoutDropsHalfOpenLink()
     CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
 
+void FinsTest::loopbackFinsTcpWriteTimeoutReconnects()
+{
+    // 写超时断链后按配置自动重连：新连接重新握手，随后写恢复可用。
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    int connectionCount = 0;
+    int servedWrites = 0;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *cli = server.nextPendingConnection();
+            const int generation = ++connectionCount;
+            auto buffer = QSharedPointer<QByteArray>::create();
+            QObject::connect(cli, &QTcpSocket::readyRead, cli, [&, cli, buffer, generation] {
+                *buffer += cli->readAll();
+                for (;;) {
+                    quint32 length = 0;
+                    quint32 command = 0;
+                    quint32 errorCode = 0;
+                    int headerBytes = 0;
+                    if (!mockParseTcpFrame(*buffer, &length, &command, &errorCode, &headerBytes))
+                        break;
+                    if (headerBytes > buffer->size())
+                        break;
+                    const QByteArray frame = buffer->left(headerBytes);
+                    const QByteArray data = frame.mid(16, int(length) - 8);
+                    buffer->remove(0, headerBytes);
+                    if (command == 0x00000000u) {
+                        cli->write(mockTcpFrame(0x00000001u, 0u,
+                                                QByteArray::fromHex("0000000100000002")));
+                        cli->flush();
+                    } else if (command == 0x00000002u && generation > 1) {
+                        // 第一代连接对写保持黑洞，逼出写超时；重连后的新代正常回执。
+                        ++servedWrites;
+                        cli->write(mockTcpFrame(0x00000002u, 0u, finsWriteResponse(data)));
+                        cli->flush();
+                    }
+                }
+            });
+        }
+    });
+
+    FinsCommNode node(FinsCommNode::FinsTcp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.serverPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("timeoutMs"), 120);
+    node.setParam(QStringLiteral("autoReconnect"), true);
+    node.setParam(QStringLiteral("reconnectInterval"), 50);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    int writeTimeouts = 0;
+    QObject::connect(&node, &CommunicationNodeBase::communicationError, &node,
+                     [&writeTimeouts](const QString &text) {
+        if (text.contains(QStringLiteral("FINS 写请求超时")))
+            ++writeTimeouts;
+    });
+    QVERIFY(node.openConnection());
+    QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 3000);
+
+    // 第一笔写黑洞 → 超时 → 断链 → 50ms 后重连 → 重新握手。
+    QVERIFY(node.writeRegister(100, 11));
+    QTRY_COMPARE_WITH_TIMEOUT(writeTimeouts, 1, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(connectionCount, 2, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 5000);
+
+    // 新连接上的写正常回执，且不再触发超时。
+    QVERIFY(node.writeRegister(100, 22));
+    QTRY_COMPARE_WITH_TIMEOUT(servedWrites, 1, 3000);
+    QTest::qWait(300);
+    QCOMPARE(writeTimeouts, 1);
+
+    node.closeConnection();
+}
+
 void FinsTest::loopbackFinsUdpRead()
 {
     QUdpSocket server;
@@ -943,6 +1024,67 @@ void FinsTest::loopbackFinsUdpWriteFailureIsAttributedToFrozenRound()
 
     node.closeConnection();
     CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
+void FinsTest::loopbackFinsUdpWriteSidExhaustion()
+{
+    // 8 位 SID 容量边界：255 笔在途写之后必须拒绝新请求（不能复用仍在途的 SID），
+    // 收到任意一笔回执后该 SID 释放、新请求可再次发出。
+    QUdpSocket server;
+    QVERIFY2(server.bind(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    QList<QByteArray> writes;
+    QList<QHostAddress> senders;
+    QList<quint16> senderPorts;
+    QObject::connect(&server, &QUdpSocket::readyRead, &server, [&] {
+        while (server.hasPendingDatagrams()) {
+            const QNetworkDatagram dg = server.receiveDatagram(65535);
+            if (!dg.isValid())
+                break;
+            if (requestMc(dg.data()) != 0x0102)
+                continue;
+            writes.append(dg.data());
+            senders.append(dg.senderAddress());
+            senderPorts.append(dg.senderPort());
+        }
+    });
+
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), int(server.localPort()));
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("timeoutMs"), 60000);   // 只测容量，不让超时干扰
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    FinsRegisterItem reg;
+    reg.area = QStringLiteral("DM");
+    reg.address = 100;
+    reg.dataType = QStringLiteral("uint16");
+    node.setRegisters({reg});
+
+    QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(node.openConnection());
+    for (int i = 0; i < 255; ++i)
+        QVERIFY2(node.writeRegister(100, i),
+                 qPrintable(QStringLiteral("第 %1 笔应能分配 SID").arg(i)));
+    QTRY_COMPARE_WITH_TIMEOUT(writes.size(), 255, 5000);
+
+    // 第 256 笔：没有可用的非 0 SID，必须拒绝而不是复用仍在途的 SID。
+    QVERIFY(!node.writeRegister(100, 999));
+    QVERIFY(!errorSpy.isEmpty());
+    QVERIFY(errorSpy.last().at(0).toString().contains(QStringLiteral("无法分配 SID")));
+
+    // 乱序回执中间一笔：该 SID 的计时器取消并释放，新请求可再次发出。
+    const int middle = 127;
+    server.writeDatagram(finsWriteResponse(writes.at(middle)),
+                         senders.at(middle), senderPorts.at(middle));
+    QTest::qWait(100);
+    const bool resent = node.writeRegister(100, 5000);
+    QVERIFY2(resent, qPrintable(errorSpy.isEmpty()
+                                   ? QStringLiteral("no error captured")
+                                   : errorSpy.last().at(0).toString()));
+    QTRY_COMPARE_WITH_TIMEOUT(writes.size(), 256, 2000);
+
+    node.closeConnection();
 }
 
 void FinsTest::finsConfigDialogRoundTrip()

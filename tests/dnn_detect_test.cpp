@@ -27,6 +27,7 @@ private slots:
     void testSerialization();
     void testMissingModel();
     void testNetCacheSingleFlightAndClear();
+    void testNetCacheCapacityAndBorrowedRetention();
 };
 
 // 在 2D [N,C] 矩阵中写入一个框（C = 4 + numClasses）
@@ -182,6 +183,53 @@ void DnnDetectTest::testNetCacheSingleFlightAndClear()
     QVERIFY(borrowed);
     QCOMPARE(borrowed->absPath, path);   // 已借出的条目仍然有效
     DnnNetCache::setInjectionHook({});
+}
+
+void DnnDetectTest::testNetCacheCapacityAndBorrowedRetention()
+{
+    // 8 条上限只淘汰无人使用的条目；借出期间宁可变大也不摘掉正在推理的模型。
+    int loads = 0;
+    DnnNetCache::setInjectionHook([&loads](const QString &) {
+        ++loads;
+        return cv::dnn::Net();
+    });
+    DnnNetCache::clear();
+
+    QVector<std::shared_ptr<DnnNetEntry>> borrowed;
+    for (int i = 0; i < 9; ++i) {
+        QString error;
+        auto entry = DnnNetCache::acquire(QStringLiteral("C:/fake/cap-%1.onnx").arg(i), false,
+                                          &error);
+        QVERIFY2(entry, qPrintable(error));
+        borrowed.append(entry);
+    }
+    QCOMPARE(loads, 9);
+    QCOMPARE(DnnNetCache::size(), 9);
+
+    // 全部借出时再取第 10 条：没有可淘汰的条目，缓存允许暂时超过上限。
+    QString error;
+    auto tenth = DnnNetCache::acquire(QStringLiteral("C:/fake/cap-9.onnx"), false, &error);
+    QVERIFY2(tenth, qPrintable(error));
+    QCOMPARE(loads, 10);
+    QCOMPARE(DnnNetCache::size(), 10);
+
+    // 借出的 9 条仍在表内：再次 acquire 必须命中同一条目，不重新加载。
+    for (int i = 0; i < 9; ++i) {
+        auto again = DnnNetCache::acquire(QStringLiteral("C:/fake/cap-%1.onnx").arg(i), false,
+                                         &error);
+        QVERIFY(again);
+        QVERIFY2(again.get() == borrowed.at(i).get(), "被借用的条目不得被淘汰");
+    }
+    QCOMPARE(loads, 10);
+
+    // 全部释放后再取新条目：淘汰回落到 8 条上限。
+    borrowed.clear();
+    tenth.reset();
+    QVERIFY(DnnNetCache::acquire(QStringLiteral("C:/fake/cap-10.onnx"), false, &error));
+    QCOMPARE(DnnNetCache::size(), 8);
+
+    DnnNetCache::setInjectionHook({});
+    DnnNetCache::clear();
 }
 
 QTEST_MAIN(DnnDetectTest)
