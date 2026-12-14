@@ -320,6 +320,20 @@ void NodeCoreTest::testPortConnection()
     Port *selfInput = node1.inputPorts().isEmpty() ? nullptr : node1.inputPorts()[0];
     if (selfInput)
         QVERIFY(!PortConnectivity::canConnectPorts(outputPort, selfInput));
+
+    // 方向反置与空端口必须拒绝（类型相同也不放行）。
+    QVERIFY(!PortConnectivity::canConnectPorts(inputPort, outputPort));
+    QVERIFY(!PortConnectivity::canConnectPorts(nullptr, inputPort));
+    QVERIFY(!PortConnectivity::canConnectPorts(outputPort, nullptr));
+
+    // 类型矩阵：Any/Unknown 是显式通配，其余必须严格相等（不能因“都是非图像”而放行）。
+    QVERIFY(portTypesWireCompatible(PortDataType::Image, PortDataType::Image));
+    QVERIFY(!portTypesWireCompatible(PortDataType::Image, PortDataType::Number));
+    QVERIFY(!portTypesWireCompatible(PortDataType::Number, PortDataType::String));
+    QVERIFY(portTypesWireCompatible(PortDataType::Any, PortDataType::Number));
+    QVERIFY(portTypesWireCompatible(PortDataType::Number, PortDataType::Any));
+    QVERIFY(portTypesWireCompatible(PortDataType::Unknown, PortDataType::Image));
+    QVERIFY(portTypesWireCompatible(PortDataType::Image, PortDataType::Unknown));
 }
 
 void NodeCoreTest::testThresholdBasic()

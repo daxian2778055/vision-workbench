@@ -58,6 +58,7 @@ private slots:
     void testTriggerBindingBorrowsThroughToken();   // P3c：触发面经令牌取用，路由副本强持期间本体不死
     void testAbandonedExecutorEntersTerminalState(); // P3d：收尾超时 ⇒ 可观测终态，进程不中止
     void testAbandonedRunningRoundCancelsCooperativeNodes(); // OP-030：Error 唤醒等待且不调度后续节点
+    void testStopWhilePausedExitsPromptly(); // OP-030：暂停中的长延时必须被停唤醒
     void testExecutorBodyNotDestructibleOutside();  // U-203：删除权只经令牌（编译期封闭）
 };
 
@@ -329,6 +330,38 @@ void FlowExecutorTokenTest::testAbandonedRunningRoundCancelsCooperativeNodes()
     QVERIFY(!roundSpy.at(0).at(0).value<FlowRoundSnapshot>().algorithmPassed);
     QVERIFY(!roundSpy.at(0).at(0).value<FlowRoundSnapshot>().roundResult.values
                  .contains(QStringLiteral("%1.result").arg(second->moduleId())));
+    ex->setFlowScene(nullptr);
+}
+
+void FlowExecutorTokenTest::testStopWhilePausedExitsPromptly()
+{
+    // 暂停期间长延时挂着；停止必须唤醒它，而不是等延时睡满。
+    registerAllNodes();
+    FlowScene scene;
+    NodeBase *delay = scene.createNodeByTypeIdOrName(
+        QStringLiteral("DelayNode"), NodeBase::LOGIC, QStringLiteral("paused_delay"));
+    QVERIFY(delay);
+    scene.adoptNode(delay, QPointF(0, 0));
+    delay->setParam(QStringLiteral("delayMs"), 10000);
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("stop_while_paused"));
+    ex->setStatsLogIntervalMs(0);
+    QSignalSpy nodeStartingSpy(ex, &FlowExecutor::nodeExecutionStarted);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QTRY_VERIFY_WITH_TIMEOUT(ex->getState() == ExecutionState::Running, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(nodeStartingSpy.count() >= 1, 5000);
+
+    ex->pauseExecution();
+    QTRY_VERIFY_WITH_TIMEOUT(ex->getState() == ExecutionState::Paused, 3000);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    ex->stopExecution();
+    QVERIFY2(ex->wait(5000), "暂停中停止必须唤醒等待，不能等满 10 秒延时");
+    QVERIFY2(elapsed.elapsed() < 5000, qPrintable(QString::number(elapsed.elapsed())));
+    QVERIFY2(ex->allowsGraphEditing(), "停止收尾后画布必须解锁");
     ex->setFlowScene(nullptr);
 }
 
