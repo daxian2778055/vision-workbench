@@ -29,6 +29,7 @@ private slots:
     void uint2ThreeChannelRoundTrip();      // P1：16 位三通道
     void convertImage16uIsNotSaturated();   // P2-1：ConvertImageNode 的 16U 目标
     void realRoundTripPreservesValues();    // real（float）往返
+    void conversionProfileOnlyRecordsWhenEnabled();  // OP-070：可选画像
     // r19 P1-7：每轮 imread/imdecode/重算关键点太贵，按 (键, mtime, 参数) 缓存
     void modelCacheCachesByMtime();
 
@@ -224,6 +225,33 @@ void OpencvBridgeTest::modelCacheCachesByMtime()
 
     ModelCache::clear();
     QCOMPARE(ModelCache::size(), 0);
+}
+
+void OpencvBridgeTest::conversionProfileOnlyRecordsWhenEnabled()
+{
+    // OP-070：转换画像默认关闭；关闭时即使发生转换也不记录，开启后记录并可按调用次数核对。
+    QVERIFY(!OpencvUtil::conversionProfilingEnabled());
+    OpencvUtil::resetConversionPhaseProfile();
+    cv::Mat gray(8, 8, CV_8UC1, cv::Scalar(42));
+    const HImage image = OpencvUtil::matToHimage(gray);
+    const cv::Mat back = OpencvUtil::himageToMat(image);
+    QCOMPARE(int(back.at<uchar>(0, 0)), 42);
+    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(0));   // 关闭：不记录
+
+    OpencvUtil::setConversionProfilingEnabled(true);
+    const HImage image2 = OpencvUtil::matToHimage(gray);
+    const cv::Mat back2 = OpencvUtil::himageToMat(image2);
+    QCOMPARE(int(back2.at<uchar>(0, 0)), 42);
+    const PhaseProfile profile = OpencvUtil::conversionPhaseProfile();
+    QCOMPARE(profile.calls, quint64(2));    // 一去一回各一次
+    QVERIFY(profile.totalUs >= 0);
+    OpencvUtil::setConversionProfilingEnabled(false);
+
+    const HImage image3 = OpencvUtil::matToHimage(gray);
+    Q_UNUSED(image3);
+    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(2));   // 关闭后不再增长
+    OpencvUtil::resetConversionPhaseProfile();
+    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(0));
 }
 
 QTEST_MAIN(OpencvBridgeTest)

@@ -49,7 +49,6 @@ thread_local quint64 t_workerControlSession = 0;
 
 FlowExecutor::FlowExecutor()
     : QThread(nullptr)
-    , m_scene(nullptr)
     , m_runContext(std::make_shared<FlowRunContext>())
 {
     // 新上下文可能复用刚销毁执行器的地址；先清掉同 key 的遗留诊断/轮次计数。
@@ -181,21 +180,31 @@ static FlowScene::GraphSnapshotGuard captureViaAliveBlock(
     return scene->captureGraphSnapshot();
 }
 
-void FlowExecutor::disconnectFromScene()
+FlowScene *FlowExecutor::flowScene() const
 {
-    FlowScene *s = nullptr;
+    // OP-034：仅 UI 验活/诊断，非运行期依赖。短锁抄块副本后再借票；锁序
+    // m_mutex → 块锁（叶子）。外部调用点拿不到私有的 m_mutex，唯一内部调用点在
+    // 析构里且此前已释放锁，故不会自锁。
+    std::shared_ptr<FlowSceneAliveBlock> block;
     {
         QMutexLocker locker(&m_mutex);
-        s = m_scene;
+        block = m_aliveBlock;
     }
-    if (!s) {
-        return;
+    if (!block)
+        return nullptr;
+    FlowSceneAliveBlock::CaptureTicket ticket = block->acquireForCapture();
+    return ticket.alive() ? ticket.scene() : nullptr;
+}
+
+void FlowExecutor::disconnectFromScene()
+{
+    QList<QMetaObject::Connection> connections;
+    {
+        QMutexLocker locker(&m_mutex);
+        connections.swap(m_sceneConnections);
     }
-    QObject::disconnect(s, &FlowScene::connectionAdded, this, &FlowExecutor::markGraphStructureDirty);
-    QObject::disconnect(s, &FlowScene::connectionRemoved, this, &FlowExecutor::markGraphStructureDirty);
-    QObject::disconnect(s, &FlowScene::nodeAdded, this, &FlowExecutor::markGraphStructureDirty);
-    QObject::disconnect(s, &FlowScene::nodeRemoved, this, &FlowExecutor::markGraphStructureDirty);
-    QObject::disconnect(s, &FlowScene::nodeRemoved, this, &FlowExecutor::onSceneNodeRemoved);
+    for (const QMetaObject::Connection &connection : connections)
+        QObject::disconnect(connection);
 }
 
 namespace {
@@ -309,20 +318,26 @@ void FlowExecutor::connectToScene(FlowScene *scene)
     if (!scene) {
         return;
     }
-    QObject::connect(scene, &FlowScene::connectionAdded, this, &FlowExecutor::markGraphStructureDirty,
-                     Qt::UniqueConnection);
-    QObject::connect(scene, &FlowScene::connectionRemoved, this, &FlowExecutor::markGraphStructureDirty,
-                     Qt::UniqueConnection);
-    QObject::connect(scene, &FlowScene::nodeAdded, this, &FlowExecutor::markGraphStructureDirty, Qt::UniqueConnection);
-    QObject::connect(scene, &FlowScene::nodeRemoved, this, &FlowExecutor::markGraphStructureDirty,
-                     Qt::UniqueConnection);
+    QList<QMetaObject::Connection> added;
+    added.append(QObject::connect(scene, &FlowScene::connectionAdded, this,
+                                  &FlowExecutor::markGraphStructureDirty, Qt::UniqueConnection));
+    added.append(QObject::connect(scene, &FlowScene::connectionRemoved, this,
+                                  &FlowExecutor::markGraphStructureDirty, Qt::UniqueConnection));
+    added.append(QObject::connect(scene, &FlowScene::nodeAdded, this,
+                                  &FlowExecutor::markGraphStructureDirty, Qt::UniqueConnection));
+    added.append(QObject::connect(scene, &FlowScene::nodeRemoved, this,
+                                  &FlowExecutor::markGraphStructureDirty, Qt::UniqueConnection));
     // 节点被删除/撤销/清空时通知执行器：**登记**该节点的待清理缓存条目（S1 Stage 1b 第 2 步起生效）。
     // 槽体不直接改执行缓存（那正是首次尝试挂起的原因）：GUI 侧只取叶子锁登记，
     // 由执行线程在安全点（轮首 / 同步执行入口）统一清三类缓存 + m_validOutputs.remove。
     // 另有兜底：① 每轮快照 + 墓碑保证本轮不踩悬垂指针；② rebuildIncomingIndex 的懒剪枝
     // 会清掉"已不在场景"的条目（登记丢失也不会长期残留）。
-    QObject::connect(scene, &FlowScene::nodeRemoved, this, &FlowExecutor::onSceneNodeRemoved,
-                     Qt::UniqueConnection);
+    added.append(QObject::connect(scene, &FlowScene::nodeRemoved, this,
+                                  &FlowExecutor::onSceneNodeRemoved, Qt::UniqueConnection));
+    {
+        QMutexLocker locker(&m_mutex);
+        m_sceneConnections.append(added);
+    }
 }
 
 void FlowExecutor::markGraphStructureDirty()
@@ -348,12 +363,14 @@ void FlowExecutor::setFlowScene(FlowScene *scene)
     // 刷新（晚到节点的归属只能经 setFlowScene 补挂——撤了就是行为变更）。跳过的：disconnectFromScene、
     // 块重绑、图缓存清空（清空计数器不计入）、connectToScene。判同须在 m_mutex 内（与发布合同同锁）；
     // nullptr 永走慢路（解绑语义包含清缓存，不可并入幂等面）。
-    FlowScene *bound = nullptr;
-    {
+    // OP-034：以存活块身份判同（块每场景唯一），不再保留场景裸指针。
+    bool sameBinding = false;
+    if (scene) {
+        const std::shared_ptr<FlowSceneAliveBlock> sceneBlock = scene->aliveBlockShared();
         QMutexLocker locker(&m_mutex);
-        bound = m_scene;
+        sameBinding = m_aliveBlock == sceneBlock;
     }
-    if (scene != nullptr && scene == bound) {
+    if (sameBinding) {
         const QList<NodeBase *> liveNodes = scene->nodes();
         for (NodeBase *n : liveNodes) {
             if (n) {
@@ -383,8 +400,8 @@ void FlowExecutor::setFlowScene(FlowScene *scene)
     std::shared_ptr<FlowSceneAliveBlock> oldBlock;
     {
         QMutexLocker locker(&m_mutex);
-        m_scene = scene;
-        if (scene != bound)
+        // 绑定是否真的变化按块身份判定（与旧 m_scene 比较等价：空绑 ↔ 空块）。
+        if (m_aliveBlock != newBlock)
             m_sceneBindingGeneration.fetch_add(1, std::memory_order_acq_rel);
         oldBlock.swap(m_aliveBlock);   // 旧块换出到锁外（随后减在锁外做）
         m_aliveBlock = std::move(newBlock);   // 段三：同锁发布（P1-6）

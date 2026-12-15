@@ -234,7 +234,8 @@ public:
     }
 
     /// 当前绑定场景；解绑后为空。worker 只在轮首图快照窗口内使用场景，UI 回调可据此验活。
-    FlowScene *flowScene() const { return m_scene; }
+    /// OP-034：仅 UI 验活/诊断，不是运行期依赖；实现借存活控制块取当值场景。
+    FlowScene *flowScene() const;
 
     /// OP-031：每次 setFlowScene 慢路径发布递增的绑定代次。
     /// 跨线程轮末快照携带该值，UI 可拒绝“同一执行器对象已改绑新场景”的陈旧信号。
@@ -464,13 +465,13 @@ private:
     bool visit(NodeBase *node, QSet<NodeBase *> &visited, QSet<NodeBase *> &tempMarked, QList<NodeBase *> &sortedNodes);
 
 private:
-    FlowScene *m_scene;
+    /// OP-034：场景信号连接记录（替代“按 m_scene 反查再断开”）。受 m_mutex 保护。
+    QList<QMetaObject::Connection> m_sceneConnections;
     /// 场景慢路径绑定代次：切换/解绑递增，同场景幂等快速路不递增。
     std::atomic<quint64> m_sceneBindingGeneration{0};
     /// 切片 C 段二（立项书 §13.1）：场景存活控制块——随 setFlowScene 取**当值场景自代**的块
     /// （每场景一块；块随执行器的 shared_ptr 拷贝活着 ⇒ 场景先亡后墓碑与运行态仍可读，
     /// 执行线程在飞快照的借面在块读锁内，析构的 markGone 写锁被其互斥）。
-    /// GUI 线程快路径（flowScene() 访问器与断接面）仍走 m_scene——其生死由既有解除绑定合同管。
     std::shared_ptr<FlowSceneAliveBlock> m_aliveBlock;
     /// 运行上下文块（切片 C 立项书 P2b 期：运行态与运行模式已改走此块）。
     /// 块是**非对象**的共享件（不持任何裸指针、其互斥量为叶子）；算子读面在 P2c 期改持它。

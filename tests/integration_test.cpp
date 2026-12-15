@@ -2095,6 +2095,10 @@ void IntegrationTest::testOp033RoundFrozenConfigAndSubscriptionPersistence()
         ThreadSafeParams::configurationRevision(consumer->paramCore());
     QVERIFY(afterLoadRevision > beforeLoadRevision);
     QCOMPARE(consumer->getParam(QStringLiteral("expression")).toString(), nextExpression);
+    // 队列投递的 nodeOutputsUpdated 可能在 disconnect 之后仍被派发（QMetaCallEvent 已入队），
+    // 其 lambda 捕获本函数栈上局部变量 values。必须在局部变量仍存活时排空，
+    // 否则会在后续用例的事件循环里对已析构容器追加（堆损坏）。
+    QCoreApplication::processEvents();
 }
 
 namespace {

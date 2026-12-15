@@ -457,6 +457,9 @@ void SoakTest::testPipelineBench()
     QTRY_VERIFY_WITH_TIMEOUT(exec.getState() == ExecutionState::Running, 5000);
     QTest::qWait(1000);   // 预热：首轮读图/懒初始化不进基线
     exec.setPhaseProfilingEnabled(withPhases);
+    // OP-070：同一窗口采集 HImage↔Mat 转换画像（默认关闭，关闭时零业务影响）。
+    OpencvUtil::resetConversionPhaseProfile();
+    OpencvUtil::setConversionProfilingEnabled(withPhases);
     const FlowRuntimeStats s0 = exec.runtimeStats();
     const qint64 cpu0 = processCpuMs();
     QElapsedTimer timer;
@@ -503,6 +506,11 @@ void SoakTest::testPipelineBench()
         keys.sort();
         for (const QString &key : keys)
             phaseArray.append(phaseProfileToJson(summarizePhaseProfile(s1.phases.value(key))));
+        OpencvUtil::setConversionProfilingEnabled(false);
+        PhaseProfileSummary conversion =
+            summarizePhaseProfile(OpencvUtil::conversionPhaseProfile());
+        conversion.phase = QStringLiteral("image_convert");
+        phaseArray.append(phaseProfileToJson(conversion));
         QJsonObject root;
         root.insert(QStringLiteral("schema"), QStringLiteral("vfp-phase-profile-v1"));
         root.insert(QStringLiteral("db"), withDb ? 1 : 0);

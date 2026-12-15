@@ -3,6 +3,9 @@
 #include <opencv2/imgproc.hpp>
 #include <QImage>
 #include <algorithm>
+#include <atomic>
+#include <QMutex>
+#include <QElapsedTimer>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -38,7 +41,7 @@ static const char *cvDepthToHalconType(int depth)
     }
 }
 
-cv::Mat himageToMat(const HImage &img)
+static cv::Mat himageToMatImpl(const HImage &img)
 {
     try {
         HTuple width, height;
@@ -84,7 +87,7 @@ cv::Mat himageToMat(const HImage &img)
     }
 }
 
-HImage matToHimage(const cv::Mat &matIn)
+static HImage matToHimageImpl(const cv::Mat &matIn)
 {
     if (matIn.empty()) return HImage();
     cv::Mat mat = matIn;
@@ -387,6 +390,74 @@ AlignInfo alignToReference(const cv::Mat &ref, const cv::Mat &cur, int mode,
     info.dy = shift.y;
     info.angle = angleEst;
     return info;
+}
+
+
+// OP-070：HImage↔Mat 转换画像（默认关闭）。开启时才计时与收集样本。
+namespace {
+
+std::atomic<bool> s_conversionProfiling{false};
+QMutex s_conversionMutex;
+PhaseProfile s_conversionProfile;
+constexpr int kMaxConversionSamples = 200000;
+
+void recordConversion(qint64 us)
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    PhaseProfile &p = s_conversionProfile;
+    ++p.calls;
+    p.totalUs += us;
+    p.maxUs = qMax(p.maxUs, us);
+    if (p.samplesUs.size() < kMaxConversionSamples)
+        p.samplesUs.append(us);
+    else
+        p.samplesTruncated = true;
+}
+
+}   // namespace
+
+void setConversionProfilingEnabled(bool enabled)
+{
+    s_conversionProfiling.store(enabled, std::memory_order_relaxed);
+}
+
+bool conversionProfilingEnabled()
+{
+    return s_conversionProfiling.load(std::memory_order_relaxed);
+}
+
+PhaseProfile conversionPhaseProfile()
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    return s_conversionProfile;
+}
+
+void resetConversionPhaseProfile()
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    s_conversionProfile = PhaseProfile();
+}
+
+cv::Mat himageToMat(const HImage &img)
+{
+    if (!conversionProfilingEnabled())
+        return himageToMatImpl(img);
+    QElapsedTimer timer;
+    timer.start();
+    cv::Mat out = himageToMatImpl(img);
+    recordConversion(timer.nsecsElapsed() / 1000);
+    return out;
+}
+
+HImage matToHimage(const cv::Mat &mat)
+{
+    if (!conversionProfilingEnabled())
+        return matToHimageImpl(mat);
+    QElapsedTimer timer;
+    timer.start();
+    HImage out = matToHimageImpl(mat);
+    recordConversion(timer.nsecsElapsed() / 1000);
+    return out;
 }
 
 } // namespace OpencvUtil

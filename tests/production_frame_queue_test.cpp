@@ -49,6 +49,7 @@ private slots:
     void freeRunningSequenceGapIsNotTriggerLoss();
     void concurrentCallbacksPreserveConservation();
     void closeRacingAtEnqueueIsRejectedWithoutDelivery();
+    void captureRoundGuardsRejectInvalidUse();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -748,6 +749,41 @@ void ProductionFrameQueueTest::closeRacingAtEnqueueIsRejectedWithoutDelivery()
     QVERIFY(!settlement.ok);   // close 推进纪元，旧轮基线必须失效，不能假 OK
     QVERIFY(!settlement.acceptedBaseline);
     QVERIFY(!result.finalPassed);
+}
+
+void ProductionFrameQueueTest::captureRoundGuardsRejectInvalidUse()
+{
+    // 适配器的轮次边界：非法上下文、重复 begin、未 begin 就 finish、cancel 后取帧都必须被拒绝。
+    ProductionFrameQueue queue;
+    vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_GUARD"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext context;
+
+    QVERIFY(!capture.beginRound(context));          // 空 runId / roundId=0
+    context.runId = QStringLiteral("guard-run");
+    context.roundId = 1;
+    QVERIFY(!capture.beginRound(context));          // 默认要求触发关联，triggerId=0 拒绝
+    context.triggerId = 7;
+    QVERIFY(capture.beginRound(context));
+    QVERIFY(!capture.beginRound(context));          // 重复 begin 拒绝
+
+    // 未 begin 的适配器上结算不得伪造健康结论。
+    ProductionFrameQueue otherQueue;
+    vfp::domain::ProductionCaptureAdapter other(otherQueue, QStringLiteral("CAM_GUARD2"));
+    vfp::domain::RoundResult result;
+    const auto settlement = other.finishRound(result);
+    QVERIFY(!settlement.ok);
+    QVERIFY(!settlement.diagnostics.isEmpty());
+
+    // 显式允许时 triggerId=0 可以开始；cancel 后不得再取帧。
+    vfp::domain::ProductionCaptureAdapter freeRun(otherQueue, QStringLiteral("CAM_GUARD3"));
+    vfp::domain::ProductionCaptureAdapter::CaptureContext freeContext;
+    freeContext.runId = QStringLiteral("guard-run");
+    freeContext.roundId = 2;
+    freeContext.requireTriggerAssociation = false;
+    QVERIFY(freeRun.beginRound(freeContext));
+    freeRun.cancelRound();
+    ProductionFrame frame;
+    QVERIFY(!freeRun.takeFrame(&frame));
 }
 
 QTEST_MAIN(ProductionFrameQueueTest)

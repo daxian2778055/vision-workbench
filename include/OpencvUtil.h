@@ -8,12 +8,21 @@
 
 #include <opencv2/core.hpp>
 #include <QImage>
+#include "FlowRuntimeStats.h"
 
 namespace HalconCpp {
 class HImage;
 }
 
 namespace OpencvUtil {
+
+/// OP-070：可选的 HImage↔Mat 转换画像。默认关闭；关闭时每次转换只多一次原子读。
+/// 开启后按微秒记录样本（由调用方汇总分位数），用于区分节点耗时里的转换/拷贝成本。
+void setConversionProfilingEnabled(bool enabled);
+bool conversionProfilingEnabled();
+/// 线程安全地取一份原始画像副本（仅开启期间有样本）。
+PhaseProfile conversionPhaseProfile();
+void resetConversionPhaseProfile();
 
 /// HALCON HImage → cv::Mat（单通道/三通道 8bit；其他类型转为 CV_8U）
 /// 替换版环境下 HALCON 图像层已实测正常（GetImagePointer1/3 读写一致）。
