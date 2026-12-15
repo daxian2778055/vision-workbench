@@ -91,6 +91,7 @@ void moduleEditorRegistryCloseAll();    // 权限降级收窗：簿位真销毁
 void csvFieldEscapesFormulaInjection(); // 导出字段：列结构＋公式注入统一转义
 void csvBomHeaderIsWritten();           // 实测：UTF-8 BOM 三字节必须真的落到文件头
 void f1DataPanelFollowupGuards();       // flush 三态、序号持久化、坏文件防护、查询上限提示、耗时有界
+void halconDlPolicyHasNoProhibitedCalls();  // 策略：HALCON DL 只保留 DeepOCR
 void f2ValidationGuards();              // 搜索参数告警、同名拒绝、VOC 写失败、表头/系列编辑、预览红字
 void dockDefaultVisibilityGuards();     // 工具箱默认展开、结果表不 tabbed 遮住图像、图像最后 raise
 void mvsLocalSourceGuards();            // ImageReadNode 摘除 + MVS 本地读图能力等价
@@ -5226,6 +5227,33 @@ void UiGuardsTest::helpViewerDeletesOnClose()
     const int reuse = src.indexOf(QStringLiteral("if (!m_helpViewer)"));
     QVERIFY2(reuse >= 0 && src.indexOf(QStringLiteral("if (!m_helpViewer)"), reuse + 5) > reuse,
              "两处帮助入口都必须在复用前判空重建（原只测测试自建指针，漏掉生产接线）");
+}
+
+void UiGuardsTest::halconDlPolicyHasNoProhibitedCalls()
+{
+    // VisionIntegrationPolicy：HALCON 深度学习只保留 DeepOCR。
+    // 不得出现其他 HALCON DL 训练/推理接口；策略文件自身是文档，跳过。
+    const QStringList forbidden{QStringLiteral("ReadDlModel"), QStringLiteral("ApplyDlModel"),
+                                QStringLiteral("TrainDlModelBatch"), QStringLiteral("HDevEngine")};
+    QStringList violations;
+    for (const QString &dir : {QStringLiteral("src"), QStringLiteral("include")}) {
+        const QDir d(QStringLiteral(SRC_DIR "/") + dir);
+        const QStringList files = d.entryList(
+            {QStringLiteral("*.cpp"), QStringLiteral("*.h")}, QDir::Files);
+        for (const QString &file : files) {
+            if (file == QStringLiteral("VisionIntegrationPolicy.h"))
+                continue;   // 策略文档自身描述了这些名字
+            QFile f(d.filePath(file));
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+                continue;
+            const QString text = QString::fromUtf8(f.readAll());
+            for (const QString &token : forbidden) {
+                if (text.contains(token))
+                    violations << dir + QLatin1Char('/') + file + QLatin1Char(':') + token;
+            }
+        }
+    }
+    QVERIFY2(violations.isEmpty(), qPrintable(violations.join(QStringLiteral(", "))));
 }
 
 QTEST_MAIN(UiGuardsTest)

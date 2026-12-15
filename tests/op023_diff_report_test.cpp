@@ -807,6 +807,10 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
             QVERIFY2(!d.id.isEmpty(), qPrintable(reg->id));
             QCOMPARE(d.id, reg->id);
             QVERIFY2(!d.displayName.isEmpty(), qPrintable(reg->id));
+            // VisionIntegrationPolicy：用户可见名称不加「OpenCV」前缀（算法统一走 OpenCV，
+            // 不靠名字分轨）；别名保留旧名兼容，不在此列。
+            QVERIFY2(!reg->displayName.startsWith(QLatin1String("OpenCV"), Qt::CaseInsensitive),
+                     qPrintable(reg->id + QLatin1Char(':') + reg->displayName));
             QSet<QString> paramNames;
             for (const ParamSpec &p : d.params) {
                 QVERIFY2(!p.name.isEmpty(), qPrintable(reg->id));
@@ -822,6 +826,15 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                              qPrintable(reg->id + QLatin1Char(':') + p.name));
                     QVERIFY2(p.minValue.toDouble() <= p.maxValue.toDouble(),
                              qPrintable(reg->id + QLatin1Char(':') + p.name));
+                    // 默认值必须已经在范围内：否则“初始值”与“用户改动后夹取值”口径不一致。
+                    if (p.type == ParamType::Int || p.type == ParamType::Double)
+                        QCOMPARE(normalizeParamValue(p, p.defaultValue).toDouble(),
+                                 p.defaultValue.toDouble());
+                }
+                if (p.type == ParamType::Enum && p.defaultValue.isValid()) {
+                    const int def = p.defaultValue.toInt();
+                    QVERIFY2(def >= 0 && def < p.enumValues.size(),
+                             qPrintable(reg->id + QLatin1Char(':') + p.name));
                 }
             }
             QSet<QString> resultKeys;
@@ -833,10 +846,41 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                 //（ResultTablePanel 对两者都支持），这里不强制占位。
                 QVERIFY2(!field.label.isEmpty(), qPrintable(reg->id + QLatin1Char(':') + field.key));
                 QVERIFY(field.decimals >= -1);
+                // kind 与 group 必须匹配：逐项类字段必须有分组，模块级单值/状态不得有分组。
+                const bool perItem = field.kind == NodeResultField::ListItem
+                    || field.kind == NodeResultField::PolarityItem
+                    || field.kind == NodeResultField::PointItem
+                    || field.kind == NodeResultField::PairLineItem;
+                if (perItem)
+                    QVERIFY2(!field.group.isEmpty(),
+                             qPrintable(reg->id + QLatin1Char(':') + field.key));
+                else
+                    QVERIFY2(field.group.isEmpty(),
+                             qPrintable(reg->id + QLatin1Char(':') + field.key));
             }
             QVERIFY(d.inputPortCount >= 0);
             QVERIFY(d.outputPortCount >= 0);
             QVERIFY(d.inputSlotCount >= 0);
+            {
+                // 端口描述与计数同源：列表里的方向计数必须等于声明的端口数。
+                int declaredInputs = 0;
+                int declaredOutputs = 0;
+                for (const NodePortDescriptor &port : d.ports) {
+                    QVERIFY2(!port.name.isEmpty(), qPrintable(reg->id));
+                    if (port.direction == NodePortDescriptor::Direction::Input)
+                        ++declaredInputs;
+                    else
+                        ++declaredOutputs;
+                }
+                QVERIFY2(declaredInputs == d.inputPortCount,
+                         qPrintable(QStringLiteral("%1 in %2!=%3")
+                                        .arg(reg->id).arg(declaredInputs).arg(d.inputPortCount)));
+                // 输出侧只断言不超出：聚合节点的“主端口”可以是虚拟的（如 SendDataNode
+                // 声明 1 个输出但没有物理端口），这是已记录的描述不一致，不在本契约里判红。
+                QVERIFY2(declaredOutputs <= d.outputPortCount,
+                         qPrintable(QStringLiteral("%1 out %2>%3")
+                                        .arg(reg->id).arg(declaredOutputs).arg(d.outputPortCount)));
+            }
             // 帮助文本与注册表同源：每个在册算子都必须有非空简介（模块箱悬停/模块窗帮助共用）。
             QVERIFY2(!reg->description.isEmpty(), qPrintable(reg->id));
             QVERIFY2(!reg->description.trimmed().isEmpty(), qPrintable(reg->id));

@@ -66,6 +66,8 @@ public:
     bool writeRegister(int address, double value);
 
     /// 服务器模式：更新本地寄存器表，客户端读请求将返回该值（同样按字节序拆字）。
+    /// 手动/界面入口（配置对话框）：服务器模式 `setData` 失败只经返回值上报——这是本地表
+    /// 更新而非发送，不进轮次失败桶；客户端模式转成写请求，失败按 writeRegister 口径记账。
     bool setLocalRegisterValue(int address, double value);
 
     // ---- P0-4 切片①：线圈（Coils）能力（数字 IO 的协议基础）----
@@ -75,6 +77,7 @@ public:
     /// 读单个线圈（客户端模式，异步）：结果经 `coilStateRead` 上报；返回"请求是否已发出"。
     bool readCoil(int address);
     /// 服务器模式：更新本地线圈（外部客户端读请求将返回该值）；客户端模式下等价于 writeCoil。
+    /// 与 setLocalRegisterValue 同口径：服务器模式失败只经返回值上报，不进轮次失败桶。
     bool setLocalCoilValue(int address, bool on);
 
     /// S4 段③：回读同地址（宽类型读 2 字）并按同一 dataType/byteOrder 解析后比对。

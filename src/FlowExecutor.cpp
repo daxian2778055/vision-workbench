@@ -1315,6 +1315,9 @@ void FlowExecutor::run()
             GlobalVariableManager::instance()->variables(), moduleVars);
         snapshot.payload.insert(QStringLiteral("flow.name"), snapshot.flowName);
         snapshot.payload.insert(QStringLiteral("round.sequence"), QVariant::fromValue(snapshot.sequence));
+        // OP-033：本轮冻结的配置版本随结果发布，报告/记录可追溯到产生它的配置状态。
+        snapshot.payload.insert(QStringLiteral("round.configurationVersion"),
+                                QVariant::fromValue<quint64>(snapshot.configurationVersion));
         // 此时尚未发送，报文只能声明算法结果，不能把本地写入或 PLC ACK 提前说成成功。
         snapshot.payload.insert(QStringLiteral("round.algorithmPassed"), snapshot.passed);
         // OP-022：唯一一份在 worker 冻结的类型化结果；自动上报与 UI 只消费它，

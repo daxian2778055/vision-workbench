@@ -62,8 +62,14 @@
 #include "ResizeNode.h"
 #include "ImageAddNode.h"
 #include "ImageMulNode.h"
+#include "ImageSubNode.h"
+#include "ImageDivNode.h"
 #include "TopHatNode.h"
 #include "BottomHatNode.h"
+#include "DilateNode.h"
+#include "ErodeNode.h"
+#include "OpenNode.h"
+#include "CloseNode.h"
 #include <QElapsedTimer>
 #include <QMetaType>
 #include "TranslateImageNode.h"
@@ -99,6 +105,8 @@ private slots:
     // 端口测试
     void testPortCreation();
     void testPortConnection();
+    void testHalconMorphologyFamily();
+    void testHalconArithmeticFamily();
 
     // 算子功能测试
     void testThresholdBasic();
@@ -334,6 +342,113 @@ void NodeCoreTest::testPortConnection()
     QVERIFY(portTypesWireCompatible(PortDataType::Number, PortDataType::Any));
     QVERIFY(portTypesWireCompatible(PortDataType::Unknown, PortDataType::Image));
     QVERIFY(portTypesWireCompatible(PortDataType::Image, PortDataType::Unknown));
+}
+
+void NodeCoreTest::testHalconMorphologyFamily()
+{
+    // 单像素图在 3×3 矩形结构元下的四种形态学结果：膨胀成 3×3、腐蚀消失、
+    // 开运算消失（先腐后胀）、闭运算原样保留（先胀后腐）。
+    cv::Mat pattern = cv::Mat::zeros(9, 9, CV_8U);
+    pattern.at<uchar>(4, 4) = 255;
+    const HImage img = OpencvUtil::matToHimage(pattern);
+    auto runOn = [&img](HalconNode &node) -> cv::Mat {
+        node.init();
+        node.setParam(QStringLiteral("maskWidth"), 3);
+        node.setParam(QStringLiteral("maskHeight"), 3);
+        node.setParam(QStringLiteral("iterations"), 1);
+        node.setInputImage(img);
+        node.run(false);
+        const HObject out = node.getOutputImage();
+        if (!out.IsInitialized())
+            return cv::Mat();
+        return OpencvUtil::himageToMat(HImage(out));
+    };
+
+    {
+        DilateNode node;
+        const cv::Mat out = runOn(node);
+        QCOMPARE(cv::countNonZero(out), 9);
+        QCOMPARE(int(out.at<uchar>(3, 3)), 255);
+        QCOMPARE(int(out.at<uchar>(5, 5)), 255);
+        QCOMPARE(int(out.at<uchar>(2, 2)), 0);
+    }
+    {
+        ErodeNode node;
+        QCOMPARE(cv::countNonZero(runOn(node)), 0);
+    }
+    {
+        OpenNode node;
+        QCOMPARE(cv::countNonZero(runOn(node)), 0);
+    }
+    {
+        CloseNode node;
+        const cv::Mat out = runOn(node);
+        QCOMPARE(cv::countNonZero(out), 1);
+        QCOMPARE(int(out.at<uchar>(4, 4)), 255);
+    }
+}
+
+void NodeCoreTest::testHalconArithmeticFamily()
+{
+    auto gray = [](int v) { return cv::Mat(8, 8, CV_8UC1, cv::Scalar(v)); };
+    auto secondInput = [](int v) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(v))));
+        return obj;
+    };
+
+    // 减法：主图 - 第二图，8 位无符号饱和（不是绝对差，也不是回绕）。
+    {
+        ImageSubNode node;
+        node.init();
+        node.setInputImage(OpencvUtil::matToHimage(gray(200)));
+        node.setInputData(1, secondInput(50));
+        node.run(false);
+        const HImage out(node.getOutputImage());
+        QVERIFY(out.IsInitialized());
+        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 150);
+    }
+    {
+        ImageSubNode node;
+        node.init();
+        node.setInputImage(OpencvUtil::matToHimage(gray(50)));
+        node.setInputData(1, secondInput(200));
+        node.run(false);
+        const HImage out(node.getOutputImage());
+        QVERIFY(out.IsInitialized());
+        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 0);   // 饱和到 0
+    }
+
+    // 除法：第二图为 0 时按 1 处理，不产生除零；正常值精确整除。
+    {
+        ImageDivNode node;
+        node.init();
+        node.setInputImage(OpencvUtil::matToHimage(gray(100)));
+        node.setInputData(1, secondInput(0));
+        node.run(false);
+        const HImage out(node.getOutputImage());
+        QVERIFY(out.IsInitialized());
+        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 100);
+    }
+    {
+        ImageDivNode node;
+        node.init();
+        node.setInputImage(OpencvUtil::matToHimage(gray(100)));
+        node.setInputData(1, secondInput(4));
+        node.run(false);
+        const HImage out(node.getOutputImage());
+        QVERIFY(out.IsInitialized());
+        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 25);
+    }
+
+    // 标量除数下限 0.0001：设 0 会被归一化到下限，故 run() 里的 qFuzzyIsNull 失败分支
+    // 经公开接口不可达，只是防御。这里锁定归一化本身。
+    {
+        ImageDivNode node;
+        node.init();
+        node.setParam(QStringLiteral("value"), 0.0);
+        QCOMPARE(node.getParam(QStringLiteral("value")).toDouble(), 0.0001);
+    }
 }
 
 void NodeCoreTest::testThresholdBasic()

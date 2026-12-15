@@ -21,6 +21,7 @@ private slots:
     void emptyFileMeansNoObjects();
     void classesRoundTrip();
     void tabSeparatedAndNegativeClassId();
+    void readOnlyLabelFileSaveFails();
     // 2026-11-09：与 Pascal VOC 标注工具互导（外部训练数据准备）
     void vocExportImportRoundTrip();
     void vocImportAddsUnknownClass();
@@ -266,6 +267,40 @@ void YoloAnnotationTest::vocRejectsMissingAnnotationsAndSkipsUnlabeled()
     QCOMPARE(skipped, 1);
     QVERIFY(QFileInfo::exists(dir + QStringLiteral("/Annotations/a.xml")));
     QVERIFY(!QFileInfo::exists(dir + QStringLiteral("/Annotations/b.xml")));
+}
+
+void YoloAnnotationTest::readOnlyLabelFileSaveFails()
+{
+    // 保存失败（只读目标，权限/满盘同属写失败面）必须返回 false，且不得破坏原文件。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString imagePath = dir.filePath(QStringLiteral("img.png"));
+    const QString labelPath = YoloAnnotation::labelPath(imagePath);
+    {
+        QFile f(labelPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        f.write("0 0.100000 0.200000 0.300000 0.400000\n");
+    }
+    QFile label(labelPath);
+    QVERIFY(label.open(QIODevice::ReadOnly));
+    const QByteArray original = label.readAll();
+    label.close();
+    QVERIFY(QFile::setPermissions(labelPath,
+                                  QFileDevice::ReadOwner | QFileDevice::ReadUser));
+
+    YoloBoxLabel box;
+    box.classId = 1;
+    box.x = 0.5;
+    box.y = 0.5;
+    box.w = 0.2;
+    box.h = 0.2;
+    QVERIFY2(!YoloAnnotation::save(imagePath, {box}), "只读目标必须保存失败");
+
+    QVERIFY(QFile::setPermissions(labelPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner
+                                                | QFileDevice::ReadUser | QFileDevice::WriteUser));
+    QFile check(labelPath);
+    QVERIFY(check.open(QIODevice::ReadOnly));
+    QCOMPARE(check.readAll(), original);
 }
 
 QTEST_MAIN(YoloAnnotationTest)

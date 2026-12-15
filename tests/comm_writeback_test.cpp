@@ -6747,6 +6747,35 @@ void CommWritebackTest::modbusRtuParametersAndMissingPortFailure()
     QCOMPARE(client->connectionParameter(QModbusDevice::SerialParityParameter).toInt(), 2);
 
     node.closeConnection();
+
+    // 校验位映射矩阵：None→0、Even/偶→2、Odd/奇→3、未知→0（大小写不敏感）。
+    // 每个取值都用一个新节点打开同一不存在的端口，读回 Qt 实际收到的枚举。
+    const auto parityOf = [](const QString &text) -> int {
+        ModbusNode probe;
+        probe.init();
+        probe.setParam(QStringLiteral("connectionType"), QStringLiteral("RTU"));
+        probe.setParam(QStringLiteral("role"), QStringLiteral("Client"));
+        probe.setParam(QStringLiteral("portName"), QStringLiteral("COM_DOES_NOT_EXIST_OP042"));
+        probe.setParam(QStringLiteral("parity"), text);
+        probe.setParam(QStringLiteral("autoReconnect"), false);
+        probe.setParam(QStringLiteral("pollInterval"), 60000);
+        if (probe.openConnection())
+            return -2;   // 不存在的端口不得打开
+        auto *probeClient = qobject_cast<QModbusRtuSerialMaster *>(
+            probe.findChild<QModbusClient *>());
+        if (!probeClient)
+            return -1;
+        const int value =
+            probeClient->connectionParameter(QModbusDevice::SerialParityParameter).toInt();
+        probe.closeConnection();
+        return value;
+    };
+    QCOMPARE(parityOf(QStringLiteral("None")), 0);
+    QCOMPARE(parityOf(QStringLiteral("Even")), 2);
+    QCOMPARE(parityOf(QStringLiteral("ODD")), 3);
+    QCOMPARE(parityOf(QStringLiteral("偶")), 2);
+    QCOMPARE(parityOf(QStringLiteral("奇")), 3);
+    QCOMPARE(parityOf(QStringLiteral("Unknown")), 0);
 }
 
 void CommWritebackTest::modbusRtuLoopbackReadOnly()

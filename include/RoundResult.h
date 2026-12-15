@@ -25,6 +25,8 @@ struct RoundResult {
     /// 执行器生命周期内单调递增的序号，供 FlowRoundSnapshot.sequence 和既有
     /// {round.sequence} 通信字段使用；0 表示手工构造未提供，machineValues 回退 roundId。
     quint64 executorSequence = 0;
+    /// OP-033：产生本轮的配置版本（参数修订号的稳定聚合）；0 = 旧调用未提供。
+    quint64 configurationVersion = 0;
     QString flowName;
     QDateTime finishedAt;
     bool passed = false;      ///< 仅算法/工件结果，不含发送回执
@@ -157,6 +159,8 @@ inline RoundResult makeRoundResultFromPayload(const QString &runId, quint64 roun
     result.aborted = aborted;
     result.diagnostics = diagnostics;
     result.moduleVars = moduleVars;
+    result.configurationVersion =
+        payload.value(QStringLiteral("round.configurationVersion")).toULongLong();
     for (auto it = payload.constBegin(); it != payload.constEnd(); ++it) {
         if (!it.value().isValid() || it.value().isNull())
             continue;
@@ -164,6 +168,7 @@ inline RoundResult makeRoundResultFromPayload(const QString &runId, quint64 roun
             || it.key() == QStringLiteral("round.sequence")
             || it.key() == QStringLiteral("round.runId")
             || it.key() == QStringLiteral("round.roundId")
+            || it.key() == QStringLiteral("round.configurationVersion")
             || it.key() == QStringLiteral("round.algorithmPassed"))
             continue;   // 由 machineValues 统一生成，不允许 payload 覆盖轮次元数据
         result.values.insert(it.key(), it.value());
@@ -181,6 +186,10 @@ inline QVariantMap machineValues(const RoundResult &result)
                   QVariant::fromValue(result.executorSequence > 0
                                           ? result.executorSequence : result.roundId));
     values.insert(QStringLiteral("round.algorithmPassed"), result.passed);
+    // 配置版本只在真实提供时发布（0 = 旧/手工构造的轮结果，不伪造）。
+    if (result.configurationVersion > 0)
+        values.insert(QStringLiteral("round.configurationVersion"),
+                      QVariant::fromValue<quint64>(result.configurationVersion));
     // 只在真实轮次上下文发布身份；局部/手工执行保持缺键，不伪造空 UUID 或第 0 轮。
     if (!result.runId.isEmpty() && result.roundId > 0) {
         values.insert(QStringLiteral("round.runId"), result.runId);

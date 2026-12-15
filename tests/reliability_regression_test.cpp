@@ -32,6 +32,7 @@
 #include "RoundResult.h"
 #include "ProductionCaptureAdapter.h"
 #include "FlowExecutorToken.h"
+#include "BlurNode.h"
 #include "FlowScene.h"
 #include "ProjectManager.h"
 #include "BytePackLayout.h"
@@ -148,6 +149,7 @@ private slots:
     void executorCaptureFailureMakesFinalNg();
     void executorCaptureAbortCancelsWithoutFinish();
     void executorCaptureAbandonCancelsWithoutFinish();
+    void roundConfigurationVersionIsPublished();
     void executorCaptureBeginFailureSkipsNodes();
     void roundStorageFailureSpillsToDisk();
     void roundStorageAndSpillFailureIsReported();
@@ -523,6 +525,56 @@ void ReliabilityRegressionTest::executorCaptureAbandonCancelsWithoutFinish()
     QCOMPARE(capture->finishes.size(), 0);   // 半截轮不做缺帧/健康结算
     QCOMPARE(capture->cancels, 1);
     QCOMPARE(sink.rounds.size(), 0);          // 中止轮不写整轮汇总批次
+}
+
+void ReliabilityRegressionTest::roundConfigurationVersionIsPublished()
+{
+    // OP-033：冻结的配置版本随轮结果发布；运行期写回不推进版本，真正改配置才推进。
+    FlowScene scene;
+    auto *probe = new BlurNode();
+    probe->setModuleId(61);
+    probe->setName(QStringLiteral("配置版本探针"));
+    probe->init();
+    scene.adoptNode(probe, QPointF(0, 0));
+
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("config-version"));
+    ex->setStatsLogIntervalMs(0);
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+
+    const auto runOnce = [&]() -> FlowRoundSnapshot {
+        finished.clear();
+        if (ex->startExecution() != FlowExecutor::StartOutcome::Started)
+            return {};
+        if (!ex->wait(5000))
+            return {};
+        for (int i = 0; i < 100 && finished.isEmpty(); ++i)
+            QTest::qWait(10);
+        return finished.isEmpty() ? FlowRoundSnapshot()
+                                  : finished.at(0).at(0).value<FlowRoundSnapshot>();
+    };
+
+    const FlowRoundSnapshot first = runOnce();
+    const quint64 firstVersion = first.configurationVersion;
+    QVERIFY(firstVersion != 0);
+    QCOMPARE(first.roundResult.configurationVersion, firstVersion);
+    QCOMPARE(vfp::domain::machineValues(first.roundResult)
+                 .value(QStringLiteral("round.configurationVersion"))
+                 .toULongLong(), firstVersion);
+
+    // 运行期写回（非声明参数）不得推进配置版本。
+    probe->setParam(QStringLiteral("moduleStatus"), false);
+    const FlowRoundSnapshot second = runOnce();
+    QCOMPARE(second.configurationVersion, firstVersion);
+
+    // 真正改配置：版本必须变化，并同步出现在类型化结果里。
+    probe->setParam(QStringLiteral("gaussKernelSize"), 5);
+    const FlowRoundSnapshot third = runOnce();
+    QVERIFY(third.configurationVersion != firstVersion);
+    QCOMPARE(third.roundResult.configurationVersion, third.configurationVersion);
+    ex->setFlowScene(nullptr);
 }
 
 void ReliabilityRegressionTest::executorCaptureBeginFailureSkipsNodes()
