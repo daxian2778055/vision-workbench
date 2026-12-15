@@ -175,6 +175,17 @@ void RoundResultPortTest::payloadAdapterKeepsOnlyRealRoundKeys()
     QCOMPARE(machine.value(QStringLiteral("round.runId")).toString(), QStringLiteral("R3"));
     QVERIFY(!machine.contains(QStringLiteral("3.empty")));
 
+    // 配置版本：payload 提供时搬运并按机器键发布，不进入普通 values；未提供时不伪造。
+    QVariantMap versioned;
+    versioned.insert(QStringLiteral("round.configurationVersion"),
+                     QVariant::fromValue<quint64>(77));
+    const RoundResult withVersion = makeRoundResultFromPayload(
+        QStringLiteral("R4"), 10, QStringLiteral("W2"), true, false, versioned);
+    QCOMPARE(withVersion.configurationVersion, quint64(77));
+    QCOMPARE(machineValues(withVersion).value(QStringLiteral("round.configurationVersion"))
+                 .toULongLong(), quint64(77));
+    QVERIFY(!withVersion.values.contains(QStringLiteral("round.configurationVersion")));
+
     // 局部/手工结果没有轮次身份：不发布 round.runId/roundId，也不接受 payload 伪造。
     QVariantMap localPayload;
     localPayload.insert(QStringLiteral("round.runId"), QStringLiteral("spoof"));
@@ -184,6 +195,7 @@ void RoundResultPortTest::payloadAdapterKeepsOnlyRealRoundKeys()
     const QVariantMap localMachine = machineValues(local);
     QVERIFY(!localMachine.contains(QStringLiteral("round.runId")));
     QVERIFY(!localMachine.contains(QStringLiteral("round.roundId")));
+    QVERIFY(!localMachine.contains(QStringLiteral("round.configurationVersion")));
 }
 
 void RoundResultPortTest::summaryRecordUsesFinalPassedWithoutRewritingWorkpieceResult()

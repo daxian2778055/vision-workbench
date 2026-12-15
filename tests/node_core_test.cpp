@@ -81,6 +81,7 @@
 #include "OpencvUtil.h"
 #include "Port.h"
 #include "PortConnectivity.h"
+#include "ShapeBinding.h"
 #include <QTemporaryDir>
 #include <QImage>
 #include <opencv2/imgproc.hpp>
@@ -107,6 +108,7 @@ private slots:
     void testPortConnection();
     void testHalconMorphologyFamily();
     void testHalconArithmeticFamily();
+    void testShapeBindingFollowsRoiShapeContract();
 
     // 算子功能测试
     void testThresholdBasic();
@@ -449,6 +451,49 @@ void NodeCoreTest::testHalconArithmeticFamily()
         node.setParam(QStringLiteral("value"), 0.0);
         QCOMPARE(node.getParam(QStringLiteral("value")).toDouble(), 0.0001);
     }
+}
+
+void NodeCoreTest::testShapeBindingFollowsRoiShapeContract()
+{
+    // RoiShape 契约：RotatedRect 的中心、Rect 的左上都在 p1（不是 points）。
+    ShapeBinding rotated;
+    rotated.shape.type = RoiType::RotatedRect;
+    rotated.shape.p1 = QPointF(30.0, 40.0);
+    rotated.shape.width = 10.0;
+    rotated.shape.height = 6.0;
+    rotated.shape.angleDeg = 15.0;
+    rotated.slotList = {ShapeBinding::CenterCol, ShapeBinding::CenterRow, ShapeBinding::Width,
+                     ShapeBinding::Height, ShapeBinding::Angle};
+    rotated.paramsNames = {QStringLiteral("cx"), QStringLiteral("cy"), QStringLiteral("w"),
+                           QStringLiteral("h"), QStringLiteral("a")};
+    QMap<QString, QVariant> params;
+    rotated.setParamSink = [&params](const QString &k, const QVariant &v) { params[k] = v; };
+    rotated.getParamSink = [&params](const QString &k) { return params.value(k); };
+    rotated.syncToParams();
+    QCOMPARE(params.value(QStringLiteral("cx")).toDouble(), 30.0);
+    QCOMPARE(params.value(QStringLiteral("cy")).toDouble(), 40.0);
+    QCOMPARE(params.value(QStringLiteral("w")).toDouble(), 10.0);
+    QCOMPARE(params.value(QStringLiteral("h")).toDouble(), 6.0);
+    QCOMPARE(params.value(QStringLiteral("a")).toDouble(), 15.0);
+
+    params[QStringLiteral("cx")] = 55.0;
+    params[QStringLiteral("cy")] = 66.0;
+    rotated.onParamChanged(QStringLiteral("cx"));
+    rotated.onParamChanged(QStringLiteral("cy"));
+    QCOMPARE(rotated.shape.p1.x(), 55.0);
+    QCOMPARE(rotated.shape.p1.y(), 66.0);
+    QVERIFY(rotated.shape.points.isEmpty());   // 不得为写入中心而伪造多边形点
+
+    ShapeBinding rect;
+    rect.shape.type = RoiType::Rect;
+    rect.shape.p1 = QPointF(5.0, 7.0);
+    rect.slotList = {ShapeBinding::Left, ShapeBinding::Top};
+    rect.paramsNames = {QStringLiteral("left"), QStringLiteral("top")};
+    QMap<QString, QVariant> rectParams;
+    rect.setParamSink = [&rectParams](const QString &k, const QVariant &v) { rectParams[k] = v; };
+    rect.syncToParams();
+    QCOMPARE(rectParams.value(QStringLiteral("left")).toDouble(), 5.0);
+    QCOMPARE(rectParams.value(QStringLiteral("top")).toDouble(), 7.0);
 }
 
 void NodeCoreTest::testThresholdBasic()

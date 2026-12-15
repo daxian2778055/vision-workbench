@@ -46,8 +46,8 @@ struct ShapeBinding {
 
     QString name;                    // 供日志/面板标题用
     RoiShape shape;                  // 图形本体（已在 RoiShape.h：points/angleDeg/width/height）
-    QVector<ParamSlot> slots;        // 这个图形绑哪些槽位（顺序与 paramsNames 一一对应）
-    QStringList paramsNames;         // 与 slots 等长：每个槽位对应的参数名
+    QVector<ParamSlot> slotList;        // 这个图形绑哪些槽位（顺序与 paramsNames 一一对应）
+    QStringList paramsNames;         // 与 slotList 等长：每个槽位对应的参数名
 
     /// 写参数（工具注入：一般是 node->setParam）
     std::function<void(const QString &, const QVariant &)> setParamSink;
@@ -61,16 +61,17 @@ struct ShapeBinding {
     {
         if (!setParamSink)
             return;
-        for (int i = 0; i < slots.size() && i < paramsNames.size(); ++i) {
+        for (int i = 0; i < slotList.size() && i < paramsNames.size(); ++i) {
             QVariant v;
-            switch (slots[i]) {
-            case CenterCol: v = shape.points.isEmpty() ? 0.0 : shape.points.first().x(); break;
-            case CenterRow: v = shape.points.isEmpty() ? 0.0 : shape.points.first().y(); break;
+            switch (slotList[i]) {
+            // RoiShape 契约：RotatedRect 的中心与 Rect 的左上都在 p1（不是 points）。
+            case CenterCol: v = shape.p1.x(); break;
+            case CenterRow: v = shape.p1.y(); break;
             case Width:     v = shape.width;  break;
             case Height:    v = shape.height; break;
             case Angle:     v = shape.angleDeg; break;
-            case Left:      v = shape.points.isEmpty() ? 0.0 : shape.points.first().x(); break;
-            case Top:       v = shape.points.isEmpty() ? 0.0 : shape.points.first().y(); break;
+            case Left:      v = shape.p1.x(); break;
+            case Top:       v = shape.p1.y(); break;
             case PointCount:v = shape.points.size(); break;
             }
             setParamSink(paramsNames[i], v);
@@ -82,20 +83,18 @@ struct ShapeBinding {
     {
         if (!getParamSink)
             return;
-        for (int i = 0; i < slots.size() && i < paramsNames.size(); ++i) {
+        for (int i = 0; i < slotList.size() && i < paramsNames.size(); ++i) {
             if (paramsNames[i] != paramName)
                 continue;
             const QVariant v = getParamSink(paramName);
-            if (shape.points.isEmpty())
-                shape.points.append(QPointF(0.0, 0.0));
-            switch (slots[i]) {
-            case CenterCol: shape.points[0].setX(v.toDouble()); break;
-            case CenterRow: shape.points[0].setY(v.toDouble()); break;
+            switch (slotList[i]) {
+            case CenterCol: shape.p1.setX(v.toDouble()); break;
+            case CenterRow: shape.p1.setY(v.toDouble()); break;
             case Width:     shape.width = v.toDouble(); break;
             case Height:    shape.height = v.toDouble(); break;
             case Angle:     shape.angleDeg = v.toDouble(); break;
-            case Left:      shape.points[0].setX(v.toDouble()); break;
-            case Top:       shape.points[0].setY(v.toDouble()); break;
+            case Left:      shape.p1.setX(v.toDouble()); break;
+            case Top:       shape.p1.setY(v.toDouble()); break;
             case PointCount: break;   // 点数由图形侧决定
             }
             break;
