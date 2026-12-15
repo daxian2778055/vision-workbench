@@ -44,6 +44,11 @@ void ColorConversionNode::init()
     // 初始化默认参数
     m_params["conversionType"] = static_cast<int>(RGB_TO_GRAY);
     m_params["moduleStatus"] = false; // 模块状态（bool量）
+    // 声明式参数：转换类型是配置（由自定义面板编辑），必须登记 spec；
+    // 否则改它不推进配置版本，也不进描述契约。
+    registerParams({makeEnumParam(QStringLiteral("conversionType"),
+                                  static_cast<int>(RGB_TO_GRAY), getAvailableConversions(),
+                                  QStringLiteral("转换类型"))});
 }
 
 bool ColorConversionNode::process()

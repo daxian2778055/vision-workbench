@@ -2267,7 +2267,8 @@ void ParamPanelBindingTest::testOperatorsWithoutParamSpecsAreExactlyThisRoster()
     static const QStringList expected = {
         QStringLiteral("ChannelMergeNode"),
         QStringLiteral("ClassifyNode"),
-        QStringLiteral("ColorConversionNode"),
+        // ColorConversionNode 已于 2026-12-15 登记 conversionType 的 Enum spec（自定义面板不变），
+        // 因为它改值必须推进配置版本；名册同步删除，否则 missing 判红。
         QStringLiteral("CounterNode"), QStringLiteral("DelayNode"),
         QStringLiteral("DistanceNode"), QStringLiteral("FilterNode"),
         QStringLiteral("FormatNode"), QStringLiteral("FormulaNode"),
@@ -2381,7 +2382,7 @@ void ParamPanelBindingTest::testOperatorsWithoutParamSpecsAreExactlyThisRoster()
                                        " (see MISSING line above)").arg(missing.size())));
 
     // 空转闸：名单本身与分母都得对得上，否则"没红"不等于"拦得住"
-    QVERIFY2(expected.size() == 20,   // ReceiveDataNode 已声明有效期与新数据参数，移出无声明名单
+    QVERIFY2(expected.size() == 19,   // ReceiveDataNode 已声明有效期与新数据参数，移出无声明名单
              qPrintable(QStringLiteral("名单字面量自己变成 %1 条 ⇒ 本闸的基准已失效").arg(expected.size())));
     QVERIFY2(registry > 60,
              qPrintable(QStringLiteral("注册表只枚举到 %1 个算子 ⇒ 分母已失效").arg(registry)));

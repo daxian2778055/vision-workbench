@@ -109,6 +109,7 @@ private slots:
     void testHalconMorphologyFamily();
     void testHalconArithmeticFamily();
     void testShapeBindingFollowsRoiShapeContract();
+    void testConfigParamDeclaredAndTracked();
 
     // 算子功能测试
     void testThresholdBasic();
@@ -494,6 +495,27 @@ void NodeCoreTest::testShapeBindingFollowsRoiShapeContract()
     rect.syncToParams();
     QCOMPARE(rectParams.value(QStringLiteral("left")).toDouble(), 5.0);
     QCOMPARE(rectParams.value(QStringLiteral("top")).toDouble(), 7.0);
+}
+
+void NodeCoreTest::testConfigParamDeclaredAndTracked()
+{
+    // 配置参数必须有 spec：否则自动面板看不到它，改值也不推进配置版本（OP-033）。
+    ColorConversionNode node;
+    node.init();
+    bool declared = false;
+    for (const ParamSpec &spec : node.descriptor().params) {
+        if (spec.name != QStringLiteral("conversionType"))
+            continue;
+        declared = true;
+        QCOMPARE(spec.type, ParamType::Enum);
+        QCOMPARE(spec.enumValues.size(), 6);
+    }
+    QVERIFY2(declared, "转换类型必须出现在描述契约里");
+
+    const quint64 before = ThreadSafeParams::configurationRevision(node.paramCore());
+    node.setParam(QStringLiteral("conversionType"), 1);
+    QVERIFY2(ThreadSafeParams::configurationRevision(node.paramCore()) > before,
+             "改配置参数必须推进配置修订号");
 }
 
 void NodeCoreTest::testThresholdBasic()
