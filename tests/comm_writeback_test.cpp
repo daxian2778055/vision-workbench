@@ -272,6 +272,8 @@ private slots:
     void modbusDuplicateCoilWriteFinishedIsIgnored();
     void modbusStaleCoilWriteReplyIsIgnoredAfterReconnect();
     void coilWriteRejectionsUseFrozenRound();
+    void modbusRtuParametersAndMissingPortFailure();
+    void modbusRtuLoopbackReadOnly();
 
 private:
     void verifyDuplicateFinishedIsolation(const QString &protocol);
@@ -6707,6 +6709,91 @@ void CommWritebackTest::coilWriteRejectionsUseFrozenRound()
     QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
 
     CommunicationNodeBase::resetSendWriteFailureCount(key);
+}
+
+void CommWritebackTest::modbusRtuParametersAndMissingPortFailure()
+{
+    // 无真实串口也可验证的 RTU 边界：五类参数必须原样下发给 Qt；
+    // 打开确定不存在的端口必须失败且不得伪报 connectionOpened。
+    ModbusNode node;
+    node.init();
+    node.setParam(QStringLiteral("connectionType"), QStringLiteral("RTU"));
+    node.setParam(QStringLiteral("role"), QStringLiteral("Client"));
+    node.setParam(QStringLiteral("portName"), QStringLiteral("COM_DOES_NOT_EXIST_OP042"));
+    node.setParam(QStringLiteral("baudRate"), 19200);
+    node.setParam(QStringLiteral("dataBits"), 8);
+    node.setParam(QStringLiteral("stopBits"), 3);   // QSerialPort::TwoStop
+    node.setParam(QStringLiteral("parity"), QStringLiteral("Even"));
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+
+    QSignalSpy openedSpy(&node, &CommunicationNodeBase::connectionOpened);
+    QSignalSpy closedSpy(&node, &CommunicationNodeBase::connectionClosed);
+    QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(!node.openConnection());
+    QVERIFY(!node.isConnected());
+    QCOMPARE(openedSpy.count(), 0);
+    QCOMPARE(closedSpy.count(), 0);
+    QVERIFY(!errorSpy.isEmpty());
+
+    auto *client = qobject_cast<QModbusRtuSerialMaster *>(
+        node.findChild<QModbusClient *>());
+    QVERIFY(client != nullptr);
+    QCOMPARE(client->connectionParameter(QModbusDevice::SerialPortNameParameter).toString(),
+             QStringLiteral("COM_DOES_NOT_EXIST_OP042"));
+    QCOMPARE(client->connectionParameter(QModbusDevice::SerialBaudRateParameter).toInt(), 19200);
+    QCOMPARE(client->connectionParameter(QModbusDevice::SerialDataBitsParameter).toInt(), 8);
+    QCOMPARE(client->connectionParameter(QModbusDevice::SerialStopBitsParameter).toInt(), 3);
+    QCOMPARE(client->connectionParameter(QModbusDevice::SerialParityParameter).toInt(), 2);
+
+    node.closeConnection();
+}
+
+void CommWritebackTest::modbusRtuLoopbackReadOnly()
+{
+    // 仅在显式提供 OP042_RTU_PORT 时运行，配合只读 RTU 从站模拟器。
+    // 不写线圈/寄存器；无环境变量时不依赖任何真机或虚拟串口。
+    const QByteArray port = qgetenv("OP042_RTU_PORT");
+    if (port.isEmpty())
+        QSKIP("未设置 OP042_RTU_PORT；跳过实际串口 RTU 回环");
+
+    ModbusNode node;
+    node.init();
+    node.setParam(QStringLiteral("connectionType"), QStringLiteral("RTU"));
+    node.setParam(QStringLiteral("role"), QStringLiteral("Client"));
+    node.setParam(QStringLiteral("portName"), QString::fromLocal8Bit(port));
+    node.setParam(QStringLiteral("baudRate"), 9600);
+    node.setParam(QStringLiteral("dataBits"), 8);
+    node.setParam(QStringLiteral("stopBits"), 1);
+    node.setParam(QStringLiteral("parity"), QStringLiteral("None"));
+    node.setParam(QStringLiteral("slaveAddress"), 1);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+    node.setParam(QStringLiteral("pollInterval"), 100);
+    node.setParam(QStringLiteral("timeoutMs"), 1000);
+
+    ModbusRegisterItem reg;
+    reg.address = 0;
+    reg.dataType = QStringLiteral("uint16");
+    reg.byteOrder = QStringLiteral("ABCD");
+    reg.accessMode = QStringLiteral("Read");
+    reg.enabled = true;
+    node.setRegisters({reg});
+
+    QSignalSpy openedSpy(&node, &CommunicationNodeBase::connectionOpened);
+    QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
+    const bool openStarted = node.openConnection();
+    auto *rtuClient = node.findChild<QModbusClient *>();
+    QVERIFY2(openStarted,
+             qPrintable(QStringLiteral("RTU 连接发起失败: %1")
+                            .arg(rtuClient ? rtuClient->errorString()
+                                            : QStringLiteral("无 client"))));
+    QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(node.registerCurrentValue(0), 4242.0, 8000);
+    QCOMPARE(openedSpy.count(), 1);
+    QVERIFY2(errorSpy.isEmpty(),
+             errorSpy.isEmpty() ? "" : qPrintable(errorSpy.last().at(0).toString()));
+
+    node.closeConnection();
 }
 
 QTEST_MAIN(CommWritebackTest)
