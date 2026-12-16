@@ -509,8 +509,24 @@ void FinsCommNode::onPollTimeout()
             continue;   // 只写项不轮询
         const quint16 area = Fins::areaCode(reg.area);
         const int wc = Fins::wordCount(reg.dataType);
-        if (area == 0 || wc <= 0 || reg.address < 0 || reg.address > 0xFFFF)
-            continue;   // 配置不支持：跳过（写路径会把原因经 communicationError 报出）
+        if (area == 0 || wc <= 0) {
+            const QString msg = QStringLiteral(
+                "FINS 读寄存器配置错误：地址 %1 的存储区/数据类型不受支持（%2/%3）")
+                .arg(reg.address).arg(reg.area, reg.dataType);
+            if (getParam(QStringLiteral("lastError")).toString() != msg)
+                noteSendConfigurationError(msg);
+            m_pollIndex = (idx + 1) % n;
+            continue;
+        }
+        if (reg.address < 0 || reg.address > 0xFFFF - (wc - 1)) {
+            const QString msg = QStringLiteral(
+                "FINS 读寄存器配置错误：地址 %1 的宽度 %2 超出范围（0~65535）")
+                .arg(reg.address).arg(wc);
+            if (getParam(QStringLiteral("lastError")).toString() != msg)
+                noteSendConfigurationError(msg);
+            m_pollIndex = (idx + 1) % n;
+            continue;
+        }
         if (sendReadForIndex(idx)) {
             m_pollIndex = (idx + 1) % n;
             return;
@@ -525,8 +541,18 @@ bool FinsCommNode::sendReadForIndex(int index)
     const FinsRegisterItem &reg = m_registers.at(index);
     const quint16 area = Fins::areaCode(reg.area);
     const int wc = Fins::wordCount(reg.dataType);
-    if (area == 0 || wc <= 0)
+    if (area == 0 || wc <= 0) {
+        noteSendConfigurationError(QStringLiteral(
+            "FINS 读寄存器配置错误：地址 %1 的存储区/数据类型不受支持（%2/%3）")
+            .arg(reg.address).arg(reg.area, reg.dataType));
         return false;
+    }
+    if (reg.address < 0 || reg.address > 0xFFFF - (wc - 1)) {
+        noteSendConfigurationError(QStringLiteral(
+            "FINS 读寄存器配置错误：地址 %1 的宽度 %2 超出范围（0~65535）")
+            .arg(reg.address).arg(wc));
+        return false;
+    }
 
     const quint8 requestSid = allocateRequestSid();
     if (requestSid == 0) {
@@ -676,6 +702,13 @@ quint8 FinsCommNode::sourceNode() const
 
 bool FinsCommNode::writeRegister(int address, double value)
 {
+    // OP-042 分类：地址范围/寄存器登记/存储区/数据类型/编码长度属于配置错误，
+    // 必须在连接检查前显式拒绝（lastError + communicationError），且不进入通信失败桶。
+    if (address < 0 || address > 0xFFFF) {
+        noteSendConfigurationError(QStringLiteral(
+            "FINS 写寄存器配置错误：地址 %1 超出范围（0~65535）").arg(address));
+        return false;
+    }
     int idx = -1;
     for (int i = 0; i < m_registers.size(); ++i) {
         if (m_registers.at(i).address == address) {
@@ -684,34 +717,40 @@ bool FinsCommNode::writeRegister(int address, double value)
         }
     }
     if (idx < 0) {
-        emit communicationError(QStringLiteral(
-            "FINS 写寄存器失败：地址 %1 未在寄存器表中登记（无法确定存储区/数据类型）").arg(address));
+        noteSendConfigurationError(QStringLiteral(
+            "FINS 写寄存器配置错误：地址 %1 未在寄存器表中登记（无法确定存储区/数据类型）")
+            .arg(address));
         return false;
     }
-    if (!isConnected()) {
-        recordSendFailure(currentSendToken());
-        return false;   // 未连接：调用方据返回值显式失败，同时进入轮次失败桶
-    }
-    if (m_transport == FinsTcp && !m_handshakeDone) {
-        recordSendFailure(currentSendToken());
-        return false;
-    }
-    if (address < 0 || address > 0xFFFF)
-        return false;   // 已由寄存器表/地址校验覆盖的防御分支，不新增通信账
-
     const FinsRegisterItem &reg = m_registers.at(idx);
     const quint16 area = Fins::areaCode(reg.area);
     const int wc = Fins::wordCount(reg.dataType);
     if (area == 0 || wc <= 0) {
-        emit communicationError(QStringLiteral(
-            "FINS 写寄存器失败：地址 %1 的存储区/数据类型不受支持（%2/%3）")
+        noteSendConfigurationError(QStringLiteral(
+            "FINS 写寄存器配置错误：地址 %1 的存储区/数据类型不受支持（%2/%3）")
             .arg(address).arg(reg.area, reg.dataType));
+        return false;
+    }
+    if (address > 0xFFFF - (wc - 1)) {
+        noteSendConfigurationError(QStringLiteral(
+            "FINS 写寄存器配置错误：地址 %1 的宽度 %2 超出范围（0~65535）")
+            .arg(address).arg(wc));
         return false;
     }
     const QByteArray payload = Fins::encodeValue(reg.dataType, value);
     if (payload.size() != wc * 2) {
-        emit communicationError(QStringLiteral("FINS 写寄存器失败：值编码长度异常（%1）")
-                                    .arg(payload.size()));
+        noteSendConfigurationError(QStringLiteral("FINS 写寄存器配置错误：值编码长度异常（%1）")
+                                       .arg(payload.size()));
+        return false;
+    }
+
+    // 运行期通信检查：未连接/握手未完成属于发送失败，按当前发起身份记入轮次桶。
+    if (!isConnected()) {
+        recordSendFailure(currentSendToken());
+        return false;
+    }
+    if (m_transport == FinsTcp && !m_handshakeDone) {
+        recordSendFailure(currentSendToken());
         return false;
     }
 

@@ -182,8 +182,16 @@ bool PlcCommNode::writeRegister(int address, double value)
         }
     }
     QVector<quint16> words;
-    if (!RegisterByteOrder::disassembleValueToWords(value, dataType, byteOrder, words) || words.isEmpty())
+    if (!RegisterByteOrder::disassembleValueToWords(value, dataType, byteOrder, words) || words.isEmpty()) {
+        noteSendConfigurationError(QStringLiteral(
+            "PLC寄存器配置错误(地址%1)：数据类型/字节序不受支持或数值无法编码").arg(address));
         return false;
+    }
+    if (address < 0 || address + words.size() - 1 > 65535) {
+        noteSendConfigurationError(
+            QStringLiteral("PLC寄存器地址越界(地址%1，宽度%2)").arg(address).arg(words.size()));
+        return false;
+    }
     if (!m_connected || !m_modbus) {
         noteSendWriteFailure(QStringLiteral("PLC写寄存器失败:设备未连接"));
         return false;
@@ -344,10 +352,28 @@ int PlcCommNode::syncRegistersNow()
     const int slaveAddress = getParam(QStringLiteral("slaveAddress")).toInt();
     QMutexLocker locker(&m_pollMutex);
     int issued = 0;
+    QString configError;
     for (int idx = 0; idx < m_registers.size(); ++idx) {
         const auto &reg = m_registers[idx];
         if (!reg.enabled) continue;
+        if (!RegisterByteOrder::isValidDataType(reg.dataType)
+            || !RegisterByteOrder::isValidByteOrder(reg.byteOrder)) {
+            if (configError.isEmpty()) {
+                configError = QStringLiteral(
+                    "PLC寄存器配置错误(地址%1)：数据类型/字节序不受支持（%2/%3）")
+                    .arg(reg.address).arg(reg.dataType, reg.byteOrder);
+            }
+            continue;
+        }
         const int wordCount = RegisterByteOrder::wordCountForType(reg.dataType);
+        if (wordCount <= 0 || reg.address < 0 || reg.address + wordCount - 1 > 65535) {
+            if (configError.isEmpty()) {
+                configError = QStringLiteral(
+                    "PLC读地址配置错误(地址%1，宽度%2)：超出 0~65535")
+                    .arg(reg.address).arg(wordCount);
+            }
+            continue;
+        }
         PendingRead pr;
         {
             QMutexLocker locker(&m_pollMutex);
@@ -364,6 +390,9 @@ int PlcCommNode::syncRegistersNow()
         }
         ++issued;
     }
+    locker.unlock();
+    if (!configError.isEmpty())
+        reportReadFailure(configError);
     return issued;
 }
 
@@ -388,6 +417,7 @@ void PlcCommNode::onPollTimeout()
     PendingRead pr;
     bool dispatch = false;
     int failedAddress = -1;
+    QString configError;
     {
         QMutexLocker locker(&m_pollMutex);
         if (!m_connected || !m_modbus || m_registers.isEmpty()) return;
@@ -399,11 +429,26 @@ void PlcCommNode::onPollTimeout()
             const auto &reg = m_registers.at(idx);
             if (!reg.enabled) continue;
 
-            int byteCount = 2;
-            if (reg.dataType == QStringLiteral("int32") || reg.dataType == QStringLiteral("uint32")
-                || reg.dataType == QStringLiteral("float"))
-                byteCount = 4;
-            const int regCount = byteCount / 2;
+            if (!RegisterByteOrder::isValidDataType(reg.dataType)
+                || !RegisterByteOrder::isValidByteOrder(reg.byteOrder)) {
+                if (configError.isEmpty()) {
+                    configError = QStringLiteral(
+                        "PLC寄存器配置错误(地址%1)：数据类型/字节序不受支持（%2/%3）")
+                        .arg(reg.address).arg(reg.dataType, reg.byteOrder);
+                }
+                m_currentRegIdx = (idx + 1) % m_registers.size();
+                continue;
+            }
+            const int regCount = RegisterByteOrder::wordCountForType(reg.dataType);
+            if (regCount <= 0 || reg.address < 0 || reg.address + regCount - 1 > 65535) {
+                if (configError.isEmpty()) {
+                    configError = QStringLiteral(
+                        "PLC读地址配置错误(地址%1，宽度%2)：超出 0~65535")
+                        .arg(reg.address).arg(regCount);
+                }
+                m_currentRegIdx = (idx + 1) % m_registers.size();
+                continue;
+            }
             const int slaveAddress = getParam(QStringLiteral("slaveAddress")).toInt();
 
             pr.requestId = ++m_nextReadRequestId;
@@ -419,6 +464,8 @@ void PlcCommNode::onPollTimeout()
             break;
         }
     }
+    if (!configError.isEmpty())
+        reportReadFailure(configError);
     if (!dispatch)
         return;
     // 网络 I/O 与失败上报放锁外：readRegister 走 sendReadRequest（发 Modbus 请求），

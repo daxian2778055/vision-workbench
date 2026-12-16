@@ -22,6 +22,25 @@ void setConversionProfilingEnabled(bool enabled);
 bool conversionProfilingEnabled();
 /// 线程安全地取一份原始画像副本（仅开启期间有样本）。
 PhaseProfile conversionPhaseProfile();
+/// OP-070 细分：按方向分别取画像副本（键为 ASCII：himage_to_mat / mat_to_himage）。
+/// 与 conversionPhaseProfile() 合计口径同时记录；仅开启期间有样本。
+QHash<QString, PhaseProfile> conversionDirectionProfiles();
+
+/// OP-070 分配/复制细项：转换内部显式拷贝/分配阶段画像（仅开启期间有样本）。
+/// 阶段键（ASCII）：himage_to_mat_copy（clone/cv::merge）、mat_to_himage_split（cv::split）、
+/// mat_to_himage_gen（GenImage1/GenImage3）。深度转换/非连续 clone 不计入这些阶段。
+QHash<QString, PhaseProfile> conversionCopyProfiles();
+
+/// 与 conversionCopyProfiles() 同键的分配/拷贝字节核算（逻辑缓冲口径）：
+/// allocations 为新分配缓冲个数（split 按 3 个平面计），allocatedBytes/copiedBytes 为字节数。
+struct ConversionCopyAccounting {
+    quint64 allocations = 0;
+    quint64 allocatedBytes = 0;
+    quint64 copiedBytes = 0;
+};
+QHash<QString, ConversionCopyAccounting> conversionCopyAccounting();
+
+/// 清空合计、方向、拷贝阶段画像与分配/拷贝核算。
 void resetConversionPhaseProfile();
 
 /// HALCON HImage → cv::Mat（单通道/三通道 8bit；其他类型转为 CV_8U）
@@ -48,6 +67,10 @@ void applyGrayMask(cv::Mat &bin, const QImage &mask);
 /// 允许处理区域（255=允许）：矩形 ROI（宽高 <=0 表示全图）+ 编辑掩膜（白=允许）。
 /// 多个图像处理算子共用同一个 ROI/掩膜口径。
 cv::Mat allowedMask(const cv::Size &size, const cv::Rect &roiRect, const QImage &mask);
+
+/// ROI 与图像是否有交集：未指定 ROI（宽或高 <=0）视为通过；指定了却完全越界时
+/// 返回 false 并写 why（不得静默退化成全图/原图）。
+bool roiOverlapsImage(const cv::Size &size, const cv::Rect &roiRect, QString *why);
 
 /// ROI/掩膜外保留原图：把 processed 中 allowed=0 的像素替换为 src 的原值。
 void keepOriginalOutside(cv::Mat &processed, const cv::Mat &src, const cv::Mat &allowed);

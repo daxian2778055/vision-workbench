@@ -8,8 +8,10 @@
 #include "Connection.h"
 #include "PortConnectivity.h"
 #include "NodeGraphicsItem.h"
+#include "PortGraphicsItem.h"
 #include "ConnectionGraphicsItem.h"
 #include "ConnectionDragHelper.h"
+#include "FlowCanvasStyle.h"
 #include "ProjectManager.h"
 #include "PlanNodeFactory.h"
 #include "CommentGraphicsItem.h"
@@ -66,6 +68,133 @@ bool reachesNodeByOutgoingEdges(NodeBase *from, NodeBase *to)
     }
     return false;
 }
+
+/// 工具面板拖入 mime 的统一解析（dragEnter/dragMove/drop 共用）。
+bool resolveToolDropMime(const QMimeData *mime, NodeBase::NodeType &type, QString &nodeName)
+{
+    if (!mime)
+        return false;
+    const QString paletteMime = NodeFactory::toolPaletteMimeFormat();
+    bool ok = false;
+    if (mime->hasFormat(paletteMime)) {
+        const QString id = QString::fromUtf8(mime->data(paletteMime)).trimmed();
+        ok = NodeFactory::resolvePaletteToolId(id, type, nodeName);
+    }
+    if (!ok && mime->hasText())
+        ok = NodeFactory::parseDropMimeText(mime->text().trimmed(), type, nodeName);
+    return ok;
+}
+
+/// 工具面板拖入时的落点预览图元（z=900，位于节点之上、连线拖拽辅助之下）：
+/// 半透明节点卡片 + 自动连线三次贝塞尔预览 + 对齐辅助线。不拦截任何鼠标事件。
+class FlowDropPreviewItem : public QGraphicsItem
+{
+public:
+    FlowDropPreviewItem()
+    {
+        setZValue(900);
+        setAcceptedMouseButtons(Qt::NoButton);
+        setFlag(QGraphicsItem::ItemIsSelectable, false);
+    }
+
+    void setPreview(const QRectF &card, const QString &title, int nodeType,
+                    bool hasEdge, const QPointF &srcPos, const QPointF &dstPos,
+                    bool showGuide, const QLineF &guide)
+    {
+        if (m_valid && m_card == card && m_title == title && m_nodeType == nodeType
+            && m_hasEdge == hasEdge && m_edgeSrc == srcPos && m_edgeDst == dstPos
+            && m_showGuide == showGuide && m_guide == guide) {
+            return;
+        }
+        prepareGeometryChange();
+        m_valid = true;
+        m_card = card;
+        m_title = title;
+        m_nodeType = nodeType;
+        m_hasEdge = hasEdge;
+        m_edgeSrc = srcPos;
+        m_edgeDst = dstPos;
+        m_showGuide = showGuide;
+        m_guide = guide;
+        update();
+    }
+
+    QRectF boundingRect() const override
+    {
+        if (!m_valid)
+            return QRectF();
+        QRectF bounds = m_card.adjusted(-FlowCanvasStyle::kCardMargin - 2.0,
+                                        -FlowCanvasStyle::kCardMargin - 2.0,
+                                        FlowCanvasStyle::kCardMargin + 2.0,
+                                        FlowCanvasStyle::kCardMargin + 2.0);
+        if (m_hasEdge) {
+            const FlowCanvasStyle::EdgeGeometry geom =
+                FlowCanvasStyle::edgeGeometry(m_edgeSrc, m_edgeDst);
+            bounds |= geom.path.boundingRect().adjusted(-12, -12, 12, 12);
+            const QPolygonF arrow = FlowCanvasStyle::arrowPolygon(geom.end, geom.control2);
+            if (!arrow.isEmpty())
+                bounds |= arrow.boundingRect();
+        }
+        if (m_showGuide) {
+            bounds |= QRectF(m_guide.p1(), m_guide.p2()).normalized()
+                          .adjusted(-6, -6, 6, 6);
+        }
+        return bounds;
+    }
+
+    void paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *widget) override
+    {
+        Q_UNUSED(option);
+        Q_UNUSED(widget);
+        if (!painter || !m_valid)
+            return;
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setRenderHint(QPainter::TextAntialiasing, true);
+
+        if (m_showGuide) {
+            QPen guidePen(QColor(0x4a, 0xc4, 0xff, 150), 1.0, Qt::DashLine);
+            guidePen.setDashPattern({4.0, 4.0});
+            painter->setPen(guidePen);
+            painter->drawLine(m_guide);
+        }
+
+        if (m_hasEdge) {
+            const FlowCanvasStyle::EdgeGeometry geom =
+                FlowCanvasStyle::edgeGeometry(m_edgeSrc, m_edgeDst);
+            QPen edgePen(FlowCanvasStyle::edgeValidColor(), 1.8,
+                         Qt::DashLine, Qt::RoundCap, Qt::RoundJoin);
+            edgePen.setDashPattern({6.0, 4.0});
+            painter->setPen(edgePen);
+            painter->setBrush(Qt::NoBrush);
+            painter->drawPath(geom.path);
+            const QPolygonF arrow = FlowCanvasStyle::arrowPolygon(geom.end, geom.control2);
+            if (!arrow.isEmpty()) {
+                painter->setPen(QPen(FlowCanvasStyle::edgeValidColor(), 1.0));
+                painter->setBrush(FlowCanvasStyle::edgeValidColor());
+                painter->drawPolygon(arrow);
+            }
+            painter->setPen(QPen(FlowCanvasStyle::edgeValidColor(), 2.2));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawEllipse(m_edgeDst, 10.0, 10.0);
+        }
+
+        NodeGraphicsItem::paintCard(painter, m_card, m_title, m_nodeType, -1,
+                                    true, false, false, false, false, false, 0.82);
+        painter->restore();
+    }
+
+private:
+    bool m_valid = false;
+    QRectF m_card;
+    QString m_title;
+    int m_nodeType = 0;
+    bool m_hasEdge = false;
+    QPointF m_edgeSrc;
+    QPointF m_edgeDst;
+    bool m_showGuide = false;
+    QLineF m_guide;
+};
 
 } // namespace
 
@@ -165,18 +294,23 @@ void FlowScene::drawBackground(QPainter *painter, const QRectF &rect)
     const QColor gridLine(0x42, 0x42, 0x45);
     painter->fillRect(rect, bg);
 
+    // OP-060C：4px 细网格在视野内可达数百条线；关闭抗锯齿并批量 drawLines，
+    // 避免每帧上千次独立抗锯齿描边拖慢大流程拖拽帧率。
+    const bool aaWasOn = painter->testRenderHint(QPainter::Antialiasing);
+    painter->setRenderHint(QPainter::Antialiasing, false);
     painter->setPen(QPen(gridLine, 0));
     constexpr qreal grid = 4.0;
+    QVector<QLineF> lines;
+    lines.reserve(int((rect.width() + rect.height()) / grid) + 8);
     qreal x = std::floor(rect.left() / grid) * grid;
-    while (x <= rect.right()) {
-        painter->drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()));
-        x += grid;
-    }
+    for (; x <= rect.right(); x += grid)
+        lines.append(QLineF(x, rect.top(), x, rect.bottom()));
     qreal y = std::floor(rect.top() / grid) * grid;
-    while (y <= rect.bottom()) {
-        painter->drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y));
-        y += grid;
-    }
+    for (; y <= rect.bottom(); y += grid)
+        lines.append(QLineF(rect.left(), y, rect.right(), y));
+    if (!lines.isEmpty())
+        painter->drawLines(lines.constData(), lines.size());
+    painter->setRenderHint(QPainter::Antialiasing, aaWasOn);
 }
 
 NodeBase *FlowScene::createNode(NodeBase::NodeType type, const QPointF &pos, const QString &nodeName)
@@ -709,6 +843,7 @@ void FlowScene::flushRetired()
 
 void FlowScene::clearScene()
 {
+    clearDropPreview();
     // 用加锁读取的副本驱动删除（remove* 内部各自持锁；有存活快照时自动走墓碑延迟析构）
     for (MyProject::Connection *conn : connections()) {
         removeConnection(conn);
@@ -782,41 +917,246 @@ bool FlowScene::isEditLocked() const
 
 void FlowScene::dragEnterEvent(QGraphicsSceneDragDropEvent *event)
 {
-    if (isEditLocked()) { event->ignore(); return; }
+    if (isEditLocked()) { clearDropPreview(); event->ignore(); return; }
     const QMimeData *mime = event->mimeData();
     if (!mime) return;
-    if (mime->hasText() || mime->hasFormat(NodeFactory::toolPaletteMimeFormat()))
+    if (mime->hasText() || mime->hasFormat(NodeFactory::toolPaletteMimeFormat())) {
         event->acceptProposedAction();
+        updateDropPreview(mime, event->scenePos());
+    } else {
+        clearDropPreview();
+    }
 }
 
 void FlowScene::dragMoveEvent(QGraphicsSceneDragDropEvent *event)
 {
-    if (isEditLocked()) { event->ignore(); return; }
+    if (isEditLocked()) { clearDropPreview(); event->ignore(); return; }
     const QMimeData *mime = event->mimeData();
     if (!mime) return;
-    if (mime->hasText() || mime->hasFormat(NodeFactory::toolPaletteMimeFormat()))
+    if (mime->hasText() || mime->hasFormat(NodeFactory::toolPaletteMimeFormat())) {
         event->acceptProposedAction();
+        updateDropPreview(mime, event->scenePos());
+    } else {
+        clearDropPreview();
+    }
+}
+
+void FlowScene::dragLeaveEvent(QGraphicsSceneDragDropEvent *event)
+{
+    clearDropPreview();
+    QGraphicsScene::dragLeaveEvent(event);
+}
+
+void FlowScene::clearDropPreview()
+{
+    if (m_dropPreviewItem) {
+        removeItem(m_dropPreviewItem);
+        delete m_dropPreviewItem;
+        m_dropPreviewItem = nullptr;
+    }
+    if (m_dropPreviewNode) {
+        delete m_dropPreviewNode;
+        m_dropPreviewNode = nullptr;
+    }
+    m_dropPreviewKey.clear();
+}
+
+void FlowScene::updateDropPreview(const QMimeData *mime, const QPointF &scenePos)
+{
+    if (isEditLocked() || !mime) {
+        clearDropPreview();
+        return;
+    }
+    NodeBase::NodeType type = NodeBase::IMAGE_ACQUISITION;
+    QString nodeName;
+    if (!resolveToolDropMime(mime, type, nodeName)) {
+        clearDropPreview();
+        return;
+    }
+
+    const QString key = QStringLiteral("%1|%2").arg(static_cast<int>(type)).arg(nodeName);
+    if (key != m_dropPreviewKey || !m_dropPreviewNode) {
+        if (m_dropPreviewNode) {
+            delete m_dropPreviewNode;
+            m_dropPreviewNode = nullptr;
+        }
+        m_dropPreviewNode = NodeFactory::createNode(nullptr, type, nodeName);
+        if (m_dropPreviewNode)
+            m_dropPreviewNode->init();
+        m_dropPreviewKey = key;
+    }
+    if (!m_dropPreviewNode) {
+        clearDropPreview();
+        return;
+    }
+
+    QSizeF nodeSize = m_dropPreviewNode->size();
+    if (!nodeSize.isValid() || nodeSize.isEmpty())
+        nodeSize = QSizeF(FlowCanvasStyle::kNodeWidth, FlowCanvasStyle::kNodeHeight);
+    QRectF newRect(scenePos, nodeSize);
+    DropAutoConnect pick = findDropAutoConnect(newRect, m_dropPreviewNode);
+    if (pick.neighbor) {
+        // 磁吸对齐：与邻近节点中心对齐（横向串联对齐 Y / 竖向串联对齐 X），松手落点同口径
+        const QRectF nb = pick.neighbor->sceneBoundingRect();
+        QRectF aligned = newRect;
+        if (pick.horizontalLayout)
+            aligned.moveTop(nb.center().y() - newRect.height() * 0.5);
+        else
+            aligned.moveLeft(nb.center().x() - newRect.width() * 0.5);
+        if (aligned.topLeft() != newRect.topLeft()) {
+            newRect = aligned;
+            pick = findDropAutoConnect(newRect, m_dropPreviewNode);
+        }
+    }
+
+    const bool hasEdge = pick.hasEdge();
+    const bool showGuide = pick.neighbor != nullptr;
+    QLineF guide;
+    if (showGuide) {
+        const QRectF nb = pick.neighbor->sceneBoundingRect();
+        if (pick.horizontalLayout) {
+            const qreal y = nb.center().y();
+            guide = QLineF(qMin(nb.left(), newRect.left()) - 16.0, y,
+                           qMax(nb.right(), newRect.right()) + 16.0, y);
+        } else {
+            const qreal x = nb.center().x();
+            guide = QLineF(x, qMin(nb.top(), newRect.top()) - 16.0,
+                           x, qMax(nb.bottom(), newRect.bottom()) + 16.0);
+        }
+    }
+
+    if (!m_dropPreviewItem) {
+        m_dropPreviewItem = new FlowDropPreviewItem();
+        addItem(m_dropPreviewItem);
+    }
+    static_cast<FlowDropPreviewItem *>(m_dropPreviewItem)
+        ->setPreview(newRect, nodeName, static_cast<int>(type), hasEdge,
+                     hasEdge ? pick.srcPos : QPointF(),
+                     hasEdge ? pick.dstPos : QPointF(),
+                     showGuide, guide);
+}
+
+FlowScene::DropAutoConnect FlowScene::findDropAutoConnect(const QRectF &nr,
+                                                          NodeBase *newNode) const
+{
+    DropAutoConnect result;
+    if (!newNode)
+        return result;
+
+    // 对齐判据：水平串联要求竖直中心差 ≤ 20px 且左边缘距已有模块右边缘 0~64px；
+    // 竖直串联要求水平中心差 ≤ 20px 且上边缘距已有模块下边缘 0~64px。
+    QList<NodeGraphicsItem *> existing;
+    {
+        QMutexLocker locker(&m_graphMutex);
+        existing = m_nodeItems.values();
+    }
+    NodeGraphicsItem *bestItem = nullptr;
+    qreal bestGap = 64.0;
+    bool sourceIsExisting = true;
+    bool horizontalLayout = true;
+    for (NodeGraphicsItem *item : existing) {
+        if (!item || item == nullptr || item->node() == newNode)
+            continue;
+        const QRectF er = item->sceneBoundingRect();
+        // 新建在已有右侧：已有 → 新建
+        const qreal hGap = nr.left() - er.right();
+        if (qAbs(er.center().y() - nr.center().y()) <= 20.0
+            && hGap >= -8.0 && hGap <= 64.0 && hGap < bestGap) {
+            bestItem = item;
+            bestGap = hGap;
+            sourceIsExisting = true;
+            horizontalLayout = true;
+        }
+        // 新建在已有左侧：新建 → 已有
+        const qreal hGapLeft = er.left() - nr.right();
+        if (qAbs(er.center().y() - nr.center().y()) <= 20.0
+            && hGapLeft >= -8.0 && hGapLeft <= 64.0 && hGapLeft < bestGap) {
+            bestItem = item;
+            bestGap = hGapLeft;
+            sourceIsExisting = false;
+            horizontalLayout = true;
+        }
+        // 新建在已有下方：已有 → 新建
+        const qreal vGap = nr.top() - er.bottom();
+        if (qAbs(er.center().x() - nr.center().x()) <= 20.0
+            && vGap >= -8.0 && vGap <= 64.0 && vGap < bestGap) {
+            bestItem = item;
+            bestGap = vGap;
+            sourceIsExisting = true;
+            horizontalLayout = false;
+        }
+        // 新建在已有上方：新建 → 已有
+        const qreal vGapTop = er.top() - nr.bottom();
+        if (qAbs(er.center().x() - nr.center().x()) <= 20.0
+            && vGapTop >= -8.0 && vGapTop <= 64.0 && vGapTop < bestGap) {
+            bestItem = item;
+            bestGap = vGapTop;
+            sourceIsExisting = false;
+            horizontalLayout = false;
+        }
+    }
+    if (!bestItem)
+        return result;
+
+    result.neighbor = bestItem;
+    result.horizontalLayout = horizontalLayout;
+    NodeBase *srcNode = sourceIsExisting ? bestItem->node() : newNode;
+    NodeBase *dstNode = sourceIsExisting ? newNode : bestItem->node();
+    if (!srcNode || !dstNode)
+        return result;
+    for (Port *out : srcNode->outputPorts()) {
+        for (Port *in : dstNode->inputPorts()) {
+            const PortDataType a = out->dataType();
+            const PortDataType b = in->dataType();
+            if (a == b || a == PortDataType::Any || a == PortDataType::Unknown
+                || b == PortDataType::Any || b == PortDataType::Unknown) {
+                result.srcPort = out;
+                result.dstPort = in;
+                break;
+            }
+        }
+        if (result.srcPort)
+            break;
+    }
+    if (!result.srcPort || !result.dstPort)
+        return result;
+
+    // 端口场景坐标：已有节点优先用真实 PortGraphicsItem；预览节点按节点矩形与端口序号计算
+    auto portScenePos = [this](NodeBase *node, Port *port, const QRectF &fallback) -> QPointF {
+        NodeGraphicsItem *item = getGraphicsItemForNode(node);
+        const QRectF r = item ? item->sceneBoundingRect() : fallback;
+        if (item) {
+            if (PortGraphicsItem *pi = item->getPortGraphicsItem(port))
+                return pi->scenePos();
+        }
+        if (port->type() == Port::INPUT) {
+            const QList<Port *> ins = node->inputPorts();
+            const int idx = ins.indexOf(port);
+            return QPointF(r.left(), r.top() + (idx + 1) * r.height() / (ins.size() + 1));
+        }
+        const QList<Port *> outs = node->outputPorts();
+        const int idx = outs.indexOf(port);
+        return QPointF(r.right(), r.top() + (idx + 1) * r.height() / (outs.size() + 1));
+    };
+    result.srcPos = portScenePos(srcNode, result.srcPort, nr);
+    result.dstPos = portScenePos(dstNode, result.dstPort, nr);
+    return result;
 }
 
 void FlowScene::dropEvent(QGraphicsSceneDragDropEvent *event)
 {
-    if (isEditLocked()) { event->ignore(); return; }
+    if (isEditLocked()) { clearDropPreview(); event->ignore(); return; }
     const QMimeData *mime = event->mimeData();
-    if (!mime) { QGraphicsScene::dropEvent(event); return; }
+    if (!mime) { clearDropPreview(); QGraphicsScene::dropEvent(event); return; }
 
     NodeBase::NodeType type = NodeBase::IMAGE_ACQUISITION;
     QString nodeName;
-    bool ok = false;
-
-    const QString paletteMime = NodeFactory::toolPaletteMimeFormat();
-    if (mime->hasFormat(paletteMime)) {
-        const QString id = QString::fromUtf8(mime->data(paletteMime)).trimmed();
-        ok = NodeFactory::resolvePaletteToolId(id, type, nodeName);
+    if (!resolveToolDropMime(mime, type, nodeName)) {
+        clearDropPreview();
+        QGraphicsScene::dropEvent(event);
+        return;
     }
-    if (!ok && mime->hasText()) {
-        ok = NodeFactory::parseDropMimeText(mime->text().trimmed(), type, nodeName);
-    }
-    if (!ok) { QGraphicsScene::dropEvent(event); return; }
+    clearDropPreview();
 
     NodeBase *added = createNode(type, event->scenePos(), nodeName);
     if (added) {
@@ -824,82 +1164,30 @@ void FlowScene::dropEvent(QGraphicsSceneDragDropEvent *event)
         clearSelection();
         if (NodeGraphicsItem *newItem = getGraphicsItemForNode(added))
             newItem->setSelected(true);
-        // P0-4（对标 VM「搭建入门级方案」）：拖入模块与已有模块**对齐**时自动连线。
-        // 对齐判据：水平串联要求竖直中心差 ≤ 20px 且左边缘距已有模块右边缘 0~64px；
-        // 竖直串联要求水平中心差 ≤ 20px 且上边缘距已有模块下边缘 0~64px。
-        // 只连数据语义兼容的端口对；连线不额外记撤销（与创建节点合并为一步）。
+        // 自动连线与落点预览共用 findDropAutoConnect：先在预览中看到磁吸对齐后的连线和辅助线，
+        // 松手后节点落在同一对齐位置并建立同一对端口连线；连线不额外记撤销（与创建节点合并为一步）。
         NodeGraphicsItem *addedItem = getGraphicsItemForNode(added);
         if (addedItem) {
-            const QRectF nr = addedItem->sceneBoundingRect();
-            NodeGraphicsItem *bestItem = nullptr;
-            qreal bestGap = 64.0;
-            bool sourceIsExisting = true;   // 连线方向：已有 → 新建（false 表示新建 → 已有）
-            QList<NodeGraphicsItem *> existing;
-            {
-                QMutexLocker locker(&m_graphMutex);
-                existing = m_nodeItems.values();
-            }
-            for (NodeGraphicsItem *item : existing) {
-                if (item == addedItem)
-                    continue;
-                const QRectF er = item->sceneBoundingRect();
-                // 新建在已有右侧：已有 → 新建
-                const qreal hGap = nr.left() - er.right();
-                if (qAbs(er.center().y() - nr.center().y()) <= 20.0
-                    && hGap >= -8.0 && hGap <= 64.0 && hGap < bestGap) {
-                    bestItem = item;
-                    bestGap = hGap;
-                    sourceIsExisting = true;
-                }
-                // 新建在已有左侧：新建 → 已有
-                const qreal hGapLeft = er.left() - nr.right();
-                if (qAbs(er.center().y() - nr.center().y()) <= 20.0
-                    && hGapLeft >= -8.0 && hGapLeft <= 64.0 && hGapLeft < bestGap) {
-                    bestItem = item;
-                    bestGap = hGapLeft;
-                    sourceIsExisting = false;
-                }
-                // 新建在已有下方：已有 → 新建
-                const qreal vGap = nr.top() - er.bottom();
-                if (qAbs(er.center().x() - nr.center().x()) <= 20.0
-                    && vGap >= -8.0 && vGap <= 64.0 && vGap < bestGap) {
-                    bestItem = item;
-                    bestGap = vGap;
-                    sourceIsExisting = true;
-                }
-                // 新建在已有上方：新建 → 已有
-                const qreal vGapTop = er.top() - nr.bottom();
-                if (qAbs(er.center().x() - nr.center().x()) <= 20.0
-                    && vGapTop >= -8.0 && vGapTop <= 64.0 && vGapTop < bestGap) {
-                    bestItem = item;
-                    bestGap = vGapTop;
-                    sourceIsExisting = false;
+            const QRectF rawRect = addedItem->sceneBoundingRect();
+            DropAutoConnect pick = findDropAutoConnect(rawRect, added);
+            if (pick.neighbor) {
+                const QRectF nb = pick.neighbor->sceneBoundingRect();
+                QRectF aligned = rawRect;
+                if (pick.horizontalLayout)
+                    aligned.moveTop(nb.center().y() - rawRect.height() * 0.5);
+                else
+                    aligned.moveLeft(nb.center().x() - rawRect.width() * 0.5);
+                if (aligned.topLeft() != rawRect.topLeft()) {
+                    added->setPosition(aligned.topLeft());
+                    addedItem->setPos(aligned.topLeft());
+                    addedItem->syncNodeGeometry();
+                    pick = findDropAutoConnect(addedItem->sceneBoundingRect(), added);
                 }
             }
-            if (bestItem) {
-                NodeBase *srcNode = sourceIsExisting ? bestItem->node() : added;
-                NodeBase *dstNode = sourceIsExisting ? added : bestItem->node();
-                Port *srcPort = nullptr;
-                Port *dstPort = nullptr;
-                for (Port *out : srcNode->outputPorts()) {
-                    for (Port *in : dstNode->inputPorts()) {
-                        const PortDataType a = out->dataType();
-                        const PortDataType b = in->dataType();
-                        if (a == b || a == PortDataType::Any || a == PortDataType::Unknown
-                            || b == PortDataType::Any || b == PortDataType::Unknown) {
-                            srcPort = out;
-                            dstPort = in;
-                            break;
-                        }
-                    }
-                    if (srcPort)
-                        break;
-                }
-                if (srcPort && dstPort) {
-                    beginUndoBatch();
-                    createConnection(srcPort, dstPort);
-                    endUndoBatch();
-                }
+            if (pick.srcPort && pick.dstPort) {
+                beginUndoBatch();
+                createConnection(pick.srcPort, pick.dstPort);
+                endUndoBatch();
             }
         }
     }

@@ -393,6 +393,16 @@ void SoakTest::testPipelineBench()
     // OP-070：分段画像默认关闭；VFP_BENCH_PHASES=1 时随基准窗口采集并输出 JSON。
     const bool withPhases = (qEnvironmentVariable("VFP_BENCH_PHASES") == QStringLiteral("1"));
     const QString phaseJsonPath = qEnvironmentVariable("VFP_BENCH_PHASE_JSON");
+    // OP-070 冷热态：默认预热 1000ms 测热态；VFP_BENCH_WARMUP_MS=0 表示从启动第一轮起采集冷态。
+    bool warmupOk = false;
+    const int envWarmupMs = qEnvironmentVariableIntValue("VFP_BENCH_WARMUP_MS", &warmupOk);
+    const int warmupMs = (qEnvironmentVariableIsSet("VFP_BENCH_WARMUP_MS") && warmupOk)
+                             ? qMax(0, envWarmupMs)
+                             : 1000;
+    const bool coldWindow = (warmupMs <= 0);
+    // OP-070：VFP_BENCH_PLAN_DRIVEN=1 时开启计划模式，量出每轮 plan_compile 固定开销。
+    const bool planDrivenBench =
+        (qEnvironmentVariable("VFP_BENCH_PLAN_DRIVEN") == QStringLiteral("1"));
 
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -415,6 +425,7 @@ void SoakTest::testPipelineBench()
     exec.setFlowMode(FlowMode::Continuous);
     exec.setLoopIntervalMs(0);
     exec.setStatsLogIntervalMs(0);
+    exec.setPlanDrivenEnabled(planDrivenBench);
 
     const QList<FlowStep> steps = {
         { NodeBase::IMAGE_ACQUISITION, "读取图像", QPointF(0, 0) },
@@ -433,6 +444,11 @@ void SoakTest::testPipelineBench()
     nodes[0]->setParam(QStringLiteral("filePath"), imgPath);
     nodes[5]->setParam(QStringLiteral("delayMs"), 0);
     nodes[3]->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 2"));
+    // 计划模式编译依赖 vfpNodeTypeId；测试夹具直接按分类建节点时补齐（生产注册表建节点已写入）。
+    for (NodeBase *n : nodes) {
+        if (n && n->property("vfpNodeTypeId").toString().isEmpty())
+            n->setProperty("vfpNodeTypeId", QString::fromLatin1(n->metaObject()->className()));
+    }
     for (int i = 0; i + 1 < nodes.size(); ++i) {
         bool linked = false;
         for (Port *out : nodes[i]->outputPorts()) {
@@ -450,20 +466,30 @@ void SoakTest::testPipelineBench()
     }
 
     exec.setFlowScene(&scene);
-    // 画像在预热后开启，使 phase 样本与 s1-s0 的基准窗口严格同窗。
-    exec.setPhaseProfilingEnabled(false);
+    // 热态：画像在预热后开启，使 phase 样本与 s1-s0 的基准窗口严格同窗。
+    // 冷态：从启动第一轮起开启画像，首轮懒初始化/读图也计入样本与窗口。
+    exec.setPhaseProfilingEnabled(withPhases && coldWindow);
+    OpencvUtil::resetConversionPhaseProfile();
+    OpencvUtil::setConversionProfilingEnabled(withPhases && coldWindow);
     exec.resetRuntimeStats();
+    QElapsedTimer timer;
+    qint64 cpu0 = -1;
+    if (coldWindow) {
+        cpu0 = processCpuMs();
+        timer.start();
+    }
     exec.startExecution();
     QTRY_VERIFY_WITH_TIMEOUT(exec.getState() == ExecutionState::Running, 5000);
-    QTest::qWait(1000);   // 预热：首轮读图/懒初始化不进基线
-    exec.setPhaseProfilingEnabled(withPhases);
-    // OP-070：同一窗口采集 HImage↔Mat 转换画像（默认关闭，关闭时零业务影响）。
-    OpencvUtil::resetConversionPhaseProfile();
-    OpencvUtil::setConversionProfilingEnabled(withPhases);
-    const FlowRuntimeStats s0 = exec.runtimeStats();
-    const qint64 cpu0 = processCpuMs();
-    QElapsedTimer timer;
-    timer.start();
+    if (!coldWindow) {
+        QTest::qWait(warmupMs);   // 预热：首轮读图/懒初始化不进基线
+        exec.setPhaseProfilingEnabled(withPhases);
+        // OP-070：同一窗口采集 HImage↔Mat 转换画像（默认关闭，关闭时零业务影响）。
+        OpencvUtil::resetConversionPhaseProfile();
+        OpencvUtil::setConversionProfilingEnabled(withPhases);
+        cpu0 = processCpuMs();
+        timer.start();
+    }
+    const FlowRuntimeStats s0 = coldWindow ? FlowRuntimeStats() : exec.runtimeStats();
     while (timer.elapsed() < qint64(seconds) * 1000)
         QTest::qWait(100);
     const qint64 windowMs = timer.elapsed();
@@ -511,10 +537,23 @@ void SoakTest::testPipelineBench()
             summarizePhaseProfile(OpencvUtil::conversionPhaseProfile());
         conversion.phase = QStringLiteral("image_convert");
         phaseArray.append(phaseProfileToJson(conversion));
+        // OP-070 细分：转换方向分别成段（h2m/m2h），键固定 ASCII 便于脚本跨版本解析。
+        const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
+        const QList<QPair<QString, QString>> directionKeys = {
+            { QStringLiteral("himage_to_mat"), QStringLiteral("image_convert_h2m") },
+            { QStringLiteral("mat_to_himage"), QStringLiteral("image_convert_m2h") },
+        };
+        for (const auto &pair : directionKeys) {
+            PhaseProfileSummary direction = summarizePhaseProfile(directions.value(pair.first));
+            direction.phase = pair.second;
+            phaseArray.append(phaseProfileToJson(direction));
+        }
         QJsonObject root;
         root.insert(QStringLiteral("schema"), QStringLiteral("vfp-phase-profile-v1"));
         root.insert(QStringLiteral("db"), withDb ? 1 : 0);
+        root.insert(QStringLiteral("plan_driven"), planDrivenBench ? 1 : 0);
         root.insert(QStringLiteral("seconds"), seconds);
+        root.insert(QStringLiteral("warmup_ms"), warmupMs);
         root.insert(QStringLiteral("window_ms"), windowMs);
         root.insert(QStringLiteral("rounds"), qint64(rounds));
         root.insert(QStringLiteral("ms_per_round"), msPerRound);
@@ -530,7 +569,9 @@ void SoakTest::testPipelineBench()
                                  .arg(QString::fromUtf8(QJsonDocument(phaseArray).toJson(QJsonDocument::Compact)));
     }
 
-    QVERIFY2(rounds >= 3, qPrintable(QStringLiteral("基准窗口内轮次过少：%1").arg(rounds)));
+    QVERIFY2(rounds >= 3,
+             qPrintable(QStringLiteral("基准窗口内轮次过少：%1；计划诊断=%2")
+                            .arg(rounds).arg(exec.lastPlanDiagnostic())));
     QVERIFY2(failed == 0, qPrintable(QStringLiteral("基准窗口内出现失败轮：%1").arg(failed)));
     QVERIFY2(cpuUsed > 0 && cpuPerRound > 0, "CPU 采样未推进，读数不可用");
 }

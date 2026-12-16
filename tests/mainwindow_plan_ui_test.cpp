@@ -508,7 +508,8 @@ void MainWindowPlanUiTest::lateControlStopCannotOverrideNewRun()
     QTRY_VERIFY(node->entered.load(std::memory_order_acquire));
     const quint64 secondSession = executor->sessionGeneration();
     QVERIFY(secondSession > currentSession);
-    QCOMPARE(m_window->m_execStatus->stateText(), QStringLiteral("状态: 运行中"));
+    // worker 进入节点不代表 GUI 已消费排队中的 executionStarted，等待状态栏真正切到运行中再注入旧代次 stopped
+    QTRY_COMPARE(m_window->m_execStatus->stateText(), QStringLiteral("状态: 运行中"));
     QMetaObject::invokeMethod(executor, "executionStopped", Qt::QueuedConnection,
                                Q_ARG(quint64, currentSession));
     QCoreApplication::processEvents();

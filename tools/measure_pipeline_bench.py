@@ -67,13 +67,19 @@ def parse_reading(text):
     return kv
 
 
-def run_arm(exe, seconds, with_db, log_dir, phases=False):
+def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_driven=False):
     os.makedirs(log_dir, exist_ok=True)
     report = os.path.join(log_dir, "pipeline_bench_db%d.txt" % with_db)
     env = os.environ.copy()
     env["VFP_BENCH_SECONDS"] = str(seconds)
     env["VFP_BENCH_DB"] = "1" if with_db else "0"
     env["VFP_BENCH_REPORT"] = report
+    # OP-070 冷热态：0=冷态（启动首轮即采集），默认 1000=热态（预热后采集）
+    env["VFP_BENCH_WARMUP_MS"] = str(warmup_ms)
+    if plan_driven:
+        env["VFP_BENCH_PLAN_DRIVEN"] = "1"
+    else:
+        env.pop("VFP_BENCH_PLAN_DRIVEN", None)
     phase_json = os.path.join(log_dir, "phase_profile_db%d.json" % with_db)
     if phases:
         # 旧画像文件必须先删：被测二进制若不认识 VFP_BENCH_PHASE_JSON 却仍退出 0，
@@ -178,6 +184,12 @@ def main():
     ap.add_argument("--emit-baseline", action="store_true")
     ap.add_argument("--phases", action="store_true",
                     help="采集 OP-070 分段耗时并写入每臂 phase_profile_db*.json")
+    ap.add_argument("--warmup-ms", type=int, default=1000,
+                    help="OP-070 冷热态：预热毫秒数（默认 1000=热态；0=冷态，首轮懒初始化也采集）；"
+                         "非默认值不套用冻结热态基线，仅做结构校验与画像读数")
+    ap.add_argument("--plan-driven", action="store_true",
+                    help="OP-070：开启计划模式执行（量出 plan_compile 每轮编译开销）；"
+                         "与默认冻结基线不可比，只做结构校验与画像读数")
     args = ap.parse_args()
 
     if args.selfcheck:
@@ -188,31 +200,41 @@ def main():
 
     all_findings = []
     rows = {}
+    use_baseline = (args.warmup_ms == 1000 and not args.plan_driven)
+    if not use_baseline:
+        say("[PB] warmup_ms=%d plan_driven=%d: 跳过冻结热态基线对照，仅采集画像与结构校验"
+            % (args.warmup_ms, 1 if args.plan_driven else 0))
     for arm in ("0", "1"):
-        row, err = run_arm(args.exe, args.seconds, arm == "1", args.log_dir, phases=args.phases)
+        row, err = run_arm(args.exe, args.seconds, arm == "1", args.log_dir,
+                           phases=args.phases, warmup_ms=args.warmup_ms,
+                           plan_driven=args.plan_driven)
         if err:
             say("[PB] arm=%s error=%s" % (arm, err))
         if row:
             rows[arm] = row
-            say("[PB] arm=%s db=%s rounds=%d rounds_per_s=%.2f ms_per_round=%.3f "
-                "cpu_ms_per_round=%.3f" % (arm, row["db"], row["rounds"],
-                                           row["rounds_per_s"], row["ms_per_round"],
-                                           row["cpu_ms_per_round"]))
+            say("[PB] arm=%s db=%s warmup_ms=%d plan_driven=%d rounds=%d rounds_per_s=%.2f "
+                "ms_per_round=%.3f cpu_ms_per_round=%.3f"
+                % (arm, row["db"], args.warmup_ms, 1 if args.plan_driven else 0,
+                   row["rounds"], row["rounds_per_s"], row["ms_per_round"],
+                   row["cpu_ms_per_round"]))
             if args.phases and row.get("phase_profile"):
                 for phase in row["phase_profile"].get("phases", []):
-                    say("[PHASE] db=%s %-14s calls=%d mean=%.0fus p50=%dus p95=%dus "
+                    say("[PHASE] db=%s %-18s calls=%d mean=%.0fus p50=%dus p95=%dus "
                         "p99=%dus max=%dus truncated=%s"
                         % (arm, phase["phase"], phase["calls"], phase["mean_us"],
                            phase["p50_us"], phase["p95_us"], phase["p99_us"],
                            phase["max_us"], phase["samples_truncated"]))
-        findings = check(row, BASELINE["arms"].get(arm))
+        baseline = BASELINE["arms"].get(arm) if use_baseline else None
+        findings = check(row, baseline)
         for f in findings:
             all_findings.append("db%s:%s" % (arm, f))
             say("[PB] finding=db%s:%s" % (arm, f))
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump({"baseline": BASELINE, "rows": rows, "findings": all_findings},
+            json.dump({"baseline": BASELINE, "warmup_ms": args.warmup_ms,
+                       "plan_driven": bool(args.plan_driven),
+                       "rows": rows, "findings": all_findings},
                       fh, ensure_ascii=False, indent=2)
 
     say("[PB-INV] findings=%d verdict=%s" % (len(all_findings), "RED" if all_findings else "GREEN"))

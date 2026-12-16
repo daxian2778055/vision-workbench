@@ -53,6 +53,10 @@ void ColorConversionNode::init()
 
 bool ColorConversionNode::process()
 {
+    // 自定义 process() 不经过 HalconNode::process() 的清场：每轮先清空上一轮输出，
+    // 避免本轮失败（空输入/非法通道等）时下游仍读到上一轮图像。
+    m_outputImage.Clear();
+    clearAllOutputData();
     try {
         // Y2：所有早退出口统一写 lastError——process() 返回 false 时基类只写 moduleStatus，
         // 原因栏会空白（结果表对空原因直接跳过，现场无从判断）。

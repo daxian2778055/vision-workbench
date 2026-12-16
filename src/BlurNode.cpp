@@ -56,11 +56,17 @@ void BlurNode::run(bool /*autoSwitch*/)
         if (roi.type == RoiType::Rect) {
             const QRectF box = QRectF(roi.p1, roi.p2).normalized();
             if (box.width() > 1.0 && box.height() > 1.0) {
+                const cv::Rect roiRect(int(box.x()), int(box.y()),
+                                       int(box.width()), int(box.height()));
+                QString roiWhy;
+                if (!OpencvUtil::roiOverlapsImage(mat.size(), roiRect, &roiWhy)) {
+                    m_params[QStringLiteral("lastError")] = roiWhy;
+                    m_params[QStringLiteral("moduleStatus")] = false;
+                    m_outputImage.Clear();
+                    return;
+                }
                 allowed.setTo(0);
-                cv::rectangle(allowed,
-                              cv::Rect(int(box.x()), int(box.y()),
-                                       int(box.width()), int(box.height())),
-                              cv::Scalar(255), cv::FILLED);
+                cv::rectangle(allowed, roiRect, cv::Scalar(255), cv::FILLED);
             }
         }
         OpencvUtil::applyGrayMask(allowed, editMask());

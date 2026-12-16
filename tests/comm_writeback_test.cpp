@@ -236,6 +236,7 @@ private slots:
     void inlineRegisterEditPreservesProtocolFields();
     void tcpServerClientSwapClosesOldLink();
     void writeFailureAccountingAndAddressBounds();
+    void readPollingRejectsInvalidRegisterConfig();
     void inlineParamsEchoOnDeviceSwitchDespiteFocus();
     void registerSpaceMaximizeKeepsSpaceVisible();
     void dedicatedConfigDialogsPreserveDataUpload();
@@ -4480,7 +4481,8 @@ void CommWritebackTest::tcpServerClientSwapClosesOldLink()
     QVERIFY2(gotClean, "新客户端完整帧未被正确转发");
 }
 
-// D 复核：写失败（未连接/地址越界）必须记账且不得把高字回绕写到寄存器 0
+// D 复核 + OP-042：运行期写失败必须记账；配置错误必须显式报错但不进通信失败桶，
+// 且不得把高字回绕写到寄存器 0。
 void CommWritebackTest::writeFailureAccountingAndAddressBounds()
 {
     auto ctx = std::make_shared<FlowRunContext>();
@@ -4488,7 +4490,7 @@ void CommWritebackTest::writeFailureAccountingAndAddressBounds()
     CommunicationNodeBase::resetSendWriteFailureCount(key);
     ctx->setRoundIdentity(QStringLiteral("run-write-bounds"), 93);
 
-    {   // 未连接的 Modbus 客户端写：以前静默 false，轮末判红拿不到失败
+    {   // 未连接的 Modbus 客户端写：运行期通信拒绝，记入发起轮次
         ModbusNode node;
         node.init();
         node.setSendFlowContext(ctx);
@@ -4506,7 +4508,80 @@ void CommWritebackTest::writeFailureAccountingAndAddressBounds()
         QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
                      key, QStringLiteral("run-write-bounds"), 93), 2);
     }
-    {   // 服务器角色、寄存器 65535 为 float：拆成两字会回绕到 0
+    {   // Modbus 客户端配置错误：非法数据类型/字节序、越界寄存器/线圈地址
+        // 必须显式上报 lastError + communicationError，且不进入通信失败桶。
+        ModbusNode node;
+        node.init();
+        node.setSendFlowContext(ctx);
+        QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+
+        ModbusRegisterItem badType;
+        badType.address = 0;
+        badType.dataType = QStringLiteral("double");
+        node.setRegisters({badType});
+        QVERIFY2(!node.writeRegister(0, 1.0), "非法数据类型不得静默成功");
+        QCOMPARE(errSpy.count(), 1);
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("配置错误")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 2);
+
+        ModbusRegisterItem badOrder;
+        badOrder.address = 1;
+        badOrder.dataType = QStringLiteral("int16");
+        badOrder.byteOrder = QStringLiteral("XXXX");
+        node.setRegisters({badOrder});
+        QVERIFY2(!node.writeRegister(1, 1.0), "非法字节序不得静默成功");
+        QCOMPARE(errSpy.count(), 2);
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("配置错误")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+        QVERIFY2(!node.writeRegister(-1, 1.0), "负寄存器地址不得静默成功");
+        QCOMPARE(errSpy.count(), 3);
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("地址越界")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+        QVERIFY2(!node.writeCoil(-1, true), "负线圈地址不得静默成功");
+        QCOMPARE(errSpy.count(), 4);
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("地址越界")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 2);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-write-bounds"), 93), 2);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+    }
+    {   // PLC 客户端配置错误：非法数据类型与越界地址同口径（显式报错、不进桶）
+        PlcCommNode node;
+        node.init();
+        node.setSendFlowContext(ctx);
+        QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+
+        ModbusRegisterItem badType;
+        badType.address = 0;
+        badType.dataType = QStringLiteral("double");
+        node.setRegisters({badType});
+        QVERIFY2(!node.writeRegister(0, 1.0), "PLC 非法数据类型不得静默成功");
+        QCOMPARE(errSpy.count(), 1);
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("配置错误")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+        QVERIFY2(!node.writeRegister(-1, 1.0), "PLC 负地址不得静默成功");
+        QCOMPARE(errSpy.count(), 2);
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("地址越界")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 2);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-write-bounds"), 93), 2);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+    }
+    {   // 服务器角色、寄存器 65535 为 float：拆成两字会回绕到 0，配置错误显式报出且整条跳过
         ModbusNode node;
         node.init();
         node.setSendFlowContext(ctx);
@@ -4529,14 +4604,20 @@ void CommWritebackTest::writeFailureAccountingAndAddressBounds()
         zero.enabled = true;
         regs.append(zero);
         node.setRegisters(regs);
+        QSignalSpy errorSpy(&node, &CommunicationNodeBase::communicationError);
         QVERIFY2(node.openConnection(), "Modbus 服务器启动失败");
         QSignalSpy changed(&node, &ModbusNode::registerCurrentValueChanged);
         QVERIFY2(!node.setLocalRegisterValue(65535, 123.5), "越界宽类型写必须被拒");
-        QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 3);
+        QVERIFY2(errorSpy.count() >= 1, "越界宽类型寄存器配置必须显式报错");
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("地址越界")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 2);
         QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
-                     key, QStringLiteral("run-write-bounds"), 93), 3);
+                     key, QStringLiteral("run-write-bounds"), 93), 2);
         QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
         QCOMPARE(changed.count(), 0);   // 不能有任何值回写（尤其不能把高字写到地址 0）
+        node.closeConnection();
     }
     CommunicationNodeBase::resetSendWriteFailureCount(key);
 }
@@ -6570,8 +6651,9 @@ void CommWritebackTest::verifyDuplicateWriteFinishedIsIgnored(const QString &pro
             writeReply->setFinished(true);
         }
         emit writeReply->finished();   // 第一次完成：成功并触发一次回读
-        QTest::qWait(20);
-        QCOMPARE(verifyReadRequests, 1);
+        // 回读经本机 TCP 异步发出，固定等待在高负载下会偶发不足；改为带超时等待，
+        // 仍严格要求恰好 1 笔读请求（0 笔或重复发出都会判红）。
+        QTRY_COMPARE_WITH_TIMEOUT(verifyReadRequests, 1, 2000);
         failuresAfterFirst = CommunicationNodeBase::sendWriteFailureCountForRound(
             key, QStringLiteral("run-dup-write"), 51);
         errorsAfterFirst = errSpy.count();
@@ -6778,7 +6860,8 @@ void CommWritebackTest::modbusStaleCoilWriteReplyIsIgnoredAfterReconnect()
 
 void CommWritebackTest::coilWriteRejectionsUseFrozenRound()
 {
-    // 同步拒绝与寄存器写同口径：返回 false 的同时记一次发起轮次失败。
+    // OP-042：非法地址属于配置错误（显式报错、不进通信失败桶）；
+    // 未连接属于运行期通信拒绝，返回 false 的同时记一次发起轮次失败。
     auto ctx = std::make_shared<FlowRunContext>();
     const void *key = ctx.get();
     CommunicationNodeBase::resetSendWriteFailureCount(key);
@@ -6787,18 +6870,24 @@ void CommWritebackTest::coilWriteRejectionsUseFrozenRound()
     ModbusNode node;
     node.init();
     node.setSendFlowContext(ctx);
+    QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
 
     QVERIFY(!node.writeCoil(-1, true));
+    QCOMPARE(errSpy.count(), 1);
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("地址越界")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
     QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
-                 key, QStringLiteral("run-coil-reject"), 81), 1);
+                 key, QStringLiteral("run-coil-reject"), 81), 0);
 
     QVERIFY(!node.setLocalCoilValue(65536, true));
+    QCOMPARE(errSpy.count(), 2);
     QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
-                 key, QStringLiteral("run-coil-reject"), 81), 2);
+                 key, QStringLiteral("run-coil-reject"), 81), 0);
 
-    QVERIFY(!node.writeCoil(3, true));   // 未连接
+    QVERIFY(!node.writeCoil(3, true));   // 未连接：运行期通信拒绝
     QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
-                 key, QStringLiteral("run-coil-reject"), 81), 3);
+                 key, QStringLiteral("run-coil-reject"), 81), 1);
     QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
 
     CommunicationNodeBase::resetSendWriteFailureCount(key);
@@ -6916,6 +7005,111 @@ void CommWritebackTest::modbusRtuLoopbackReadOnly()
              errorSpy.isEmpty() ? "" : qPrintable(errorSpy.last().at(0).toString()));
 
     node.closeConnection();
+}
+
+// OP-042：读轮询配置错误必须在派发前显式上报（lastError + communicationError），
+// 不得把非法类型/字节序/越界地址送进 Modbus 请求，也不得解析成 0 写入寄存器结果。
+void CommWritebackTest::readPollingRejectsInvalidRegisterConfig()
+{
+    QTcpServer server;
+    QVERIFY2(server.listen(QHostAddress::LocalHost, 0), qPrintable(server.errorString()));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&server]() {
+        while (server.hasPendingConnections()) {
+            QTcpSocket *peer = server.nextPendingConnection();
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [peer]() { peer->readAll(); });
+        }
+    });
+
+    ModbusRegisterItem badType;
+    badType.address = 0;
+    badType.dataType = QStringLiteral("double");
+    badType.byteOrder = QStringLiteral("ABCD");
+    badType.accessMode = QStringLiteral("Read");
+    badType.enabled = true;
+    ModbusRegisterItem badOrder = badType;
+    badOrder.address = 1;
+    badOrder.dataType = QStringLiteral("int16");
+    badOrder.byteOrder = QStringLiteral("XXXX");
+    ModbusRegisterItem badWidth = badType;
+    badWidth.address = 65535;
+    badWidth.dataType = QStringLiteral("float");
+    badWidth.byteOrder = QStringLiteral("ABCD");
+    ModbusRegisterItem good = badType;
+    good.address = 2;
+    good.dataType = QStringLiteral("int16");
+
+    {   // Modbus：syncRegistersNow 只派发合法寄存器，配置错误显式报出
+        ModbusNode node;
+        node.init();
+        node.setParam(QStringLiteral("port"), int(server.serverPort()));
+        node.setParam(QStringLiteral("autoReconnect"), false);
+        node.setParam(QStringLiteral("pollInterval"), 60000);
+        QVERIFY(node.openConnection());
+        QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 5000);
+        node.setRegisters({badType, badOrder, badWidth, good});
+        QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+        QCOMPARE(node.syncRegistersNow(), 1);
+        QVERIFY2(errSpy.count() >= 1, "Modbus 读配置错误必须显式发出 communicationError");
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("配置错误")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        node.closeConnection();
+    }
+    {   // Modbus：onPollTimeout 对纯非法配置不得派发请求，也不得把值解析成 0
+        ModbusNode node;
+        node.init();
+        node.setParam(QStringLiteral("port"), int(server.serverPort()));
+        node.setParam(QStringLiteral("autoReconnect"), false);
+        node.setParam(QStringLiteral("pollInterval"), 60000);
+        QVERIFY(node.openConnection());
+        QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 5000);
+        node.setRegisters({badType});
+        QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+        QMetaObject::invokeMethod(&node, "onPollTimeout", Qt::DirectConnection);
+        QVERIFY2(errSpy.count() >= 1, "Modbus onPollTimeout 必须显式报配置错误");
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("配置错误")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        QCOMPARE(node.registers().first().hasLastValue, false);
+        node.closeConnection();
+    }
+    {   // PLC：syncRegistersNow 跳过非法配置，仅派发合法寄存器
+        PlcCommNode node;
+        node.init();
+        node.setParam(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+        node.setParam(QStringLiteral("port"), int(server.serverPort()));
+        node.setParam(QStringLiteral("autoReconnect"), false);
+        node.setParam(QStringLiteral("pollInterval"), 60000);
+        QVERIFY(node.openConnection());
+        QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 5000);
+        node.setRegisters({badType, badOrder, badWidth, good});
+        QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+        QCOMPARE(node.syncRegistersNow(), 1);
+        QVERIFY2(errSpy.count() >= 1, "PLC 读配置错误必须显式发出 communicationError");
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("配置错误")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        node.closeConnection();
+    }
+    {   // PLC：onPollTimeout 对纯非法配置不得派发请求，也不得把值解析成 0
+        PlcCommNode node;
+        node.init();
+        node.setParam(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+        node.setParam(QStringLiteral("port"), int(server.serverPort()));
+        node.setParam(QStringLiteral("autoReconnect"), false);
+        node.setParam(QStringLiteral("pollInterval"), 60000);
+        QVERIFY(node.openConnection());
+        QTRY_VERIFY_WITH_TIMEOUT(node.isConnected(), 5000);
+        node.setRegisters({badType});
+        QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+        QMetaObject::invokeMethod(&node, "onPollTimeout", Qt::DirectConnection);
+        QVERIFY2(errSpy.count() >= 1, "PLC onPollTimeout 必须显式报配置错误");
+        QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                     QStringLiteral("配置错误")),
+                 qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        QCOMPARE(node.registers().first().hasLastValue, false);
+        node.closeConnection();
+    }
 }
 
 QTEST_MAIN(CommWritebackTest)

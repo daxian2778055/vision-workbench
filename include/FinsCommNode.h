@@ -59,8 +59,10 @@ public:
     QList<FinsRegisterItem> registers() const { return m_registers; }
 
     /// 写寄存器（0x0102 Memory Area Write）。按该地址登记项的 area/dataType 组帧。
-    /// @return 只表示"请求是否已发出"：false = 未发出（未连接/未完成握手/地址未登记/
-    ///         类型不支持）；true = 已发出。**不表示写入成功**——PLC 回执里的 endCode
+    /// @return 只表示"请求是否已发出"：false = 未发出（配置错误/未连接/未完成握手）；
+    ///         配置错误（地址越界/未登记/存储区或类型不支持/编码失败）显式上报 lastError +
+    ///         communicationError 但不计入通信失败桶；未连接/握手未完成/在途满/发送失败计入发起轮次桶。
+    ///         true = 已发出。**不表示写入成功**——PLC 回执里的 endCode
     ///         非 0 或超时一律经 communicationError 上报（与 ModbusNode 同口径），
     ///         并按发起时冻结的轮次身份记失败；TCP 写超时同时断开疑似半开链路。
     bool writeRegister(int address, double value);

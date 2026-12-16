@@ -60,14 +60,17 @@ public:
 
     /// 写入寄存器值（客户端模式：向外部设备写入）。按该地址配置的 dataType/byteOrder
     /// 逆变换拆成 1~2 个寄存器字后写入，保证与读路径字节序往返对称（S3）。
-    /// @return 只表示"请求是否已发出"：false = 未发出（宽度/字节序拆分失败、未连接、无设备句柄）；
+    /// @return 只表示"请求是否已发出"：false = 未发出（配置错误、未连接、无设备句柄）；
+    ///         配置错误（地址越界、类型/字节序不支持、编码失败）显式上报 lastError +
+    ///         communicationError 但不计入通信失败桶；未连接/发送失败计入发起轮次桶。
     ///         true = 已发出。**不表示写入成功**——写入结果（含 S4 回读校验失败）一律经
     ///         communicationError 信号上报（异步回执到达时，或同步完成时立即上报）。
     bool writeRegister(int address, double value);
 
     /// 服务器模式：更新本地寄存器表，客户端读请求将返回该值（同样按字节序拆字）。
-    /// 手动/界面入口（配置对话框）：服务器模式 `setData` 失败只经返回值上报——这是本地表
-    /// 更新而非发送，不进轮次失败桶；客户端模式转成写请求，失败按 writeRegister 口径记账。
+    /// 手动/界面入口（配置对话框）：地址越界/类型/字节序配置错误显式上报且不进轮次失败桶；
+    /// 服务器模式 `setData` 失败只经返回值上报——这是本地表更新而非发送，不进轮次失败桶；
+    /// 客户端模式转成写请求，运行期通信失败按 writeRegister 口径记账。
     bool setLocalRegisterValue(int address, double value);
 
     // ---- P0-4 切片①：线圈（Coils）能力（数字 IO 的协议基础）----
@@ -77,7 +80,7 @@ public:
     /// 读单个线圈（客户端模式，异步）：结果经 `coilStateRead` 上报；返回"请求是否已发出"。
     bool readCoil(int address);
     /// 服务器模式：更新本地线圈（外部客户端读请求将返回该值）；客户端模式下等价于 writeCoil。
-    /// 与 setLocalRegisterValue 同口径：服务器模式失败只经返回值上报，不进轮次失败桶。
+    /// 越界地址属于配置错误（显式上报、不进桶）；服务器模式 setData 失败只经返回值上报。
     bool setLocalCoilValue(int address, bool on);
 
     /// S4 段③：回读同地址（宽类型读 2 字）并按同一 dataType/byteOrder 解析后比对。

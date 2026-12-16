@@ -212,6 +212,7 @@ private slots:
     void testRoundRateNotClampedByFixedInterval();         // E6：默认节拍下两轮间隔不再被 50ms 拉住
     void testRuntimeStatsCounters();
     void testPhaseProfilePercentiles();
+    void testPlanCompilePhaseProfile();   // OP-070：计划模式每轮编译单独成段
     void testRestrictedTokenLaunch();
     void testAppContainerSandboxLaunch();
     void testEndToEndPipelineSmoke();
@@ -2842,6 +2843,62 @@ void IntegrationTest::testPhaseProfilePercentiles()
     QVERIFY(stats.phases.contains(QStringLiteral("param_resolve")));
     QVERIFY(stats.phases.contains(QStringLiteral("output_collect")));
     QVERIFY(stats.phases.contains(QStringLiteral("round_end")));
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testPlanCompilePhaseProfile()
+{
+    // OP-070：计划模式下每轮都编译一次计划，必须单独成段；非计划模式不得出现该段。
+    FlowScene scene;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *token->executor();
+    exec.setFlowName(QStringLiteral("PlanCompileProfile"));
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    exec.setStatsLogIntervalMs(0);
+    NodeBase *formula = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Formula"));
+    QVERIFY(formula);
+    formula->setParam(QStringLiteral("expression"), QStringLiteral("1 + 2"));
+    exec.setFlowScene(&scene);
+    exec.setPhaseProfilingEnabled(true);
+
+    exec.setPlanDrivenEnabled(false);
+    exec.resetRuntimeStats();
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(5000));
+    QVERIFY2(!exec.runtimeStats().phases.contains(QStringLiteral("plan_compile")),
+             "非计划模式不应出现 plan_compile 段");
+    QCOMPARE(exec.planCompileBuildCount(), quint64(0));
+    QCOMPARE(exec.planCompileCacheHitCount(), quint64(0));
+
+    exec.setPlanDrivenEnabled(true);
+    exec.resetRuntimeStats();
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(5000));
+    const FlowRuntimeStats stats = exec.runtimeStats();
+    QVERIFY2(stats.phases.contains(QStringLiteral("plan_compile")),
+             "计划模式缺少 plan_compile 阶段样本");
+    QVERIFY(stats.phases.value(QStringLiteral("plan_compile")).calls >= 1);
+    QVERIFY(stats.phases.contains(QStringLiteral("node_execute")));
+    QCOMPARE(exec.planCompileBuildCount(), quint64(1));
+    QCOMPARE(exec.planCompileCacheHitCount(), quint64(0));
+
+    // OP-070：配置未变时复用计划缓存，不再每轮重建 GraphDocument/compilePlan；
+    // 参数修订号变化（编辑表达式）必须让缓存失效并重新编译。
+    exec.resetRuntimeStats();
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(5000));
+    QCOMPARE(exec.planCompileBuildCount(), quint64(1));
+    QVERIFY2(exec.planCompileCacheHitCount() >= 1, "配置未变时应命中计划编译缓存");
+    QVERIFY(exec.runtimeStats().phases.contains(QStringLiteral("plan_compile")));
+
+    const quint64 hitsBeforeEdit = exec.planCompileCacheHitCount();
+    formula->setParam(QStringLiteral("expression"), QStringLiteral("3 + 4"));
+    exec.resetRuntimeStats();
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(5000));
+    QCOMPARE(exec.planCompileBuildCount(), quint64(2));
+    QCOMPARE(exec.planCompileCacheHitCount(), hitsBeforeEdit);
+    QVERIFY(exec.runtimeStats().phases.contains(QStringLiteral("plan_compile")));
     exec.setFlowScene(nullptr);
 }
 

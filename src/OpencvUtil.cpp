@@ -14,6 +14,10 @@ using namespace HalconCpp;
 
 namespace OpencvUtil {
 
+namespace {
+void recordCopyStage(const QString &stage, qint64 us, quint64 allocations, quint64 bytes);
+}
+
 // HALCON 像素类型串 → OpenCV 深度（2026-10-25 复核 P1-1：原实现取了 type 却直接按
 // CV_8UC1 包像素——uint2（Mono10/12/16、16 位图像文件）会被拆成字节对，45 个调用方
 // 全部在错图上跑且判绿）。
@@ -41,7 +45,7 @@ static const char *cvDepthToHalconType(int depth)
     }
 }
 
-static cv::Mat himageToMatImpl(const HImage &img)
+static cv::Mat himageToMatImpl(const HImage &img, bool profile)
 {
     try {
         HTuple width, height;
@@ -53,15 +57,29 @@ static cv::Mat himageToMatImpl(const HImage &img)
         CountChannels(img, &ch);
 
         HTuple type, pointer;
-        if (ch.I() <= 1) {
+        if (ch.I() == 1) {
             GetImagePointer1(img, &pointer, &type, &width, &height);
             const int depth = halconTypeToCvDepth(QByteArray(type.S()));
             if (depth < 0) return cv::Mat();
             const uchar *ptr = reinterpret_cast<const uchar *>(pointer.L());
             if (!ptr) return cv::Mat();
+            const quint64 bytes = quint64(w) * quint64(h)
+                                  * static_cast<quint64>(CV_ELEM_SIZE(depth));
             // 共享像素内存：行对齐按 HALCON 惯例为偶数对齐，多数情况与 Mat 连续一致
+            if (profile) {
+                QElapsedTimer timer;
+                timer.start();
+                cv::Mat out = cv::Mat(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(ptr)).clone();
+                recordCopyStage(QStringLiteral("himage_to_mat_copy"),
+                                timer.nsecsElapsed() / 1000, 1, bytes);
+                return out;
+            }
             return cv::Mat(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(ptr)).clone();
         }
+        // 图像桥接只支持单/三通道；2 通道或 4 通道以上返回空矩阵，
+        // 由调用方显式判失败，避免 GetImagePointer3 静默丢掉多余通道。
+        if (ch.I() != 3)
+            return cv::Mat();
         // 三通道（RGB）
         HTuple pR, pG, pB;
         GetImagePointer3(img, &pR, &pG, &pB, &type, &width, &height);
@@ -80,14 +98,23 @@ static cv::Mat himageToMatImpl(const HImage &img)
         cv::Mat pb(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(b));
         std::vector<cv::Mat> bgr = {pb, pg, pr};
         cv::Mat rgb;
-        cv::merge(bgr, rgb);
+        if (profile) {
+            QElapsedTimer timer;
+            timer.start();
+            cv::merge(bgr, rgb);
+            const quint64 bytes = quint64(w) * quint64(h) * 3 * elem;
+            recordCopyStage(QStringLiteral("himage_to_mat_copy"),
+                            timer.nsecsElapsed() / 1000, 1, bytes);
+        } else {
+            cv::merge(bgr, rgb);
+        }
         return rgb;
     } catch (const HException &) {
         return cv::Mat();
     }
 }
 
-static HImage matToHimageImpl(const cv::Mat &matIn)
+static HImage matToHimageImpl(const cv::Mat &matIn, bool profile)
 {
     if (matIn.empty()) return HImage();
     cv::Mat mat = matIn;
@@ -112,36 +139,55 @@ static HImage matToHimageImpl(const cv::Mat &matIn)
     if (!mat.isContinuous()) mat = mat.clone();
 
     try {
-        const size_t elem = static_cast<size_t>(CV_ELEM_SIZE(depth));
         if (mat.channels() == 1) {
             HImage img;
-            GenImage1(&img, halType, mat.cols, mat.rows,
-                      reinterpret_cast<Hlong>(mat.data));
+            const quint64 bytes = quint64(mat.cols) * quint64(mat.rows)
+                                  * static_cast<quint64>(mat.elemSize());
+            if (profile) {
+                QElapsedTimer timer;
+                timer.start();
+                GenImage1(&img, halType, mat.cols, mat.rows,
+                          reinterpret_cast<Hlong>(mat.data));
+                recordCopyStage(QStringLiteral("mat_to_himage_gen"),
+                                timer.nsecsElapsed() / 1000, 1, bytes);
+            } else {
+                GenImage1(&img, halType, mat.cols, mat.rows,
+                          reinterpret_cast<Hlong>(mat.data));
+            }
             return img;
         }
         if (mat.channels() == 3) {
-            // BGR 交织 → HALCON RGB 平面
-            const int w = mat.cols;
-            const int h = mat.rows;
-            std::vector<uchar> r(static_cast<size_t>(h) * w * elem);
-            std::vector<uchar> g(static_cast<size_t>(h) * w * elem);
-            std::vector<uchar> b(static_cast<size_t>(h) * w * elem);
-            for (int y = 0; y < h; ++y) {
-                const uchar *src = mat.ptr<uchar>(y);
-                uchar *pr = r.data() + static_cast<size_t>(y) * w * elem;
-                uchar *pg = g.data() + static_cast<size_t>(y) * w * elem;
-                uchar *pb = b.data() + static_cast<size_t>(y) * w * elem;
-                for (int x = 0; x < w; ++x) {
-                    memcpy(pb + x * elem, src + (static_cast<size_t>(x) * 3 + 0) * elem, elem);
-                    memcpy(pg + x * elem, src + (static_cast<size_t>(x) * 3 + 1) * elem, elem);
-                    memcpy(pr + x * elem, src + (static_cast<size_t>(x) * 3 + 2) * elem, elem);
-                }
+            // BGR 交织 → HALCON RGB 平面：改用 cv::split（SIMD，全深度通用），
+            // 去掉原逐像素三次 memcpy（1280x720 实测约慢一个数量级）。
+            // split 输出通道序为 B/G/R，GenImage3 需要 R/G/B。
+            cv::Mat planes[3];
+            const quint64 bytes = quint64(mat.cols) * quint64(mat.rows)
+                                  * static_cast<quint64>(mat.elemSize());
+            if (profile) {
+                QElapsedTimer timer;
+                timer.start();
+                cv::split(mat, planes);
+                recordCopyStage(QStringLiteral("mat_to_himage_split"),
+                                timer.nsecsElapsed() / 1000, 3, bytes);
+            } else {
+                cv::split(mat, planes);
             }
             HImage img;
-            GenImage3(&img, halType, mat.cols, mat.rows,
-                      reinterpret_cast<Hlong>(r.data()),
-                      reinterpret_cast<Hlong>(g.data()),
-                      reinterpret_cast<Hlong>(b.data()));
+            if (profile) {
+                QElapsedTimer timer;
+                timer.start();
+                GenImage3(&img, halType, mat.cols, mat.rows,
+                          reinterpret_cast<Hlong>(planes[2].data),
+                          reinterpret_cast<Hlong>(planes[1].data),
+                          reinterpret_cast<Hlong>(planes[0].data));
+                recordCopyStage(QStringLiteral("mat_to_himage_gen"),
+                                timer.nsecsElapsed() / 1000, 1, bytes);
+            } else {
+                GenImage3(&img, halType, mat.cols, mat.rows,
+                          reinterpret_cast<Hlong>(planes[2].data),
+                          reinterpret_cast<Hlong>(planes[1].data),
+                          reinterpret_cast<Hlong>(planes[0].data));
+            }
             return img;
         }
         return HImage();
@@ -214,6 +260,22 @@ cv::Mat allowedMask(const cv::Size &size, const cv::Rect &roiRect, const QImage 
     }
     applyGrayMask(allowed, mask);
     return allowed;
+}
+
+bool roiOverlapsImage(const cv::Size &size, const cv::Rect &roiRect, QString *why)
+{
+    if (roiRect.width <= 0 || roiRect.height <= 0)
+        return true;   // 未指定 ROI：全图处理
+    const cv::Rect overlap = roiRect & cv::Rect(0, 0, size.width, size.height);
+    if (overlap.width > 0 && overlap.height > 0)
+        return true;
+    if (why) {
+        *why = QStringLiteral("检测区域（ROI）超出图像范围：区域 (%1,%2 %3×%4) 与图像 %5×%6 无交集")
+                   .arg(roiRect.x).arg(roiRect.y)
+                   .arg(roiRect.width).arg(roiRect.height)
+                   .arg(size.width).arg(size.height);
+    }
+    return false;
 }
 
 void keepOriginalOutside(cv::Mat &processed, const cv::Mat &src, const cv::Mat &allowed)
@@ -399,12 +461,13 @@ namespace {
 std::atomic<bool> s_conversionProfiling{false};
 QMutex s_conversionMutex;
 PhaseProfile s_conversionProfile;
+QHash<QString, PhaseProfile> s_conversionDirectionProfiles;
+QHash<QString, PhaseProfile> s_conversionCopyProfiles;
+QHash<QString, ConversionCopyAccounting> s_conversionCopyAccounting;
 constexpr int kMaxConversionSamples = 200000;
 
-void recordConversion(qint64 us)
+void appendSample(PhaseProfile &p, qint64 us)
 {
-    QMutexLocker<QMutex> locker(&s_conversionMutex);
-    PhaseProfile &p = s_conversionProfile;
     ++p.calls;
     p.totalUs += us;
     p.maxUs = qMax(p.maxUs, us);
@@ -412,6 +475,29 @@ void recordConversion(qint64 us)
         p.samplesUs.append(us);
     else
         p.samplesTruncated = true;
+}
+
+void recordConversion(const QString &direction, qint64 us)
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    appendSample(s_conversionProfile, us);
+    PhaseProfile &dir = s_conversionDirectionProfiles[direction];
+    if (dir.phase.isEmpty())
+        dir.phase = direction;
+    appendSample(dir, us);
+}
+
+void recordCopyStage(const QString &stage, qint64 us, quint64 allocations, quint64 bytes)
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    PhaseProfile &profile = s_conversionCopyProfiles[stage];
+    if (profile.phase.isEmpty())
+        profile.phase = stage;
+    appendSample(profile, us);
+    ConversionCopyAccounting &accounting = s_conversionCopyAccounting[stage];
+    accounting.allocations += allocations;
+    accounting.allocatedBytes += bytes;
+    accounting.copiedBytes += bytes;
 }
 
 }   // namespace
@@ -432,31 +518,52 @@ PhaseProfile conversionPhaseProfile()
     return s_conversionProfile;
 }
 
+QHash<QString, PhaseProfile> conversionDirectionProfiles()
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    return s_conversionDirectionProfiles;
+}
+
+QHash<QString, PhaseProfile> conversionCopyProfiles()
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    return s_conversionCopyProfiles;
+}
+
+QHash<QString, ConversionCopyAccounting> conversionCopyAccounting()
+{
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    return s_conversionCopyAccounting;
+}
+
 void resetConversionPhaseProfile()
 {
     QMutexLocker<QMutex> locker(&s_conversionMutex);
     s_conversionProfile = PhaseProfile();
+    s_conversionDirectionProfiles.clear();
+    s_conversionCopyProfiles.clear();
+    s_conversionCopyAccounting.clear();
 }
 
 cv::Mat himageToMat(const HImage &img)
 {
     if (!conversionProfilingEnabled())
-        return himageToMatImpl(img);
+        return himageToMatImpl(img, false);
     QElapsedTimer timer;
     timer.start();
-    cv::Mat out = himageToMatImpl(img);
-    recordConversion(timer.nsecsElapsed() / 1000);
+    cv::Mat out = himageToMatImpl(img, true);
+    recordConversion(QStringLiteral("himage_to_mat"), timer.nsecsElapsed() / 1000);
     return out;
 }
 
 HImage matToHimage(const cv::Mat &mat)
 {
     if (!conversionProfilingEnabled())
-        return matToHimageImpl(mat);
+        return matToHimageImpl(mat, false);
     QElapsedTimer timer;
     timer.start();
-    HImage out = matToHimageImpl(mat);
-    recordConversion(timer.nsecsElapsed() / 1000);
+    HImage out = matToHimageImpl(mat, true);
+    recordConversion(QStringLiteral("mat_to_himage"), timer.nsecsElapsed() / 1000);
     return out;
 }
 

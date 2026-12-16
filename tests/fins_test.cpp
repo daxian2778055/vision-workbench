@@ -204,6 +204,7 @@ private slots:
     void loopbackFinsUdpWriteSidExhaustion();
     void loopbackFinsUdpConcurrentWriteResponsesOutOfOrder();
     void writeRejectionIsAttributedToFrozenRound();
+    void readPollingRejectsInvalidRegisterConfig();
     void writeSendFailureIsCountedOnce();
     void finsConfigDialogRoundTrip();
 };
@@ -1357,6 +1358,53 @@ void FinsTest::writeRejectionIsAttributedToFrozenRound()
 
     // 地址未登记属于配置错误，仍保持原行为：有 communicationError，但不新增通信失败账。
     QVERIFY(!node.writeRegister(999, 1));
+    QCOMPARE(errSpy.count(), 1);
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("配置错误")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-reject"), 71), 1);
+
+    // OP-042：越界地址、未支持存储区/数据类型同样是配置错误，必须在“未连接”检查前
+    // 显式报错且不新增通信失败账（否则会把配置错误混入链路失败桶）。
+    FinsRegisterItem outOfRange;
+    outOfRange.area = QStringLiteral("DM");
+    outOfRange.address = 70000;
+    outOfRange.dataType = QStringLiteral("uint16");
+    node.setRegisters({outOfRange});
+    QVERIFY(!node.writeRegister(70000, 1));
+    QCOMPARE(errSpy.count(), 2);
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("超出范围")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-reject"), 71), 1);
+
+    FinsRegisterItem badArea;
+    badArea.area = QStringLiteral("XX");
+    badArea.address = 200;
+    badArea.dataType = QStringLiteral("uint16");
+    node.setRegisters({badArea});
+    QVERIFY(!node.writeRegister(200, 1));
+    QCOMPARE(errSpy.count(), 3);
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("不受支持")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 key, QStringLiteral("run-fins-reject"), 71), 1);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+
+    // 宽类型写在 65535 会跨越 16 位地址边界，必须在编码/发送前按配置错误拒绝。
+    FinsRegisterItem wideAtEdge;
+    wideAtEdge.area = QStringLiteral("DM");
+    wideAtEdge.address = 65535;
+    wideAtEdge.dataType = QStringLiteral("uint32");
+    node.setRegisters({wideAtEdge});
+    QVERIFY(!node.writeRegister(65535, 1));
+    QCOMPARE(errSpy.count(), 4);
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("超出范围")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
     QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
                  key, QStringLiteral("run-fins-reject"), 71), 1);
 
@@ -1537,6 +1585,38 @@ void FinsTest::finsConfigDialogRoundTrip()
     QVERIFY(defTable);
     QCOMPARE(defTable->rowCount(), 0);
     QCOMPARE(int(defaults.config().value(QStringLiteral("registers")).toArray().size()), 0);
+}
+
+// OP-042：读轮询遇到不受支持存储区/类型或宽度越界时必须显式上报配置错误，
+// 不得静默跳过或把非法寄存器送进 FINS 读请求。
+void FinsTest::readPollingRejectsInvalidRegisterConfig()
+{
+    FinsCommNode node(FinsCommNode::FinsUdp);
+    node.init();
+    node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
+    node.setParam(QStringLiteral("targetPort"), 9);
+    node.setParam(QStringLiteral("pollInterval"), 60000);
+    node.setParam(QStringLiteral("autoReconnect"), false);
+
+    FinsRegisterItem badArea;
+    badArea.area = QStringLiteral("XX");
+    badArea.address = 100;
+    badArea.dataType = QStringLiteral("uint16");
+    FinsRegisterItem badWidth;
+    badWidth.area = QStringLiteral("DM");
+    badWidth.address = 65535;
+    badWidth.dataType = QStringLiteral("uint32");
+    node.setRegisters({badArea, badWidth});
+
+    QSignalSpy errSpy(&node, &CommunicationNodeBase::communicationError);
+    QVERIFY(node.openConnection());
+    QVERIFY(node.isConnected());
+    QMetaObject::invokeMethod(&node, "onPollTimeout", Qt::DirectConnection);
+    QVERIFY2(errSpy.count() >= 1, "FINS 读配置错误必须显式发出 communicationError");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("配置错误")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    node.closeConnection();
 }
 
 QTEST_MAIN(FinsTest)

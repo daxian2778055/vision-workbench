@@ -192,6 +192,9 @@ public:
     /// 最近一轮计划编译/资格诊断（worker 写、GUI 读；仅用于状态提示与测试）。
     QString lastPlanDiagnostic() const;
     quint64 planDrivenRounds() const { return m_planDrivenRounds.load(); }
+    /// OP-070：计划模式实际重建编译次数 / 计划缓存命中次数（内存诊断与测试用）。
+    quint64 planCompileBuildCount() const { return m_planCompileBuilds.load(std::memory_order_relaxed); }
+    quint64 planCompileCacheHitCount() const { return m_planCompileCacheHits.load(std::memory_order_relaxed); }
 
     /// OP-033：最近完成轮的配置版本（各参数内核正式修订号的稳定聚合）。
     /// 0 表示尚未执行过轮次；该值只用于内存诊断，不写入工程或数据库。
@@ -458,6 +461,29 @@ private:
         const QList<NodeBase *> &nodes,
         const QList<MyProject::Connection *> &connections,
         QString *diagnostic);
+    /// OP-070：计划编译缓存（worker 线程独占）。键为两路独立指纹，覆盖流程名、节点顺序/指针/元数据、
+    /// 参数内核修订号、输入绑定与连线拓扑；命中时复用上一轮顺序与诊断，避免每轮重建 GraphDocument 与 compilePlan。
+    struct PlanCompileKey {
+        quint64 primary = 0;
+        quint64 secondary = 0;
+        bool operator==(const PlanCompileKey &other) const
+        {
+            return primary == other.primary && secondary == other.secondary;
+        }
+    };
+    struct PlanCompileCache {
+        bool valid = false;
+        bool success = false;
+        PlanCompileKey key;
+        QList<NodeBase *> sourceNodes;      ///< 命中时逐指针核对当前节点快照，防已删节点裸指针复用
+        QList<NodeBase *> orderedNodes;     ///< 编译成功时的计划顺序
+        QString diagnostic;                 ///< 成功时为 planVersion 摘要，失败时为完整诊断
+    };
+    PlanCompileKey computePlanCompileKey(const QList<NodeBase *> &nodes,
+                                         const QList<MyProject::Connection *> &connections) const;
+    PlanCompileCache m_planCompileCache;
+    std::atomic<quint64> m_planCompileBuilds{0};
+    std::atomic<quint64> m_planCompileCacheHits{0};
     /// OP-070：profiling 开启时记录一段耗时（微秒）；关闭时不读计时器、不加统计锁。
     void recordPhaseSample(const QString &phase, qint64 elapsedUs);
     /// 拓扑排序；若存在环返回 false，`outSorted` 为空（依赖已构建的 m_incoming）

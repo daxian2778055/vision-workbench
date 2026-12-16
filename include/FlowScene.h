@@ -20,6 +20,7 @@
 
 class QPainter;
 class QKeyEvent;
+class QMimeData;
 
 class Port;
 namespace MyProject {
@@ -281,6 +282,7 @@ protected:
     void drawBackground(QPainter *painter, const QRectF &rect) override;
     void dragEnterEvent(QGraphicsSceneDragDropEvent *event) override;
     void dragMoveEvent(QGraphicsSceneDragDropEvent *event) override;
+    void dragLeaveEvent(QGraphicsSceneDragDropEvent *event) override;
     void dropEvent(QGraphicsSceneDragDropEvent *event) override;
     void mousePressEvent(QGraphicsSceneMouseEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
@@ -310,7 +312,26 @@ signals:
     void nodeEditRequested(NodeBase *node);
 
 private:
+    /// 工具面板拖入的自动连线候选（落点预览与 dropEvent 共用同一判据，保证所见即所得）
+    struct DropAutoConnect {
+        NodeGraphicsItem *neighbor = nullptr;
+        NodeBase *newNode = nullptr;
+        Port *srcPort = nullptr;
+        Port *dstPort = nullptr;
+        QPointF srcPos;
+        QPointF dstPos;
+        bool horizontalLayout = true;
+        bool hasEdge() const { return neighbor && srcPort && dstPort; }
+    };
+    DropAutoConnect findDropAutoConnect(const QRectF &newNodeRect,
+                                        NodeBase *newNode) const;
+    void updateDropPreview(const QMimeData *mime, const QPointF &scenePos);
+    void clearDropPreview();
+
     ConnectionDragHelper *m_dragHelper = nullptr;
+    QGraphicsItem *m_dropPreviewItem = nullptr;
+    NodeBase *m_dropPreviewNode = nullptr;
+    QString m_dropPreviewKey;
     QMap<NodeBase *, NodeGraphicsItem *> m_nodeItems;
     QMap<MyProject::Connection *, ConnectionGraphicsItem *> m_connectionItems;
 

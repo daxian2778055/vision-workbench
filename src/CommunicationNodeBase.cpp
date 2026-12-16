@@ -368,6 +368,13 @@ void CommunicationNodeBase::noteSendWriteFailure(const QString &why)
     emit communicationError(why);
 }
 
+void CommunicationNodeBase::noteSendConfigurationError(const QString &why)
+{
+    // OP-042：配置错误显式上报，但不进入通信失败桶（桶只统计运行期通信拒绝）。
+    setParam(QStringLiteral("lastError"), why);
+    emit communicationError(why);
+}
+
 void CommunicationNodeBase::run(bool /*autoSwitch*/)
 {
     // Communication nodes don't process images - pass through

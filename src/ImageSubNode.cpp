@@ -1,4 +1,5 @@
 #include "ImageSubNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
@@ -28,13 +29,27 @@ void ImageSubNode::run(bool)
         if (!m_inputImage.IsInitialized()) return;
         cv::Mat a = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (a.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像减法：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
         cv::Mat dst;
         if (m_inputData.contains(1) && m_inputData[1] && m_inputData[1]->getHImage().IsInitialized()) {
             cv::Mat b = OpencvUtil::himageToMat(m_inputData[1]->getHImage());
-            if (b.empty() || b.size() != a.size()) {
+            if (b.empty()) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("图像减法：图像2 无法转换为 OpenCV 矩阵");
+                m_params[QStringLiteral("moduleStatus")] = false;
+                m_outputImage.Clear();
+                return;
+            }
+            if (b.size() != a.size()) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("图像减法：图像2 尺寸(%1×%2)与输入图像(%3×%4)不一致")
+                        .arg(b.cols).arg(b.rows).arg(a.cols).arg(a.rows);
+                m_params[QStringLiteral("moduleStatus")] = false;
                 m_outputImage.Clear();
                 return;
             }
@@ -46,7 +61,14 @@ void ImageSubNode::run(bool)
             cv::subtract(a, cv::Scalar::all(v), dst);
         }
         m_outputImage = OpencvUtil::matToHimage(dst);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("图像减法失败：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
     }
 }

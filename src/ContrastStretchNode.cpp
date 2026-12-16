@@ -36,7 +36,17 @@ void ContrastStretchNode::run(bool /*autoSwitch*/)
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);
         if (mat.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("对比度拉伸：输入图像无法转换为 OpenCV 矩阵");
             m_params["moduleStatus"] = false;
+            return;
+        }
+        // 对比度以 128 为中心并按 8 位量程换算；16 位输入若直接 convertTo(CV_8U) 会饱和截断。
+        QString depthWhy;
+        if (!OpencvUtil::requireGray8(mat, &depthWhy)) {
+            m_params[QStringLiteral("lastError")] = depthWhy;
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
             return;
         }
         if (mat.channels() == 3)
@@ -55,6 +65,13 @@ void ContrastStretchNode::run(bool /*autoSwitch*/)
             const QRectF box = QRectF(roi.p1, roi.p2).normalized();
             if (box.width() > 1.0 && box.height() > 1.0)
                 roiRect = cv::Rect(int(box.x()), int(box.y()), int(box.width()), int(box.height()));
+        }
+        QString roiWhy;
+        if (!OpencvUtil::roiOverlapsImage(mat.size(), roiRect, &roiWhy)) {
+            m_params[QStringLiteral("lastError")] = roiWhy;
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            return;
         }
         cv::Mat allowed = OpencvUtil::allowedMask(mat.size(), roiRect, editMask());
         OpencvUtil::keepOriginalOutside(processed, mat, allowed);

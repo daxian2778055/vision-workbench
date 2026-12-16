@@ -1,4 +1,5 @@
 #include "ConvertImageNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
@@ -28,6 +29,9 @@ void ConvertImageNode::run(bool)
         if (!m_inputImage.IsInitialized()) return;
         cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (src.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("类型转换：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
@@ -44,7 +48,14 @@ void ConvertImageNode::run(bool)
         cv::Mat conv;
         src.convertTo(conv, dtype);
         m_outputImage = OpencvUtil::matToHimage(conv);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("类型转换失败：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
     }
 }

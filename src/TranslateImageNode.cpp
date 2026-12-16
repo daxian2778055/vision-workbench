@@ -57,6 +57,8 @@ void TranslateImageNode::run(bool /*autoSwitch*/)
         }
         cv::Mat src = OpencvUtil::himageToMat(input);
         if (src.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像平移：输入图像无法转换为 OpenCV 矩阵");
             m_params["moduleStatus"] = false;
             m_outputImage.Clear();
             return;

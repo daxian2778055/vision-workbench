@@ -1016,10 +1016,48 @@ void FlowExecutor::run()
         const bool planDriven = m_planDriven.load(std::memory_order_relaxed);
         if (planDriven) {
             // 编译会读节点参数/订阅并调用注册表描述，不能在图缓存锁内进行（锁序纪律）。
+            // OP-070：计划编译是计划模式每轮固定开销，单独成段；仅画像开启时计时。
+            const bool profilePlanCompile = phaseProfilingEnabled();
+            QElapsedTimer planCompileTimer;
+            if (profilePlanCompile)
+                planCompileTimer.start();
             QString planDiagnostic;
-            const QList<NodeBase *> planOrder =
-                compilePlanOrderedNodes(nodes, graphSnapshot.snapshot().connections,
-                                        &planDiagnostic);
+            QList<NodeBase *> planOrder;
+            const QList<MyProject::Connection *> &planConnections =
+                graphSnapshot.snapshot().connections;
+            const PlanCompileKey planKey = computePlanCompileKey(nodes, planConnections);
+            const bool planCacheHit = m_planCompileCache.valid
+                && m_planCompileCache.key == planKey
+                && m_planCompileCache.sourceNodes == nodes;
+            if (planCacheHit) {
+                ++m_planCompileCacheHits;
+                if (m_planCompileCache.success) {
+                    planOrder = m_planCompileCache.orderedNodes;
+                    {
+                        QMutexLocker diagnosticLock(&m_planDiagnosticMutex);
+                        m_lastPlanDiagnostic = m_planCompileCache.diagnostic;
+                    }
+                } else {
+                    planDiagnostic = m_planCompileCache.diagnostic;
+                }
+            } else {
+                ++m_planCompileBuilds;
+                planOrder = compilePlanOrderedNodes(nodes, planConnections, &planDiagnostic);
+                m_planCompileCache.valid = true;
+                m_planCompileCache.success = !planOrder.isEmpty();
+                m_planCompileCache.key = planKey;
+                m_planCompileCache.sourceNodes = nodes;
+                m_planCompileCache.orderedNodes = planOrder;
+                if (m_planCompileCache.success) {
+                    m_planCompileCache.diagnostic = lastPlanDiagnostic();
+                } else {
+                    m_planCompileCache.diagnostic = planDiagnostic;
+                }
+            }
+            if (profilePlanCompile) {
+                recordPhaseSample(QStringLiteral("plan_compile"),
+                                  planCompileTimer.nsecsElapsed() / 1000);
+            }
             if (planOrder.isEmpty()) {
                 {
                     QMutexLocker diagnosticLock(&m_planDiagnosticMutex);
@@ -1725,6 +1763,68 @@ QList<NodeBase *> FlowExecutor::compilePlanOrderedNodes(
                                    .arg(QString::fromLatin1(plan.graphDigest.toHex().left(12)));
     }
     return ordered;
+}
+
+FlowExecutor::PlanCompileKey FlowExecutor::computePlanCompileKey(
+    const QList<NodeBase *> &nodes,
+    const QList<MyProject::Connection *> &connections) const
+{
+    // 两路独立混合，覆盖 compilePlanOrderedNodes 读取的全部输入字段；
+    // 参数内核修订号变化（编辑参数/表达式）会让键失效，避免读到旧计划。
+    quint64 h1 = 1469598103934665603ULL;
+    quint64 h2 = 0x9e3779b97f4a7c15ULL;
+    auto feed = [&h1, &h2](quint64 value) {
+        h1 ^= value + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+        h2 = (h2 ^ (value * 0x100000001b3ULL)) + (h2 << 7) + (h2 >> 3);
+        h1 ^= h2 >> 31;
+    };
+    auto feedString = [&feed](const QString &text) {
+        feed(static_cast<quint64>(text.size()));
+        for (QChar ch : text)
+            feed(static_cast<quint64>(ch.unicode()));
+    };
+    feedString(flowName());
+    feed(static_cast<quint64>(nodes.size()));
+    for (NodeBase *node : nodes) {
+        if (!node) {
+            feed(0);
+            continue;
+        }
+        feed(1);
+        feed(reinterpret_cast<quintptr>(node));
+        feed(static_cast<quint64>(static_cast<qint64>(node->moduleId())));
+        feed(node->isEnabled() ? 1 : 0);
+        feedString(node->property("vfpNodeUid").toString());
+        feedString(node->property("vfpNodeTypeId").toString());
+        feedString(node->name());
+        feed(ThreadSafeParams::configurationRevision(node->paramCore()));
+        const QMap<int, NodeBase::InputBinding> bindings = node->inputBindings();
+        feed(static_cast<quint64>(bindings.size()));
+        for (auto it = bindings.cbegin(); it != bindings.cend(); ++it) {
+            feed(static_cast<quint64>(static_cast<quint32>(it.key())));
+            feed(static_cast<quint64>(static_cast<qint64>(it.value().sourceModuleId)));
+            feed(static_cast<quint64>(static_cast<quint32>(it.value().sourcePort)));
+        }
+    }
+    feed(static_cast<quint64>(connections.size()));
+    for (MyProject::Connection *connection : connections) {
+        if (!connection) {
+            feed(2);
+            continue;
+        }
+        feed(3);
+        feed(reinterpret_cast<quintptr>(connection));
+        feedString(connection->property("vfpEdgeUid").toString());
+        NodeBase *from = connection->getSourceNode();
+        NodeBase *to = connection->getDestinationNode();
+        feed(from ? reinterpret_cast<quintptr>(from) : 0);
+        feedString(from ? from->property("vfpNodeUid").toString() : QString());
+        feed(to ? reinterpret_cast<quintptr>(to) : 0);
+        feedString(to ? to->property("vfpNodeUid").toString() : QString());
+        feed(static_cast<quint64>(static_cast<quint32>(connection->getSourcePort())));
+        feed(static_cast<quint64>(static_cast<quint32>(connection->getDestinationPort())));
+    }
+    return PlanCompileKey{h1, h2};
 }
 
 void FlowExecutor::rebuildIncomingIndex(const QList<NodeBase *> &liveNodes,

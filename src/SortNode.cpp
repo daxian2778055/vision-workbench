@@ -6,6 +6,7 @@
 #include <QLabel>
 #include <QSignalBlocker>
 #include <algorithm>
+#include <cmath>
 
 SortNode::SortNode(QObject *parent)
     : HalconNode(parent)
@@ -37,21 +38,38 @@ void SortNode::run(bool /*autoSwitch*/)
 {
     QVector<double> values;
     auto data = getInputData(0);
+    bool parsed = false;
     if (data) {
         QVariant var = data->getData();
         if (var.canConvert<QVector<double>>()) {
             values = var.value<QVector<double>>();
+            parsed = true;
         } else if (var.canConvert<QList<double>>()) {
             QList<double> list = var.value<QList<double>>();
             values = list.toVector();
+            parsed = true;
         } else if (var.canConvert<QStringList>()) {
-            QStringList list = var.toStringList();
+            const QStringList list = var.toStringList();
             for (const QString &s : list) {
                 bool ok = false;
-                double v = s.toDouble(&ok);
-                if (ok) values.append(v);
+                const double v = s.trimmed().toDouble(&ok);
+                // OP-054：非法项必须整轮失败；静默丢弃会让下游按残缺数组排序/判读。
+                if (!ok || !std::isfinite(v)) {
+                    m_params[QStringLiteral("lastError")] =
+                        QStringLiteral("数组输入包含非数值项：%1").arg(s);
+                    m_params[QStringLiteral("moduleStatus")] = false;
+                    return;
+                }
+                values.append(v);
             }
+            parsed = true;
         }
+    }
+    if (!parsed) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("数组输入无法解析为数值数组");
+        m_params[QStringLiteral("moduleStatus")] = false;
+        return;
     }
 
     // 参数唯一来源：本轮取一次（局部快照）

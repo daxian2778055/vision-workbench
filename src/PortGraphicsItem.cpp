@@ -5,6 +5,7 @@
 #include "ConnectionDragHelper.h"
 #include <QPainter>
 #include <QGraphicsSceneMouseEvent>
+#include <QGraphicsSceneHoverEvent>
 #include <QCursor>
 #include <QStyleOptionGraphicsItem>
 
@@ -41,15 +42,39 @@ void PortGraphicsItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *
     }
 
     painter->setRenderHint(QPainter::Antialiasing, true);
-    painter->setBrush(fillColor);
-    painter->setPen(QPen(fillColor.darker(130), 1));
+
+    // 悬停光晕（命中区仍是 16px，视觉圆点缩小为 5.5px，避免遮挡节点文字）
+    if (m_hovered) {
+        QColor halo = fillColor;
+        halo.setAlpha(70);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(halo);
+        painter->drawEllipse(QPointF(0, 0), PORT_RADIUS + 3.5, PORT_RADIUS + 3.5);
+    }
+
+    // 外环 + 内芯：未连接为空心环，已连接为实心并保留白色芯点
+    painter->setBrush(m_port->isConnected() ? fillColor : QColor(0x3c, 0x3e, 0x43));
+    painter->setPen(QPen(fillColor, 1.6));
     painter->drawEllipse(QPointF(0, 0), PORT_RADIUS, PORT_RADIUS);
 
-    if (m_port->isConnected()) {
-        painter->setBrush(Qt::white);
-        painter->setPen(Qt::NoPen);
-        painter->drawEllipse(QPointF(0, 0), PORT_RADIUS * 0.4, PORT_RADIUS * 0.4);
-    }
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(m_port->isConnected() ? QColor(0xff, 0xff, 0xff) : fillColor);
+    const qreal core = m_port->isConnected() ? PORT_RADIUS * 0.40 : PORT_RADIUS * 0.46;
+    painter->drawEllipse(QPointF(0, 0), core, core);
+}
+
+void PortGraphicsItem::hoverEnterEvent(QGraphicsSceneHoverEvent *event)
+{
+    m_hovered = true;
+    update();
+    QGraphicsItem::hoverEnterEvent(event);
+}
+
+void PortGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent *event)
+{
+    m_hovered = false;
+    update();
+    QGraphicsItem::hoverLeaveEvent(event);
 }
 
 Port *PortGraphicsItem::port() const

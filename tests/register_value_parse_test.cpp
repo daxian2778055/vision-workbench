@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QString>
 #include <QVector>
+#include <limits>
 
 #include "registerbyteorder.h"
 
@@ -35,6 +36,7 @@ private slots:
     void testPairingWithAssemble();     // 与装配段严格配对（往返口径）
     void testUint32AboveIntMax();       // > INT_MAX 的无符号值不得被 qRound(int) 截断
     void testRoundTripAllTypesAndByteOrders();  // 类型 × 字节序 全矩阵往返
+    void testInvalidConfigurationRejected();    // 非法字节序/类型/非有限值不得静默编码
 };
 
 void RegisterValueParseTest::testInt16SignedAndUnsigned()
@@ -177,6 +179,32 @@ void RegisterValueParseTest::testRoundTripAllTypesAndByteOrders()
                 QCOMPARE(parsed, c.value);
         }
     }
+}
+
+void RegisterValueParseTest::testInvalidConfigurationRejected()
+{
+    QVector<quint16> words;
+    // 非法字节序不得被静默当成 ABCD/DCBA：16 位与 32 位都必须明确拒绝。
+    QVERIFY2(!RegisterByteOrder::disassembleValueToWords(
+                 1234.0, QStringLiteral("int16"), QStringLiteral("XXXX"), words),
+             "16 位非法 byteOrder 不得静默按 ABCD 拆分");
+    QVERIFY(words.isEmpty());
+    QVERIFY2(!RegisterByteOrder::disassembleValueToWords(
+                 1234.0, QStringLiteral("float"), QString(), words),
+             "32 位空 byteOrder 不得静默按 DCBA 拆分");
+    QVERIFY(words.isEmpty());
+    // 未知类型仍必须拒绝。
+    QVERIFY(!RegisterByteOrder::disassembleValueToWords(
+        1.0, QStringLiteral("double"), QStringLiteral("ABCD"), words));
+    QVERIFY(words.isEmpty());
+    // NaN/Inf 不得被编码成看似正常的寄存器字。
+    QVERIFY(!RegisterByteOrder::disassembleValueToWords(
+        std::numeric_limits<double>::quiet_NaN(), QStringLiteral("float"),
+        QStringLiteral("ABCD"), words));
+    QVERIFY(!RegisterByteOrder::disassembleValueToWords(
+        std::numeric_limits<double>::infinity(), QStringLiteral("int16"),
+        QStringLiteral("ABCD"), words));
+    QVERIFY(words.isEmpty());
 }
 
 QTEST_MAIN(RegisterValueParseTest)

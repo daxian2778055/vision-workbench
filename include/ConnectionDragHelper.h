@@ -56,9 +56,13 @@ private:
     /// 获取端口类型匹配的颜色
     QColor getPortMatchColor(Port *source, Port *target) const;
 
+    /// 预览线终点：优先吸附可连接端口，其次不可连接端口（红色反馈），否则跟随鼠标
+    QPointF effectiveEndPos() const;
+
     FlowScene *m_flowScene = nullptr;
     PortGraphicsItem *m_sourcePortItem = nullptr;
     PortGraphicsItem *m_highlightedPort = nullptr;
+    PortGraphicsItem *m_invalidPort = nullptr;
     QPointF m_startPos;
     QPointF m_currentPos;
     bool m_dragging = false;

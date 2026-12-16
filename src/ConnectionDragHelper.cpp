@@ -3,9 +3,13 @@
 #include "Port.h"
 #include "PortConnectivity.h"
 #include "FlowScene.h"
+#include "FlowCanvasStyle.h"
 #include <QPainter>
 #include <QPen>
 #include <QGraphicsScene>
+#include <QGraphicsView>
+#include <QtMath>
+#include <cmath>
 
 ConnectionDragHelper::ConnectionDragHelper(FlowScene *scene, QGraphicsItem *parent)
     : QGraphicsObject(parent), m_flowScene(scene)
@@ -38,25 +42,50 @@ void ConnectionDragHelper::updateDrag(const QPointF &currentPos)
     prepareGeometryChange();
     m_currentPos = currentPos;
 
-    // 检测鼠标下方的端口
-    if (m_flowScene) {
-        QList<QGraphicsItem *> items = m_flowScene->items(currentPos);
-        PortGraphicsItem *targetPort = nullptr;
-
+    // 磁吸：按当前视图缩放换算约 28 屏幕像素的吸附半径，缩放后手感一致
+    PortGraphicsItem *bestCompatible = nullptr;
+    PortGraphicsItem *bestInvalid = nullptr;
+    if (m_flowScene && m_sourcePortItem) {
+        qreal snapRadius = 28.0;
+        if (!m_flowScene->views().isEmpty()) {
+            const qreal scale = qAbs(m_flowScene->views().constFirst()->transform().m11());
+            if (scale > 1e-4)
+                snapRadius = 28.0 / scale;
+        }
+        const QRectF searchRect(currentPos.x() - snapRadius, currentPos.y() - snapRadius,
+                                2.0 * snapRadius, 2.0 * snapRadius);
+        qreal bestCompatibleDist = snapRadius;
+        qreal bestInvalidDist = snapRadius;
+        const QList<QGraphicsItem *> items =
+            m_flowScene->items(searchRect, Qt::IntersectsItemShape);
         for (QGraphicsItem *item : items) {
             PortGraphicsItem *portItem = dynamic_cast<PortGraphicsItem *>(item);
-            if (portItem && portItem != m_sourcePortItem) {
-                targetPort = portItem;
-                break;
+            if (!portItem || portItem == m_sourcePortItem || !portItem->port())
+                continue;
+            const QPointF delta = portItem->scenePos() - currentPos;
+            const qreal dist = std::hypot(delta.x(), delta.y());
+            if (dist > snapRadius)
+                continue;
+            if (canConnect(m_sourcePortItem->port(), portItem->port())) {
+                if (dist < bestCompatibleDist) {
+                    bestCompatibleDist = dist;
+                    bestCompatible = portItem;
+                }
+            } else if (dist < bestInvalidDist) {
+                bestInvalidDist = dist;
+                bestInvalid = portItem;
             }
         }
+    }
 
-        // 更新高亮
-        if (targetPort != m_highlightedPort) {
-            clearHighlight();
-            if (targetPort && canConnect(m_sourcePortItem->port(), targetPort->port())) {
-                highlightTargetPort(targetPort);
-            }
+    if (bestCompatible != m_highlightedPort || bestInvalid != m_invalidPort) {
+        clearHighlight();
+        if (bestCompatible) {
+            highlightTargetPort(bestCompatible);
+        } else if (bestInvalid) {
+            // 不可连接端口给红色反馈，但不进入 m_highlightedPort（松开不会建线）
+            m_invalidPort = bestInvalid;
+            m_invalidPort->setOpacity(0.85);
         }
     }
 
@@ -67,7 +96,7 @@ void ConnectionDragHelper::endDrag()
 {
     if (!m_dragging) return;
 
-    // 检查是否释放在可连接的端口上
+    // 磁吸后即使光标不在端口正中心，释放也按高亮的目标端口建线
     if (m_highlightedPort && m_sourcePortItem) {
         Port *sourcePort = m_sourcePortItem->port();
         Port *targetPort = m_highlightedPort->port();
@@ -77,6 +106,7 @@ void ConnectionDragHelper::endDrag()
         }
     }
 
+    prepareGeometryChange();
     // 清理状态
     if (m_sourcePortItem) {
         m_sourcePortItem->setOpacity(1.0);
@@ -94,6 +124,7 @@ void ConnectionDragHelper::cancelDrag()
 {
     if (!m_dragging) return;
 
+    prepareGeometryChange();
     // 清理状态
     if (m_sourcePortItem) {
         m_sourcePortItem->setOpacity(1.0);
@@ -112,13 +143,7 @@ void ConnectionDragHelper::highlightTargetPort(PortGraphicsItem *targetPort)
     if (!targetPort) return;
 
     m_highlightedPort = targetPort;
-
-    // 高亮目标端口
-    QColor matchColor = getPortMatchColor(m_sourcePortItem->port(), targetPort->port());
-    targetPort->setOpacity(0.7);
-
-    // 添加高亮效果（通过设置刷子颜色）
-    // 这里我们通过 update() 来触发重绘
+    targetPort->setOpacity(0.85);
     update();
 }
 
@@ -128,19 +153,32 @@ void ConnectionDragHelper::clearHighlight()
         m_highlightedPort->setOpacity(1.0);
         m_highlightedPort = nullptr;
     }
+    if (m_invalidPort) {
+        m_invalidPort->setOpacity(1.0);
+        m_invalidPort = nullptr;
+    }
+}
+
+QPointF ConnectionDragHelper::effectiveEndPos() const
+{
+    if (m_highlightedPort)
+        return m_highlightedPort->scenePos();
+    if (m_invalidPort)
+        return m_invalidPort->scenePos();
+    return m_currentPos;
 }
 
 QRectF ConnectionDragHelper::boundingRect() const
 {
-    if (!m_dragging) return QRectF();
+    if (!m_dragging || !m_sourcePortItem) return QRectF();
 
-    // 计算包围矩形
-    qreal minX = qMin(m_startPos.x(), m_currentPos.x());
-    qreal minY = qMin(m_startPos.y(), m_currentPos.y());
-    qreal maxX = qMax(m_startPos.x(), m_currentPos.x());
-    qreal maxY = qMax(m_startPos.y(), m_currentPos.y());
-
-    return QRectF(minX - 10, minY - 10, maxX - minX + 20, maxY - minY + 20);
+    const QPointF endPos = effectiveEndPos();
+    const FlowCanvasStyle::EdgeGeometry geom = FlowCanvasStyle::edgeGeometry(m_startPos, endPos);
+    QRectF bounds = geom.path.boundingRect();
+    const QPolygonF arrow = FlowCanvasStyle::arrowPolygon(geom.end, geom.control2);
+    if (!arrow.isEmpty())
+        bounds |= arrow.boundingRect();
+    return bounds.adjusted(-16, -16, 16, 16);
 }
 
 void ConnectionDragHelper::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *widget)
@@ -148,29 +186,51 @@ void ConnectionDragHelper::paint(QPainter *painter, const QStyleOptionGraphicsIt
     Q_UNUSED(option);
     Q_UNUSED(widget);
 
-    if (!m_dragging) return;
+    if (!m_dragging || !m_sourcePortItem) return;
 
     painter->setRenderHint(QPainter::Antialiasing, true);
 
-    // 绘制拖拽连线
-    QPen pen(DRAG_LINE_COLOR, 2, Qt::DashLine);
-    painter->setPen(pen);
-    painter->drawLine(m_startPos, m_currentPos);
+    const QPointF endPos = effectiveEndPos();
+    const FlowCanvasStyle::EdgeGeometry geom = FlowCanvasStyle::edgeGeometry(m_startPos, endPos);
+    QColor lineColor = DRAG_LINE_COLOR;
+    if (m_highlightedPort)
+        lineColor = VALID_COLOR;
+    else if (m_invalidPort)
+        lineColor = INVALID_COLOR;
 
-    // 绘制端点圆圈
-    painter->setBrush(DRAG_LINE_COLOR);
-    painter->drawEllipse(m_startPos, 4, 4);
-    painter->drawEllipse(m_currentPos, 4, 4);
+    // 拖拽预览与真实连线共用三次贝塞尔几何
+    painter->setPen(QPen(lineColor, 2.0, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(geom.path);
 
-    // 如果有高亮的目标端口，绘制连接提示
+    const QPolygonF arrow = FlowCanvasStyle::arrowPolygon(geom.end, geom.control2);
+    if (!arrow.isEmpty()) {
+        painter->setPen(QPen(lineColor, 1.0));
+        painter->setBrush(lineColor);
+        painter->drawPolygon(arrow);
+    }
+
+    // 源端小圆点
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(lineColor);
+    painter->drawEllipse(m_startPos, 3.2, 3.2);
+
+    // 目标端口吸附提示圈（绿色可连接 / 红色不可连接）
     if (m_highlightedPort) {
-        QColor matchColor = getPortMatchColor(m_sourcePortItem->port(), m_highlightedPort->port());
-
-        // 绘制目标端口的高亮圈
-        QPointF targetPos = m_highlightedPort->scenePos();
-        painter->setPen(QPen(matchColor, 3));
+        const QPointF targetPos = m_highlightedPort->scenePos();
+        QColor halo = VALID_COLOR;
+        halo.setAlpha(60);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(halo);
+        painter->drawEllipse(targetPos, 15.0, 15.0);
+        painter->setPen(QPen(VALID_COLOR, 2.4));
         painter->setBrush(Qt::NoBrush);
-        painter->drawEllipse(targetPos, 12, 12);
+        painter->drawEllipse(targetPos, 11.0, 11.0);
+    } else if (m_invalidPort) {
+        const QPointF targetPos = m_invalidPort->scenePos();
+        painter->setPen(QPen(INVALID_COLOR, 2.0, Qt::DashLine));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawEllipse(targetPos, 11.0, 11.0);
     }
 }
 

@@ -49,6 +49,10 @@ void ChannelSplitNode::init()
 
 bool ChannelSplitNode::process()
 {
+    // 自定义 process() 不经过 HalconNode::process() 的清场：每轮先清空全部通道输出，
+    // 避免本轮失败时下游仍读到上一轮通道数据。
+    m_outputImage.Clear();
+    clearAllOutputData();
     try {
         HImage inputImage;
         bool valid = false;
@@ -92,10 +96,20 @@ bool ChannelSplitNode::process()
         HImage workImage = inputImage;
         if (colorSpace == 1) {
             cv::Mat src = OpencvUtil::himageToMat(inputImage);
-            if (!src.empty() && src.channels() >= 3) {
-                cv::Mat hsv;
-                cv::cvtColor(src, hsv, cv::COLOR_BGR2HSV_FULL);
-                workImage = OpencvUtil::matToHimage(hsv);
+            if (src.empty()) {
+                m_params[QStringLiteral("moduleStatus")] = false;
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("通道拆分失败：HSV 转换无法读取输入图像");
+                return false;
+            }
+            cv::Mat hsv;
+            cv::cvtColor(src, hsv, cv::COLOR_BGR2HSV_FULL);
+            workImage = OpencvUtil::matToHimage(hsv);
+            if (!workImage.IsInitialized()) {
+                m_params[QStringLiteral("moduleStatus")] = false;
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("通道拆分失败：HSV 转换结果无法写回图像");
+                return false;
             }
         }
 

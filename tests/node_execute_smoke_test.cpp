@@ -28,6 +28,27 @@
 #include "NodeBase.h"
 #include "HalconNode.h"
 #include "FormulaNode.h"
+#include "FilterNode.h"
+#include "SortNode.h"
+#include "CounterNode.h"
+#include "ClassifyNode.h"
+#include "FormatNode.h"
+#include "BlurNode.h"
+#include "ChannelMergeNode.h"
+#include "ChannelSplitNode.h"
+#include "ColorConversionNode.h"
+#include "ContrastStretchNode.h"
+#include "ConvertImageNode.h"
+#include "GrayStretchNode.h"
+#include "HistogramEqualizeNode.h"
+#include "ImageDivNode.h"
+#include "ImageInvertNode.h"
+#include "ImageSubNode.h"
+#include "MedianFilterNode.h"
+#include "MirrorNode.h"
+#include "ResizeNode.h"
+#include "SharpenNode.h"
+#include "TranslateImageNode.h"
 #include "Port.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
@@ -45,6 +66,8 @@
 #include <HalconCpp.h>
 
 #include <algorithm>
+#include <functional>
+#include <memory>
 
 namespace {
 
@@ -1276,12 +1299,529 @@ private slots:
     // r19 P1-1：落库失败时批次落 JSONL，绝不静默丢
     void spillBatchWritesJsonl();
     void dataObjectInfersStringType();
+    void logicFamilyChainHasIndependentTruthAndFailurePaths();
+    void preprocessFamilyFailuresAndChain();
 
 private:
     /// 「数据记录」算子落库用的临时库目录（与生产 data/visionflow.db 隔离）。
     /// 注：进程结束时这条连接仍未关，临时目录可能删不掉——与 DatabaseTest 的 m_tempDir 同现状。
     QTemporaryDir m_dbDir;
 };
+
+// OP-054 LOGIC 数据族纵切：独立真值 + 失败路径（含"成功后失败不得残留上一轮"）
+// + 参数序列化往返 + 跨节点组合链。
+void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
+{
+    auto makeNumber = [](double v) {
+        return QSharedPointer<DataObject>::create(DataObject::DataType::Number, QVariant(v));
+    };
+    auto makeString = [](const QString &s) {
+        return QSharedPointer<DataObject>::create(DataObject::DataType::String, QVariant(s));
+    };
+    auto makeArray = [](const QVariant &v) {
+        return QSharedPointer<DataObject>::create(DataObject::DataType::Array, v);
+    };
+
+    // 1) Formula：p0*10+p1 独立真值 23；序列化往返后配置仍可复算同一结果
+    FormulaNode formula;
+    formula.init();
+    formula.setParam(QStringLiteral("expression"), QStringLiteral("p0 * 10 + p1"));
+    formula.setInputData(0, makeNumber(2.0));
+    formula.setInputData(1, makeNumber(3.0));
+    QVERIFY2(formula.execute(), "Formula 独立真值轮应成功");
+    QCOMPARE(formula.getOutputData(0)->getData().toDouble(), 23.0);
+
+    FormulaNode formulaReloaded;
+    formulaReloaded.init();
+    formulaReloaded.fromJson(formula.toJson());
+    QCOMPARE(formulaReloaded.getParam(QStringLiteral("expression")).toString(),
+             QStringLiteral("p0 * 10 + p1"));
+    formulaReloaded.setInputData(0, makeNumber(2.0));
+    formulaReloaded.setInputData(1, makeNumber(3.0));
+    QVERIFY(formulaReloaded.execute());
+    QCOMPARE(formulaReloaded.getOutputData(0)->getData().toDouble(), 23.0);
+
+    // 2) Filter：23>=20 true；19>=20 false；非数值输入必须显式失败且不残留上一轮
+    FilterNode filter;
+    filter.init();
+    filter.setParam(QStringLiteral("operator"), QStringLiteral(">="));
+    filter.setParam(QStringLiteral("threshold"), 20.0);
+    filter.setInputData(0, makeNumber(23.0));
+    QVERIFY(filter.execute());
+    QCOMPARE(filter.getOutputData(0)->getData().toBool(), true);
+    filter.setInputData(0, makeNumber(19.0));
+    QVERIFY(filter.execute());
+    QCOMPARE(filter.getOutputData(0)->getData().toBool(), false);
+    filter.setInputData(0, makeString(QStringLiteral("not-a-number")));
+    QVERIFY2(!filter.execute(), "Filter 非数值输入必须失败，不能静默输出 false");
+    QVERIFY2(!filter.getOutputData(0), "Filter 失败轮不得残留上一轮输出");
+    QVERIFY2(filter.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("数值")),
+             qPrintable(filter.getParam(QStringLiteral("lastError")).toString()));
+
+    FilterNode filterReloaded;
+    filterReloaded.init();
+    filterReloaded.fromJson(filter.toJson());
+    QCOMPARE(filterReloaded.getParam(QStringLiteral("operator")).toString(), QStringLiteral(">="));
+    QCOMPARE(filterReloaded.getParam(QStringLiteral("threshold")).toDouble(), 20.0);
+    filterReloaded.setInputData(0, makeNumber(23.0));
+    QVERIFY(filterReloaded.execute());
+    QCOMPARE(filterReloaded.getOutputData(0)->getData().toBool(), true);
+
+    // 3) Sort：数组降序/字符串数字数组独立真值；非法项必须显式失败，不能静默丢项
+    SortNode sort;
+    sort.init();
+    sort.setParam(QStringLiteral("order"), QStringLiteral("desc"));
+    sort.setInputData(0, makeArray(QVariant::fromValue(QVector<double>{3.0, 1.0, 2.0})));
+    QVERIFY(sort.execute());
+    QCOMPARE(sort.getOutputData(0)->getData().value<QVector<double>>(),
+             (QVector<double>{3.0, 2.0, 1.0}));
+    sort.setInputData(0, makeArray(QVariant::fromValue(
+        QStringList{QStringLiteral("10"), QStringLiteral("oops"), QStringLiteral("30")})));
+    QVERIFY2(!sort.execute(), "Sort 字符串数组含非数值项必须失败，不能静默丢弃后成功");
+    QVERIFY2(!sort.getOutputData(0), "Sort 失败轮不得残留上一轮数组");
+    QVERIFY2(sort.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("非数值")),
+             qPrintable(sort.getParam(QStringLiteral("lastError")).toString()));
+
+    SortNode sortReloaded;
+    sortReloaded.init();
+    sortReloaded.fromJson(sort.toJson());
+    QCOMPARE(sortReloaded.getParam(QStringLiteral("order")).toString(), QStringLiteral("desc"));
+    sortReloaded.setInputData(0, makeArray(QVariant::fromValue(
+        QStringList{QStringLiteral("10"), QStringLiteral("2"), QStringLiteral("30")})));
+    QVERIFY(sortReloaded.execute());
+    QCOMPARE(sortReloaded.getOutputData(0)->getData().value<QVector<double>>(),
+             (QVector<double>{30.0, 10.0, 2.0}));
+
+    // 4) Counter：number 模式阈值 5，输入 6 计 1、输入 4 不增；参数序列化往返保留
+    CounterNode counter;
+    counter.init();
+    counter.setParam(QStringLiteral("conditionMode"), QStringLiteral("number"));
+    counter.setParam(QStringLiteral("threshold"), 5.0);
+    counter.setInputData(0, makeNumber(6.0));
+    QVERIFY(counter.execute());
+    QCOMPARE(counter.getOutputData(0)->getData().toDouble(), 1.0);
+    counter.setInputData(0, makeNumber(4.0));
+    QVERIFY(counter.execute());
+    QCOMPARE(counter.getOutputData(0)->getData().toDouble(), 1.0);
+    CounterNode counterReloaded;
+    counterReloaded.init();
+    counterReloaded.fromJson(counter.toJson());
+    QCOMPARE(counterReloaded.getParam(QStringLiteral("conditionMode")).toString(),
+             QStringLiteral("number"));
+    QCOMPARE(counterReloaded.getParam(QStringLiteral("threshold")).toDouble(), 5.0);
+
+    // 5) Classify：低/中/高三段独立真值；非数值输入显式失败无输出并写原因
+    ClassifyNode classify;
+    classify.init();
+    classify.setParam(QStringLiteral("thresholdLow"), 10.0);
+    classify.setParam(QStringLiteral("thresholdHigh"), 20.0);
+    classify.setParam(QStringLiteral("nameLow"), QStringLiteral("L"));
+    classify.setParam(QStringLiteral("nameMid"), QStringLiteral("M"));
+    classify.setParam(QStringLiteral("nameHigh"), QStringLiteral("H"));
+    const QList<QPair<double, QString>> classifyCases{
+        {5.0, QStringLiteral("L")}, {15.0, QStringLiteral("M")}, {25.0, QStringLiteral("H")}};
+    for (const auto &item : classifyCases) {
+        classify.setInputData(0, makeNumber(item.first));
+        QVERIFY(classify.execute());
+        QCOMPARE(classify.getOutputData(0)->getData().toString(), item.second);
+    }
+    classify.setInputData(0, makeString(QStringLiteral("bad")));
+    QVERIFY2(!classify.execute(), "Classify 非数值输入必须失败");
+    QVERIFY2(!classify.getOutputData(0), "Classify 失败轮不得残留上一轮分类");
+    QVERIFY(!classify.getParam(QStringLiteral("lastError")).toString().isEmpty());
+
+    // 6) Format：占位符替换 + 后缀 + 参数序列化往返
+    FormatNode format;
+    format.init();
+    format.setParam(QStringLiteral("template"), QStringLiteral("{name}:{value}"));
+    format.setParam(QStringLiteral("outputSuffix"), QStringLiteral("\r\n"));
+    format.setInputData(0, makeString(QStringLiteral("{\"name\":\"A\",\"value\":12}")));
+    QVERIFY(format.execute());
+    QCOMPARE(format.getOutputData(0)->getData().toString(), QStringLiteral("A:12\r\n"));
+    FormatNode formatReloaded;
+    formatReloaded.init();
+    formatReloaded.fromJson(format.toJson());
+    QCOMPARE(formatReloaded.getParam(QStringLiteral("template")).toString(),
+             QStringLiteral("{name}:{value}"));
+    QCOMPARE(formatReloaded.getParam(QStringLiteral("outputSuffix")).toString(),
+             QStringLiteral("\r\n"));
+
+    // 7) 组合链：Formula -> Filter -> Counter -> Format，逐级消费上游真实输出
+    FormulaNode chainFormula;
+    chainFormula.init();
+    chainFormula.setParam(QStringLiteral("expression"), QStringLiteral("p0 * 10 + p1"));
+    chainFormula.setInputData(0, makeNumber(2.0));
+    chainFormula.setInputData(1, makeNumber(3.0));
+    QVERIFY(chainFormula.execute());
+
+    FilterNode chainFilter;
+    chainFilter.init();
+    chainFilter.setParam(QStringLiteral("operator"), QStringLiteral(">="));
+    chainFilter.setParam(QStringLiteral("threshold"), 20.0);
+    chainFilter.setInputData(0, chainFormula.getOutputData(0));
+    QVERIFY(chainFilter.execute());
+    QCOMPARE(chainFilter.getOutputData(0)->getData().toBool(), true);
+
+    CounterNode chainCounter;
+    chainCounter.init();
+    chainCounter.setParam(QStringLiteral("conditionMode"), QStringLiteral("number"));
+    chainCounter.setParam(QStringLiteral("threshold"), 1.0);
+    chainCounter.setInputData(0, chainFilter.getOutputData(0));
+    QVERIFY(chainCounter.execute());
+    QCOMPARE(chainCounter.getOutputData(0)->getData().toDouble(), 1.0);
+
+    FormatNode chainFormat;
+    chainFormat.init();
+    chainFormat.setParam(QStringLiteral("template"), QStringLiteral("count={count}"));
+    chainFormat.setParam(QStringLiteral("outputSuffix"), QStringLiteral(";"));
+    chainFormat.setInputData(0, makeString(QStringLiteral("{\"count\":%1}")
+                                              .arg(chainCounter.getOutputData(0)->getData().toInt())));
+    QVERIFY(chainFormat.execute());
+    QCOMPARE(chainFormat.getOutputData(0)->getData().toString(), QStringLiteral("count=1;"));
+}
+
+// OP-054 图像/ROI/预处理族纵切：4 通道非法输入必须有可读原因且无输出残留、
+// 越界 ROI 不得静默返回原图、只支持 8 位的增强算子必须显式拒绝 16 位、
+// 自定义 process() 节点成功后失败不得残留上一轮输出、参数序列化往返与组合链独立真值。
+void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    // 收集全部契约失败而不在第一处中断：红臂一次看清本族所有缺口。
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 4 通道图：himageToMat 只支持 1/3 通道，供各预处理节点验证非法输入的显式失败路径。
+    QSharedPointer<DataObject> fourChannel;
+    {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i) {
+            merge.setInputData(i, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(40 + i * 30))));
+        }
+        QVERIFY2(merge.execute(), "通道合并 4 路应成功");
+        fourChannel = merge.getOutputData(0);
+        QVERIFY(fourChannel && fourChannel->getHImage().IsInitialized());
+    }
+
+    // 1) 非法/不支持输入：必须失败、写可读 lastError、moduleStatus=false 且不发布输出
+    using NodeFactory = std::function<HalconNode *()>;
+    const QVector<QPair<QString, NodeFactory>> invalidInputCases = {
+        {QStringLiteral("图像缩放"), [] { return new ResizeNode; }},
+        {QStringLiteral("图像镜像"), [] { return new MirrorNode; }},
+        {QStringLiteral("图像平移"), [] { return new TranslateImageNode; }},
+        {QStringLiteral("灰度拉伸"), [] { return new GrayStretchNode; }},
+        {QStringLiteral("对比度拉伸"), [] { return new ContrastStretchNode; }},
+        {QStringLiteral("锐化"), [] { return new SharpenNode; }},
+        {QStringLiteral("直方图均衡"), [] { return new HistogramEqualizeNode; }},
+        {QStringLiteral("图像求反"), [] { return new ImageInvertNode; }},
+        {QStringLiteral("类型转换"), [] { return new ConvertImageNode; }},
+        {QStringLiteral("图像减法"), [] { return new ImageSubNode; }},
+        {QStringLiteral("图像除法"), [] { return new ImageDivNode; }},
+    };
+    for (const auto &item : invalidInputCases) {
+        std::unique_ptr<HalconNode> node(item.second());
+        node->init();
+        node->setInputData(0, fourChannel);
+        const bool ok = node->execute();
+        const QString why = node->getParam(QStringLiteral("lastError")).toString();
+        check(!ok, item.first + QStringLiteral("：4 通道非法输入必须显式失败"));
+        check(!why.trimmed().isEmpty(),
+              item.first + QStringLiteral("：失败必须写可读 lastError"));
+        check(!node->getOutputData(0),
+              item.first + QStringLiteral("：失败轮不得残留/发布输出"));
+        check(!node->getParam(QStringLiteral("moduleStatus")).toBool(),
+              item.first + QStringLiteral("：失败轮 moduleStatus 必须为 false"));
+    }
+
+    // 1b) 图像减法/除法：第二图尺寸不一致必须写原因（旧实现只 Clear 输出）
+    {
+        ImageSubNode sub;
+        sub.init();
+        sub.setInputData(0, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(100))));
+        sub.setInputData(1, makeImage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(50))));
+        check(!sub.execute(), QStringLiteral("图像减法：尺寸不一致必须失败"));
+        check(!sub.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("图像减法：尺寸不一致必须写 lastError"));
+        check(!sub.getOutputData(0), QStringLiteral("图像减法：失败轮不得发布输出"));
+
+        ImageDivNode div;
+        div.init();
+        div.setInputData(0, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(100))));
+        div.setInputData(1, makeImage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(2))));
+        check(!div.execute(), QStringLiteral("图像除法：尺寸不一致必须失败"));
+        check(!div.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("图像除法：尺寸不一致必须写 lastError"));
+        check(!div.getOutputData(0), QStringLiteral("图像除法：失败轮不得发布输出"));
+    }
+
+    // 2) ROI 完全越出图像：不得静默按全图/原图成功；合法 ROI 仍应成功
+    const QVector<QPair<QString, NodeFactory>> roiCases = {
+        {QStringLiteral("模糊"), [] { return new BlurNode; }},
+        {QStringLiteral("中值滤波"), [] { return new MedianFilterNode; }},
+        {QStringLiteral("锐化"), [] { return new SharpenNode; }},
+        {QStringLiteral("灰度拉伸"), [] { return new GrayStretchNode; }},
+        {QStringLiteral("对比度拉伸"), [] { return new ContrastStretchNode; }},
+        {QStringLiteral("直方图均衡"), [] { return new HistogramEqualizeNode; }},
+    };
+    for (const auto &item : roiCases) {
+        std::unique_ptr<HalconNode> node(item.second());
+        node->init();
+        node->setParam(QStringLiteral("roiRectRow"), 100);
+        node->setParam(QStringLiteral("roiRectCol"), 100);
+        node->setParam(QStringLiteral("roiRectWidth"), 8);
+        node->setParam(QStringLiteral("roiRectHeight"), 8);
+        node->setInputData(0, makeImage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(80))));
+        check(!node->execute(), item.first + QStringLiteral("：越界 ROI 必须失败"));
+        check(node->getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("检测区域")),
+              item.first + QStringLiteral("：越界 ROI 必须写可读原因"));
+        check(!node->getOutputData(0),
+              item.first + QStringLiteral("：越界 ROI 失败轮不得残留输出"));
+
+        node->setParam(QStringLiteral("roiRectRow"), 4);
+        node->setParam(QStringLiteral("roiRectCol"), 4);
+        node->setInputData(0, makeImage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(80))));
+        check(node->execute(), item.first + QStringLiteral("：合法 ROI 必须仍成功"));
+    }
+
+    // 3) 只支持 8 位的增强算子：16 位输入必须显式拒绝并给可读原因
+    {
+        ContrastStretchNode contrast;
+        contrast.init();
+        contrast.setParam(QStringLiteral("contrastFactor"), 200);
+        contrast.setInputData(0, makeImage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
+        check(!contrast.execute(),
+              QStringLiteral("对比度拉伸：16 位输入必须显式失败，不能饱和截断成 8 位"));
+        check(contrast.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("8 位")),
+              QStringLiteral("对比度拉伸：16 位拒绝原因应说明只支持 8 位，实际=")
+                  + contrast.getParam(QStringLiteral("lastError")).toString());
+        check(!contrast.getOutputData(0), QStringLiteral("对比度拉伸：16 位失败轮不得发布输出"));
+
+        SharpenNode sharpen;
+        sharpen.init();
+        sharpen.setParam(QStringLiteral("sharpenStrength"), 200);
+        sharpen.setInputData(0, makeImage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
+        check(!sharpen.execute(), QStringLiteral("锐化：16 位输入必须显式失败"));
+        check(sharpen.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("8 位")),
+              QStringLiteral("锐化：16 位拒绝原因应说明只支持 8 位，实际=")
+                  + sharpen.getParam(QStringLiteral("lastError")).toString());
+        check(!sharpen.getOutputData(0), QStringLiteral("锐化：16 位失败轮不得发布输出"));
+
+        HistogramEqualizeNode equalize;
+        equalize.init();
+        equalize.setInputData(0, makeImage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
+        check(!equalize.execute(), QStringLiteral("直方图均衡：16 位输入必须显式失败"));
+        check(equalize.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("8 位")),
+              QStringLiteral("直方图均衡：16 位拒绝原因应说明只支持 8 位，实际=")
+                  + equalize.getParam(QStringLiteral("lastError")).toString());
+        check(!equalize.getOutputData(0), QStringLiteral("直方图均衡：16 位失败轮不得发布输出"));
+    }
+
+    // 3b) 灰度拉伸的宽位深路径：16 位输入按目标均值/标准差归一化为 8 位（保留能力）
+    {
+        GrayStretchNode gray;
+        gray.init();
+        cv::Mat wide(8, 8, CV_16UC1, cv::Scalar(1000));
+        wide(cv::Rect(4, 0, 4, 8)).setTo(cv::Scalar(1400));   // 均值 1200、标准差 200
+        gray.setInputData(0, makeImage(wide));
+        QVERIFY2(gray.execute(), "灰度拉伸：16 位输入应归一化为 8 位输出");
+        const auto outObj = gray.getOutputData(0);
+        QVERIFY(outObj);
+        const cv::Mat out = OpencvUtil::himageToMat(outObj->getHImage());
+        QCOMPARE(out.type(), CV_8UC1);
+        QVERIFY2(qAbs(int(out.at<uchar>(0, 0)) - 108) <= 1,
+                 qPrintable(QStringLiteral("16 位归一化暗区=%1").arg(int(out.at<uchar>(0, 0)))));
+        QVERIFY2(qAbs(int(out.at<uchar>(0, 7)) - 148) <= 1,
+                 qPrintable(QStringLiteral("16 位归一化亮区=%1").arg(int(out.at<uchar>(0, 7)))));
+    }
+
+    // 4) 自定义 process()：成功后失败必须清空上一轮输出（不得把上一轮图给下游）
+    {
+        ColorConversionNode conv;
+        conv.init();
+        conv.setInputData(0, makeImage(cv::Mat(6, 6, CV_8UC3, cv::Scalar(10, 20, 30))));
+        QVERIFY2(conv.execute(), "颜色转换：正常 RGB→灰度应成功");
+        QVERIFY(conv.getOutputData(0));
+        conv.setInputData(0, QSharedPointer<DataObject>());
+        check(!conv.execute(), QStringLiteral("颜色转换：空输入必须失败"));
+        check(!conv.getOutputData(0), QStringLiteral("颜色转换：失败轮不得残留上一轮输出数据"));
+        check(!HImage(conv.getOutputImage()).IsInitialized(),
+              QStringLiteral("颜色转换：失败轮不得残留上一轮输出图像"));
+        check(!conv.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("颜色转换：失败必须写 lastError"));
+
+        ChannelSplitNode split;
+        split.init();
+        split.setInputData(0, makeImage(cv::Mat(6, 6, CV_8UC3, cv::Scalar(10, 20, 30))));
+        QVERIFY2(split.execute(), "通道拆分：3 通道输入应成功");
+        QVERIFY(split.getOutputData(0));
+        split.setInputData(0, QSharedPointer<DataObject>());
+        check(!split.execute(), QStringLiteral("通道拆分：空输入必须失败"));
+        for (int port = 0; port < 4; ++port) {
+            check(!split.getOutputData(port),
+                  QStringLiteral("通道拆分：失败轮端口 %1 不得残留上一轮输出").arg(port));
+        }
+        check(!split.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("通道拆分：失败必须写 lastError"));
+
+        ChannelMergeNode merge;
+        merge.init();
+        merge.setInputData(0, makeImage(cv::Mat(6, 6, CV_8UC1, cv::Scalar(70))));
+        merge.setInputData(1, makeImage(cv::Mat(6, 6, CV_8UC1, cv::Scalar(90))));
+        QVERIFY2(merge.execute(), "通道合并：2 通道输入应成功");
+        QVERIFY(merge.getOutputData(0));
+        merge.setInputData(1, QSharedPointer<DataObject>());
+        check(!merge.execute(), QStringLiteral("通道合并：只剩 1 通道必须失败"));
+        check(!merge.getOutputData(0), QStringLiteral("通道合并：失败轮不得残留上一轮输出数据"));
+        check(!HImage(merge.getOutputImage()).IsInitialized(),
+              QStringLiteral("通道合并：失败轮不得残留上一轮输出图像"));
+        check(!merge.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("通道合并：失败必须写 lastError"));
+    }
+
+    // 5) 参数序列化往返：改名参数恢复后可复算同一语义结果
+    {
+        ResizeNode resize;
+        resize.init();
+        resize.setParam(QStringLiteral("widthValue"), 64);
+        resize.setParam(QStringLiteral("heightValue"), 32);
+        resize.setParam(QStringLiteral("interType"), 0);
+        resize.setParam(QStringLiteral("antiAliasing"), true);
+        ResizeNode resizeReloaded;
+        resizeReloaded.init();
+        resizeReloaded.fromJson(resize.toJson());
+        QCOMPARE(resizeReloaded.getParam(QStringLiteral("widthValue")).toInt(), 64);
+        QCOMPARE(resizeReloaded.getParam(QStringLiteral("heightValue")).toInt(), 32);
+        QCOMPARE(resizeReloaded.getParam(QStringLiteral("interType")).toInt(), 0);
+        QCOMPARE(resizeReloaded.getParam(QStringLiteral("antiAliasing")).toBool(), true);
+        resizeReloaded.setInputData(0, makeImage(cv::Mat(20, 20, CV_8UC1, cv::Scalar(120))));
+        QVERIFY2(resizeReloaded.execute(), "缩放序列化往返后应可执行");
+        const cv::Mat resized =
+            OpencvUtil::himageToMat(resizeReloaded.getOutputData(0)->getHImage());
+        QCOMPARE(resized.cols, 64);
+        QCOMPARE(resized.rows, 32);
+
+        MirrorNode mirror;
+        mirror.init();
+        mirror.setParam(QStringLiteral("mirrorOrientation"), 2);
+        MirrorNode mirrorReloaded;
+        mirrorReloaded.init();
+        mirrorReloaded.fromJson(mirror.toJson());
+        QCOMPARE(mirrorReloaded.getParam(QStringLiteral("mirrorOrientation")).toInt(), 2);
+        cv::Mat corner(4, 5, CV_8UC1, cv::Scalar(0));
+        corner.at<uchar>(0, 0) = 255;
+        mirrorReloaded.setInputData(0, makeImage(corner));
+        QVERIFY2(mirrorReloaded.execute(), "镜像序列化往返后应可执行");
+        const cv::Mat flipped =
+            OpencvUtil::himageToMat(mirrorReloaded.getOutputData(0)->getHImage());
+        QCOMPARE(flipped.cols, 5);
+        QCOMPARE(flipped.rows, 4);
+        QCOMPARE(int(flipped.at<uchar>(3, 4)), 255);
+
+        ImageSubNode sub;
+        sub.init();
+        sub.setParam(QStringLiteral("value"), 25.0);
+        ImageSubNode subReloaded;
+        subReloaded.init();
+        subReloaded.fromJson(sub.toJson());
+        QCOMPARE(subReloaded.getParam(QStringLiteral("value")).toDouble(), 25.0);
+        subReloaded.setInputData(0, makeImage(cv::Mat(3, 3, CV_8UC1, cv::Scalar(100))));
+        QVERIFY2(subReloaded.execute(), "图像减法序列化往返后应可执行");
+        QCOMPARE(int(OpencvUtil::himageToMat(subReloaded.getOutputData(0)->getHImage())
+                         .at<uchar>(0, 0)),
+                 75);
+
+        ColorConversionNode conv;
+        conv.init();
+        conv.setParam(QStringLiteral("conversionType"), 3);   // 灰度转 RGB
+        ColorConversionNode convReloaded;
+        convReloaded.init();
+        convReloaded.fromJson(conv.toJson());
+        QCOMPARE(convReloaded.getParam(QStringLiteral("conversionType")).toInt(), 3);
+        convReloaded.setInputData(0, makeImage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(80))));
+        QVERIFY2(convReloaded.execute(), "颜色转换序列化往返后应可执行");
+        const cv::Mat rgb =
+            OpencvUtil::himageToMat(convReloaded.getOutputData(0)->getHImage());
+        QCOMPARE(rgb.channels(), 3);
+        QCOMPARE(int(rgb.at<cv::Vec3b>(0, 0)[0]), 80);
+        QCOMPARE(int(rgb.at<cv::Vec3b>(0, 0)[1]), 80);
+        QCOMPARE(int(rgb.at<cv::Vec3b>(0, 0)[2]), 80);
+
+        ChannelSplitNode split;
+        split.init();
+        split.setParam(QStringLiteral("colorSpace"), 1);
+        ChannelSplitNode splitReloaded;
+        splitReloaded.init();
+        splitReloaded.fromJson(split.toJson());
+        QCOMPARE(splitReloaded.getParam(QStringLiteral("colorSpace")).toInt(), 1);
+    }
+
+    // 6) 组合链：Mirror(水平垂直) → ImageInvert → ImageSub(5) → ImageDiv(2)，逐像素独立真值
+    {
+        cv::Mat src(4, 4, CV_8UC1);
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                src.at<uchar>(y, x) = uchar(2 * (y * 4 + x) + 10);   // 10,12,...,40
+            }
+        }
+        MirrorNode mirror;
+        mirror.init();
+        mirror.setParam(QStringLiteral("mirrorOrientation"), 2);
+        mirror.setInputData(0, makeImage(src));
+        QVERIFY2(mirror.execute(), "组合链：镜像应成功");
+
+        ImageInvertNode invert;
+        invert.init();
+        invert.setInputData(0, mirror.getOutputData(0));
+        QVERIFY2(invert.execute(), "组合链：图像求反应成功");
+
+        ImageSubNode sub;
+        sub.init();
+        sub.setParam(QStringLiteral("value"), 5.0);
+        sub.setInputData(0, invert.getOutputData(0));
+        QVERIFY2(sub.execute(), "组合链：图像减法应成功");
+
+        ImageDivNode div;
+        div.init();
+        div.setParam(QStringLiteral("value"), 2.0);
+        div.setInputData(0, sub.getOutputData(0));
+        QVERIFY2(div.execute(), "组合链：图像除法应成功");
+
+        const auto chainOut = div.getOutputData(0);
+        QVERIFY(chainOut);
+        const cv::Mat out = OpencvUtil::himageToMat(chainOut->getHImage());
+        QCOMPARE(out.type(), CV_8UC1);
+        QCOMPARE(out.cols, 4);
+        QCOMPARE(out.rows, 4);
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                const int v = int(src.at<uchar>(3 - y, 3 - x));   // Mirror(2)
+                const int expected = (255 - v - 5) / 2;           // Invert → Sub(5) → Div(2)
+                const int got = int(out.at<uchar>(y, x));
+                check(got == expected,
+                      QStringLiteral("组合链像素(%1,%2) 期望 %3 实际 %4")
+                          .arg(y).arg(x).arg(expected).arg(got));
+            }
+        }
+    }
+
+    QVERIFY2(failures.isEmpty(),
+             qPrintable(QStringLiteral("预处理族契约失败 %1 项：\n%2")
+                            .arg(failures.size())
+                            .arg(failures.join(QStringLiteral("\n")))));
+}
 
 // S3 复核：只 setData(QString) 不 setType 的数据型节点，输出不能再停在 Unknown。
 void NodeExecuteSmokeTest::dataObjectInfersStringType()

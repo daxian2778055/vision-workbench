@@ -46,18 +46,30 @@ void FilterNode::run(bool /*autoSwitch*/)
         v = data->primaryNumber(&ok);   // B1：测量结果/数值主值统一取数
     }
 
+    // OP-054：非数值输入不是"条件不满足"，不能静默输出 false 并判成功；
+    // 显式置失败与原因，由 processDataOutputs 清空本轮输出，避免残留上一轮。
+    if (!ok) {
+        m_params[QStringLiteral("lastError")] = QStringLiteral("数值输入无效：缺少可解析的数值");
+        m_params[QStringLiteral("moduleStatus")] = false;
+        return;
+    }
+
     // 参数唯一来源：本轮开始各取一次（局部快照）——既避免逐次加锁，也保证同一轮内判据一致
     const QString op = getParam(QStringLiteral("operator")).toString();
     const double threshold = getParam(QStringLiteral("threshold")).toDouble();
 
     bool passed = false;
-    if (ok) {
-        if (op == QStringLiteral(">="))      passed = v >= threshold;
-        else if (op == QStringLiteral("<=")) passed = v <= threshold;
-        else if (op == QStringLiteral("==")) passed = qFuzzyCompare(v, threshold);
-        else if (op == QStringLiteral("!=")) passed = !qFuzzyCompare(v, threshold);
-        else if (op == QStringLiteral(">"))  passed = v > threshold;
-        else if (op == QStringLiteral("<"))  passed = v < threshold;
+    if (op == QStringLiteral(">="))      passed = v >= threshold;
+    else if (op == QStringLiteral("<=")) passed = v <= threshold;
+    else if (op == QStringLiteral("==")) passed = qFuzzyCompare(v, threshold);
+    else if (op == QStringLiteral("!=")) passed = !qFuzzyCompare(v, threshold);
+    else if (op == QStringLiteral(">"))  passed = v > threshold;
+    else if (op == QStringLiteral("<"))  passed = v < threshold;
+    else {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("比较符配置错误：%1").arg(op);
+        m_params[QStringLiteral("moduleStatus")] = false;
+        return;
     }
 
     auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::Bool, QVariant(passed));

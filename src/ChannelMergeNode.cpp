@@ -39,6 +39,10 @@ void ChannelMergeNode::init()
 
 bool ChannelMergeNode::process()
 {
+    // 自定义 process() 不经过 HalconNode::process() 的清场：每轮先清空上一轮输出，
+    // 避免本轮失败（不足 2 通道等）时下游仍读到上一轮合并图。
+    m_outputImage.Clear();
+    clearAllOutputData();
     try {
         // 收集有效输入通道
         QVector<HImage> channels;

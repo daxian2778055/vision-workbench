@@ -1,4 +1,5 @@
 #include "ImageInvertNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
@@ -22,13 +23,23 @@ void ImageInvertNode::run(bool)
         if (!m_inputImage.IsInitialized()) return;
         cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (src.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像求反：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
         cv::Mat dst;
         cv::bitwise_not(src, dst);
         m_outputImage = OpencvUtil::matToHimage(dst);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("图像求反失败：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
     }
 }

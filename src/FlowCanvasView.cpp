@@ -1,4 +1,8 @@
 #include "FlowCanvasView.h"
+#include "ConnectionGraphicsItem.h"
+#include "FlowCanvasStyle.h"
+#include "NodeBase.h"
+#include "NodeGraphicsItem.h"
 
 #include <QGraphicsScene>
 #include <QHBoxLayout>
@@ -8,6 +12,7 @@
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QTimer>
 #include <QToolButton>
 #include <QWheelEvent>
 #include <cmath>
@@ -27,6 +32,70 @@ QRectF flowBounds(QGraphicsScene *scene)
 
 } // namespace
 
+QPixmap renderFlowEagleThumbnail(QGraphicsScene *scene, const QRectF &bounds,
+                                 const QSize &logicalSize, qreal devicePixelRatio)
+{
+    if (!scene || logicalSize.isEmpty() || bounds.width() <= 0.0 || bounds.height() <= 0.0)
+        return QPixmap();
+    const qreal dpr = devicePixelRatio > 0.0 ? devicePixelRatio : 1.0;
+    QPixmap pixmap(QSize(qMax(1, qRound(logicalSize.width() * dpr)),
+                         qMax(1, qRound(logicalSize.height() * dpr))));
+    if (pixmap.isNull())
+        return pixmap;
+    pixmap.setDevicePixelRatio(dpr);
+    pixmap.fill(FlowCanvasStyle::canvasBackground());
+
+    const qreal scale = qMin(logicalSize.width() / bounds.width(),
+                             logicalSize.height() / bounds.height());
+    if (scale <= 0.0)
+        return pixmap;
+
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    // 与 scene->render(..., Qt::KeepAspectRatio) 相同的等比居中映射
+    painter.translate((logicalSize.width() - bounds.width() * scale) * 0.5,
+                      (logicalSize.height() - bounds.height() * scale) * 0.5);
+    painter.scale(scale, scale);
+    painter.translate(-bounds.topLeft());
+
+    const QList<QGraphicsItem *> items = scene->items();
+    // 先画连线（位于节点下方）：复用 ConnectionGraphicsItem 已缓存的三次贝塞尔路径，
+    // 使用 cosmetic 画笔保证缩略后仍为 1px 左右可见线宽。
+    QPen edgePen(FlowCanvasStyle::edgeColor());
+    edgePen.setCosmetic(true);
+    edgePen.setWidthF(1.1);
+    painter.setPen(edgePen);
+    painter.setBrush(Qt::NoBrush);
+    for (QGraphicsItem *item : items) {
+        if (auto *connItem = dynamic_cast<ConnectionGraphicsItem *>(item)) {
+            if (!connItem->path().isEmpty())
+                painter.drawPath(connItem->path());
+        }
+    }
+
+    // 节点仅画中性卡片底色 + 分类强调条（缩略图约 10x6 px/节点，无需文本/图标/边框）；
+    // 全部使用 fillRect 关闭抗锯齿，不触发 NodeGraphicsItem 的 paint/设备缓存。
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    painter.setPen(Qt::NoPen);
+    for (QGraphicsItem *item : items) {
+        auto *nodeItem = dynamic_cast<NodeGraphicsItem *>(item);
+        if (!nodeItem)
+            continue;
+        NodeBase *node = nodeItem->node();
+        if (!node)
+            continue;
+        const QRectF rect = nodeItem->mapRectToScene(nodeItem->boundingRect());
+        const QColor accent = node->isEnabled() ? FlowCanvasStyle::accentColor(node->type())
+                                                : FlowCanvasStyle::disabledColor();
+        painter.fillRect(rect, FlowCanvasStyle::cardFill());
+        const qreal accentWidth = qMax(2.0, 1.4 / scale);
+        painter.fillRect(QRectF(rect.left(), rect.top(),
+                                qMin(rect.width(), accentWidth), rect.height()),
+                         accent);
+    }
+    return pixmap;
+}
+
 /// 鹰眼缩略图：把整张流程缩略绘制，并用橙色框标出主视图当前可见区域。
 /// 点击/拖动即把主视图中心移到对应场景位置（只做视图定位，不改场景内容）。
 class FlowEagleEye : public QWidget
@@ -39,6 +108,20 @@ public:
         setCursor(Qt::PointingHandCursor);
         setToolTip(QStringLiteral("鹰眼：点击或拖动定位主视图"));
         setAttribute(Qt::WA_OpaquePaintEvent, true);
+        m_refreshTimer.setSingleShot(true);
+        m_refreshTimer.setInterval(33);   // 最多约 30fps 合并场景变更，避免拖动时每帧全图 render
+        QObject::connect(&m_refreshTimer, &QTimer::timeout, this, [this]() {
+            m_cacheDirty = true;
+            update();
+        });
+    }
+
+    /// 场景变化时由 FlowCanvasView 调用：置脏并节流刷新（滚动/缩放不重建缩略图）
+    void scheduleRefresh()
+    {
+        m_cacheDirty = true;
+        if (isVisible() && !m_refreshTimer.isActive())
+            m_refreshTimer.start();
     }
 
 protected:
@@ -50,14 +133,25 @@ protected:
         QGraphicsScene *scene = m_view->scene();
         const QRectF bounds = flowBounds(scene);
         if (!scene || bounds.isNull() || bounds.width() <= 0.0 || bounds.height() <= 0.0) {
+            m_cache = QPixmap();
+            m_cacheDirty = true;
             painter.setPen(QColor(0xb0, 0xb0, 0xb0));
             painter.drawText(rect(), Qt::AlignCenter, QStringLiteral("鹰眼"));
             return;
         }
 
         const QRectF target = QRectF(rect()).adjusted(2, 2, -2, -2);
+        const QSize logicalSize(qMax(1, qRound(target.width())),
+                                qMax(1, qRound(target.height())));
+        if (m_cacheDirty || m_cache.isNull() || m_cacheBounds != bounds
+            || m_cacheLogicalSize != logicalSize) {
+            renderThumbnail(scene, bounds, logicalSize);
+            m_cacheDirty = false;
+        }
+
         painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        scene->render(&painter, target, bounds, Qt::KeepAspectRatio);
+        if (!m_cache.isNull())
+            painter.drawPixmap(target.topLeft(), m_cache);
         painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
 
         // 当前视口在缩略图中的位置（按 KeepAspectRatio 的等比缩放计算）
@@ -76,6 +170,12 @@ protected:
         painter.drawRect(rect().adjusted(0, 0, -1, -1));
     }
 
+    void resizeEvent(QResizeEvent *event) override
+    {
+        m_cacheDirty = true;
+        QWidget::resizeEvent(event);
+    }
+
     void mousePressEvent(QMouseEvent *event) override
     {
         centerOnWidgetPos(event->pos());
@@ -90,6 +190,19 @@ protected:
     }
 
 private:
+    void renderThumbnail(QGraphicsScene *scene, const QRectF &bounds, const QSize &logicalSize)
+    {
+        // OP-060C：原 scene->render 逐图元完整绘制在 120 节点场景单次约 21ms，
+        // 拖动时 33ms 节流刷新会明显抢占主线程；改用不触碰设备缓存的轻量示意渲染。
+        const QPixmap pixmap = renderFlowEagleThumbnail(scene, bounds, logicalSize,
+                                                        devicePixelRatioF());
+        if (pixmap.isNull())
+            return;
+        m_cache = pixmap;
+        m_cacheBounds = bounds;
+        m_cacheLogicalSize = logicalSize;
+    }
+
     void centerOnWidgetPos(const QPoint &pos)
     {
         QGraphicsScene *scene = m_view->scene();
@@ -108,13 +221,33 @@ private:
     }
 
     FlowCanvasView *m_view = nullptr;
+    QPixmap m_cache;
+    QRectF m_cacheBounds;
+    QSize m_cacheLogicalSize;
+    bool m_cacheDirty = true;
+    QTimer m_refreshTimer;
 };
 
 FlowCanvasView::FlowCanvasView(QGraphicsScene *scene, QWidget *parent)
     : QGraphicsView(scene, parent)
 {
     setRenderHint(QPainter::Antialiasing, true);
-    setRenderHint(QPainter::SmoothPixmapTransform, true);
+    // 画布项均为矢量绘制；开启 SmoothPixmapTransform 会让 OP-060C 的图元设备缓存栅格
+    // 每帧走双线性过滤（120 节点实测明显变慢）。鹰眼缩略图在自己的画笔上单独开启。
+    setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+    // OP-060C：缩放交互期间用旧视口快照做仿射缩放预览；连续缩放会不断重置该单发定时器，
+    // 静止 120ms 后丢弃快照并触发一次整帧重绘，保证最终画面清晰且不长期停留在预览层。
+    m_zoomPreviewTimer = new QTimer(this);
+    m_zoomPreviewTimer->setSingleShot(true);
+    m_zoomPreviewTimer->setInterval(120);
+    connect(m_zoomPreviewTimer, &QTimer::timeout, this, [this]() {
+        m_zoomPreviewActive = false;
+        m_zoomPreviewPixmap = QPixmap();
+        m_zoomPreviewOldTransform = QTransform();
+        viewport()->update();
+    });
+
     setDragMode(QGraphicsView::RubberBandDrag);
     setRubberBandSelectionMode(Qt::IntersectsItemShape);
     setFocusPolicy(Qt::StrongFocus);
@@ -139,6 +272,13 @@ FlowCanvasView::FlowCanvasView(QGraphicsScene *scene, QWidget *parent)
         if (m_eagle)
             m_eagle->update();
     });
+    if (scene) {
+        // 场景变化 → 鹰眼节流刷新（滚动/缩放只重绘缓存缩略图与视口框）
+        connect(scene, &QGraphicsScene::changed, this, [this](const QList<QRectF> &) {
+            if (m_eagle)
+                m_eagle->scheduleRefresh();
+        });
+    }
 }
 
 void FlowCanvasView::buildControls()
@@ -288,10 +428,24 @@ void FlowCanvasView::setZoomPercent(int percent)
     const double factor = (clamped / 100.0) / current;
     if (qAbs(factor - 1.0) < 0.001)
         return;
+
+    // OP-060C：缩放交互首次触发时抓取当前视口快照（此时设备缓存仍按旧比例有效，
+    // 开销接近一次普通整帧渲染）；同一轮连续缩放沿用该快照，只做仿射缩放绘制。
+    if (!m_zoomPreviewActive) {
+        QPixmap snapshot = viewport()->grab();
+        if (!snapshot.isNull()) {
+            m_zoomPreviewPixmap = snapshot;
+            m_zoomPreviewOldTransform = viewportTransform();
+            m_zoomPreviewActive = true;
+        }
+    }
+
     scale(factor, factor);
     refreshZoomLabel();
     if (m_eagle)
         m_eagle->update();
+    if (m_zoomPreviewActive && m_zoomPreviewTimer)
+        m_zoomPreviewTimer->start(120);
 }
 
 void FlowCanvasView::zoomBy(double factor)
@@ -302,8 +456,62 @@ void FlowCanvasView::zoomBy(double factor)
     setZoomPercent(target);
 }
 
+void FlowCanvasView::cancelZoomPreview()
+{
+    if (m_zoomPreviewTimer)
+        m_zoomPreviewTimer->stop();
+    if (!m_zoomPreviewActive && m_zoomPreviewPixmap.isNull())
+        return;
+    m_zoomPreviewActive = false;
+    m_zoomPreviewPixmap = QPixmap();
+    m_zoomPreviewOldTransform = QTransform();
+    viewport()->update();
+}
+
+void FlowCanvasView::paintEvent(QPaintEvent *event)
+{
+    // OP-060C：预览生效期间直接用旧视口快照仿射缩放绘制，跳过 QGraphicsView 整帧重绘
+    // （设备缓存随视图比例逐帧失效，整帧重绘实测约 48ms）；静止后由定时器恢复整帧绘制。
+    if (!m_zoomPreviewActive || m_zoomPreviewPixmap.isNull()) {
+        QGraphicsView::paintEvent(event);
+        return;
+    }
+
+    const QTransform newTransform = viewportTransform();
+    const QTransform oldTransform = m_zoomPreviewOldTransform;
+    const double oldScale = oldTransform.m11();
+    const double newScale = newTransform.m11();
+    bool oldInvertible = false;
+    const QTransform oldInverse = oldTransform.inverted(&oldInvertible);
+    const QSize expectedLogical = m_zoomPreviewPixmap.deviceIndependentSize().toSize();
+    if (!oldInvertible || oldScale <= 0.0 || newScale <= 0.0
+        || expectedLogical != viewport()->size()) {
+        // 防御：变换或视口尺寸异常（例如中途 resize）时回退整帧重绘，不留空白/脏像素
+        cancelZoomPreview();
+        QGraphicsView::paintEvent(event);
+        return;
+    }
+
+    QPainter painter(viewport());
+    painter.fillRect(viewport()->rect(), FlowCanvasStyle::canvasBackground());
+
+    // 旧视口左上角对应的场景点，在新变换下映射到新视口坐标，即为快照贴图的新原点；
+    // 缩放比例 ratio = 新比例 / 旧比例，快照整体按其等比放大/缩小。
+    const QPointF oldSceneTopLeft = oldInverse.map(QPointF(0.0, 0.0));
+    const QPointF newTopLeft = newTransform.map(oldSceneTopLeft);
+    const double ratio = newScale / oldScale;
+
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.translate(newTopLeft);
+    painter.scale(ratio, ratio);
+    // drawPixmap(QPointF, QPixmap) 按 pixmap 逻辑尺寸（deviceIndependentSize）绘制，
+    // 避免高 DPI 下 source 矩形单位歧义。
+    painter.drawPixmap(QPointF(0.0, 0.0), m_zoomPreviewPixmap);
+}
+
 void FlowCanvasView::fitToFlow()
 {
+    cancelZoomPreview();
     QGraphicsScene *sc = scene();
     const QRectF bounds = flowBounds(sc);
     if (bounds.isNull())
@@ -354,6 +562,8 @@ void FlowCanvasView::wheelEvent(QWheelEvent *event)
 
 void FlowCanvasView::resizeEvent(QResizeEvent *event)
 {
+    // 视口尺寸变化后旧快照不再铺满视口，直接取消预览走整帧重绘
+    cancelZoomPreview();
     QGraphicsView::resizeEvent(event);
     updateControlsPosition();
     if (m_eagle)

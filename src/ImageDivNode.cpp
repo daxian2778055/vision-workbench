@@ -1,4 +1,5 @@
 #include "ImageDivNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
@@ -29,30 +30,54 @@ void ImageDivNode::run(bool)
         if (!m_inputImage.IsInitialized()) return;
         cv::Mat a = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (a.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像除法：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
         cv::Mat dst;
         if (m_inputData.contains(1) && m_inputData[1] && m_inputData[1]->getHImage().IsInitialized()) {
             cv::Mat b = OpencvUtil::himageToMat(m_inputData[1]->getHImage());
-            if (b.empty() || b.size() != a.size()) {
+            if (b.empty()) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("图像除法：图像2 无法转换为 OpenCV 矩阵");
+                m_params[QStringLiteral("moduleStatus")] = false;
                 m_outputImage.Clear();
                 return;
             }
+            if (b.size() != a.size()) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("图像除法：图像2 尺寸(%1×%2)与输入图像(%3×%4)不一致")
+                        .arg(b.cols).arg(b.rows).arg(a.cols).arg(a.rows);
+                m_params[QStringLiteral("moduleStatus")] = false;
+                m_outputImage.Clear();
+                return;
+            }
+            // 既有口径：第二图 0 像素按 1 处理，不产生除零。
             cv::Mat mask = (b == 0);
             b.setTo(1, mask);
             cv::divide(a, b, dst);
         } else {
             const double v = m_params.value(QStringLiteral("value"), 1.0).toDouble();
             if (qFuzzyIsNull(v)) {
-                m_outputImage.Clear();
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("图像除法：除数不能为 0");
                 m_params[QStringLiteral("moduleStatus")] = false;
+                m_outputImage.Clear();
                 return;
             }
             cv::divide(a, v, dst);
         }
         m_outputImage = OpencvUtil::matToHimage(dst);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("图像除法失败：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
     }
 }

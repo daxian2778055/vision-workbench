@@ -59,6 +59,7 @@
 #include "Port.h"
 #include "Connection.h"
 #include "NodeGraphicsItem.h"
+#include "FlowCanvasStyle.h"
 #include "ProjectManager.h"
 #include "ProjectLoadNotes.h"   // U-34：载入留痕接可见面
 #include "AppDatabase.h"
@@ -9547,6 +9548,31 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
                                           paletteId.toUtf8());
                     }
                     drag->setMimeData(mimeData);
+
+                    // 拖拽幽灵：与画布节点同源绘制的半透明卡片，热点对齐卡片左上角 + 透明边距，
+                    // 让用户拖出工具库时就看到即将落下的模块形态（对标 VisionMaster 4.4）。
+                    NodeBase::NodeType previewType = NodeBase::IMAGE_PROCESSING;
+                    QString previewName = draggedItem->text(0);
+                    bool hasPreview = false;
+                    if (!paletteId.isEmpty())
+                        hasPreview = NodeFactory::resolvePaletteToolId(paletteId, previewType, previewName);
+                    if (!hasPreview) {
+                        const QString rawText = draggedItem->text(0);
+                        QString parsedName;
+                        if (NodeFactory::parseDropMimeText(rawText, previewType, parsedName)) {
+                            previewName = parsedName;
+                            hasPreview = true;
+                        }
+                    }
+                    if (hasPreview) {
+                        const QPixmap dragPixmap = NodeGraphicsItem::renderDragPixmap(
+                            previewName, static_cast<int>(previewType));
+                        if (!dragPixmap.isNull()) {
+                            drag->setPixmap(dragPixmap);
+                            drag->setHotSpot(QPoint(qRound(FlowCanvasStyle::kCardMargin),
+                                                    qRound(FlowCanvasStyle::kCardMargin)));
+                        }
+                    }
                     
                     // 执行拖拽（非阻塞）
                     drag->exec(Qt::CopyAction, Qt::CopyAction);

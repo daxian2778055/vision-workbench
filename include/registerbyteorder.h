@@ -20,6 +20,10 @@
 ///   ABCD = 原序；CDAB = 交换两字；BADC = 字内字节互换；DCBA = 字反转 + 字内互换。
 /// 单寄存器（16 位）时：ABCD/CDAB 原样；BADC/DCBA 字内互换 = 高低字节颠倒。
 namespace RegisterByteOrder {
+// OP-042：读写配置校验共用的合法集合（定义在文件末尾，供前方拆分函数调用）。
+inline bool isValidDataType(const QString &dataType);
+inline bool isValidByteOrder(const QString &byteOrder);
+
 
 /// 把寄存器 16 位字序列按字节序组装成最终原始字节（读路径与服务器写入共用）。
 inline QByteArray assembleRegisterBytes(const QVector<quint16> &values, const QString &byteOrder)
@@ -105,11 +109,17 @@ inline double parseRawToValue(const QByteArray &raw, const QString &dataType, co
 }
 
 /// assembleRegisterBytes 的逆变换：把目标解析值按 dataType/byteOrder 拆成要写入的寄存器字。
-/// 返回 false 表示不支持的数据类型。写回的 words 经 assemble 后再被 parseRawToValue 大端解释必得原值。
+/// 返回 false 表示不支持的数据类型、非法 byteOrder 或非有限值。写回的 words 经 assemble 后再被 parseRawToValue 大端解释必得原值。
 inline bool disassembleValueToWords(double value, const QString &dataType, const QString &byteOrder,
                                     QVector<quint16> &outWords)
 {
     outWords.clear();
+    // OP-042：byteOrder 仅允许 ABCD/CDAB/BADC/DCBA；非法字节序与非有限值属于配置错误，
+    // 禁止静默按 ABCD/DCBA 编码写出看似正常的寄存器字。
+    if (!isValidByteOrder(byteOrder) || !isValidDataType(dataType))
+        return false;
+    if (!std::isfinite(value))
+        return false;
     auto bswap = [](quint16 v) -> quint16 {
         return quint16(((v & 0xFF) << 8) | ((v >> 8) & 0xFF));
     };
@@ -184,15 +194,32 @@ inline bool valueMatches(double expected, double actual, const QString &dataType
     return std::fabs(expected - actual) < 1e-9;
 }
 
+/// OP-042：寄存器数据类型/字节序的合法集合只此一处定义，读写配置校验共用。
+inline bool isValidDataType(const QString &dataType)
+{
+    return dataType == QStringLiteral("int16") || dataType == QStringLiteral("uint16")
+        || dataType == QStringLiteral("int32") || dataType == QStringLiteral("uint32")
+        || dataType == QStringLiteral("float");
+}
+
+inline bool isValidByteOrder(const QString &byteOrder)
+{
+    return byteOrder == QStringLiteral("ABCD") || byteOrder == QStringLiteral("CDAB")
+        || byteOrder == QStringLiteral("BADC") || byteOrder == QStringLiteral("DCBA");
+}
+
 /// 单个值占用的寄存器字数（16 位 1 字；32 位 2 字）。
 /// M-4：宽度判定只能有这一处实现——此前"回读字数"在 Modbus/PLC 各写一份 wide 判定，
 /// 与 disassembleValueToWords 内部的分支共三份，日后支持 double 必漏改。
+/// OP-042：未知类型返回 0，不再静默按 1 字处理。
 inline int wordCountForType(const QString &dataType)
 {
     if (dataType == QStringLiteral("int32") || dataType == QStringLiteral("uint32")
         || dataType == QStringLiteral("float"))
         return 2;
-    return 1;
+    if (dataType == QStringLiteral("int16") || dataType == QStringLiteral("uint16"))
+        return 1;
+    return 0;
 }
 
 } // namespace RegisterByteOrder

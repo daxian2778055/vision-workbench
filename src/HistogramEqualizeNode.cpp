@@ -29,7 +29,17 @@ void HistogramEqualizeNode::run(bool /*autoSwitch*/)
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);
         if (mat.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("直方图均衡：输入图像无法转换为 OpenCV 矩阵");
             m_params["moduleStatus"] = false;
+            return;
+        }
+        // cv::equalizeHist 只接受 CV_8UC1；提前用统一口径给出可读建议，避免落入 OpenCV 断言文本。
+        QString depthWhy;
+        if (!OpencvUtil::requireGray8(mat, &depthWhy)) {
+            m_params[QStringLiteral("lastError")] = depthWhy;
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
             return;
         }
         if (mat.channels() == 3)
@@ -45,6 +55,13 @@ void HistogramEqualizeNode::run(bool /*autoSwitch*/)
             const QRectF box = QRectF(roi.p1, roi.p2).normalized();
             if (box.width() > 1.0 && box.height() > 1.0)
                 roiRect = cv::Rect(int(box.x()), int(box.y()), int(box.width()), int(box.height()));
+        }
+        QString roiWhy;
+        if (!OpencvUtil::roiOverlapsImage(mat.size(), roiRect, &roiWhy)) {
+            m_params[QStringLiteral("lastError")] = roiWhy;
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            return;
         }
         cv::Mat allowed = OpencvUtil::allowedMask(mat.size(), roiRect, editMask());
         OpencvUtil::keepOriginalOutside(processed, mat, allowed);

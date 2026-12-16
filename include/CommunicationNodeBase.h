@@ -198,6 +198,10 @@ protected:
  std::atomic<quint64> m_connectionGeneration{0};
  bool m_handlingSend = false;   // 节点线程私有：nullptr 也是合法的冻结 key
  void noteSendWriteFailure(const QString &why);
+    /// OP-042 发送拒绝分类：配置/参数错误（地址越界、存储区/类型/字节序不支持、
+    /// 编码失败、寄存器未登记）必须显式上报 lastError + communicationError，
+    /// 但不得计入通信失败桶；通信失败桶只统计运行期链路/发送/回执/超时拒绝。
+    void noteSendConfigurationError(const QString &why);
     CommType m_commType;
     /// 连接态由节点所属线程写、执行线程可读：用原子避免跨线程数据竞争，
     /// 让 CommunicationManager::sendData 能复核实时状态而不只读缓存快照。

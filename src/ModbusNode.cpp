@@ -307,22 +307,32 @@ void ModbusNode::syncServerRegisters()
 {
     if (!m_modbusServer) return;
 
-    // 将每个寄存器写入服务器数据单元（Hold 寄存器）。
-    // S7：宽类型（int32/uint32/float）必须按 dataType/byteOrder 拆成 2 个字写两个连续地址。
-    // 旧实现只写单寄存器（4 字节值塞进一个"伪地址"）：高字丢失、值被截断，且数据区上限不覆盖
-    // addr+1，客户端按宽类型读 2 个寄存器会被服务器判非法地址（读回 0/异常）。
+    // 将每个寄存器写入服务器数据单元（Hold 寄存器），宽类型按 dataType/byteOrder 拆两字。
+    // OP-042：非法地址、非法数据类型/字节序、宽类型越界都属于配置错误：
+    // 显式上报 lastError + communicationError，整条跳过且不进入通信失败桶。
     for (const auto &r : m_registers) {
-        if (r.address < 0 || r.address > 65535) continue;
+        if (r.address < 0 || r.address > 65535) {
+            noteSendConfigurationError(QStringLiteral(
+                "Modbus服务器寄存器配置错误：地址 %1 超出范围（0~65535），已跳过").arg(r.address));
+            continue;
+        }
         QVector<quint16> words;
         if (!RegisterByteOrder::disassembleValueToWords(r.currentValue, r.dataType, r.byteOrder, words)
             || words.isEmpty()) {
+            noteSendConfigurationError(QStringLiteral(
+                "Modbus服务器寄存器配置错误(地址%1)：数据类型/字节序不受支持或数值无法编码，已跳过")
+                .arg(r.address));
+            continue;
+        }
+        if (r.address + words.size() - 1 > 65535) {
+            noteSendConfigurationError(QStringLiteral(
+                "Modbus服务器寄存器配置错误(地址%1，宽度%2)：写回超出 65535，已整条跳过")
+                .arg(r.address).arg(words.size()));
             continue;
         }
         for (int i = 0; i < words.size(); ++i) {
-            const int addr = r.address + i;
-            if (addr < 0 || addr > 65535) break;
             m_modbusServer->setData(QModbusDataUnit::HoldingRegisters,
-                                    static_cast<quint16>(addr), words[i]);
+                                    static_cast<quint16>(r.address + i), words[i]);
         }
     }
 }
@@ -345,12 +355,17 @@ bool ModbusNode::setLocalRegisterValue(int address, double value)
         if (r.address == address) { dataType = r.dataType; byteOrder = r.byteOrder; break; }
     }
     QVector<quint16> words;
-    if (!RegisterByteOrder::disassembleValueToWords(value, dataType, byteOrder, words))
+    if (!RegisterByteOrder::disassembleValueToWords(value, dataType, byteOrder, words)
+        || words.isEmpty()) {
+        noteSendConfigurationError(QStringLiteral(
+            "Modbus寄存器配置错误(地址%1)：数据类型/字节序不受支持或数值无法编码")
+            .arg(address));
         return false;
-    if (words.isEmpty() || address < 0 || address + words.size() - 1 > 65535) {
+    }
+    if (address < 0 || address + words.size() - 1 > 65535) {
         // D 复核：32 位宽类型写在 65535 时第二字 static_cast<quint16>(65536)=0，
-        // 会把高字写进保持寄存器 0。与 syncServerRegisters 同一边界口径，越界直接拒写。
-        noteSendWriteFailure(
+        // 会把高字写进保持寄存器 0。越界属于配置错误：显式上报，不混入通信失败桶。
+        noteSendConfigurationError(
             QStringLiteral("Modbus寄存器地址越界(地址%1，宽度%2)").arg(address).arg(words.size()));
         return false;
     }
@@ -387,7 +402,8 @@ bool ModbusNode::setLocalCoilValue(int address, bool on)
 {
     if (m_role == MODBUS_SERVER && m_modbusServer) {
         if (address < 0 || address > 65535) {
-            recordSendFailure(currentSendToken());
+            noteSendConfigurationError(
+                QStringLiteral("Modbus线圈地址越界(地址%1)").arg(address));
             return false;
         }
         return m_modbusServer->setData(QModbusDataUnit::Coils,
@@ -400,12 +416,14 @@ bool ModbusNode::setLocalCoilValue(int address, bool on)
 
 bool ModbusNode::writeCoil(int address, bool on)
 {
-    // 与寄存器写同口径：同步拒绝也按当前发起上下文记账；异步路径复用同一 token。
-    const vfp::domain::SendToken requestToken = currentSendToken();
+    // OP-042：地址越界是配置错误，显式上报但不计入通信失败桶；
+    // 运行期通信拒绝按当前发起上下文记账，异步路径复用同一 token。
     if (address < 0 || address > 65535) {
-        recordSendFailure(requestToken);
+        noteSendConfigurationError(
+            QStringLiteral("Modbus线圈地址越界(地址%1)").arg(address));
         return false;
     }
+    const vfp::domain::SendToken requestToken = currentSendToken();
     if (!m_connected || !m_modbus) {
         recordSendFailure(requestToken);
         return false;
@@ -637,7 +655,20 @@ int ModbusNode::syncRegistersNow()
     for (int idx = 0; idx < m_registers.size(); ++idx) {
         const auto &reg = m_registers[idx];
         if (!reg.enabled) continue;
+        if (!RegisterByteOrder::isValidDataType(reg.dataType)
+            || !RegisterByteOrder::isValidByteOrder(reg.byteOrder)) {
+            reportReadFailure(QStringLiteral(
+                "Modbus寄存器配置错误(地址%1)：数据类型/字节序不受支持（%2/%3）")
+                .arg(reg.address).arg(reg.dataType, reg.byteOrder));
+            continue;
+        }
         const int wordCount = RegisterByteOrder::wordCountForType(reg.dataType);
+        if (wordCount <= 0 || reg.address < 0 || reg.address + wordCount - 1 > 65535) {
+            reportReadFailure(QStringLiteral(
+                "Modbus读地址配置错误(地址%1，宽度%2)：超出 0~65535")
+                .arg(reg.address).arg(wordCount));
+            continue;
+        }
         PendingRead pr;
         pr.requestId = ++m_nextReadRequestId;
         pr.slaveAddr = slaveAddress;
@@ -682,12 +713,22 @@ void ModbusNode::onPollTimeout()
         const auto &reg = m_registers[idx];
         if (!reg.enabled) continue;
 
-        int byteCount = 2;
-        if (reg.dataType == QStringLiteral("int32") || reg.dataType == QStringLiteral("uint32")
-            || reg.dataType == QStringLiteral("float"))
-            byteCount = 4;
-
-        int regCount = byteCount / 2; // 每个寄存器 2 字节
+        if (!RegisterByteOrder::isValidDataType(reg.dataType)
+            || !RegisterByteOrder::isValidByteOrder(reg.byteOrder)) {
+            reportReadFailure(QStringLiteral(
+                "Modbus寄存器配置错误(地址%1)：数据类型/字节序不受支持（%2/%3）")
+                .arg(reg.address).arg(reg.dataType, reg.byteOrder));
+            m_currentRegIdx = (idx + 1) % m_registers.size();
+            continue;
+        }
+        const int regCount = RegisterByteOrder::wordCountForType(reg.dataType); // 每个寄存器 2 字节
+        if (regCount <= 0 || reg.address < 0 || reg.address + regCount - 1 > 65535) {
+            reportReadFailure(QStringLiteral(
+                "Modbus读地址配置错误(地址%1，宽度%2)：超出 0~65535")
+                .arg(reg.address).arg(regCount));
+            m_currentRegIdx = (idx + 1) % m_registers.size();
+            continue;
+        }
 
         // 从站号唯一来源：参数表（本轮取一次，保证同一批读用同一个从站号）
         const int slaveAddress = getParam(QStringLiteral("slaveAddress")).toInt();
@@ -862,11 +903,14 @@ bool ModbusNode::writeRegister(int address, double value)
         if (r.address == address) { dataType = r.dataType; byteOrder = r.byteOrder; break; }
     }
     QVector<quint16> words;
-    if (!RegisterByteOrder::disassembleValueToWords(value, dataType, byteOrder, words) || words.isEmpty())
+    if (!RegisterByteOrder::disassembleValueToWords(value, dataType, byteOrder, words) || words.isEmpty()) {
+        noteSendConfigurationError(QStringLiteral(
+            "Modbus寄存器配置错误(地址%1)：数据类型/字节序不受支持或数值无法编码").arg(address));
         return false;
+    }
     if (address < 0 || address + words.size() - 1 > 65535) {
-        noteSendWriteFailure(
-            QStringLiteral("Modbus写寄存器地址越界(地址%1，宽度%2)").arg(address).arg(words.size()));
+        noteSendConfigurationError(
+            QStringLiteral("Modbus寄存器地址越界(地址%1，宽度%2)").arg(address).arg(words.size()));
         return false;
     }
     if (!m_connected || !m_modbus) {

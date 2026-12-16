@@ -49,6 +49,7 @@ private slots:
     void testTwoCallersIsolation();
     void testSharedUpstreamTwoCallersConvergeInPlanMode();
     void testValidNestedSubFlowsExecuteAndRecompute();
+    void testNestedLoopSubFlowReadsEnclosingLoopIterations();
     void testRecursionRejected();
     void testRecursionRejectedInLocalExecution();
     void testDeepNestingRejected();
@@ -1767,6 +1768,123 @@ void SubFlowTest::testLoopBodyOverlapIsReportedBroken()
     QVERIFY2(hasBroken,
              qPrintable(QStringLiteral("出入口落在循环体里时没有报定义损坏（P3-8）：%1")
                             .arg(r.errors.join(QStringLiteral(" | ")))));
+}
+
+void SubFlowTest::testNestedLoopSubFlowReadsEnclosingLoopIterations()
+{
+    // OP-032 未覆盖组合：外层 Loop -> 子流程 A -> 内层 Loop -> 子流程 B -> 成员公式，
+    // 成员同时读取外层 Loop.iteration 与内层 Loop.iteration；验证四层嵌套的调度次数、
+    // 跨层文本引用与第二/三轮内层 loopCount 变化后的独立真值。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *outerLoop = addNodeById(&scene, QStringLiteral("LoopNode"), QPointF(0, 0));
+        NodeBase *outerCaller = addCaller(&scene, QStringLiteral("外层嵌套"), QPointF(240, 0));
+        NodeBase *sink = addDelay(&scene, QPointF(480, 0));
+        QVERIFY(outerLoop && outerCaller && sink);
+        outerLoop->setParam(QStringLiteral("loopCount"), 2);
+        outerLoop->setInputData(0, makeTestImage());
+        connectNodes(&scene, outerLoop, outerCaller);
+        connectNodes(&scene, outerCaller, sink);
+
+        // 最内层子流程 B：单成员公式，同时引用外层与内层循环 iteration。
+        NodeBase *innerFormula = addFormula(
+            &scene, QStringLiteral("0"), QPointF(0, 520));
+        NodeBase *innerSink = addFormula(
+            &scene, QStringLiteral("p0 + 100"), QPointF(220, 520));
+        QVERIFY(innerFormula && innerSink);
+        connectNodes(&scene, innerFormula, innerSink);
+        QString definitionError;
+
+        // A 的成员：入口公式（读外层 iteration）、内层 Loop(2)、调用 B 的调用点。
+        NodeBase *entry = addFormula(&scene, QStringLiteral("0"), QPointF(0, 240));
+        NodeBase *innerLoop = addNodeById(&scene, QStringLiteral("LoopNode"), QPointF(180, 240));
+        NodeBase *innerCaller = addCaller(&scene, QStringLiteral("最内层"), QPointF(360, 240));
+        QVERIFY(entry && innerLoop && innerCaller);
+        innerLoop->setParam(QStringLiteral("loopCount"), 2);
+        entry->setParam(QStringLiteral("expression"),
+                        QStringLiteral("{%1.iteration}").arg(outerLoop->moduleId()));
+        innerFormula->setParam(
+            QStringLiteral("expression"),
+            QStringLiteral("{%1.iteration} * 10 + {%2.iteration}")
+                .arg(outerLoop->moduleId())
+                .arg(innerLoop->moduleId()));
+        connectNodes(&scene, entry, innerLoop);
+        connectNodes(&scene, innerLoop, innerCaller);
+
+        selectOnly(&scene, { innerFormula, innerSink });
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("最内层"), &definitionError),
+                 qPrintable(definitionError));
+        selectOnly(&scene, { entry, innerLoop, innerCaller });
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("外层嵌套"), &definitionError),
+                 qPrintable(definitionError));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowName(QStringLiteral("NestedLoopSubFlowIterations"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(planDriven);
+        exec->setStatsLogIntervalMs(0);
+        exec->setFlowScene(&scene);
+
+        QStringList errors;
+        QHash<NodeBase *, int> runs;
+        QHash<NodeBase *, int> skipsAfterRun;
+        QList<double> innerValues;
+        QObject::connect(exec, &FlowExecutor::executionError, exec,
+                         [&errors](const QString &message) { errors << message; },
+                         Qt::DirectConnection);
+        QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                         [&](QPointer<NodeBase> node, bool ok, quint64) {
+                             if (!ok || !node)
+                                 return;
+                             ++runs[node.data()];
+                             if (node == innerSink)
+                                 innerValues.append(readOutNumber(innerSink));
+                         }, Qt::DirectConnection);
+        QObject::connect(exec, &FlowExecutor::nodeSkipped, exec,
+                         [&](QPointer<NodeBase> node, const QString &, quint64) {
+                             if (node && runs.value(node.data()) > 0)
+                                 ++skipsAfterRun[node.data()];
+                         }, Qt::DirectConnection);
+
+        const auto runRound = [&] {
+            exec->startExecution();
+            QVERIFY2(exec->wait(15000), "四层嵌套子流程未在时限内结束");
+            QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("\n"))));
+        };
+
+        runRound();
+        QCOMPARE(runs.value(outerCaller), 2);
+        QCOMPARE(runs.value(entry), 2);
+        QCOMPARE(runs.value(innerCaller), 4);
+        QCOMPARE(runs.value(innerFormula), 4);
+        QCOMPARE(runs.value(innerSink), 4);
+        QCOMPARE(runs.value(sink), 2);
+        QCOMPARE(innerValues, (QList<double>{111.0, 112.0, 121.0, 122.0}));
+        QCOMPARE(skipsAfterRun.value(innerCaller), 0);
+        QCOMPARE(skipsAfterRun.value(innerFormula), 0);
+        QCOMPARE(skipsAfterRun.value(innerSink), 0);
+        QCOMPARE(skipsAfterRun.value(entry), 0);
+
+        // 第二轮把内层循环次数改为 3：2 外层 × 3 内层，值必须按当前配置独立复算。
+        innerLoop->setParam(QStringLiteral("loopCount"), 3);
+        runs.clear();
+        skipsAfterRun.clear();
+        innerValues.clear();
+        errors.clear();
+        runRound();
+        QCOMPARE(runs.value(outerCaller), 2);
+        QCOMPARE(runs.value(entry), 2);
+        QCOMPARE(runs.value(innerCaller), 6);
+        QCOMPARE(runs.value(innerFormula), 6);
+        QCOMPARE(runs.value(innerSink), 6);
+        QCOMPARE(runs.value(sink), 2);
+        QCOMPARE(innerValues, (QList<double>{111.0, 112.0, 113.0, 121.0, 122.0, 123.0}));
+        QCOMPARE(skipsAfterRun.value(innerFormula), 0);
+        QCOMPARE(skipsAfterRun.value(innerSink), 0);
+
+        exec->setFlowScene(nullptr);
+    }
 }
 
 QTEST_MAIN(SubFlowTest)

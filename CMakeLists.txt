@@ -1182,6 +1182,15 @@ if(MSVC)
     vfp_configure_gui_test(FlowSnippetTest)
 endif()
 
+# 画布视觉与交互纵切（VM4.4 对标）：三次贝塞尔连线/箭头/命中区、节点卡片与拖拽幽灵、
+# 工具拖入落点预览/对齐吸附/自动连线、端口磁吸释放与取消
+if(MSVC)
+    add_executable(flow_canvas_test tests/flow_canvas_test.cpp)
+    target_link_libraries(flow_canvas_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME FlowCanvasTest TARGET flow_canvas_test)
+    vfp_configure_gui_test(FlowCanvasTest)
+endif()
+
 # 运行期子流程（FR15.10）：定义校验 / extras 往返 / 内联执行次数 / 双调用点隔离 / 递归与未定义拒绝
 if(MSVC)
     add_executable(subflow_test tests/subflow_test.cpp)
