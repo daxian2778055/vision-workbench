@@ -45,6 +45,7 @@ private slots:
     void testLocalExecutionSchedulesLoopBodyOncePerIteration();
     void testLocalExecutionInsideSubFlowLoopUsesInternalDependencies();
     void testSubFlowConditionalBranchesStayInactiveAcrossRunsAndLocalExecution();
+    void testSubFlowCallInsideConditionalBranchWithinLoop();
     void testTwoCallersIsolation();
     void testSharedUpstreamTwoCallersConvergeInPlanMode();
     void testValidNestedSubFlowsExecuteAndRecompute();
@@ -1263,6 +1264,113 @@ void SubFlowTest::testSubFlowConditionalBranchesStayInactiveAcrossRunsAndLocalEx
         exec->executeUpTo(merge);
         verifySelected(true, QStringLiteral("成员 executeUpTo(merge) 计划后端=%1").arg(planDriven));
 
+        exec->setFlowScene(nullptr);
+    }
+}
+
+void SubFlowTest::testSubFlowCallInsideConditionalBranchWithinLoop()
+{
+    // 组合：外层 Loop(2) → 主图 ConditionNode → TRUE/FALSE 各一个调用点，两个调用点
+    // 共享同一子流程定义；成员 m1 通过文本引用读取外层 Loop.iteration，m2 消费 m1。
+    // 这条与 testLoopDrivenReferencesInsideConditionalSubFlow 互补：那条的条件在子流程
+    // 内部，这里分支决定的是调用点本身是否激活。
+    // 每轮恰好一个调用点激活：调用点每迭代 1 次、成员每迭代恰 1 次（不得因两个调用点
+    // 重复调度），未激活调用点被跳过且输出不得沿用上一轮。
+    for (const bool planDriven : {false, true}) {
+        FlowScene scene;
+        NodeBase *loop = addNodeById(&scene, QStringLiteral("LoopNode"), QPointF(0, 0));
+        NodeBase *condition = addNodeById(&scene, QStringLiteral("ConditionNode"),
+                                          QPointF(220, 0));
+        NodeBase *trueCaller = addCaller(&scene, QStringLiteral("分支迭代"), QPointF(440, 0));
+        NodeBase *falseCaller = addCaller(&scene, QStringLiteral("分支迭代"), QPointF(440, 220));
+        NodeBase *m1 = addFormula(&scene, QStringLiteral("0"), QPointF(0, 220));
+        NodeBase *m2 = addFormula(&scene, QStringLiteral("p0 + 100"), QPointF(220, 220));
+        QVERIFY(loop && condition && trueCaller && falseCaller && m1 && m2);
+        loop->setParam(QStringLiteral("loopCount"), 2);
+        loop->setInputData(0, makeTestImage());
+        condition->setParam(QStringLiteral("condition"), true);
+        m1->setParam(QStringLiteral("expression"),
+                     QStringLiteral("{%1.iteration}").arg(loop->moduleId()));
+        QVERIFY(scene.createConnection(loop->outputPorts().first(),
+                                       condition->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(condition->outputPorts().value(1),
+                                       trueCaller->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(condition->outputPorts().value(2),
+                                       falseCaller->inputPorts().first(), true));
+        QVERIFY(scene.createConnection(m1->outputPorts().first(),
+                                       m2->inputPorts().first(), true));
+        selectOnly(&scene, { m1, m2 });
+        QString definitionError;
+        QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("分支迭代"), &definitionError),
+                 qPrintable(definitionError));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = token->executor();
+        exec->setFlowName(QStringLiteral("SubFlowInConditionalWithinLoop"));
+        exec->setFlowMode(FlowMode::SoftwareTrigger);
+        exec->setPlanDrivenEnabled(planDriven);
+        exec->setStatsLogIntervalMs(0);
+        exec->setFlowScene(&scene);
+        QStringList errors;
+        QObject::connect(exec, &FlowExecutor::executionError, exec,
+                         [&errors](const QString &message) { errors << message; },
+                         Qt::DirectConnection);
+        QHash<NodeBase *, int> runs;
+        QHash<NodeBase *, int> branchSkips;
+        QList<double> entryValues;
+        QObject::connect(exec, &FlowExecutor::nodeExecuted, exec,
+                         [&](QPointer<NodeBase> node, bool ok, quint64) {
+                             if (!ok || !node)
+                                 return;
+                             ++runs[node.data()];
+                             if (node == m1)
+                                 entryValues.append(readOutNumber(m1));
+                         }, Qt::DirectConnection);
+        QObject::connect(exec, &FlowExecutor::nodeSkipped, exec,
+                         [&](QPointer<NodeBase> node, const QString &reason, quint64) {
+                             if (node && reason == QStringLiteral("分支未激活"))
+                                 ++branchSkips[node.data()];
+                         }, Qt::DirectConnection);
+
+        const auto runRound = [&] {
+            exec->startExecution();
+            QVERIFY2(exec->wait(15000), "分支内子流程未在时限内结束");
+            QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("\n"))));
+        };
+        const auto resetCounters = [&] {
+            runs.clear();
+            branchSkips.clear();
+            entryValues.clear();
+            errors.clear();
+        };
+
+        runRound();
+        QCOMPARE(runs.value(trueCaller), 2);   // 2 次迭代 ⇒ 激活调用点每迭代一次
+        QCOMPARE(runs.value(falseCaller), 0);
+        QCOMPARE(branchSkips.value(falseCaller), 2);
+        QCOMPARE(runs.value(m1), 2);            // 成员每迭代恰一次，不因两个调用点翻倍
+        QCOMPARE(runs.value(m2), 2);
+        QCOMPARE(entryValues.size(), 2);
+        QCOMPARE(entryValues.value(0), 1.0);
+        QCOMPARE(entryValues.value(1), 2.0);
+        QVERIFY2(qAbs(readOutNumber(m2) - 102.0) < 1e-9,
+                 qPrintable(QStringLiteral("第二次迭代 m2=%1，期望 102（2+100）")
+                                .arg(readOutNumber(m2), 0, 'f', 6)));
+
+        // 第二轮切 FALSE：另一调用点接管，成员仍每迭代一次；旧调用点输出不得沿用。
+        condition->setParam(QStringLiteral("condition"), false);
+        resetCounters();
+        runRound();
+        QCOMPARE(runs.value(trueCaller), 0);
+        QCOMPARE(branchSkips.value(trueCaller), 2);
+        QCOMPARE(runs.value(falseCaller), 2);
+        QCOMPARE(runs.value(m1), 2);
+        QCOMPARE(runs.value(m2), 2);
+        QCOMPARE(entryValues.size(), 2);
+        QCOMPARE(entryValues.value(0), 1.0);
+        QCOMPARE(entryValues.value(1), 2.0);
+        QVERIFY2(!trueCaller->getOutputData(0), "未选支路的调用点不得保留上一轮输出");
+        QVERIFY2(falseCaller->getOutputData(0), "接管支路的调用点应有本轮输出");
         exec->setFlowScene(nullptr);
     }
 }

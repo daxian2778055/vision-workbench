@@ -15,6 +15,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QComboBox>
+#include <QCompleter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QProcess>
@@ -37,6 +38,16 @@ void appendCappedOutput(QByteArray &dst, const QByteArray &chunk)
     const qint64 room = kMaxScriptOutputBytes - dst.size();
     if (room > 0)
         dst.append(chunk.left(static_cast<int>(qMin<qint64>(room, chunk.size()))));
+}
+
+/// 语言输入提供 Python/Lua 候选，但旧工程可能含未知值、空值。
+/// 未知值必须原样显示并由执行期明确拒绝，不能因候选匹配失败而静默改成 Python。
+void setLanguageEditValue(QLineEdit *edit, const QString &language)
+{
+    if (!edit)
+        return;
+    const QSignalBlocker blocker(edit);
+    edit->setText(language);
 }
 
 } // namespace
@@ -73,6 +84,18 @@ void ScriptNode::init()
     );
     m_params[QStringLiteral("scriptArgs")] = QStringList();
     m_params[QStringLiteral("lastOutput")] = QString();
+
+    // language 不登记为 Enum：旧工程可能含未知/已停用语言，枚举归一化若回退
+    // Python 会改变实际执行语义。String 只描述配置和推进版本，执行期仍由
+    // ScriptSecurityPolicy 与 Python/Lua 分派明确拒绝未知语言。
+    registerParam(makeStringParam(QStringLiteral("language"), QStringLiteral("Python"),
+                                  QStringLiteral("脚本语言")));
+    ParamSpec contentSpec;
+    contentSpec.name = QStringLiteral("scriptContent");
+    contentSpec.type = ParamType::MultiLine;
+    contentSpec.defaultValue = getParam(QStringLiteral("scriptContent")).toString();
+    contentSpec.label = QStringLiteral("脚本内容");
+    registerParam(contentSpec);
 }
 
 void ScriptNode::run(bool /*autoSwitch*/)
@@ -547,17 +570,22 @@ QWidget *ScriptNode::createParamPanel()
         policy.save();
     });
 
-    // Language selection
-    auto *langCombo = new QComboBox();
-    langCombo->setObjectName(QStringLiteral("scriptLanguage"));
-    langCombo->addItem(QStringLiteral("Python"));
-    langCombo->addItem(QStringLiteral("Lua"));
-    langCombo->setCurrentText(m_params.value(QStringLiteral("language")).toString());
-    connect(langCombo, &QComboBox::currentTextChanged, this, [this](const QString &lang) {
+    // Language selection：String 参数的刷新器按契约查找 QLineEdit；
+    // 候选只作为补全提示，未知语言仍必须原样保留（执行期由策略明确拒绝）。
+    auto *langEdit = new QLineEdit();
+    langEdit->setObjectName(QStringLiteral("language"));
+    langEdit->setPlaceholderText(QStringLiteral("Python / Lua"));
+    auto *langCompleter = new QCompleter(
+        {QStringLiteral("Python"), QStringLiteral("Lua")}, langEdit);
+    langCompleter->setCaseSensitivity(Qt::CaseInsensitive);
+    langCompleter->setCompletionMode(QCompleter::PopupCompletion);
+    langEdit->setCompleter(langCompleter);
+    langEdit->setText(m_params.value(QStringLiteral("language")).toString());
+    connect(langEdit, &QLineEdit::textChanged, this, [this](const QString &lang) {
         setParam(QStringLiteral("language"), lang);
     });
     layout->addWidget(new QLabel(QStringLiteral("\u8BED\u8A00:")));
-    layout->addWidget(langCombo);
+    layout->addWidget(langEdit);
 
     // Script editor
     auto *scriptEdit = new QPlainTextEdit();
@@ -592,9 +620,8 @@ void ScriptNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
 
-    if (auto *w = panel->findChild<QComboBox *>(QStringLiteral("scriptLanguage"))) {
-        QSignalBlocker b(w);
-        w->setCurrentText(m_params.value(QStringLiteral("language")).toString());
+    if (auto *w = panel->findChild<QLineEdit *>(QStringLiteral("language"))) {
+        setLanguageEditValue(w, m_params.value(QStringLiteral("language")).toString());
     }
     if (auto *w = panel->findChild<QPlainTextEdit *>(QStringLiteral("scriptContent"))) {
         QSignalBlocker b(w);
@@ -621,7 +648,14 @@ QJsonObject ScriptNode::toJson() const
 
 void ScriptNode::fromJson(const QJsonObject &json)
 {
-    HalconNode::fromJson(json);
+    HalconNode::fromJson(json);   // 新格式由 params 恢复 language/scriptContent/scriptArgs
+
+    // 兼容更早的顶层键方案。旧实现无条件读取并在缺键时清空三个值；
+    // 但只要存在 params 段，就必须以它为唯一来源，不能让同时写出的顶层
+    // 兼容镜像覆盖 params 中的新值（与其它已迁移节点同一优先级）。
+    if (json.contains(QStringLiteral("params")))
+        return;
+
     setParam(QStringLiteral("language"), json[QStringLiteral("language")].toString());
     setParam(QStringLiteral("scriptContent"), json[QStringLiteral("scriptContent")].toString());
     QStringList args;

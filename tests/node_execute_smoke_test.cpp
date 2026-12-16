@@ -34,8 +34,11 @@
 #include "AppDatabase.h"     // P1：「数据记录」算子真写库，本套件得给它一条可用的连接
 #include "FlowExecutor.h"    // r19 P1-1：落库失败兜底（spillBatchToDisk）的腿
 #include "RecordNode.h"
+#include "ProtocolParseNode.h"
 #include <QDateTime>
 #include <QTemporaryDir>
+#include <QLabel>
+#include <QPushButton>
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -699,6 +702,335 @@ private slots:
                             + staleOutput.join(QStringLiteral(", "))));
         QVERIFY2(checked == kW2GuardedNodeIds.size(),
                  qPrintable(QStringLiteral("覆盖面缩水：%1/%2").arg(checked).arg(kW2GuardedNodeIds.size())));
+    }
+
+    void protocolParseRejectsMissingOrNonNumericFields()
+    {
+        const auto makeFields = [](const QString &type, int index) {
+            return QVariantList{QVariantMap{{QStringLiteral("name"), QStringLiteral("value")},
+                                             {QStringLiteral("type"), type},
+                                             {QStringLiteral("index"), index}}};
+        };
+        const auto feed = [](ProtocolParseNode &node, const QString &text) {
+            node.setInputData(0, QSharedPointer<DataObject>::create(
+                DataObject::DataType::String, QVariant(text)));
+        };
+
+        {
+            ProtocolParseNode node;
+            node.init();
+            node.setParam(QStringLiteral("fieldDefs"), makeFields(QStringLiteral("int"), 0));
+            feed(node, QStringLiteral("12"));
+            QVERIFY2(node.execute(), "合法 int 字段必须继续成功");
+            const auto output = node.getOutputData(0);
+            QVERIFY(output);
+            const QJsonObject json = QJsonDocument::fromJson(output->getData().toString().toUtf8()).object();
+            QCOMPARE(json.value(QStringLiteral("value")).toInt(), 12);
+        }
+        {
+            ProtocolParseNode node;
+            node.init();
+            node.setParam(QStringLiteral("fieldDefs"), makeFields(QStringLiteral("float"), 0));
+            feed(node, QStringLiteral("not-a-number"));
+            QVERIFY2(!node.execute(), "float 文本不可解析时不得输出 0.0 并判成功");
+            QVERIFY(!node.getParam(QStringLiteral("moduleStatus")).toBool());
+            QVERIFY(!node.getParam(QStringLiteral("lastError")).toString().isEmpty());
+            QVERIFY(!node.getOutputData(0));
+        }
+        {
+            ProtocolParseNode node;
+            node.init();
+            node.setParam(QStringLiteral("fieldDefs"), makeFields(QStringLiteral("int"), 2));
+            feed(node, QStringLiteral("12,34"));
+            QVERIFY2(!node.execute(), "字段索引越界时不得补 0 并判成功");
+            QVERIFY(!node.getOutputData(0));
+        }
+        {
+            const QVariantList fields{
+                QVariantMap{{QStringLiteral("name"), QStringLiteral("n")},
+                            {QStringLiteral("type"), QStringLiteral("int")},
+                            {QStringLiteral("index"), 0}},
+                QVariantMap{{QStringLiteral("name"), QStringLiteral("text")},
+                            {QStringLiteral("type"), QStringLiteral("string")},
+                            {QStringLiteral("index"), 1}}};
+            ProtocolParseNode node;
+            node.init();
+            node.setParam(QStringLiteral("delimiter"), QStringLiteral(";"));
+            node.setParam(QStringLiteral("fieldDefs"), fields);
+            feed(node, QStringLiteral("7;OK"));
+            QVERIFY2(node.execute(), "正常 int+string 组合必须继续成功");
+            const auto output = node.getOutputData(0);
+            QVERIFY(output);
+            const QJsonObject json = QJsonDocument::fromJson(output->getData().toString().toUtf8()).object();
+            QCOMPARE(json.value(QStringLiteral("n")).toInt(), 7);
+            QCOMPARE(json.value(QStringLiteral("text")).toString(), QStringLiteral("OK"));
+
+            // 同一配置下，int 字段坏值不得被跳过之后仍发布正常 string 字段。
+            feed(node, QStringLiteral("bad;OK"));
+            QVERIFY2(!node.execute(), "任一已声明字段失败时整轮必须失败");
+            QVERIFY(!node.getOutputData(0));
+            QVERIFY(node.getParam(QStringLiteral("lastError")).toString().contains(
+                QStringLiteral("整数字段")));
+        }
+    }
+
+    void protocolParseRejectsDuplicateFieldNames()
+    {
+        ProtocolParseNode node;
+        node.init();
+        node.setParam(QStringLiteral("fieldDefs"), QVariantList{
+            QVariantMap{{QStringLiteral("name"), QStringLiteral("x")},
+                        {QStringLiteral("type"), QStringLiteral("string")},
+                        {QStringLiteral("index"), 0}},
+            QVariantMap{{QStringLiteral("name"), QStringLiteral("x")},
+                        {QStringLiteral("type"), QStringLiteral("string")},
+                        {QStringLiteral("index"), 1}}});
+        node.setInputData(0, QSharedPointer<DataObject>::create(
+            DataObject::DataType::String, QVariant(QStringLiteral("first,second"))));
+
+        QVERIFY2(!node.execute(), "重复 JSON 字段名会静默覆盖前一项，必须拒绝");
+        QVERIFY(!node.getOutputData(0));
+        QVERIFY(node.getParam(QStringLiteral("lastError")).toString().contains(
+            QStringLiteral("重复")));
+    }
+
+    void protocolParseRejectsEmptyFieldDefinitions()
+    {
+        ProtocolParseNode node;
+        node.init();
+        node.setParam(QStringLiteral("fieldDefs"), QVariantList{});
+        node.setInputData(0, QSharedPointer<DataObject>::create(
+            DataObject::DataType::String, QVariant(QStringLiteral("12"))));
+
+        QVERIFY2(!node.execute(), "零字段不应输出空 JSON 对象并判成功");
+        QVERIFY(!node.getOutputData(0));
+        QVERIFY(node.getParam(QStringLiteral("lastError")).toString().contains(
+            QStringLiteral("至少需要一个字段")));
+    }
+
+    void protocolParseRejectsEmptyDelimiter()
+    {
+        ProtocolParseNode node;
+        node.init();
+        node.setParam(QStringLiteral("delimiter"), QString());
+        node.setParam(QStringLiteral("fieldDefs"), QVariantList{
+            QVariantMap{{QStringLiteral("name"), QStringLiteral("text")},
+                        {QStringLiteral("type"), QStringLiteral("string")},
+                        {QStringLiteral("index"), 0}}});
+        node.setInputData(0, QSharedPointer<DataObject>::create(
+            DataObject::DataType::String, QVariant(QStringLiteral("ABC"))));
+
+        QVERIFY2(!node.execute(), "空分隔符不能靠 QString::split 的隐式行为继续解析");
+        QVERIFY(!node.getOutputData(0));
+        QVERIFY(node.getParam(QStringLiteral("lastError")).toString().contains(
+            QStringLiteral("分隔符不能为空")));
+    }
+
+    void protocolParseRejectsMalformedFieldIndexes()
+    {
+        const QList<QVariant> badIndexes{
+            QVariant(QStringLiteral("abc")), QVariant(-1), QVariant(1.5), QVariant()};
+        QStringList problems;
+        for (const QVariant &badIndex : badIndexes) {
+            ProtocolParseNode node;
+            node.init();
+            node.setParam(QStringLiteral("fieldDefs"), QVariantList{
+                QVariantMap{{QStringLiteral("name"), QStringLiteral("text")},
+                            {QStringLiteral("type"), QStringLiteral("string")},
+                            {QStringLiteral("index"), badIndex}}});
+            node.setInputData(0, QSharedPointer<DataObject>::create(
+                DataObject::DataType::String, QVariant(QStringLiteral("first,second"))));
+
+            if (node.execute())
+                problems << QStringLiteral("index=%1 was accepted").arg(badIndex.toString());
+            if (node.getOutputData(0))
+                problems << QStringLiteral("index=%1 published output").arg(badIndex.toString());
+            if (node.getParam(QStringLiteral("moduleStatus")).toBool())
+                problems << QStringLiteral("index=%1 did not clear moduleStatus").arg(badIndex.toString());
+            if (!node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("索引")))
+                problems << QStringLiteral("index=%1 missed explicit index error").arg(badIndex.toString());
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QStringLiteral("; "))));
+
+        // 合法字符串索引是旧表格常见的存储形态，执行时必须能明确解析为整数。
+        ProtocolParseNode numericText;
+        numericText.init();
+        numericText.setParam(QStringLiteral("fieldDefs"), QVariantList{
+            QVariantMap{{QStringLiteral("name"), QStringLiteral("text")},
+                        {QStringLiteral("type"), QStringLiteral("string")},
+                        {QStringLiteral("index"), QStringLiteral("1")}}});
+        numericText.setInputData(0, QSharedPointer<DataObject>::create(
+            DataObject::DataType::String, QVariant(QStringLiteral("first,second"))));
+        QVERIFY(numericText.execute());
+        QCOMPARE(numericText.getOutputData(0)->getData().toString(),
+                 QStringLiteral("{\"text\":\"second\"}"));
+
+        // 同一实例先发布成功结果，再改成坏配置：失败轮不得保留上一轮 JSON。
+        QVERIFY(numericText.getOutputData(0));
+        numericText.setParam(QStringLiteral("fieldDefs"), QVariantList{
+            QVariantMap{{QStringLiteral("name"), QStringLiteral("text")},
+                        {QStringLiteral("type"), QStringLiteral("string")},
+                        {QStringLiteral("index"), QStringLiteral("bad")}}});
+        QVERIFY(!numericText.execute());
+        QVERIFY(!numericText.getOutputData(0));
+    }
+
+    void protocolParsePanelDoesNotSilentlyRewriteInvalidConfiguration()
+    {
+        ProtocolParseNode node;
+        node.init();
+        QWidget *panel = node.createParamPanel();
+        QVERIFY(panel);
+        auto *table = panel->findChild<QTableWidget *>(QStringLiteral("fieldDefs"));
+        QVERIFY(table);
+        QPushButton *applyButton = nullptr;
+        for (QPushButton *button : panel->findChildren<QPushButton *>()) {
+            if (button->text() == QStringLiteral("应用")) {
+                applyButton = button;
+                break;
+            }
+        }
+        QVERIFY(applyButton);
+
+        QStringList problems;
+        table->item(0, 2)->setText(QStringLiteral("unapplied"));
+        node.updateParamPanel(panel);
+        if (table->item(0, 2)->text() != QStringLiteral("unapplied"))
+            problems << QStringLiteral("execution refresh discarded unapplied table edit");
+        table->item(0, 2)->setText(QStringLiteral("abc"));
+        applyButton->click();
+        const QVariantList fields = node.getParam(QStringLiteral("fieldDefs")).toList();
+        const QVariant storedIndex = fields.isEmpty()
+            ? QVariant() : fields.first().toMap().value(QStringLiteral("index"));
+        if (storedIndex.toString() != QStringLiteral("abc")) {
+            problems << QStringLiteral("invalid index was rewritten to %1")
+                            .arg(storedIndex.toString());
+        }
+        auto *status = panel->findChild<QLabel *>(QStringLiteral("parseConfigStatus"));
+        if (!status) {
+            problems << QStringLiteral("missing parseConfigStatus label");
+        } else if (!status->text().contains(QStringLiteral("索引"))) {
+            problems << QStringLiteral("panel did not show index error: %1").arg(status->text());
+        }
+
+        table->setRowCount(0);
+        applyButton->click();
+        if (!node.getParam(QStringLiteral("fieldDefs")).toList().isEmpty())
+            problems << QStringLiteral("empty table was replaced by a default field");
+        if (status && !status->text().contains(QStringLiteral("至少需要一个字段"))) {
+            problems << QStringLiteral("panel did not show empty-field error: %1")
+                            .arg(status->text());
+        }
+
+        // 外部加载/取消回滚改变参数表后，即使表格正在显示错误也必须重建。
+        QVariantList restored;
+        restored.append(QVariantMap{{QStringLiteral("name"), QStringLiteral("restored")},
+                                    {QStringLiteral("type"), QStringLiteral("string")},
+                                    {QStringLiteral("index"), 0}});
+        node.setParam(QStringLiteral("fieldDefs"), restored);
+        node.updateParamPanel(panel);
+        if (table->rowCount() != 1 || table->item(0, 0)->text() != QStringLiteral("restored"))
+            problems << QStringLiteral("external fieldDefs change did not refresh table");
+
+        auto *delimiter = panel->findChild<QLineEdit *>(QStringLiteral("delimiter"));
+        if (!delimiter) {
+            problems << QStringLiteral("missing delimiter editor");
+        } else {
+            delimiter->setText(QString());
+            QMetaObject::invokeMethod(delimiter, "editingFinished");
+            if (!node.getParam(QStringLiteral("delimiter")).toString().isEmpty())
+                problems << QStringLiteral("empty delimiter was silently restored to comma");
+            if (status && !status->text().contains(QStringLiteral("分隔符不能为空")))
+                problems << QStringLiteral("panel did not show empty-delimiter error");
+        }
+
+        delete panel;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QStringLiteral("; "))));
+    }
+
+    // fieldDefs 是声明式列表参数（ParamType::VariantList）：用户点“应用”改配置时必须推进
+    // configurationRevision，否则轮次快照的 configurationVersion 不变化，旧结果
+    // 会被当成当前配置的结果。运行期结果/状态写回仍不得推进。
+    void protocolParseFieldDefsEditsAdvanceConfigurationRevision()
+    {
+        ProtocolParseNode node;
+        node.init();
+        // fieldDefs 必须是声明式列表参数：归一化、配置版本与帮助描述都走同一条契约，
+        // 不能再靠 ProtocolParseNode 的专用 setParam 分支冒充“配置”。
+        const ParamSpec *fieldSpec = nullptr;
+        for (const ParamSpec &spec : node.paramSpecs()) {
+            if (spec.name == QStringLiteral("fieldDefs")) {
+                fieldSpec = &spec;
+                break;
+            }
+        }
+        QVERIFY(fieldSpec);
+        QCOMPARE(fieldSpec->type, ParamType::VariantList);
+        const QVariantList defaultDefs = node.getParam(QStringLiteral("fieldDefs")).toList();
+        QVERIFY(!defaultDefs.isEmpty());
+
+        const auto core = node.paramCore();
+        const quint64 start = ThreadSafeParams::configurationRevision(core);
+
+        QWidget *panel = node.createParamPanel();
+        QVERIFY(panel);
+        auto *table = panel->findChild<QTableWidget *>(QStringLiteral("fieldDefs"));
+        QVERIFY(table);
+        QPushButton *applyButton = nullptr;
+        for (QPushButton *button : panel->findChildren<QPushButton *>()) {
+            if (button->text() == QStringLiteral("应用")) {
+                applyButton = button;
+                break;
+            }
+        }
+        QVERIFY(applyButton);
+        QVERIFY(table->item(0, 2));
+
+        // 面板应用：索引 0 → 1，值变化 ⇒ 恰好推进一次。
+        table->item(0, 2)->setText(QStringLiteral("1"));
+        applyButton->click();
+        const quint64 afterApply = ThreadSafeParams::configurationRevision(core);
+        QCOMPARE(afterApply, start + 1);
+
+        // 同值再次应用：不得重复推进。
+        applyButton->click();
+        QCOMPARE(ThreadSafeParams::configurationRevision(core), afterApply);
+
+        // 非法索引必须原值进入参数表（不能静默变 0/行号），由执行期共享校验拒绝。
+        table->item(0, 2)->setText(QStringLiteral("abc"));
+        applyButton->click();
+        const quint64 afterInvalidIndex = ThreadSafeParams::configurationRevision(core);
+        QCOMPARE(afterInvalidIndex, afterApply + 1);
+        const QVariantList invalidDefs = node.getParam(QStringLiteral("fieldDefs")).toList();
+        QCOMPARE(invalidDefs.size(), 1);
+        QCOMPARE(invalidDefs.first().toMap().value(QStringLiteral("index")).toString(),
+                 QStringLiteral("abc"));
+        node.setParam(QStringLiteral("fieldDefs"), invalidDefs);   // 同值：不推进
+        QCOMPARE(ThreadSafeParams::configurationRevision(core), afterInvalidIndex);
+
+        // 程序化配置写入走同一口径。
+        QVariantList renamed = node.getParam(QStringLiteral("fieldDefs")).toList();
+        QVERIFY(!renamed.isEmpty());
+        QVariantMap first = renamed.first().toMap();
+        first.insert(QStringLiteral("name"), QStringLiteral("changed"));
+        renamed[0] = first;
+        node.setParam(QStringLiteral("fieldDefs"), renamed);
+        const quint64 afterProgrammatic = ThreadSafeParams::configurationRevision(core);
+        QCOMPARE(afterProgrammatic, afterInvalidIndex + 1);
+
+        // 运行期结果/状态写回仍不得推进配置版本。
+        node.setParam(QStringLiteral("lastError"), QStringLiteral("runtime-only"));
+        QCOMPARE(ThreadSafeParams::configurationRevision(core), afterProgrammatic);
+
+        // 非列表值回退到声明的默认列表（不是把字符串原样塞进参数表）。
+        node.setParam(QStringLiteral("fieldDefs"), QStringLiteral("not-a-list"));
+        QCOMPARE(ThreadSafeParams::configurationRevision(core), afterProgrammatic + 1);
+        const QVariantList fallbackDefs = node.getParam(QStringLiteral("fieldDefs")).toList();
+        QCOMPARE(fallbackDefs.size(), defaultDefs.size());
+        QCOMPARE(fallbackDefs.first().toMap().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("Field_0"));
+
+        delete panel;
     }
 
     void dataNodesSucceedWithTypedInput()

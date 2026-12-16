@@ -20,6 +20,11 @@ void SortNode::init()
     addOutputPort(QStringLiteral("\u6392\u5E8F\u7ED3\u679C"), PortDataType::Array);
 
     m_params[QStringLiteral("order")] = QStringLiteral("asc");   // asc / desc
+    registerParams({makeEnumDataParam(
+        QStringLiteral("order"), QStringLiteral("asc"),
+        {QStringLiteral("升序"), QStringLiteral("降序")},
+        {QStringLiteral("asc"), QStringLiteral("desc")},
+        QStringLiteral("排序方式"))});
 }
 
 bool SortNode::process()
@@ -81,11 +86,19 @@ QWidget *SortNode::createParamPanel()
 
     layout->addWidget(new QLabel(QStringLiteral("\u6392\u5E8F\u65B9\u5F0F:")));
     m_orderCombo = new QComboBox();
-    m_orderCombo->setObjectName(QStringLiteral("sortOrder"));
+    m_orderCombo->setObjectName(QStringLiteral("order"));
     m_orderCombo->addItem(QStringLiteral("\u5347\u5E8F"), QStringLiteral("asc"));
     m_orderCombo->addItem(QStringLiteral("\u964D\u5E8F"), QStringLiteral("desc"));
-    m_orderCombo->setCurrentIndex(
-        getParam(QStringLiteral("order")).toString() == QStringLiteral("desc") ? 1 : 0);
+    const ParamSpec *orderSpec = nullptr;
+    for (const ParamSpec &spec : paramSpecs()) {
+        if (spec.name == QStringLiteral("order")) {
+            orderSpec = &spec;
+            break;
+        }
+    }
+    m_orderCombo->setCurrentIndex(qBound(
+        0, orderSpec ? enumDisplayIndexForValue(*orderSpec, getParam(QStringLiteral("order"))) : 0,
+        m_orderCombo->count() - 1));
     layout->addWidget(m_orderCombo);
 
     connect(m_orderCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) {
@@ -99,10 +112,19 @@ QWidget *SortNode::createParamPanel()
 void SortNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *c = panel->findChild<QComboBox *>(QStringLiteral("sortOrder"))) {
+    if (auto *c = panel->findChild<QComboBox *>(QStringLiteral("order"))) {
         QSignalBlocker b(c);
-        c->setCurrentIndex(
-            getParam(QStringLiteral("order")).toString() == QStringLiteral("desc") ? 1 : 0);
+        const ParamSpec *orderSpec = nullptr;
+        for (const ParamSpec &spec : paramSpecs()) {
+            if (spec.name == QStringLiteral("order")) {
+                orderSpec = &spec;
+                break;
+            }
+        }
+        c->setCurrentIndex(orderSpec
+            ? qBound(0, enumIndexForValue(*orderSpec, getParam(QStringLiteral("order"))),
+                     c->count() - 1)
+            : 0);
     }
 }
 

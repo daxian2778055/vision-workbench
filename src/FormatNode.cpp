@@ -25,6 +25,14 @@ void FormatNode::init()
 
     m_params[QStringLiteral("template")] = QStringLiteral("OK\r\n");
     m_params[QStringLiteral("outputSuffix")] = QString();
+    ParamSpec templateSpec;
+    templateSpec.name = QStringLiteral("template");
+    templateSpec.type = ParamType::MultiLine;
+    templateSpec.defaultValue = QStringLiteral("OK\r\n");
+    templateSpec.label = QStringLiteral("格式模板");
+    registerParams({
+        templateSpec,
+        makeStringParam(QStringLiteral("outputSuffix"), QString(), QStringLiteral("输出后缀"))});
 }
 
 bool FormatNode::process()
@@ -138,20 +146,20 @@ QWidget *FormatNode::createParamPanel()
     layout->addWidget(infoLabel);
 
     layout->addWidget(new QLabel(QStringLiteral("\u683C\u5F0F\u6A21\u677F:")));
-    m_templateEdit = new QTextEdit();
-    m_templateEdit->setObjectName(QStringLiteral("formatTemplate"));
+    m_templateEdit = new QPlainTextEdit();
+    m_templateEdit->setObjectName(QStringLiteral("template"));
     m_templateEdit->setPlainText(getParam(QStringLiteral("template")).toString());
     m_templateEdit->setMinimumHeight(80);
     m_templateEdit->setPlaceholderText(QStringLiteral("\u4F8B: OK,{X},{Y},{str}\\r\\n"));
     layout->addWidget(m_templateEdit);
 
-    connect(m_templateEdit, &QTextEdit::textChanged, this, [this]() {
+    connect(m_templateEdit, &QPlainTextEdit::textChanged, this, [this]() {
         setParam(QStringLiteral("template"), m_templateEdit->toPlainText());
     });
 
     layout->addWidget(new QLabel(QStringLiteral("\u8F93\u51FA\u540E\u7F00:")));
     auto *suffixEdit = new QLineEdit();
-    suffixEdit->setObjectName(QStringLiteral("formatSuffix"));
+    suffixEdit->setObjectName(QStringLiteral("outputSuffix"));
     suffixEdit->setText(getParam(QStringLiteral("outputSuffix")).toString());
     suffixEdit->setPlaceholderText(QStringLiteral("\u7A7A\u5219\u4E0D\u8FFD\u52A0"));
     layout->addWidget(suffixEdit);
@@ -167,11 +175,11 @@ QWidget *FormatNode::createParamPanel()
 void FormatNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *edit = panel->findChild<QTextEdit *>(QStringLiteral("formatTemplate"))) {
+    if (auto *edit = panel->findChild<QPlainTextEdit *>(QStringLiteral("template"))) {
         QSignalBlocker b(edit);
         edit->setPlainText(getParam(QStringLiteral("template")).toString());
     }
-    if (auto *suffix = panel->findChild<QLineEdit *>(QStringLiteral("formatSuffix"))) {
+    if (auto *suffix = panel->findChild<QLineEdit *>(QStringLiteral("outputSuffix"))) {
         QSignalBlocker b(suffix);
         suffix->setText(getParam(QStringLiteral("outputSuffix")).toString());
     }

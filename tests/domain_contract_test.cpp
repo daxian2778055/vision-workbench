@@ -1,5 +1,7 @@
 #include <QtTest>
 
+#include <QJsonArray>
+
 #include "GraphDocument.h"
 #include "ParamSpec.h"
 #include "NodeDescriptor.h"
@@ -93,6 +95,63 @@ void DomainContractTest::testParamNormalizationMatrix()
     QCOMPARE(normalizeParamValue(enumSpec, 5).toInt(), 0);    // 越界回退
     QCOMPARE(normalizeParamValue(enumSpec, -1).toInt(), 0);   // 负数回退
     QCOMPARE(normalizeParamValue(enumSpec, QStringLiteral("x")).toInt(), 0);
+
+    ParamSpec mapped;
+    mapped.name = QStringLiteral("order");
+    mapped.type = ParamType::Enum;
+    mapped.defaultValue = QStringLiteral("asc");
+    mapped.enumValues = {QStringLiteral("升序"), QStringLiteral("降序")};
+    mapped.enumData = {QStringLiteral("asc"), QStringLiteral("desc")};
+    QVERIFY(enumUsesExplicitData(mapped));
+    QCOMPARE(normalizeParamValue(mapped, QStringLiteral("desc")).toString(), QStringLiteral("desc"));
+    QCOMPARE(normalizeParamValue(mapped, 1).toString(), QStringLiteral("desc"));  // 旧索引输入兼容
+    QCOMPARE(normalizeParamValue(mapped, 9).toString(), QStringLiteral("asc"));
+    QCOMPARE(normalizeParamValue(mapped, QStringLiteral("sideways")).toString(), QStringLiteral("asc"));
+    QCOMPARE(enumIndexForValue(mapped, QStringLiteral("desc")), 1);
+    QCOMPARE(enumIndexForValue(mapped, 0), 0);
+    QCOMPARE(enumValueAtIndex(mapped, 1).toString(), QStringLiteral("desc"));
+
+    // 默认值也允许旧索引；归一化后输出显式存储值，避免两种表示混存。
+    mapped.defaultValue = 0;
+    QCOMPARE(normalizeParamValue(mapped, QVariant()).toString(), QStringLiteral("asc"));
+
+    // 映射长度不一致属于无效描述：不能让第 i 项取到不存在的数据，退回索引语义。
+    mapped.enumData = {QStringLiteral("asc")};
+    QVERIFY(!enumUsesExplicitData(mapped));
+    QCOMPARE(normalizeParamValue(mapped, 1).toInt(), 1);
+
+    // 列表型：只校验顶层形态，元素原样保留（含非法/缺失 index）；空列表是合法形态，
+    // 是否允许为空由使用方在执行期判定（ProtocolParseNode 要求“至少一个字段”）。
+    ParamSpec listSpec;
+    listSpec.name = QStringLiteral("items");
+    listSpec.type = ParamType::VariantList;
+    const QVariantList listDefault = {
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("a")},
+                    {QStringLiteral("type"), QStringLiteral("string")},
+                    {QStringLiteral("index"), 0}}};
+    listSpec.defaultValue = listDefault;
+
+    const QVariantList rawList = {
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("x")},
+                    {QStringLiteral("type"), QStringLiteral("int")},
+                    {QStringLiteral("index"), QStringLiteral("abc")}},
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("y")},
+                    {QStringLiteral("type"), QStringLiteral("float")}}};
+    const QVariant normalizedList = normalizeParamValue(listSpec, rawList);
+    QCOMPARE(normalizedList.toList().size(), 2);
+    QCOMPARE(normalizedList.toList().first().toMap()
+                 .value(QStringLiteral("index")).toString(),
+             QStringLiteral("abc"));   // 非法索引原值保留，执行期负责拒绝
+    QVERIFY(!normalizedList.toList().at(1).toMap().contains(QStringLiteral("index")));
+    QVERIFY(normalizeParamValue(listSpec, QStringLiteral("not-a-list")).toList() == listDefault);
+    QVERIFY(normalizeParamValue(listSpec, 42).toList() == listDefault);
+    QVERIFY(normalizeParamValue(listSpec, QVariantList{}).isValid());
+    QCOMPARE(normalizeParamValue(listSpec, QVariantList{}).toList().size(), 0);
+    const QJsonArray jsonList = QJsonArray::fromVariantList(rawList);
+    QCOMPARE(normalizeParamValue(listSpec, jsonList).toList().size(), 2);
+    // 默认值本身不是列表：非法输入不得被“修”成空列表
+    listSpec.defaultValue = QStringLiteral("bad-default");
+    QVERIFY(!normalizeParamValue(listSpec, QStringLiteral("not-a-list")).isValid());
 }
 
 void DomainContractTest::testGraphDocumentRemainsValid()

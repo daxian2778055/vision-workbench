@@ -51,6 +51,7 @@
 #include <QCheckBox>
 #include <QPlainTextEdit>
 #include <QTextEdit>
+#include <QTableWidget>
 #include <QWidget>
 #include "PortDataType.h"
 #include <QFormLayout>
@@ -61,11 +62,18 @@
 #include <QTimer>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QPushButton>
+#include <QCompleter>
+#include <QStringListModel>
 #include <limits>
 
 #include "CalibrationNode.h"
 #include "TcpCommNode.h"
+#include "SendDataNode.h"
+#include "ReceiveDataNode.h"
+#include "CommunicationManager.h"
 #include "ColorConversionNode.h"
 #include "HalconImageSourceNode.h"
 #include "HalconNode.h"
@@ -128,6 +136,9 @@ QList<QLineEdit *> lineEditsInLayoutOrder(QWidget *root)
 struct NamedControl {
     QString name;
     const char *cls;
+    /// U4 用：手写面板允许的等价控件类（U14 仍只把 cls 认作“自动面板控件”，
+    /// 手写面板由此落进弱断言桶，不会被误判成自动面板）。
+    const char *altCls = nullptr;
 };
 
 QList<NamedControl> controlsTheRefresherLooksFor(const ParamSpec &spec)
@@ -141,6 +152,9 @@ QList<NamedControl> controlsTheRefresherLooksFor(const ParamSpec &spec)
     case ParamType::FilePath: return {{n, "QLineEdit"}};
     case ParamType::MultiLine: return {{n, "QPlainTextEdit"}};
     case ParamType::Enum:   return {{n, "QComboBox"}};
+    case ParamType::VariantList:
+        // 自动面板：JSON 文本编辑器；手写面板（ProtocolParseNode）用结构化表格。
+        return {{n, "QPlainTextEdit", "QTableWidget"}};
     case ParamType::Point:
         return {{n + QStringLiteral("_x"), "QDoubleSpinBox"},
                 {n + QStringLiteral("_y"), "QDoubleSpinBox"}};
@@ -193,6 +207,9 @@ private slots:
     void testEveryParamSpecHasControlTheRefresherLooksFor();
     void testNoDuplicateParamDeclarations();
     void testU4GateHasTeethOnSyntheticProbes();
+    void testExplicitEnumDataDrivesAutoPanel();
+    // U-22（EXEC-12）：列表型参数（fieldDefs 的通用契约）自动面板编辑器与归一化
+    void testVariantListParamDrivesAutoPanel();
     // U-7：刷新侧自身的查找名／控件类型／写入值（值级回读，不再只靠手抄镜像）
     void testRefreshSideEmitsNoWriteBackSignal();
     void testRefreshSideWritesIntoMirrorNamedControl();
@@ -213,6 +230,9 @@ private slots:
     void testUnnamedFindChildSitesAreSingleCandidate();
     // U-21 T17：insertReferenceInto 的返回值必须与「引用串真的落进了被写过的那个控件」一致
     void testReferenceInsertReturnsTrueOnlyWhenTheTextLanded();
+    // 动态参数候选：节点发布运行时候选（设备名），面板只做补全，不把它伪装成静态 Enum
+    void testDynamicParamCandidatesDriveCompletion();
+    void testDeviceBindingUsesDynamicCandidatesAndConfigRevision();
 };
 
 // ── T1 最小复现：把 F-2 的悬空前提变成实测 ──
@@ -468,6 +488,7 @@ QByteArray typeTag(ParamType t)
     case ParamType::Point: return "Point";
     case ParamType::Rect: return "Rect";
     case ParamType::MultiLine: return "MultiLine";
+    case ParamType::VariantList: return "VariantList";
     }
     return "Unknown";
 }
@@ -518,6 +539,8 @@ void sweepNodePanel(const QString &idTag, HalconNode *node, SweepResult &r)
         for (const NamedControl &c : wants) {
             ++r.lookups;
             QWidget *w = findChildByNameAndClass(panel, c.cls, c.name);
+            if (!w && c.altCls)
+                w = findChildByNameAndClass(panel, c.altCls, c.name);
             if (w) continue;
             QWidget *anyName = panel->findChild<QWidget *>(c.name);
             QString detail;
@@ -607,6 +630,126 @@ void ParamPanelBindingTest::testNoDuplicateParamDeclarations()
              qPrintable(QStringLiteral("U4-DUP: %1 个参数名在同一算子里被声明多次"
                                         "（明细见上方 [U4-SWEEP T6]）\n%2")
                             .arg(r.dupNames.size()).arg(r.dupNames.join(QStringLiteral("\n")))));
+}
+
+void ParamPanelBindingTest::testExplicitEnumDataDrivesAutoPanel()
+{
+    class EnumDataProbe final : public HalconNode {
+    public:
+        void init() override
+        {
+            HalconNode::init();
+            registerParams({makeEnumDataParam(
+                QStringLiteral("mode"), QStringLiteral("slow"),
+                {QStringLiteral("慢速"), QStringLiteral("快速")},
+                {QStringLiteral("slow"), QStringLiteral("fast")},
+                QStringLiteral("模式"))});
+        }
+    };
+
+    EnumDataProbe node;
+    node.init();
+    QWidget *panel = node.createParamPanel();
+    QVERIFY(panel);
+    auto *combo = panel->findChild<QComboBox *>(QStringLiteral("mode"));
+    QVERIFY(combo);
+    QCOMPARE(combo->count(), 2);
+    QCOMPARE(combo->itemData(0).toString(), QStringLiteral("slow"));
+    QCOMPARE(combo->itemData(1).toString(), QStringLiteral("fast"));
+    QCOMPARE(combo->currentIndex(), 0);
+
+    combo->setCurrentIndex(1);   // 用户选择必须写 itemData，而不是 int 索引
+    QCOMPARE(node.getParam(QStringLiteral("mode")).toString(), QStringLiteral("fast"));
+
+    node.setParam(QStringLiteral("mode"), QStringLiteral("slow"));
+    node.updateParamPanel(panel);
+    QCOMPARE(combo->currentIndex(), 0);
+    node.setParam(QStringLiteral("mode"), 1);   // 旧索引输入兼容并规范化为显式值
+    QCOMPARE(node.getParam(QStringLiteral("mode")).toString(), QStringLiteral("fast"));
+    node.updateParamPanel(panel);
+    QCOMPARE(combo->currentIndex(), 1);
+    delete panel;
+}
+
+// U-22（EXEC-12）：列表型参数的通用契约。
+// 背景：fieldDefs 原先靠 ProtocolParseNode 的专用 setParam 分支冒充“配置”，既没有类型声明，
+// 也无法参与帮助/归一化。本轮把它收成 ParamType::VariantList：自动面板给 JSON 文本编辑器，
+// 只接受 JSON 数组；非法文本不得改动参数表；刷新只改显示、不发写回信号；元素原样保留
+// （非法/缺失 index 由执行期共享校验拒绝，面板不得提前改成 0）。
+void ParamPanelBindingTest::testVariantListParamDrivesAutoPanel()
+{
+    class ListProbe final : public HalconNode {
+    public:
+        explicit ListProbe(const QVariantList &def) : m_def(def) {}
+        void init() override
+        {
+            HalconNode::init();
+            ParamSpec spec;
+            spec.name = QStringLiteral("items");
+            spec.type = ParamType::VariantList;
+            spec.defaultValue = m_def;
+            spec.label = QStringLiteral("列表");
+            registerParams({spec});
+        }
+    private:
+        QVariantList m_def;
+    };
+
+    const QVariantList defList = {
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("Field_0")},
+                    {QStringLiteral("type"), QStringLiteral("string")},
+                    {QStringLiteral("index"), 0}}};
+    ListProbe node(defList);
+    node.init();
+    const ParamSpecList specs = node.paramSpecs();
+    QCOMPARE(specs.size(), 1);
+    QCOMPARE(specs.constFirst().type, ParamType::VariantList);
+
+    QWidget *panel = node.createParamPanel();
+    QVERIFY(panel);
+    auto *edit = panel->findChild<QPlainTextEdit *>(QStringLiteral("items"));
+    QVERIFY(edit);
+    QCOMPARE(QJsonDocument::fromJson(edit->toPlainText().toUtf8()).array().size(), 1);
+
+    // 用户编辑合法 JSON 数组 ⇒ 参数表按列表存；配置版本恰好推进一次。
+    const QVariantList twoFields = {
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("X")},
+                    {QStringLiteral("type"), QStringLiteral("int")},
+                    {QStringLiteral("index"), 0}},
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("Y")},
+                    {QStringLiteral("type"), QStringLiteral("float")},
+                    {QStringLiteral("index"), 1}}};
+    const quint64 beforeEdit = ThreadSafeParams::configurationRevision(node.paramCore());
+    edit->setPlainText(QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromVariantList(twoFields)).toJson(QJsonDocument::Compact)));
+    QVERIFY(node.getParam(QStringLiteral("items")).toList() == twoFields);
+    QCOMPARE(ThreadSafeParams::configurationRevision(node.paramCore()), beforeEdit + 1);
+
+    // 非法 JSON / 非数组 JSON 不得改动参数表（夹具里也不能静默清空成默认值）。
+    const QVariantList stored = node.getParam(QStringLiteral("items")).toList();
+    edit->setPlainText(QStringLiteral("not-json"));
+    QVERIFY(node.getParam(QStringLiteral("items")).toList() == stored);
+    edit->setPlainText(QStringLiteral("{\"not\":\"array\"}"));
+    QVERIFY(node.getParam(QStringLiteral("items")).toList() == stored);
+    QCOMPARE(ThreadSafeParams::configurationRevision(node.paramCore()), beforeEdit + 1);
+
+    // 刷新：只改显示，不发写回信号；列表元素（含非法 index）原样回读。
+    QVariantList withBadIndex = stored;
+    QVariantMap bad = withBadIndex.constFirst().toMap();
+    bad.insert(QStringLiteral("index"), QStringLiteral("abc"));
+    withBadIndex[0] = bad;
+    node.setParam(QStringLiteral("items"), withBadIndex);
+    const quint64 afterWrite = ThreadSafeParams::configurationRevision(node.paramCore());
+    QCOMPARE(afterWrite, beforeEdit + 2);
+    QSignalSpy spy(edit, &QPlainTextEdit::textChanged);
+    node.updateParamPanel(panel);
+    QCOMPARE(spy.count(), 0);
+    QCOMPARE(ThreadSafeParams::configurationRevision(node.paramCore()), afterWrite);
+    QCOMPARE(QJsonDocument::fromJson(edit->toPlainText().toUtf8()).array().size(), 2);
+    QCOMPARE(node.getParam(QStringLiteral("items")).toList().first().toMap()
+                 .value(QStringLiteral("index")).toString(),
+             QStringLiteral("abc"));
+    delete panel;
 }
 
 // ── T7（U-4）：本闸的牙齿自证——四个合成夹具各喂一种坏形态（或一种无人可检的口径）进同一套判定 ──
@@ -774,6 +917,20 @@ QString u7DisplayOf(QWidget *w)
     if (auto *x = qobject_cast<QLineEdit *>(w)) return x->text();
     if (auto *x = qobject_cast<QPlainTextEdit *>(w)) return x->toPlainText();
     if (auto *x = qobject_cast<QComboBox *>(w)) return QString::number(x->currentIndex());
+    if (auto *t = qobject_cast<QTableWidget *>(w)) {
+        // 手写列表面板（ProtocolParseNode 的字段表）：按“名字|类型|索引”逐行回读，
+        // 只用于 U14 手写桶的“两轮显示必须不同”弱断言。
+        QStringList rows;
+        for (int r = 0; r < t->rowCount(); ++r) {
+            QStringList cells;
+            cells << (t->item(r, 0) ? t->item(r, 0)->text() : QString());
+            auto *combo = qobject_cast<QComboBox *>(t->cellWidget(r, 1));
+            cells << (combo ? combo->currentText() : QString());
+            cells << (t->item(r, 2) ? t->item(r, 2)->text() : QString());
+            rows << cells.join(QLatin1Char('|'));
+        }
+        return rows.join(QLatin1Char('\n'));
+    }
     return QStringLiteral("<unhandled class>");
 }
 
@@ -1527,15 +1684,24 @@ U14Values u14Values(const ParamSpec &s)
         v.a = QStringLiteral("u14a"); v.b = QStringLiteral("u14b"); v.distinct = true;
         break;
     case ParamType::Enum:
-        v.a = 0;
-        if (s.enumValues.size() >= 2) { v.b = 1; v.distinct = true; }
-        else { v.b = 0; }
+        v.a = enumValueAtIndex(s, 0);
+        if (s.enumValues.size() >= 2) { v.b = enumValueAtIndex(s, 1); v.distinct = true; }
+        else { v.b = v.a; }
         break;
     case ParamType::Point:
         v.a = QPointF(1.5, 2.5); v.b = QPointF(3.5, 4.5); v.distinct = true;
         break;
     case ParamType::Rect:
         v.a = QRectF(1.5, 2.5, 3.5, 4.5); v.b = QRectF(5.5, 6.5, 7.5, 8.5); v.distinct = true;
+        break;
+    case ParamType::VariantList:
+        v.a = QVariantList{QVariantMap{{QStringLiteral("name"), QStringLiteral("u14a")},
+                                       {QStringLiteral("type"), QStringLiteral("string")},
+                                       {QStringLiteral("index"), 0}}};
+        v.b = QVariantList{QVariantMap{{QStringLiteral("name"), QStringLiteral("u14b")},
+                                       {QStringLiteral("type"), QStringLiteral("int")},
+                                       {QStringLiteral("index"), 1}}};
+        v.distinct = true;
         break;
     }
     return v;
@@ -1548,7 +1714,7 @@ QString u14ExpectedDisplay(const ParamSpec &s, const QVariant &eff, int idx)
     case ParamType::Int:    return QString::number(eff.toInt());
     case ParamType::Double: return QString::number(eff.toDouble(), 'f', 4);
     case ParamType::Bool:   return eff.toBool() ? QStringLiteral("1") : QStringLiteral("0");
-    case ParamType::Enum:   return QString::number(eff.toInt());
+    case ParamType::Enum:   return QString::number(enumDisplayIndexForValue(s, eff));
     case ParamType::String:
     case ParamType::FilePath:
     case ParamType::MultiLine: return eff.toString();
@@ -1561,6 +1727,9 @@ QString u14ExpectedDisplay(const ParamSpec &s, const QVariant &eff, int idx)
         const double comp[4] = { r.x(), r.y(), r.width(), r.height() };
         return QString::number(comp[idx], 'f', 4);
     }
+    case ParamType::VariantList:
+        return QString::fromUtf8(QJsonDocument(
+            QJsonArray::fromVariantList(eff.toList())).toJson(QJsonDocument::Compact));
     }
     return QString();
 }
@@ -1675,14 +1844,19 @@ void ParamPanelBindingTest::testRealOperatorsValueLevelPanelSweep()
             QList<QWidget *> got;
             const QList<NamedControl> wants = controlsTheRefresherLooksFor(s);
             bool all = true;
+            bool usedAlt = false;
             for (const NamedControl &c : wants) {
                 QWidget *w = findChildByNameAndClass(panel, c.cls, c.name);
+                if (!w && c.altCls) {
+                    w = findChildByNameAndClass(panel, c.altCls, c.name);
+                    usedAlt = w != nullptr;
+                }
                 if (!w) { all = false; break; }
                 got << w;
             }
             ctrls << (all ? got : QList<QWidget *>());
-            isAuto << all;
-            if (all) ++autoBucketSpecs; else ++handBucketSpecs;
+            isAuto << (all && !usedAlt);
+            if (all && !usedAlt) ++autoBucketSpecs; else ++handBucketSpecs;
         }
 
         // ── 腿②③④：两轮"只改表 → 真刷新 → 回读" ──
@@ -1706,12 +1880,16 @@ void ParamPanelBindingTest::testRealOperatorsValueLevelPanelSweep()
             for (int i = 0; i < ctrls.size(); ++i) {
                 for (QWidget *w : ctrls.at(i)) {
                     QSignalSpy *spy = u9SpyOf(w);
-                    if (!spy)
-                        problems << QStringLiteral("%1 :: param=%2 control %3 has no known write-back signal")
-                                        .arg(tag, list.at(i).name,
-                                             QString::fromLatin1(w->metaObject()->className()));
-                    else
-                        live << spy;
+                    if (!spy) {
+                        // 手写面板的控件不一定是“写回参数表”的信号源（如字段表格只有
+                        // 点“应用”才写参）；显示腿仍由下面的弱断言覆盖。
+                        if (isAuto.at(i))
+                            problems << QStringLiteral("%1 :: param=%2 control %3 has no known write-back signal")
+                                            .arg(tag, list.at(i).name,
+                                                 QString::fromLatin1(w->metaObject()->className()));
+                        continue;
+                    }
+                    live << spy;
                 }
             }
 
@@ -2008,13 +2186,14 @@ void ParamPanelBindingTest::testLoadPathClampsOutOfRangeSpecValues()
         }
         if (!enumAll.isEmpty() && loadWith(enumBadJson)) {
             for (const ParamSpec &s : enumAll) {
-                bool okNum = false;
                 const QVariant got = node->getParam(s.name);
-                const double d = got.toDouble(&okNum);
-                if (!okNum || d != s.defaultValue.toDouble())
+                const QVariant expected = enumValueAtIndex(
+                    s, enumIndexForValue(s, s.defaultValue));
+                if (got != expected)
                     problems << QStringLiteral("%1 :: Enum [%2] 载入界外 index=%3 ⇒ 表里是 %4，期望 defaultValue=%5")
                                     .arg(reg.id, s.name)
-                                    .arg(s.enumValues.size()).arg(tableText(got)).arg(s.defaultValue.toString());
+                                    .arg(s.enumValues.size()).arg(tableText(got))
+                                    .arg(tableText(expected));
                 else
                     ++enumBadLeg;
             }
@@ -2025,12 +2204,11 @@ void ParamPanelBindingTest::testLoadPathClampsOutOfRangeSpecValues()
                 enumGoodJson.insert(s.name, QJsonValue(1.0));
             if (loadWith(enumGoodJson)) {
                 for (const ParamSpec &s : enumOut) {
-                    bool okNum = false;
                     const QVariant got = node->getParam(s.name);
-                    const double d = got.toDouble(&okNum);
-                    if (!okNum || d != 1.0)
-                        problems << QStringLiteral("%1 :: Enum [%2] 载入界内 index=1 ⇒ 表里是 %3，期望照抄 1")
-                                        .arg(reg.id, s.name, tableText(got));
+                    const QVariant expected = enumValueAtIndex(s, 1);
+                    if (got != expected)
+                        problems << QStringLiteral("%1 :: Enum [%2] 载入界内 index=1 ⇒ 表里是 %3，期望 %4")
+                                        .arg(reg.id, s.name, tableText(got), tableText(expected));
                     else
                         ++enumGoodLeg;
                 }
@@ -2265,22 +2443,35 @@ void ParamPanelBindingTest::testOperatorsWithoutParamSpecsAreExactlyThisRoster()
     registerAllNodes();   // 注册表由这个调用填（不是静态自注册）⇒ 单跑本函数时必须自己填一次
 
     static const QStringList expected = {
+        // ── 2026-12-16 逐项判定：以下 5 个是"判定后保持零 spec"，不是"还没迁" ──
+        // ChannelMerge：通道是端口/逻辑槽，无配置参数；HistogramEqualize：无算法参数，
+        //   ROI 是几何 ROI（同类 ROI 算子也只登记算法参数）；ImageInvert：纯图像变换。
+        // OpencvPixelStats：灰度三项是运行结果，已在 resultDisplayFields() 声明，不是配置。
+        // MvsImageSource：配置存成员、setParam/getParam 全覆写（相机寄存器缓存），
+        //   单源化需硬件在环，见 include/MvsImageSourceNode.h 的刻意例外说明。
         QStringLiteral("ChannelMergeNode"),
-        QStringLiteral("ClassifyNode"),
+        // ClassifyNode 的两个阈值和三个分类名已登记，手写面板控件名与参数名对齐。
+        // CounterNode 的 conditionMode/threshold 与 SortNode 的 order 已登记。
         // ColorConversionNode 已于 2026-12-15 登记 conversionType 的 Enum spec（自定义面板不变），
         // 因为它改值必须推进配置版本；名册同步删除，否则 missing 判红。
-        QStringLiteral("CounterNode"), QStringLiteral("DelayNode"),
-        QStringLiteral("DistanceNode"), QStringLiteral("FilterNode"),
-        QStringLiteral("FormatNode"), QStringLiteral("FormulaNode"),
+        // DelayNode 已登记 delayMs 的 Int spec，并把手写 QSpinBox 对象名对齐为参数名。
+        // DistanceNode 的四个坐标已登记 Double spec，并保留原手写面板。
+        // FilterNode 的 operator/threshold 已登记，比较符使用显式字符串值映射。
+        // FormatNode 的 template/outputSuffix 已登记并对齐纯文本控件。
+        // FormulaNode.expression 已登记 MultiLine；求值与订阅原文语义保持不变。
         // HalconImageSourceNode 已于 2026-11-08 移除注册（采集统一走 MVS，HALCON 采集插件
     // 不在打包白名单里）⇒ 名册同步删掉，否则 missing 判红。类本身仍保留在代码里。
         QStringLiteral("HistogramEqualizeNode"), QStringLiteral("ImageInvertNode"),
         QStringLiteral("MvsImageSourceNode"),
-        QStringLiteral("OpencvPixelStatsNode"), QStringLiteral("ProtocolParseNode"),
-        QStringLiteral("RecordNode"),
-        QStringLiteral("ScriptNode"), QStringLiteral("SendDataNode"),
-        QStringLiteral("SortNode"), QStringLiteral("SubFlowNode"),
-        QStringLiteral("WriteFileNode"),
+        QStringLiteral("OpencvPixelStatsNode"),
+        // ProtocolParse 的 delimiter 与 fieldDefs 均已登记（fieldDefs 走 ParamType::VariantList）。
+        // RecordNode 的 flowName/nodeName/passed 已登记；passed 的既有配置语义未改。
+        // ScriptNode 的 language/scriptContent 已登记；language 用带候选补全的 QLineEdit，
+        // 未知语言原样保留，执行期由安全策略明确拒绝（不登记 Enum，避免静默改语义）。
+        // SendDataNode/ReceiveDataNode 的 deviceName 已登记为 String，候选由
+        // paramCandidates() 从运行时设备列表提供；未伪装成静态枚举。
+        // SubFlowNode.subFlowName 已登记，名称解析与定义校验仍由执行器负责。
+        // WriteFileNode 已登记 filePath，路径框对齐参数名；浏览按钮由 U5 单候选规则检查。
     };
 
     // 牙腿（先跑）：钉住"判定本身"有牙——名单一个字没改、判定被拆坏时也要红。
@@ -2382,7 +2573,7 @@ void ParamPanelBindingTest::testOperatorsWithoutParamSpecsAreExactlyThisRoster()
                                        " (see MISSING line above)").arg(missing.size())));
 
     // 空转闸：名单本身与分母都得对得上，否则"没红"不等于"拦得住"
-    QVERIFY2(expected.size() == 19,   // ReceiveDataNode 已声明有效期与新数据参数，移出无声明名单
+    QVERIFY2(expected.size() == 5,    // SubFlow/ProtocolParse(delimiter)/Script/SendData/Record 等已迁移
              qPrintable(QStringLiteral("名单字面量自己变成 %1 条 ⇒ 本闸的基准已失效").arg(expected.size())));
     QVERIFY2(registry > 60,
              qPrintable(QStringLiteral("注册表只枚举到 %1 个算子 ⇒ 分母已失效").arg(registry)));
@@ -2646,15 +2837,16 @@ void ParamPanelBindingTest::testUnnamedFindChildSitesAreSingleCandidate()
     // → 583（2026-11-18）：新增 OutputImageNode：saveDir/namePattern/format/overwrite（净 +4）
     // → 584（2026-11-27）：X1 多相机标定隔离，OpencvCalibNode 补 calibKey（净 +1）
     // → 586（2026-11-27）：X3 去畸变补标定分辨率核对宽/高（净 +2）
-    QVERIFY2(fieldSlots == 586,
-             qPrintable(QStringLiteral("字段槽位分母从 586 变成 %1 ⇒ 本闸口径已漂移，"
+    // → 587（2026-12-16）：WriteFileNode 的 filePath 改为标准表单字段容器（净 +1）
+    QVERIFY2(fieldSlots == 587,
+             qPrintable(QStringLiteral("字段槽位分母从 587 变成 %1 ⇒ 本闸口径已漂移，"
                                        "先核对面板改动再把基准一起改").arg(fieldSlots)));
     QVERIFY2(badSlots.isEmpty(),
              qPrintable(QStringLiteral("U5-MULTI: %1 个字段槽位里同类型候选不止一个 ⇒ 站点 1 的无名 "
                                         "findChild 会取到错控件（明细见上方 [U5-T15-AB]）\n%2")
                             .arg(badSlots.size()).arg(badSlots.join(QStringLiteral("\n")))));
-    QVERIFY2(fpReadings.size() == 16,
-             qPrintable(QStringLiteral("FilePath 声明从 16 条变成 %1 条 ⇒ 乙 的分母已漂移").arg(fpReadings.size())));
+    QVERIFY2(fpReadings.size() == 17,
+             qPrintable(QStringLiteral("FilePath 声明从 17 条变成 %1 条 ⇒ 乙 的分母已漂移").arg(fpReadings.size())));
     QVERIFY2(fpBad.isEmpty(),
              qPrintable(QStringLiteral("U5-FPSITE: %1 条 FilePath 站点的无名 findChild 命中的不是该参数"
                                         "自己的浏览按钮（明细见上方 [U5-T15-AB]）\n%2")
@@ -3084,6 +3276,115 @@ void ParamPanelBindingTest::testReferenceInsertReturnsTrueOnlyWhenTheTextLanded(
     QVERIFY2(bad.isEmpty(),
              qPrintable(QStringLiteral("U21-INSERTHONESTY: %1 条读数违反「返回值 ⇔ 串真的落进被写过的控件」\n%2")
                             .arg(bad.size()).arg(bad.join(QStringLiteral("\n")))));
+}
+
+// ── 动态候选（设备名）契约：候选来自节点，不是静态枚举，也不是合法值白名单 ──
+void ParamPanelBindingTest::testDynamicParamCandidatesDriveCompletion()
+{
+    class CandidateProbe final : public HalconNode
+    {
+    public:
+        QStringList candidates;
+
+        void init() override
+        {
+            HalconNode::init();
+            registerParam(makeStringParam(QStringLiteral("device"), QString(),
+                                          QStringLiteral("设备")));
+        }
+
+        QStringList paramCandidates(const QString &name) const override
+        {
+            return name == QStringLiteral("device") ? candidates : QStringList();
+        }
+    };
+
+    CandidateProbe probe;
+    probe.candidates = {QStringLiteral("alpha"), QStringLiteral("beta")};
+    probe.init();
+    QWidget *panel = probe.createParamPanel();
+    QVERIFY(panel);
+    auto *edit = panel->findChild<QLineEdit *>(QStringLiteral("device"));
+    QVERIFY(edit);
+    QVERIFY2(edit->completer(), "带动态候选的 String 参数必须挂补全器");
+    auto *model = qobject_cast<QStringListModel *>(edit->completer()->model());
+    QVERIFY(model);
+    QCOMPARE(model->stringList(), probe.candidates);
+
+    probe.candidates = {QStringLiteral("gamma")};
+    probe.updateParamPanel(panel);
+    QCOMPARE(model->stringList(), probe.candidates);
+
+    // 候选为空/当前值不在候选内：参数值原样保留，只清补全表（空候选不是非法值）。
+    probe.setParam(QStringLiteral("device"), QStringLiteral("manual-device"));
+    probe.candidates.clear();
+    probe.updateParamPanel(panel);
+    QCOMPARE(edit->text(), QStringLiteral("manual-device"));
+    QCOMPARE(model->stringList(), QStringList());
+
+    const quint64 before = ThreadSafeParams::configurationRevision(probe.paramCore());
+    probe.setParam(QStringLiteral("device"), QStringLiteral("manual-device"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(probe.paramCore()), before);
+    probe.setParam(QStringLiteral("device"), QStringLiteral("other-device"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(probe.paramCore()), before + 1);
+
+    delete panel;
+}
+
+// ── 真实收发节点：deviceName 进入配置契约，但候选仍由运行时设备列表提供 ──
+void ParamPanelBindingTest::testDeviceBindingUsesDynamicCandidatesAndConfigRevision()
+{
+    SendDataNode send;
+    send.init();
+    QCOMPARE(send.paramCandidates(QStringLiteral("deviceName")),
+             CommunicationManager::instance()->deviceNames());
+
+    // 设备当前不在列表里也必须原样显示；旧下拉框刷新会把它换成第一个设备或空串。
+    send.setParam(QStringLiteral("deviceName"), QStringLiteral("not-installed-device"));
+    QWidget *sendPanel = send.createParamPanel();
+    QVERIFY(sendPanel);
+    auto *sendEdit = sendPanel->findChild<QLineEdit *>(QStringLiteral("deviceName"));
+    QVERIFY2(sendEdit, "deviceName 必须由具名 QLineEdit 承载（String 契约）");
+    QCOMPARE(sendEdit->text(), QStringLiteral("not-installed-device"));
+    send.updateParamPanel(sendPanel);
+    QCOMPARE(sendEdit->text(), QStringLiteral("not-installed-device"));
+
+    const quint64 sendStart = ThreadSafeParams::configurationRevision(send.paramCore());
+    send.setParam(QStringLiteral("deviceName"), QStringLiteral("not-installed-device"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(send.paramCore()), sendStart);
+    send.setParam(QStringLiteral("deviceName"), QStringLiteral("plc-2"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(send.paramCore()), sendStart + 1);
+    send.setParam(QStringLiteral("suffix"), QStringLiteral("\n"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(send.paramCore()), sendStart + 2);
+    delete sendPanel;
+
+    ReceiveDataNode receive;
+    receive.init();
+    QCOMPARE(receive.paramCandidates(QStringLiteral("deviceName")),
+             CommunicationManager::instance()->deviceNames());
+    receive.setParam(QStringLiteral("deviceName"), QStringLiteral("tcp-not-installed"));
+    receive.setParam(QStringLiteral("filterPattern"), QStringLiteral("PFX"));
+    QWidget *receivePanel = receive.createParamPanel();
+    QVERIFY(receivePanel);
+    auto *receiveEdit = receivePanel->findChild<QLineEdit *>(QStringLiteral("deviceName"));
+    auto *filterEdit = receivePanel->findChild<QLineEdit *>(QStringLiteral("filterPattern"));
+    QVERIFY(receiveEdit);
+    QVERIFY(filterEdit);
+    QCOMPARE(receiveEdit->text(), QStringLiteral("tcp-not-installed"));
+    QCOMPARE(filterEdit->text(), QStringLiteral("PFX"));
+    receive.updateParamPanel(receivePanel);
+    QCOMPARE(receiveEdit->text(), QStringLiteral("tcp-not-installed"));
+    QCOMPARE(filterEdit->text(), QStringLiteral("PFX"));
+
+    const quint64 receiveStart = ThreadSafeParams::configurationRevision(receive.paramCore());
+    receive.setParam(QStringLiteral("filterPattern"), QStringLiteral("PFX"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(receive.paramCore()), receiveStart);
+    receive.setParam(QStringLiteral("filterPattern"), QStringLiteral("PFX2"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(receive.paramCore()), receiveStart + 1);
+    // 运行期报文快照不是配置：写回不得推进配置版本。
+    receive.setParam(QStringLiteral("lastData"), QStringLiteral("runtime-only"));
+    QCOMPARE(ThreadSafeParams::configurationRevision(receive.paramCore()), receiveStart + 1);
+    delete receivePanel;
 }
 
 QTEST_MAIN(ParamPanelBindingTest)

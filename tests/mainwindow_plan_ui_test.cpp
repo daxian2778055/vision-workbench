@@ -15,7 +15,7 @@
 #include <QPushButton>
 #include <QImage>
 #include <QScopeGuard>
-#include <QTextEdit>
+#include <QPlainTextEdit>
 #include <QTimer>
 #include <QThread>
 #include <QMutex>
@@ -966,7 +966,7 @@ void MainWindowPlanUiTest::continuousEditSavePreviewInterleaveKeepsFrozenRoundAn
     auto *editor = qobject_cast<ModuleEditorDialog *>(m_window->m_editors.lookup(node));
     QVERIFY(editor);
     QPointer<ModuleEditorDialog> editorGuard(editor);
-    auto *expressionEdit = editor->findChild<QTextEdit *>(QStringLiteral("formulaExpression"));
+    auto *expressionEdit = editor->findChild<QPlainTextEdit *>(QStringLiteral("expression"));
     QVERIFY(expressionEdit);
     QCOMPARE(expressionEdit->toPlainText(),
              QStringLiteral("{global.op033UiFrozenValue} + 1"));
@@ -1083,7 +1083,7 @@ void MainWindowPlanUiTest::continuousEditSavePreviewInterleaveKeepsFrozenRoundAn
     editor = qobject_cast<ModuleEditorDialog *>(m_window->m_editors.lookup(node));
     QVERIFY(editor);
     editorGuard = editor;
-    expressionEdit = editor->findChild<QTextEdit *>(QStringLiteral("formulaExpression"));
+    expressionEdit = editor->findChild<QPlainTextEdit *>(QStringLiteral("expression"));
     QVERIFY(expressionEdit);
     // 重开后、再次关闭前先验证新会话确实解除了旧取消抑制。
     node->triggerDelayedPreview();

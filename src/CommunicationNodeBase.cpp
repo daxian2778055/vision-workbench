@@ -354,11 +354,15 @@ void CommunicationNodeBase::noteSendWriteFailure(const QString &why)
 {
     // 异步发送路径用活动 key；同步寄存器写入等没有活动发送时仍走原有归属回退。
     const void *key = activeSendFlow();
+    // 排队异步发送的身份随请求冻结；寄存器同步写没有 m_handlingSend 上下文，
+    // 必须读取当前流程的 runId/roundId，不能只记流程总桶，否则轮末按轮查询会漏账。
     vfp::domain::SendToken token;
-    token.flow = m_handlingSend ? key : sendFlowContext();
     if (m_handlingSend) {
+        token.flow = key;
         token.runId = m_activeSendRunId;
         token.roundId = m_activeSendRoundId;
+    } else {
+        token = currentSendToken();
     }
     bumpTokenFailure(token);
     emit communicationError(why);

@@ -394,6 +394,9 @@ bool NodeBase::execute()
     // 未被本轮执行的节点另由 FlowExecutor 的轮首遍历 / 跳过记录复位。
     // 用单原子清整轮，UI 便不会在"轮首已复位 NG、参数表还是上一轮值"的窗口里读到矛盾态。
     resetRoundState();
+    // 原因字段同属"本轮结果"：自定义 process() 覆写不经过 HalconNode::process()/processDataOutputs()
+    // 的清理，轮首统一作废，避免成功轮继续发布上一轮的 lastError/*Note（HalconNode 按参数表实现）。
+    invalidateRoundReasonFields();
     // 禁用算子：跳过算法执行，视为通过（数据透传交由流程运行时处理）
     if (!m_enabled) {
         m_hasExecuted = true;

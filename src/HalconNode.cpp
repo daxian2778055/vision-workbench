@@ -17,6 +17,8 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QComboBox>
+#include <QCompleter>
+#include <QStringListModel>
 #include <QSpinBox>
 #include <QDoubleSpinBox>
 #include <QCheckBox>
@@ -341,7 +343,11 @@ int HalconNode::restoreDefaultParams()
             continue;
         // 直接写参数表：恢复默认属于"编辑中"的动作，不应立刻触发预览/重算；
         // 提交语义由模块编辑窗的「确定」统一负责。
-        m_params.insertConfiguration(spec.name, spec.defaultValue);
+        // 默认值允许写成旧 int 索引；恢复时与载入/写侧一样归一化为实际存储值，
+        // 避免同一配置在“恢复默认”和重新打开工程后出现两种表示。
+        const QVariant normalizedDefault = normalizeParamValue(spec, spec.defaultValue);
+        if (normalizedDefault.isValid())
+            m_params.insertConfiguration(spec.name, normalizedDefault);
         ++restored;
     }
     return restored;
@@ -731,6 +737,11 @@ void HalconNode::normalizeRuntimeParams()
             m_params.insert(spec.name, normalized);
         }
     }
+}
+
+void HalconNode::invalidateRoundReasonFields()
+{
+    invalidateReasonFields(m_params);
 }
 
 bool HalconNode::process()
@@ -1289,6 +1300,34 @@ void HalconNode::registerParams(const ParamSpecList &specs)
         registerParam(s);
 }
 
+QStringList HalconNode::paramCandidates(const QString & /*name*/) const
+{
+    return {};
+}
+
+void HalconNode::attachParamCandidates(QLineEdit *edit, const QString &paramName) const
+{
+    if (!edit)
+        return;
+    const QStringList candidates = paramCandidates(paramName);
+    QCompleter *completer = edit->completer();
+    if (!completer) {
+        if (candidates.isEmpty())
+            return;   // 没有候选就不挂空补全器，避免把普通输入框变成"必须从列表选"
+        auto *model = new QStringListModel(candidates, edit);
+        completer = new QCompleter(model, edit);
+        completer->setCaseSensitivity(Qt::CaseInsensitive);
+        completer->setFilterMode(Qt::MatchContains);
+        edit->setCompleter(completer);
+        return;
+    }
+    if (auto *model = qobject_cast<QStringListModel *>(completer->model())) {
+        model->setStringList(candidates);
+    } else {
+        completer->setModel(new QStringListModel(candidates, completer));
+    }
+}
+
 void HalconNode::setParamTooltip(const QString &name, const QString &tooltip)
 {
     for (ParamSpec &spec : m_paramSpecs) {
@@ -1297,6 +1336,27 @@ void HalconNode::setParamTooltip(const QString &name, const QString &tooltip)
             return;
         }
     }
+}
+
+/// 列表型参数的自动面板编辑器文本：紧凑 JSON 数组（与 paramDisplayText 同口径）。
+static QString paramListEditorText(const QVariant &value)
+{
+    const QVariantList list = isVariantListValue(value) ? variantListValue(value)
+                                                        : QVariantList();
+    return QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(list))
+                                 .toJson(QJsonDocument::Compact));
+}
+
+/// 只接受 JSON 数组；解析失败/顶层不是数组时不改参数表（用户还没编辑完）。
+static bool parseParamListEditorText(const QString &text, QVariantList *out)
+{
+    QJsonParseError error;
+    const QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !doc.isArray())
+        return false;
+    if (out)
+        *out = doc.array().toVariantList();
+    return true;
 }
 
 static QWidget *makeParamEditor(const ParamSpec &spec, QVariant &outInit)
@@ -1359,11 +1419,24 @@ static QWidget *makeParamEditor(const ParamSpec &spec, QVariant &outInit)
         outInit = spec.defaultValue.toString();
         return w;
     }
+    case ParamType::VariantList: {
+        auto *w = new QPlainTextEdit();
+        w->setPlainText(paramListEditorText(spec.defaultValue));
+        w->setMaximumHeight(120);
+        w->setToolTip(spec.tooltip.isEmpty()
+                          ? QStringLiteral("JSON 数组；非法文本不会写入参数表")
+                          : spec.tooltip);
+        outInit = spec.defaultValue;
+        return w;
+    }
     case ParamType::Enum: {
         auto *w = new QComboBox();
-        w->addItems(spec.enumValues);
+        for (int i = 0; i < spec.enumValues.size(); ++i) {
+            w->addItem(spec.enumValues.at(i),
+                       enumUsesExplicitData(spec) ? spec.enumData.at(i) : QVariant(i));
+        }
         if (!spec.tooltip.isEmpty()) w->setToolTip(spec.tooltip);
-        outInit = spec.defaultValue.toInt();
+        outInit = enumValueAtIndex(spec, enumIndexForValue(spec, spec.defaultValue));
         return w;
     }
     case ParamType::FilePath: {
@@ -1456,6 +1529,14 @@ QWidget *HalconNode::createAutoParamPanel()
                 editor->setObjectName(spec.name);
             }
 
+            // 动态候选只用于补全提示：没有候选时保持普通输入框，不把候选变成合法值白名单。
+            if (spec.type == ParamType::String) {
+                QLineEdit *lineEdit = qobject_cast<QLineEdit *>(editor);
+                if (!lineEdit)
+                    lineEdit = editor->findChild<QLineEdit *>(spec.name);
+                attachParamCandidates(lineEdit, spec.name);
+            }
+
             QString labelText = spec.label.isEmpty() ? spec.name : spec.label;
             if (!spec.unit.isEmpty())
                 labelText += QStringLiteral(" (%1)").arg(spec.unit);
@@ -1500,10 +1581,16 @@ QWidget *HalconNode::createAutoParamPanel()
                     w->setPlainText(cur.toString());
                 }
                 break;
+            case ParamType::VariantList:
+                if (auto *w = qobject_cast<QPlainTextEdit *>(editor)) {
+                    QSignalBlocker b(w);
+                    w->setPlainText(paramListEditorText(cur));
+                }
+                break;
             case ParamType::Enum:
                 if (auto *w = qobject_cast<QComboBox *>(editor)) {
                     QSignalBlocker b(w);
-                    w->setCurrentIndex(qBound(0, cur.toInt(), w->count() - 1));
+                    w->setCurrentIndex(qBound(0, enumDisplayIndexForValue(spec, cur), w->count() - 1));
                 }
                 break;
             case ParamType::Point: {
@@ -1622,10 +1709,19 @@ QWidget *HalconNode::createAutoParamPanel()
                     });
                 }
                 break;
+            case ParamType::VariantList:
+                if (auto *w = qobject_cast<QPlainTextEdit *>(editor)) {
+                    connect(w, &QPlainTextEdit::textChanged, this, [this, spec, w]() {
+                        QVariantList list;
+                        if (parseParamListEditorText(w->toPlainText(), &list))
+                            setParam(spec.name, list);
+                    });
+                }
+                break;
             case ParamType::Enum:
                 if (auto *w = qobject_cast<QComboBox *>(editor)) {
                     connect(w, qOverload<int>(&QComboBox::currentIndexChanged), this,
-                            [this, spec](int idx) { setParam(spec.name, idx); });
+                            [this, spec, w](int idx) { setParam(spec.name, w->itemData(idx)); });
                 }
                 break;
             case ParamType::FilePath: {
@@ -1742,6 +1838,8 @@ void HalconNode::updateAutoParamPanel(QWidget *panel)
             if (auto *w = panel->findChild<QLineEdit *>(spec.name)) {
                 QSignalBlocker b(w);
                 w->setText(cur.toString());
+                if (spec.type == ParamType::String)
+                    attachParamCandidates(w, spec.name);
             }
             break;
         case ParamType::MultiLine:
@@ -1750,10 +1848,16 @@ void HalconNode::updateAutoParamPanel(QWidget *panel)
                 w->setPlainText(cur.toString());
             }
             break;
+        case ParamType::VariantList:
+            if (auto *w = panel->findChild<QPlainTextEdit *>(spec.name)) {
+                QSignalBlocker b(w);
+                w->setPlainText(paramListEditorText(cur));
+            }
+            break;
         case ParamType::Enum:
             if (auto *w = panel->findChild<QComboBox *>(spec.name)) {
                 QSignalBlocker b(w);
-                w->setCurrentIndex(qBound(0, cur.toInt(), w->count() - 1));
+                w->setCurrentIndex(qBound(0, enumDisplayIndexForValue(spec, cur), w->count() - 1));
             }
             break;
         case ParamType::Point: {

@@ -253,6 +253,7 @@ private slots:
     void modbusDuplicateFinishedDoesNotConsumeNewPendingRead();
     void plcFailedReadDispatchRollsBackPending();
     void modbusFailedReadDispatchRollsBackPending();
+    void writeDispatchFailureUsesFrozenRound();
     void plcStaleClientReplyCannotConsumeNewConnectionPending();
     void modbusStaleClientReplyCannotConsumeNewConnectionPending();
     void modbusStaleCoilReplyIsIgnoredAfterReconnect();
@@ -4485,6 +4486,7 @@ void CommWritebackTest::writeFailureAccountingAndAddressBounds()
     auto ctx = std::make_shared<FlowRunContext>();
     const void *key = ctx.get();
     CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-write-bounds"), 93);
 
     {   // 未连接的 Modbus 客户端写：以前静默 false，轮末判红拿不到失败
         ModbusNode node;
@@ -4492,6 +4494,8 @@ void CommWritebackTest::writeFailureAccountingAndAddressBounds()
         node.setSendFlowContext(ctx);
         QVERIFY2(!node.writeRegister(0, 1.0), "未连接设备不该写成功");
         QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 1);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-write-bounds"), 93), 1);
     }
     {   // 未连接的 PLC 客户端写，同口径
         PlcCommNode node;
@@ -4499,6 +4503,8 @@ void CommWritebackTest::writeFailureAccountingAndAddressBounds()
         node.setSendFlowContext(ctx);
         QVERIFY2(!node.writeRegister(0, 1.0), "未连接设备不该写成功");
         QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 2);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-write-bounds"), 93), 2);
     }
     {   // 服务器角色、寄存器 65535 为 float：拆成两字会回绕到 0
         ModbusNode node;
@@ -4527,6 +4533,9 @@ void CommWritebackTest::writeFailureAccountingAndAddressBounds()
         QSignalSpy changed(&node, &ModbusNode::registerCurrentValueChanged);
         QVERIFY2(!node.setLocalRegisterValue(65535, 123.5), "越界宽类型写必须被拒");
         QCOMPARE(CommunicationNodeBase::sendWriteFailureCount(key), 3);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-write-bounds"), 93), 3);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
         QCOMPARE(changed.count(), 0);   // 不能有任何值回写（尤其不能把高字写到地址 0）
     }
     CommunicationNodeBase::resetSendWriteFailureCount(key);
@@ -5726,6 +5735,90 @@ void CommWritebackTest::verifyStaleClientReplyIsolation(const QString &protocol)
 
     // 解除测试扣留并释放旧代次对象；先删 reply，再删其 client 父对象。
     retainFilter.release();
+}
+
+void CommWritebackTest::writeDispatchFailureUsesFrozenRound()
+{
+    // 制造“节点仍显示已连接、底层 QModbusClient 已不可发送”的确定窗口，
+    // 覆盖 sendWriteRequest 返回空的同步失败分支；不得产生 reply 或二次记账。
+    const quint16 port = pickFreePort();
+    QVERIFY(port != 0);
+    auto *cm = CommunicationManager::instance();
+    const QString serverName = QStringLiteral("WRITE_DISPATCH_SRV");
+    DeviceCleanup serverCleanup{{serverName}};
+    QJsonObject serverConfig;
+    serverConfig[QStringLiteral("role")] = QStringLiteral("服务器");
+    serverConfig[QStringLiteral("bindAddress")] = QStringLiteral("127.0.0.1");
+    serverConfig[QStringLiteral("connectionType")] = QStringLiteral("TCP");
+    serverConfig[QStringLiteral("port")] = port;
+    QVERIFY(cm->addDevice(serverName, QStringLiteral("Modbus"), serverConfig));
+    auto *modbusServer = qobject_cast<ModbusNode *>(cm->deviceNode(serverName));
+    QVERIFY(modbusServer);
+    QVERIFY(cm->openDevice(serverName));
+    QTRY_VERIFY_WITH_TIMEOUT(modbusServer->isServerListening(), 3000);
+
+    auto ctx = std::make_shared<FlowRunContext>();
+    const void *key = ctx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    ctx->setRoundIdentity(QStringLiteral("run-write-dispatch"), 92);
+
+    for (const QString &protocol : {QStringLiteral("Modbus"), QStringLiteral("PLC")}) {
+        const QString deviceName = QStringLiteral("WRITE_DISPATCH_%1").arg(protocol);
+        DeviceCleanup cleanup{{deviceName}};
+        QJsonObject config = tcpClientConfig(port);
+        config.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));   // PLC 读取 host，而非 serverIp
+        config.insert(QStringLiteral("autoReconnect"), false);
+        config.insert(QStringLiteral("pollInterval"), 60000);
+        QVERIFY(cm->addDevice(deviceName, protocol, config));
+        CommunicationNodeBase *base = cm->deviceNode(deviceName);
+        QVERIFY(base);
+        base->setSendFlowContext(ctx);
+
+        ModbusRegisterItem reg;
+        reg.address = 0;
+        reg.dataType = QStringLiteral("uint16");
+        reg.byteOrder = QStringLiteral("ABCD");
+        reg.accessMode = QStringLiteral("ReadWrite");
+        reg.enabled = true;
+        if (auto *plc = qobject_cast<PlcCommNode *>(base))
+            plc->setRegisters({reg});
+        else
+            qobject_cast<ModbusNode *>(base)->setRegisters({reg});
+
+        QVERIFY(cm->openDevice(deviceName));
+        QTRY_VERIFY_WITH_TIMEOUT(base->isConnected(), 3000);
+        const auto clients = base->findChildren<QModbusClient *>();
+        QCOMPARE(clients.size(), 1);
+        QModbusClient *client = clients.first();
+
+        // 只阻断 client→node 的状态信号，保留节点 m_connected=true。
+        QSignalBlocker blocker(client);
+        client->disconnectDevice();
+        QCOMPARE(client->state(), QModbusDevice::UnconnectedState);
+        QVERIFY(base->isConnected());
+
+        const quint64 before = CommunicationNodeBase::sendWriteFailureCountForRound(
+            key, QStringLiteral("run-write-dispatch"), 92);
+        if (auto *plc = qobject_cast<PlcCommNode *>(base)) {
+            QVERIFY(!plc->writeRegister(0, 11.0));
+        } else {
+            auto *modbus = qobject_cast<ModbusNode *>(base);
+            QVERIFY(modbus);
+            QVERIFY(!modbus->writeRegister(0, 11.0));
+            QVERIFY(!modbus->writeCoil(0, true));
+        }
+        const quint64 expected = before + (protocol == QStringLiteral("Modbus") ? 2 : 1);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-write-dispatch"), 92), expected);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(key), 0);
+        QTest::qWait(50);
+        QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                     key, QStringLiteral("run-write-dispatch"), 92), expected);
+        blocker.unblock();
+        cm->closeDevice(deviceName);
+    }
+    CommunicationNodeBase::resetSendWriteFailureCount(key);
+    cm->closeDevice(serverName);
 }
 
 void CommWritebackTest::plcStaleClientReplyCannotConsumeNewConnectionPending()

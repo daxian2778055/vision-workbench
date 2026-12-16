@@ -832,9 +832,13 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                                  p.defaultValue.toDouble());
                 }
                 if (p.type == ParamType::Enum && p.defaultValue.isValid()) {
-                    const int def = p.defaultValue.toInt();
-                    QVERIFY2(def >= 0 && def < p.enumValues.size(),
+                    QVERIFY2(enumIndexForValue(p, p.defaultValue) >= 0,
                              qPrintable(reg->id + QLatin1Char(':') + p.name));
+                    if (!p.enumData.isEmpty()) {
+                        QVERIFY2(p.enumData.size() == p.enumValues.size(),
+                                 qPrintable(reg->id + QLatin1Char(':') + p.name
+                                            + QStringLiteral(" enumData/enumValues 长度不一致")));
+                    }
                 }
             }
             QSet<QString> resultKeys;
@@ -927,6 +931,12 @@ void Op023DiffReportTest::serializationRoundTripForAllRegisteredNodes()
                 case ParamType::Double: probe = 1.5; break;
                 case ParamType::Bool: probe = true; break;
                 case ParamType::Enum: probe = 0; break;
+                case ParamType::VariantList:
+                    probe = QVariantList{QVariantMap{
+                        {QStringLiteral("name"), QStringLiteral("probe")},
+                        {QStringLiteral("type"), QStringLiteral("string")},
+                        {QStringLiteral("index"), 0}}};
+                    break;
                 default: probe = QStringLiteral("probe"); break;
                 }
                 node->setParam(p.name, probe);

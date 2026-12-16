@@ -31,7 +31,12 @@ void ReceiveDataNode::init()
     m_params[QStringLiteral("deviceName")] = QString();
     m_params[QStringLiteral("filterPattern")] = QString();
     m_params[QStringLiteral("lastData")] = QString();
+    // deviceName 候选来自运行时 CommunicationManager 设备列表（String + paramCandidates）；
+    // filterPattern 是配置前缀，必须推进配置版本。lastData 是运行期报文快照，不登记。
     registerParams({
+        makeStringParam(QStringLiteral("deviceName"), QString(), QStringLiteral("绑定设备")),
+        makeStringParam(QStringLiteral("filterPattern"), QString(),
+                        QStringLiteral("过滤前缀")),
         makeIntParam(QStringLiteral("maxDataAgeMs"), 5000, 0, kMaxDataAgeMs,
                      QStringLiteral("数据有效期"), QStringLiteral("ms")),
         makeBoolParam(QStringLiteral("requireNewData"), false, QStringLiteral("每次执行要求新数据"))
@@ -114,6 +119,13 @@ QVariant ReceiveDataNode::getParam(const QString &name) const
     return HalconNode::getParam(name);
 }
 
+QStringList ReceiveDataNode::paramCandidates(const QString &name) const
+{
+    if (name == QStringLiteral("deviceName"))
+        return CommunicationManager::instance()->deviceNames();
+    return {};
+}
+
 void ReceiveDataNode::onDataReceived(const QString &deviceName, const QByteArray &data)
 {
     // 参数唯一来源：本次回调开始各取一次（局部快照）。
@@ -161,13 +173,16 @@ QWidget *ReceiveDataNode::createParamPanel()
     layout->addWidget(new QLabel(QStringLiteral("<b>\u63A5\u6536\u6570\u636E</b>")));
 
     layout->addWidget(new QLabel(QStringLiteral("\u7ED1\u5B9A\u8BBE\u5907:")));
-    m_deviceCombo = new QComboBox();
-    m_deviceCombo->setObjectName(QStringLiteral("receiveDataDeviceCombo"));
-    layout->addWidget(m_deviceCombo);
+    auto *deviceEdit = new QLineEdit();
+    deviceEdit->setObjectName(QStringLiteral("deviceName"));
+    deviceEdit->setPlaceholderText(QStringLiteral("\u8F93\u5165\u6216\u4ECE\u5019\u9009\u5217\u8868\u9009\u62E9\u63A5\u6536\u8BBE\u5907"));
+    deviceEdit->setText(getParam(QStringLiteral("deviceName")).toString());
+    attachParamCandidates(deviceEdit, QStringLiteral("deviceName"));
+    layout->addWidget(deviceEdit);
 
     layout->addWidget(new QLabel(QStringLiteral("\u8FC7\u6EE4\u524D\u7F00(\u53EF\u7A7A):")));
     auto *filterEdit = new QLineEdit();
-    filterEdit->setObjectName(QStringLiteral("receiveDataFilter"));
+    filterEdit->setObjectName(QStringLiteral("filterPattern"));
     filterEdit->setPlaceholderText(QStringLiteral("\u7A7A\u5219\u63A5\u6536\u5168\u90E8\u6570\u636E"));
     filterEdit->setText(getParam(QStringLiteral("filterPattern")).toString());
     layout->addWidget(filterEdit);
@@ -193,11 +208,11 @@ QWidget *ReceiveDataNode::createParamPanel()
         "\u5728\u4E0B\u6B21\u6D41\u7A0B\u6267\u884C\u65F6\u5C06\u6570\u636E\u4F20\u9012\u5230\u8F93\u51FA\u7AEF\u53E3\u3002")));
     layout->addStretch();
 
-    connect(m_deviceCombo, &QComboBox::currentTextChanged, this, [this](const QString &text) {
+    connect(deviceEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
         setParam(QStringLiteral("deviceName"), text);
     });
 
-    connect(filterEdit, &QLineEdit::editingFinished, this, [this, filterEdit]() {
+    connect(filterEdit, &QLineEdit::textChanged, this, [this, filterEdit]() {
         setParam(QStringLiteral("filterPattern"), filterEdit->text());
     });
 
@@ -216,23 +231,14 @@ void ReceiveDataNode::updateParamPanel(QWidget *panel)
         check->setChecked(getParam(QStringLiteral("requireNewData")).toBool());
     }
 
-    auto *combo = panel->findChild<QComboBox *>(QStringLiteral("receiveDataDeviceCombo"));
-    if (combo) {
-        QSignalBlocker b(combo);
-        QString current = combo->currentText();
-        combo->clear();
-        QStringList devices = CommunicationManager::instance()->deviceNames();
-        combo->addItems(devices);
-        if (!current.isEmpty()) {
-            int idx = combo->findText(current);
-            if (idx >= 0) combo->setCurrentIndex(idx);
-        } else if (!getParam(QStringLiteral("deviceName")).toString().isEmpty()) {
-            int idx = combo->findText(getParam(QStringLiteral("deviceName")).toString());
-            if (idx >= 0) combo->setCurrentIndex(idx);
-        }
+    auto *deviceEdit = panel->findChild<QLineEdit *>(QStringLiteral("deviceName"));
+    if (deviceEdit) {
+        QSignalBlocker b(deviceEdit);
+        deviceEdit->setText(getParam(QStringLiteral("deviceName")).toString());
+        attachParamCandidates(deviceEdit, QStringLiteral("deviceName"));
     }
 
-    auto *filterEdit = panel->findChild<QLineEdit *>(QStringLiteral("receiveDataFilter"));
+    auto *filterEdit = panel->findChild<QLineEdit *>(QStringLiteral("filterPattern"));
     if (filterEdit) {
         QSignalBlocker b(filterEdit);
         filterEdit->setText(getParam(QStringLiteral("filterPattern")).toString());

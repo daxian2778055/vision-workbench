@@ -3534,7 +3534,7 @@ void MainWindow::showNodeParameters(NodeBase *node)
                 break;
             const QString label = spec.label.isEmpty() ? spec.name : spec.label;
             box->addWidget(new QLabel(QStringLiteral("%1：%2")
-                                          .arg(label, hn->getParam(spec.name).toString())));
+                                          .arg(label, paramDisplayText(hn->getParam(spec.name)))));
             ++shown;
         }
     } else {
@@ -3770,11 +3770,11 @@ QString MainWindow::buildNodeHelpHtml(NodeBase *node) const
                 "<th align='left'>取值范围 / 默认</th><th align='left'>说明</th></tr>");
             for (const ParamSpec &spec : specs) {
                 const QString label = spec.label.isEmpty() ? spec.name : spec.label;
-                QString current = halcon->getParam(spec.name).toString();
+                QString current = paramDisplayText(halcon->getParam(spec.name));
                 if (spec.type == ParamType::Enum && !spec.enumValues.isEmpty()) {
-                    // 枚举参数存的是索引：显示文本而不是裸数字，否则帮助页与面板对不上
-                    current = HelpViewer::enumValueText(spec.enumValues,
-                                                        halcon->getParam(spec.name).toInt());
+                    // 默认枚举存索引，显式映射枚举存实际值；统一经契约函数换算显示文本。
+                    current = HelpViewer::enumValueText(
+                        spec.enumValues, enumDisplayIndexForValue(spec, halcon->getParam(spec.name)));
                 }
                 if (!spec.unit.isEmpty() && !current.isEmpty())
                     current += QLatin1Char(' ') + spec.unit;
@@ -3784,7 +3784,7 @@ QString MainWindow::buildNodeHelpHtml(NodeBase *node) const
                     range = QStringLiteral("%1 ~ %2")
                                 .arg(spec.minValue.toString(), spec.maxValue.toString());
                 }
-                const QString def = spec.defaultValue.toString();
+                const QString def = paramDisplayText(spec.defaultValue);
                 if (!def.isEmpty())
                     range += range.isEmpty() ? QStringLiteral("默认 %1").arg(def)
                                              : QStringLiteral("，默认 %1").arg(def);

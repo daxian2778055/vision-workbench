@@ -24,6 +24,9 @@
 #include <QSqlQuery>
 #include <QSqlError>   // lastError().text()：只含前两个头时 QSqlError 只有前向声明
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSet>
 #include <QCryptographicHash>
 #include <QScopeGuard>
 
@@ -101,6 +104,7 @@ private slots:
     void testBatchInspectionResults();
     // OP-022：JSONL 重放行的身份校验必须与 DB 写侧同一套口径
     void testReplayLineIdentityGate();
+    void testCommittedUnknownBatchCanRecoverThroughIdempotentReplay();
     void testRoundIdentityPersistsAndSeparatesRounds();
     void testLegacyResultsSchemaMigratesWithoutRewritingHistory();
     void testDuplicateRecordIdMigrationFailsClosed();
@@ -611,6 +615,76 @@ void DatabaseTest::testReplayLineIdentityGate()
         QStringLiteral("replay-run"), 1, 2, &pageRows, &total));
     QCOMPARE(total, 3);
     QCOMPARE(pageRows.size(), 2);
+}
+
+void DatabaseTest::testCommittedUnknownBatchCanRecoverThroughIdempotentReplay()
+{
+    // 模拟“首次在线批次实际已提交，但调用方只收到失败”的结果未知窗口：
+    // 先用同一批 recordId 成功落库，再执行普通在线写（严格唯一约束）应失败；
+    // 随后把同一批原始记录写入 JSONL 并重放，必须全部识别为重复且不增加行。
+    // 这里不伪造 SQLite commit 返回码，只验证提交结果未知后的恢复语义。
+    const QString runId = QStringLiteral("commit-unknown-run");
+    const quint64 roundId = 88;
+    const QString recordId1 = QStringLiteral("commit-unknown-node-1");
+    const QString recordId2 = QStringLiteral("commit-unknown-summary");
+    const QDateTime timestamp = QDateTime::fromString(
+        QStringLiteral("2026-12-16T01:02:03.456Z"), Qt::ISODate);
+
+    QList<InspectionRecord> batch;
+    InspectionRecord nodeRow;
+    nodeRow.flowName = QStringLiteral("commitUnknownFlow");
+    nodeRow.nodeName = QStringLiteral("n1");
+    nodeRow.passed = true;
+    nodeRow.value = QStringLiteral("11");
+    nodeRow.timestamp = timestamp;
+    nodeRow.runId = runId;
+    nodeRow.roundId = roundId;
+    nodeRow.recordId = recordId1;
+    InspectionRecord summary = nodeRow;
+    summary.nodeName = QStringLiteral("(整轮汇总)");
+    summary.recordId = recordId2;
+    batch = {nodeRow, summary};
+
+    auto *db = AppDatabase::instance();
+    QVERIFY(db->saveInspectionResults(batch));
+    QCOMPARE(db->queryRoundResults(runId, roundId).size(), 2);
+
+    // 调用方若在“未知”后直接重试在线批次，不允许静默吞掉重复 ID 并报告新一轮成功。
+    QVERIFY(!db->saveInspectionResults(batch));
+    QCOMPARE(db->queryRoundResults(runId, roundId).size(), 2);
+
+    const QString jsonlPath = m_tempDir.filePath(QStringLiteral("commit-unknown.jsonl"));
+    {
+        QFile file(jsonlPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        for (const InspectionRecord &record : batch) {
+            QJsonObject row;
+            row.insert(QStringLiteral("ts"), record.timestamp.toUTC().toString(Qt::ISODateWithMs));
+            row.insert(QStringLiteral("flow"), record.flowName);
+            row.insert(QStringLiteral("node"), record.nodeName);
+            row.insert(QStringLiteral("passed"), record.passed);
+            row.insert(QStringLiteral("value"), record.value);
+            row.insert(QStringLiteral("runId"), record.runId);
+            row.insert(QStringLiteral("roundId"), qint64(record.roundId));
+            row.insert(QStringLiteral("recordId"), record.recordId);
+            file.write(QJsonDocument(row).toJson(QJsonDocument::Compact));
+            file.write("\n");
+        }
+    }
+
+    int imported = -1;
+    int rejected = -1;
+    QString error;
+    QVERIFY2(db->replayInspectionJsonl(jsonlPath, &imported, &rejected, &error),
+             qPrintable(error));
+    QCOMPARE(imported, 0);
+    QCOMPARE(rejected, 0);
+    const QList<InspectionRecord> rows = db->queryRoundResults(runId, roundId);
+    QCOMPARE(rows.size(), 2);
+    QSet<QString> ids;
+    for (const InspectionRecord &row : rows)
+        ids.insert(row.recordId);
+    QCOMPARE(ids, QSet<QString>({recordId1, recordId2}));
 }
 
 void DatabaseTest::testRoundIdentityPersistsAndSeparatesRounds()

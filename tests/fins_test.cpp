@@ -1057,6 +1057,11 @@ void FinsTest::loopbackFinsUdpWriteTimeoutAndLateResponseIdentity()
         }
     });
 
+    auto accountingCtx = std::make_shared<FlowRunContext>();
+    const void *accountingKey = accountingCtx.get();
+    CommunicationNodeBase::resetSendWriteFailureCount(accountingKey);
+    accountingCtx->setRoundIdentity(QStringLiteral("run-fins-late-success"), 91);
+
     FinsCommNode node(FinsCommNode::FinsUdp);
     node.init();
     node.setParam(QStringLiteral("targetIp"), QStringLiteral("127.0.0.1"));
@@ -1064,6 +1069,7 @@ void FinsTest::loopbackFinsUdpWriteTimeoutAndLateResponseIdentity()
     node.setParam(QStringLiteral("pollInterval"), 60000);
     node.setParam(QStringLiteral("timeoutMs"), 120);
     node.setParam(QStringLiteral("autoReconnect"), false);
+    node.setSendFlowContext(accountingCtx);
     FinsRegisterItem reg;
     reg.area = QStringLiteral("DM");
     reg.address = 100;
@@ -1086,6 +1092,8 @@ void FinsTest::loopbackFinsUdpWriteTimeoutAndLateResponseIdentity()
     const quint8 firstSid = quint8(writes.at(0).at(9));
     QTRY_COMPARE_WITH_TIMEOUT(timedOutSids.size(), 1, 2000);
     QCOMPARE(timedOutSids.at(0), firstSid);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 accountingKey, QStringLiteral("run-fins-late-success"), 91), 1);
 
     QVERIFY(node.writeRegister(100, 22));
     QTRY_COMPARE(writes.size(), 2);
@@ -1096,6 +1104,9 @@ void FinsTest::loopbackFinsUdpWriteTimeoutAndLateResponseIdentity()
     server.writeDatagram(finsWriteResponse(writes.at(0)), senders.at(0), senderPorts.at(0));
     QTRY_COMPARE_WITH_TIMEOUT(timedOutSids.size(), 2, 2000);
     QCOMPARE(timedOutSids.at(1), secondSid);
+    // 迟到成功不能撤销第一笔已记超时失败，也不能在未知 SID 分支再记一次。
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 accountingKey, QStringLiteral("run-fins-late-success"), 91), 2);
 
     // 第三笔及时收到匹配 SID 的成功回执；等待超过一个超时窗口也不得再报超时。
     QVERIFY(node.writeRegister(100, 33));
@@ -1104,8 +1115,12 @@ void FinsTest::loopbackFinsUdpWriteTimeoutAndLateResponseIdentity()
     QVERIFY(thirdSid != firstSid && thirdSid != secondSid);
     QTest::qWait(250);
     QCOMPARE(timedOutSids.size(), 2);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountForRound(
+                 accountingKey, QStringLiteral("run-fins-late-success"), 91), 2);
+    QCOMPARE(CommunicationNodeBase::sendWriteFailureCountWithoutRoundIdentity(accountingKey), 0);
     QCOMPARE(node.registerCurrentValue(100), 0.0);
     node.closeConnection();
+    CommunicationNodeBase::resetSendWriteFailureCount(accountingKey);
 }
 
 void FinsTest::loopbackFinsUdpWriteFailureIsAttributedToFrozenRound()

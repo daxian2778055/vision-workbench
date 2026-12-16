@@ -3,6 +3,7 @@
 #include <QtTest/QtTest>
 #include <QObject>
 #include <QSignalSpy>
+#include <QThread>
 #include <QMetaMethod>
 #include "CalibrationManager.h"   // U-34 取证：标定表快照/还原
 #include "ProjectLoadNotes.h"   // U-34：可见面接线的唯一定义
@@ -171,6 +172,7 @@ private slots:
     // 回归测试（复审 P1/P2）
     void testLoopIterationOrder();
     void testDelayStopCancellable();
+    void testQueueUiPhaseProfile();   // OP-070 第七段：对外广播耗时只在画像开启时记录
     void testLocalExecutionGateExcludesRound();
     void testSubscriptionSemanticsInPlanMode();
     void testPlanModeIncrementalExecutionKeepsRoundState();
@@ -487,6 +489,54 @@ void IntegrationTest::testDelayStopCancellable()
     QVERIFY2(finished, "停止后执行器线程未在 3 秒内退出");
     QVERIFY2(elapsed < 2500,
              qPrintable(QStringLiteral("延时 5000ms 被停止后仍耗时 %1ms，取消等待未生效").arg(elapsed)));
+}
+
+void IntegrationTest::testQueueUiPhaseProfile()
+{
+    // OP-070 第七段「队列/UI 事件」：只在本机 worker 侧可观测的部分——
+    // emit 的投递成本。直连槽同步执行，槽内耗时也计入（这是本段可确定性测量的下界）；
+    // 消费者线程处理队列事件的耗时不在本段，见 FlowExecutor.h 注释。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("RegressionQueueUiPhase"));
+    NodeBase *formula = scene.createNode(NodeBase::LOGIC, QPointF(200, 200), QStringLiteral("Formula"));
+    QVERIFY(formula != nullptr);
+    formula->setParam(QStringLiteral("expression"), QStringLiteral("1"));
+    exec.setFlowScene(&scene);
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    exec.resetRuntimeStats();
+
+    // 直连槽睡 20ms：queue_ui 必须至少累计这么多，否则说明广播未被计时。
+    const auto conn = QObject::connect(
+        &exec, &FlowExecutor::nodeExecuted, &exec,
+        [](NodeBase *, bool, quint64) { QThread::msleep(20); }, Qt::DirectConnection);
+
+    exec.setPhaseProfilingEnabled(true);
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(10000));
+    exec.setPhaseProfilingEnabled(false);
+    QObject::disconnect(conn);
+    exec.setFlowScene(nullptr);
+    QCoreApplication::processEvents();
+
+    const FlowRuntimeStats stats = exec.runtimeStats();
+    QVERIFY2(stats.phases.contains(QStringLiteral("queue_ui")),
+             "开启分段画像后必须记录 queue_ui 段");
+    const PhaseProfileSummary q =
+        summarizePhaseProfile(stats.phases.value(QStringLiteral("queue_ui")));
+    QCOMPARE(q.calls, quint64(1));
+    QVERIFY2(q.meanUs >= 20000,
+             qPrintable(QStringLiteral("槽内 20ms 应计入 queue_ui，实测 mean=%1us").arg(q.meanUs)));
+
+    // 关闭画像后不得再进入样本表（热路径只多一次原子读）。
+    exec.resetRuntimeStats();
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(10000));
+    exec.setFlowScene(nullptr);
+    QCoreApplication::processEvents();
+    QVERIFY2(exec.runtimeStats().phases.isEmpty(),
+             "分段画像关闭时不得产生任何阶段样本");
 }
 
 void IntegrationTest::testSubscriptionSemanticsInPlanMode()
@@ -4461,6 +4511,20 @@ void IntegrationTest::testShadowMemberSingleSourceAndConcurrentAccess()
     protoLegacy.fromJson(legacyProto);
     QCOMPARE(protoLegacy.getParam(QStringLiteral("delimiter")).toString(), QStringLiteral(","));
     QCOMPARE(protoLegacy.getParam(QStringLiteral("fieldDefs")).toList().size(), 1);
+
+    // 更早的顶层 fieldDefs 也不能把缺失/非法索引提前吞成 0；
+    // 合法字符串索引则保留可解析性，执行层负责统一严格校验。
+    QJsonObject legacyBadIndex = legacyProto;
+    QJsonArray legacyFields;
+    legacyFields.append(QJsonObject{{QStringLiteral("name"), QStringLiteral("bad")},
+                                    {QStringLiteral("type"), QStringLiteral("string")},
+                                    {QStringLiteral("index"), QStringLiteral("abc")}});
+    legacyBadIndex.insert(QStringLiteral("fieldDefs"), legacyFields);
+    ProtocolParseNode protoLegacyBadIndex;
+    protoLegacyBadIndex.init();
+    protoLegacyBadIndex.fromJson(legacyBadIndex);
+    QCOMPARE(protoLegacyBadIndex.getParam(QStringLiteral("fieldDefs")).toList().first()
+                 .toMap().value(QStringLiteral("index")).toString(), QStringLiteral("abc"));
 
     // 同批第八类（SendDataNode）：单源 + 旧格式兼容（本类两个键的"缺键语义"还不一样）
     SendDataNode sender;

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "HalconNode.h"
-#include <QComboBox>
 
 /// 发送数据算子 — 将输入数据通过 CommunicationManager 的指定设备发送出去
 class SendDataNode : public HalconNode
@@ -15,6 +14,7 @@ public:
     bool process() override;
     void setParam(const QString &name, const QVariant &value) override;
     QVariant getParam(const QString &name) const override;
+    QStringList paramCandidates(const QString &name) const override;
     QWidget *createParamPanel() override;
     void updateParamPanel(QWidget *panel) override;
     QJsonObject toJson() const override;
@@ -29,6 +29,4 @@ private:
     // 一律问 CommunicationManager）。
     /// 最近一次回写是否成功：process() 以此上报执行结果，避免"PLC 没收到却显示成功"
     bool m_lastSendOk = false;
-
-    QComboBox *m_deviceCombo = nullptr;
 };

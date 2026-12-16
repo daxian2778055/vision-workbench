@@ -486,6 +486,7 @@ private:
     std::atomic<bool> m_planDriven { false };     /// OP-024 首片：计划驱动顺序执行（默认旧链）
     std::atomic<quint64> m_planDrivenRounds { 0 };
     std::atomic<bool> m_phaseProfiling { false }; /// OP-070：分段计时开关（默认关闭）
+    qint64 m_queueUiNs = 0;   /// OP-070：本轮对外广播（队列/UI 事件投递）累计纳秒，worker 线程独写
     mutable QMutex m_planDiagnosticMutex;
     QString m_lastPlanDiagnostic;
     bool m_stepMode = false;       /// 单步执行模式（每执行一个节点后暂停）

@@ -23,6 +23,13 @@ void SendDataNode::init()
 
     m_params[QStringLiteral("deviceName")] = QString();
     m_params[QStringLiteral("suffix")] = QStringLiteral("\r\n");
+    // deviceName 的候选来自运行时 CommunicationManager 设备列表：登记为 String（配置版本、
+    // 描述、恢复默认走统一契约），候选由 paramCandidates() 动态提供，不能登记成静态 Enum。
+    registerParams({
+        makeStringParam(QStringLiteral("deviceName"), QString(), QStringLiteral("绑定设备")),
+        makeStringParam(QStringLiteral("suffix"), QStringLiteral("\r\n"),
+                        QStringLiteral("行尾后缀"))
+    });
 }
 
 bool SendDataNode::process()
@@ -99,6 +106,13 @@ QVariant SendDataNode::getParam(const QString &name) const
     return HalconNode::getParam(name);
 }
 
+QStringList SendDataNode::paramCandidates(const QString &name) const
+{
+    if (name == QStringLiteral("deviceName"))
+        return CommunicationManager::instance()->deviceNames();
+    return {};
+}
+
 QWidget *SendDataNode::createParamPanel()
 {
     auto *panel = new QWidget();
@@ -106,13 +120,16 @@ QWidget *SendDataNode::createParamPanel()
     layout->addWidget(new QLabel(QStringLiteral("<b>\u53D1\u9001\u6570\u636E</b>")));
 
     layout->addWidget(new QLabel(QStringLiteral("\u7ED1\u5B9A\u8BBE\u5907:")));
-    m_deviceCombo = new QComboBox();
-    m_deviceCombo->setObjectName(QStringLiteral("sendDataDeviceCombo"));
-    layout->addWidget(m_deviceCombo);
+    auto *deviceEdit = new QLineEdit();
+    deviceEdit->setObjectName(QStringLiteral("deviceName"));
+    deviceEdit->setPlaceholderText(QStringLiteral("\u8F93\u5165\u6216\u4ECE\u5019\u9009\u5217\u8868\u9009\u62E9\u53D1\u9001\u8BBE\u5907"));
+    deviceEdit->setText(getParam(QStringLiteral("deviceName")).toString());
+    attachParamCandidates(deviceEdit, QStringLiteral("deviceName"));
+    layout->addWidget(deviceEdit);
 
     layout->addWidget(new QLabel(QStringLiteral("\u884C\u5C3E\u7F13\u51B2:")));
     auto *suffixEdit = new QLineEdit();
-    suffixEdit->setObjectName(QStringLiteral("sendDataSuffix"));
+    suffixEdit->setObjectName(QStringLiteral("suffix"));
     suffixEdit->setText(getParam(QStringLiteral("suffix")).toString());
     suffixEdit->setToolTip(QStringLiteral("\u6BCF\u6B21\u53D1\u9001\u65F6\u81EA\u52A8\u8FFD\u52A0\u7684\u540E\u7F00\uFF0C\u9ED8\u8BA4 \r\n"));
     layout->addWidget(suffixEdit);
@@ -121,7 +138,7 @@ QWidget *SendDataNode::createParamPanel()
         "\u901A\u8FC7\u7ED1\u5B9A\u8BBE\u5907\u53D1\u9001\u5230\u5916\u90E8\u3002")));
     layout->addStretch();
 
-    connect(m_deviceCombo, &QComboBox::currentTextChanged, this, [this](const QString &text) {
+    connect(deviceEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
         setParam(QStringLiteral("deviceName"), text);
     });
 
@@ -136,23 +153,14 @@ void SendDataNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
 
-    auto *combo = panel->findChild<QComboBox *>(QStringLiteral("sendDataDeviceCombo"));
-    if (combo) {
-        QSignalBlocker b(combo);
-        QString current = combo->currentText();
-        combo->clear();
-        QStringList devices = CommunicationManager::instance()->deviceNames();
-        combo->addItems(devices);
-        if (!current.isEmpty()) {
-            int idx = combo->findText(current);
-            if (idx >= 0) combo->setCurrentIndex(idx);
-        } else if (!getParam(QStringLiteral("deviceName")).toString().isEmpty()) {
-            int idx = combo->findText(getParam(QStringLiteral("deviceName")).toString());
-            if (idx >= 0) combo->setCurrentIndex(idx);
-        }
+    auto *deviceEdit = panel->findChild<QLineEdit *>(QStringLiteral("deviceName"));
+    if (deviceEdit) {
+        QSignalBlocker b(deviceEdit);
+        deviceEdit->setText(getParam(QStringLiteral("deviceName")).toString());
+        attachParamCandidates(deviceEdit, QStringLiteral("deviceName"));
     }
 
-    auto *suffixEdit = panel->findChild<QLineEdit *>(QStringLiteral("sendDataSuffix"));
+    auto *suffixEdit = panel->findChild<QLineEdit *>(QStringLiteral("suffix"));
     if (suffixEdit) {
         QSignalBlocker b(suffixEdit);
         suffixEdit->setText(getParam(QStringLiteral("suffix")).toString());

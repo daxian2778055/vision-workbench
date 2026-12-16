@@ -92,6 +92,8 @@ private slots:
     void testNoShapeThresholdAndGuards();// 无形状、阈值边界与两条守卫
     void testZoomPanFixture();           // OP-005：缩放/平移 ROI 夹具（独立手工期望）
     void testWidgetImageRoundTripBound(); // OP-051：图像↔控件往返误差上界
+    void testRotatedRectAnalyticGroundTruth(); // OP-051：非零角度的解析真值
+    void testThresholdIsWidgetSpaceAndTruncation(); // OP-051：阈值坐标空间与截断语义
 };
 
 void RoiGeometryTest::testWidgetImageRoundTripBound()
@@ -304,6 +306,122 @@ void RoiGeometryTest::testZoomPanFixture()
         QVERIFY2(qAbs(after.p2.x() - p2.x()) < 1e-6 && qAbs(after.p2.y() - p2.y()) < 1e-6,
                  qPrintable(id + QStringLiteral(" p2")));
     }
+}
+
+void RoiGeometryTest::testRotatedRectAnalyticGroundTruth()
+{
+    // OP-051 真值：非零角度的旋转矩形。每个期望值都由解析式独立算出，
+    // 不调用被测 helper（rotatedRectCorners / roiAxisAlignedBounds / handleImagePos）。
+    // 图像坐标 y 向下；角度正方向按现有约定：局部 x 轴转向 +y（视觉上为顺时针）。
+    const QPointF center(100.0, 100.0);
+    const double w = 40.0;
+    const double h = 20.0;
+    const double hw = w / 2;
+    const double hh = h / 2;
+    const auto normDeg = [](double d) {
+        while (d <= -180.0) d += 360.0;
+        while (d > 180.0) d -= 360.0;
+        return d;
+    };
+    for (const double angle : {0.0, 30.0, 45.0, 90.0, 135.0, -60.0}) {
+        RoiShape shape;
+        shape.type = RoiType::RotatedRect;
+        shape.p1 = center;
+        shape.width = w;
+        shape.height = h;
+        shape.angleDeg = angle;
+        const double a = qDegreesToRadians(angle);
+        const double ca = std::cos(a);
+        const double sa = std::sin(a);
+        const auto world = [&](double lx, double ly) {
+            return QPointF(center.x() + ca * lx - sa * ly,
+                           center.y() + sa * lx + ca * ly);
+        };
+
+        // ① 四角：局部 (−hw,−hh) (hw,−hh) (hw,hh) (−hw,hh)
+        const QVector<QPointF> expected{world(-hw, -hh), world(hw, -hh),
+                                       world(hw, hh), world(-hw, hh)};
+        const QVector<QPointF> actual = rotatedRectCorners(shape);
+        QCOMPARE(actual.size(), expected.size());
+        for (int i = 0; i < expected.size(); ++i) {
+            QVERIFY2(qAbs(actual.at(i).x() - expected.at(i).x()) < 1e-9
+                         && qAbs(actual.at(i).y() - expected.at(i).y()) < 1e-9,
+                     qPrintable(QStringLiteral("angle=%1 corner=%2 actual=(%3,%4) expected=(%5,%6)")
+                                    .arg(angle).arg(i)
+                                    .arg(actual.at(i).x()).arg(actual.at(i).y())
+                                    .arg(expected.at(i).x()).arg(expected.at(i).y())));
+        }
+
+        // ② 外接框：半宽 = |hw·cos| + |hh·sin|，半高 = |hw·sin| + |hh·cos|
+        const double ex = qAbs(hw * ca) + qAbs(hh * sa);
+        const double ey = qAbs(hw * sa) + qAbs(hh * ca);
+        const QRectF bounds = roiAxisAlignedBounds(shape);
+        QVERIFY2(qAbs(bounds.left() - (center.x() - ex)) < 1e-9
+                     && qAbs(bounds.top() - (center.y() - ey)) < 1e-9
+                     && qAbs(bounds.width() - 2.0 * ex) < 1e-9
+                     && qAbs(bounds.height() - 2.0 * ey) < 1e-9,
+                 qPrintable(QStringLiteral("angle=%1 bounds=(%2,%3,%4,%5) expected=(%6,%7,%8,%9)")
+                                .arg(angle).arg(bounds.left()).arg(bounds.top())
+                                .arg(bounds.width()).arg(bounds.height())
+                                .arg(center.x() - ex).arg(center.y() - ey)
+                                .arg(2.0 * ex).arg(2.0 * ey)));
+
+        // ③ 局部坐标内含：中心与局部内侧点给整体移动；非 90° 倍数时，
+        //    外接框角点（内缩 1 像素）不属于形状，不得给整体移动（框≠形状）。
+        QCOMPARE(RoiGeometry::hitTest(shape, QPoint(100, 100), 1.0, 0, 0, true), RoiHandle::Move);
+        const QPointF inside = world(0.4 * hw, -0.3 * hh);
+        QCOMPARE(RoiGeometry::hitTest(shape, QPoint(qRound(inside.x()), qRound(inside.y())),
+                                     1.0, 0, 0, true), RoiHandle::Move);
+        if (qAbs(std::fmod(qAbs(angle), 90.0)) > 1e-9) {
+            const QPoint bboxCorner(qRound(center.x() - ex + 1.0),
+                                   qRound(center.y() - ey + 1.0));
+            QVERIFY2(RoiGeometry::hitTest(shape, bboxCorner, 1.0, 0, 0, true) != RoiHandle::Move,
+                     qPrintable(QStringLiteral("angle=%1 外接框角点不得判定为形状内").arg(angle)));
+        }
+
+        // ④ 旋转柄往返：手柄位置拖回同一角度（360° 归一后应相等）
+        const QPointF rotatePos = RoiGeometry::handleImagePos(shape, RoiHandle::Rotate);
+        const RoiShape after = RoiGeometry::dragShape(shape, RoiHandle::Rotate, rotatePos, rotatePos);
+        QVERIFY2(qAbs(normDeg(after.angleDeg) - normDeg(angle)) < 1e-6,
+                 qPrintable(QStringLiteral("angle=%1 after=%2").arg(angle).arg(after.angleDeg)));
+
+        // ⑤ 角点拖拽的解析期望：C1 沿局部 x 轴拖 +10 ⇒ 宽 +10、高不变、
+        //    中心沿局部 x 轴移 +5（对角两端的中点）。
+        const QPointF c1 = rotatedRectCorners(shape).at(1);
+        const QPointF target(c1.x() + ca * 10.0, c1.y() + sa * 10.0);
+        const RoiShape widened = RoiGeometry::dragShape(shape, RoiHandle::C1, target, c1);
+        QVERIFY2(qAbs(widened.width - (w + 10.0)) < 1e-9
+                     && qAbs(widened.height - h) < 1e-9,
+                 qPrintable(QStringLiteral("angle=%1 widened=(%2,%3)")
+                                .arg(angle).arg(widened.width).arg(widened.height)));
+        const QPointF expectedCenter = world(5.0, 0.0);
+        QVERIFY2(qAbs(widened.p1.x() - expectedCenter.x()) < 1e-9
+                     && qAbs(widened.p1.y() - expectedCenter.y()) < 1e-9,
+                 qPrintable(QStringLiteral("angle=%1 center=(%2,%3) expected=(%4,%5)")
+                                .arg(angle).arg(widened.p1.x()).arg(widened.p1.y())
+                                .arg(expectedCenter.x()).arg(expectedCenter.y())));
+    }
+}
+
+void RoiGeometryTest::testThresholdIsWidgetSpaceAndTruncation()
+{
+    // OP-051：8 像素阈值在**控件坐标**，不是图像坐标。同一图像距离在不同缩放下判定不同：
+    // 线段中点上方 6 图像像素 ⇒ scale=2 时是 12 控件像素（不命中），scale=0.5 时是 3（命中）。
+    RoiShape line;
+    line.type = RoiType::Line;
+    line.p1 = QPointF(0, 0);
+    line.p2 = QPointF(100, 0);
+    QCOMPARE(RoiGeometry::hitTest(line, QPoint(100, 12), 2.0, 0, 0, true), RoiHandle::None);
+    QCOMPARE(RoiGeometry::hitTest(line, QPoint(25, 3), 0.5, 0, 0, true), RoiHandle::Move);
+
+    // 边界：恰好 8 控件像素命中，9 不命中。
+    QCOMPARE(RoiGeometry::hitTest(line, QPoint(50, 8), 1.0, 0, 0, true), RoiHandle::Move);
+    QCOMPARE(RoiGeometry::hitTest(line, QPoint(50, 9), 1.0, 0, 0, true), RoiHandle::None);
+
+    // widgetPosFromImage：先缩放、再加偏移、最后向零截断（负坐标不得变成向下取整）。
+    const QPoint p = RoiGeometry::widgetPosFromImage(QPointF(-10.7, 20.9), 1.5, 3.2, -4.1);
+    QCOMPARE(p, QPoint(int(3.2 + -10.7 * 1.5), int(-4.1 + 20.9 * 1.5)));
+    QCOMPARE(p, QPoint(-12, 27));   // -12.85 → -12（向零），27.25 → 27
 }
 
 QTEST_MAIN(RoiGeometryTest)

@@ -25,6 +25,13 @@ void DistanceNode::init()
     m_params[QStringLiteral("col2")] = 100.0;
     // true：使用图像对角两点（默认值语义）；false：使用用户显式设置的两点
     m_params[QStringLiteral("useImageDiag")] = true;
+    // 四个几何坐标是配置参数；控件继续沿用本节点手写面板，只对齐对象名契约。
+    registerParams({
+        makeDoubleParam(QStringLiteral("row1"), 0.0, 0.0, 1e7, QStringLiteral("起点行"), QStringLiteral("px")),
+        makeDoubleParam(QStringLiteral("col1"), 0.0, 0.0, 1e7, QStringLiteral("起点列"), QStringLiteral("px")),
+        makeDoubleParam(QStringLiteral("row2"), 100.0, 0.0, 1e7, QStringLiteral("终点行"), QStringLiteral("px")),
+        makeDoubleParam(QStringLiteral("col2"), 100.0, 0.0, 1e7, QStringLiteral("终点列"), QStringLiteral("px")),
+    });
 }
 
 void DistanceNode::run(bool /*autoSwitch*/)
@@ -69,10 +76,10 @@ QWidget *DistanceNode::createParamPanel()
 
     struct Field { const char *objName; QString label; QString key; double def; };
     const Field fields[] = {
-        {"dstR1", QStringLiteral("\u8D77\u70B9\u884C"), "row1", 0.0},
-        {"dstC1", QStringLiteral("\u8D77\u70B9\u5217"), "col1", 0.0},
-        {"dstR2", QStringLiteral("\u7EC8\u70B9\u884C"), "row2", 100.0},
-        {"dstC2", QStringLiteral("\u7EC8\u70B9\u5217"), "col2", 100.0},
+        {"row1", QStringLiteral("\u8D77\u70B9\u884C"), "row1", 0.0},
+        {"col1", QStringLiteral("\u8D77\u70B9\u5217"), "col1", 0.0},
+        {"row2", QStringLiteral("\u7EC8\u70B9\u884C"), "row2", 100.0},
+        {"col2", QStringLiteral("\u7EC8\u70B9\u5217"), "col2", 100.0},
     };
     constexpr double mx = 1e7;
 
@@ -90,10 +97,10 @@ QWidget *DistanceNode::createParamPanel()
                 auto *w = panel->findChild<QDoubleSpinBox *>(QLatin1String(name));
                 return w ? w->value() : 0.0;
             };
-            setParam(QStringLiteral("row1"), getVal("dstR1"));
-            setParam(QStringLiteral("col1"), getVal("dstC1"));
-            setParam(QStringLiteral("row2"), getVal("dstR2"));
-            setParam(QStringLiteral("col2"), getVal("dstC2"));
+            setParam(QStringLiteral("row1"), getVal("row1"));
+            setParam(QStringLiteral("col1"), getVal("col1"));
+            setParam(QStringLiteral("row2"), getVal("row2"));
+            setParam(QStringLiteral("col2"), getVal("col2"));
         });
         layout->addWidget(new QLabel(f.label));
         layout->addWidget(sp);
@@ -115,7 +122,7 @@ QWidget *DistanceNode::createParamPanel()
 void DistanceNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    const char *objs[] = {"dstR1", "dstC1", "dstR2", "dstC2"};
+    const char *objs[] = {"row1", "col1", "row2", "col2"};
     const QString keys[] = {"row1", "col1", "row2", "col2"};
     for (int i = 0; i < 4; ++i) {
         if (auto *w = panel->findChild<QDoubleSpinBox *>(QLatin1String(objs[i]))) {

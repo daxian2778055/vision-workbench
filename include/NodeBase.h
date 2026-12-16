@@ -170,6 +170,11 @@ public:
 protected:
     virtual bool process() = 0;
 
+    /// 轮首作废上一轮的原因字段（lastError / *Note）。NodeBase::execute() 每轮开始调用：
+    /// 自定义 process() 覆写不经过 HalconNode::process()/processDataOutputs() 的清理，
+    /// 成功轮会把上一轮失败原因当成"本轮结果"继续发布。默认无参数表可清。
+    virtual void invalidateRoundReasonFields() {}
+
     QPointF m_position;
     QSizeF m_size;
     NodeType m_type;

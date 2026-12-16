@@ -1,7 +1,6 @@
 #pragma once
 
 #include "HalconNode.h"
-#include <QComboBox>
 #include <QElapsedTimer>
 
 /// 接收数据算子 — 从 CommunicationManager 的指定设备接收数据，通过 String 端口输出
@@ -17,6 +16,7 @@ public:
     QSet<int> requiredInputDataPorts() const override { return {}; } // 触发端口仅控制拓扑
     void setParam(const QString &name, const QVariant &value) override;
     QVariant getParam(const QString &name) const override;
+    QStringList paramCandidates(const QString &name) const override;
     QWidget *createParamPanel() override;
     void updateParamPanel(QWidget *panel) override;
     QJsonObject toJson() const override;
@@ -38,5 +38,4 @@ private:
     // （参数引用写回 setParam），原先属无保护跨线程读；参数表自带锁。
     // 顺带删除两个死成员：m_connected（cpp 中 0 处使用，本节点不缓存连接态）与
     // m_deviceSelect（全仓仅此一处声明，注释所称的"alias"从未落地）。
-    QComboBox *m_deviceCombo = nullptr;
 };

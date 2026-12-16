@@ -21,6 +21,8 @@ void SubFlowNode::init()
     addOutputPort(QStringLiteral("\u6570\u636E\u8F93\u51FA"), PortDataType::Any);
 
     m_params[QStringLiteral("subFlowName")] = QString();
+    registerParam(makeStringParam(QStringLiteral("subFlowName"), QString(),
+                                  QStringLiteral("子流程名称")));
 }
 
 bool SubFlowNode::invoke()
@@ -59,7 +61,7 @@ QWidget *SubFlowNode::createParamPanel()
     layout->addWidget(new QLabel(QStringLiteral("\u5B50\u6D41\u7A0B\u540D\u79F0\uFF08\u9700\u4E0E\u300C\u5B9A\u4E49\u4E3A\u5B50\u6D41\u7A0B\u300D\u65F6\u7684\u540D\u5B57\u4E00\u81F4\uFF09:")));
 
     m_nameEdit = new QLineEdit();
-    m_nameEdit->setObjectName(QStringLiteral("subFlowNameEdit"));
+    m_nameEdit->setObjectName(QStringLiteral("subFlowName"));
     m_nameEdit->setText(getParam(QStringLiteral("subFlowName")).toString());
     layout->addWidget(m_nameEdit);
 
@@ -80,7 +82,7 @@ void SubFlowNode::updateParamPanel(QWidget *panel)
 {
     if (!panel)
         return;
-    if (auto *edit = panel->findChild<QLineEdit *>(QStringLiteral("subFlowNameEdit"))) {
+    if (auto *edit = panel->findChild<QLineEdit *>(QStringLiteral("subFlowName"))) {
         QSignalBlocker b(edit);
         edit->setText(getParam(QStringLiteral("subFlowName")).toString());
     }

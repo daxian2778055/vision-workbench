@@ -46,6 +46,9 @@
 #include "ImageDisplayController.h"   // 判 NG 时叠加层改红的腿
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCompleter>
+#include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QFileInfo>
 #include <QFile>
 #include <opencv2/imgcodecs.hpp>
@@ -54,6 +57,11 @@
 #include <QScopedPointer>
 #include <QWidget>
 #include "BlurNode.h"
+#include "DelayNode.h"
+#include "DistanceNode.h"
+#include "SortNode.h"
+#include "CounterNode.h"
+#include "FilterNode.h"
 #include "MedianFilterNode.h"
 #include "SharpenNode.h"
 #include "ContrastStretchNode.h"
@@ -76,6 +84,7 @@
 #include "MirrorNode.h"
 #include "OpencvRotateNode.h"
 #include "FormulaNode.h"
+#include "ScriptNode.h"
 #include "MvsImageSourceNode.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
@@ -110,6 +119,10 @@ private slots:
     void testHalconArithmeticFamily();
     void testShapeBindingFollowsRoiShapeContract();
     void testConfigParamDeclaredAndTracked();
+    void testStringEnumValuesSurviveLegacyLoad();
+    void testScriptConfigurationContract();
+    void testScriptJsonParamsTakePrecedenceAndLegacyTopLevel();
+    void testLegacyEnumIndexDrivesHandwrittenPanels();
 
     // 算子功能测试
     void testThresholdBasic();
@@ -138,6 +151,7 @@ private slots:
     void testCaliperParamVisibility();
     void testCaliperBlurEdge();
     void testResultNgRoundStartReset();
+    void testCustomProcessRoundReasonInvalidation();
     void testCustomExecuteStillJudged();
     void testCaliperAcquisitionSortOrder();
     void testResultStateSnapshot();
@@ -516,6 +530,234 @@ void NodeCoreTest::testConfigParamDeclaredAndTracked()
     node.setParam(QStringLiteral("conversionType"), 1);
     QVERIFY2(ThreadSafeParams::configurationRevision(node.paramCore()) > before,
              "改配置参数必须推进配置修订号");
+
+    // DelayNode 的手写面板保留，但 delayMs 必须进入同一份配置契约。
+    DelayNode delay;
+    delay.init();
+    const quint64 delayBefore = ThreadSafeParams::configurationRevision(delay.paramCore());
+    delay.setParam(QStringLiteral("delayMs"), 25);
+    QVERIFY(ThreadSafeParams::configurationRevision(delay.paramCore()) > delayBefore);
+    QWidget *panel = delay.createParamPanel();
+    QVERIFY(panel);
+    auto *spin = panel->findChild<QSpinBox *>(QStringLiteral("delayMs"));
+    QVERIFY(spin);
+    delay.setParam(QStringLiteral("delayMs"), 40);
+    delay.updateParamPanel(panel);
+    QCOMPARE(spin->value(), 40);
+    delete panel;
+
+    // DistanceNode 的四个坐标进入版本与描述，旧控件改名后仍能刷新。
+    DistanceNode distance;
+    distance.init();
+    const quint64 distanceBefore = ThreadSafeParams::configurationRevision(distance.paramCore());
+    distance.setParam(QStringLiteral("row2"), 123.0);
+    QVERIFY(ThreadSafeParams::configurationRevision(distance.paramCore()) > distanceBefore);
+    QWidget *distancePanel = distance.createParamPanel();
+    QVERIFY(distancePanel);
+    distance.setParam(QStringLiteral("row2"), 256.0);
+    distance.updateParamPanel(distancePanel);
+    auto *row2 = distancePanel->findChild<QDoubleSpinBox *>(QStringLiteral("row2"));
+    QVERIFY(row2);
+    QCOMPARE(row2->value(), 256.0);
+    delete distancePanel;
+}
+
+void NodeCoreTest::testStringEnumValuesSurviveLegacyLoad()
+{
+    SortNode sort;
+    sort.init();
+    QJsonObject legacySortParams;
+    legacySortParams.insert(QStringLiteral("order"), QStringLiteral("desc"));
+    QJsonObject legacySort;
+    legacySort.insert(QStringLiteral("params"), legacySortParams);
+    sort.fromJson(legacySort);
+    QCOMPARE(sort.getParam(QStringLiteral("order")).toString(), QStringLiteral("desc"));
+    sort.setParam(QStringLiteral("order"), 0);   // 旧索引输入仍映射到显式值
+    QCOMPARE(sort.getParam(QStringLiteral("order")).toString(), QStringLiteral("asc"));
+
+    CounterNode counter;
+    counter.init();
+    QJsonObject legacyCounterParams;
+    legacyCounterParams.insert(QStringLiteral("conditionMode"), QStringLiteral("number"));
+    legacyCounterParams.insert(QStringLiteral("threshold"), 12.5);
+    QJsonObject legacyCounter;
+    legacyCounter.insert(QStringLiteral("params"), legacyCounterParams);
+    counter.fromJson(legacyCounter);
+    QCOMPARE(counter.getParam(QStringLiteral("conditionMode")).toString(),
+             QStringLiteral("number"));
+    QCOMPARE(counter.getParam(QStringLiteral("threshold")).toDouble(), 12.5);
+    counter.setParam(QStringLiteral("conditionMode"), 0);
+    QCOMPARE(counter.getParam(QStringLiteral("conditionMode")).toString(),
+             QStringLiteral("bool"));
+
+    FilterNode filter;
+    filter.init();
+    QJsonObject legacyFilterParams;
+    legacyFilterParams.insert(QStringLiteral("operator"), QStringLiteral("!="));
+    legacyFilterParams.insert(QStringLiteral("threshold"), 3.5);
+    QJsonObject legacyFilter;
+    legacyFilter.insert(QStringLiteral("params"), legacyFilterParams);
+    filter.fromJson(legacyFilter);
+    QCOMPARE(filter.getParam(QStringLiteral("operator")).toString(), QStringLiteral("!="));
+    QCOMPARE(filter.getParam(QStringLiteral("threshold")).toDouble(), 3.5);
+    filter.setParam(QStringLiteral("operator"), 5);   // 旧索引 5 = "<"
+    QCOMPARE(filter.getParam(QStringLiteral("operator")).toString(), QStringLiteral("<"));
+
+    // 恢复默认也必须把旧式索引默认值归一化为显式存储值，不能留下混合表示。
+    for (const ParamSpec &spec : filter.paramSpecs()) {
+        if (spec.name == QStringLiteral("operator")) {
+            ParamSpec legacyDefault = spec;
+            legacyDefault.defaultValue = 1;   // "<="
+            filter.registerParam(legacyDefault);
+            break;
+        }
+    }
+    filter.setParam(QStringLiteral("operator"), QStringLiteral(">"));
+    QVERIFY(filter.restoreDefaultParams() >= 1);
+    QCOMPARE(filter.getParam(QStringLiteral("operator")).toString(), QStringLiteral("<="));
+}
+
+void NodeCoreTest::testScriptConfigurationContract()
+{
+    ScriptNode node;
+    node.init();
+
+    const ParamSpec *languageSpec = nullptr;
+    const ParamSpec *contentSpec = nullptr;
+    for (const ParamSpec &spec : node.paramSpecs()) {
+        if (spec.name == QStringLiteral("language")) languageSpec = &spec;
+        if (spec.name == QStringLiteral("scriptContent")) contentSpec = &spec;
+    }
+    QVERIFY2(languageSpec, "language 必须进入参数描述与配置修订");
+    QVERIFY2(contentSpec, "scriptContent 必须进入参数描述与配置修订");
+    QCOMPARE(languageSpec->type, ParamType::String);
+    QCOMPARE(contentSpec->type, ParamType::MultiLine);
+
+    const quint64 revisionBefore = ThreadSafeParams::configurationRevision(node.paramCore());
+    node.setParam(QStringLiteral("language"), QStringLiteral("Lua"));
+    node.setParam(QStringLiteral("scriptContent"), QStringLiteral("print('contract')"));
+    QVERIFY(ThreadSafeParams::configurationRevision(node.paramCore()) > revisionBefore);
+
+    QWidget *panel = node.createParamPanel();
+    QVERIFY(panel);
+    auto *language = panel->findChild<QLineEdit *>(QStringLiteral("language"));
+    auto *content = panel->findChild<QPlainTextEdit *>(QStringLiteral("scriptContent"));
+    QVERIFY(language);
+    QVERIFY(content);
+    QVERIFY2(language->completer(), "language 应提供 Python/Lua 补全候选");
+    QCOMPARE(language->text(), QStringLiteral("Lua"));
+    QCOMPARE(content->toPlainText(), QStringLiteral("print('contract')"));
+    node.setParam(QStringLiteral("language"), QStringLiteral("Python"));
+    node.setParam(QStringLiteral("scriptContent"), QStringLiteral("print('refreshed')"));
+    node.updateParamPanel(panel);
+    QCOMPARE(language->text(), QStringLiteral("Python"));
+    QCOMPARE(content->toPlainText(), QStringLiteral("print('refreshed')"));
+    // 控件写回必须直达参数表；未知语言原样保留，交给执行期拒绝。
+    language->setText(QStringLiteral("FutureLanguage"));
+    QCOMPARE(node.getParam(QStringLiteral("language")).toString(),
+             QStringLiteral("FutureLanguage"));
+    delete panel;
+
+    // 未知语言是无效执行配置，必须原样保留并由安全策略/执行器拒绝，
+    // 不能借枚举归一化静默改成 Python 后执行另一段代码。
+    node.setParam(QStringLiteral("language"), QStringLiteral("FutureLanguage"));
+    QCOMPARE(node.getParam(QStringLiteral("language")).toString(),
+             QStringLiteral("FutureLanguage"));
+}
+
+void NodeCoreTest::testScriptJsonParamsTakePrecedenceAndLegacyTopLevel()
+{
+    ScriptNode node;
+    node.init();
+
+    QJsonObject params;
+    params.insert(QStringLiteral("language"), QStringLiteral("Lua"));
+    params.insert(QStringLiteral("scriptContent"), QStringLiteral("-- from params"));
+    params.insert(QStringLiteral("scriptArgs"), QJsonArray{QStringLiteral("one")});
+    QJsonObject current;
+    current.insert(QStringLiteral("params"), params);
+    // 新格式的 params 是唯一来源；旧顶层镜像即使存在也不能覆盖它。
+    current.insert(QStringLiteral("language"), QStringLiteral("Python"));
+    current.insert(QStringLiteral("scriptContent"), QStringLiteral("top-level stale"));
+    node.fromJson(current);
+    QCOMPARE(node.getParam(QStringLiteral("language")).toString(), QStringLiteral("Lua"));
+    QCOMPARE(node.getParam(QStringLiteral("scriptContent")).toString(),
+             QStringLiteral("-- from params"));
+    QCOMPARE(node.getParam(QStringLiteral("scriptArgs")).toStringList(),
+             QStringList{QStringLiteral("one")});
+
+    QJsonObject legacy;
+    legacy.insert(QStringLiteral("language"), QStringLiteral("Lua"));
+    legacy.insert(QStringLiteral("scriptContent"), QStringLiteral("-- legacy top-level"));
+    legacy.insert(QStringLiteral("scriptArgs"), QJsonArray{QStringLiteral("legacy")});
+    node.fromJson(legacy);
+    QCOMPARE(node.getParam(QStringLiteral("language")).toString(), QStringLiteral("Lua"));
+    QCOMPARE(node.getParam(QStringLiteral("scriptContent")).toString(),
+             QStringLiteral("-- legacy top-level"));
+    QCOMPARE(node.getParam(QStringLiteral("scriptArgs")).toStringList(),
+             QStringList{QStringLiteral("legacy")});
+
+    // 旧实现对三个顶层键都是无条件读取；缺键会清空，而不是保留 init 默认值。
+    node.fromJson(QJsonObject());
+    QVERIFY(node.getParam(QStringLiteral("language")).toString().isEmpty());
+    QVERIFY(node.getParam(QStringLiteral("scriptContent")).toString().isEmpty());
+    QVERIFY(node.getParam(QStringLiteral("scriptArgs")).toStringList().isEmpty());
+}
+
+void NodeCoreTest::testLegacyEnumIndexDrivesHandwrittenPanels()
+{
+    // 派生探针只暴露基类已有的“绕过归一化写表”测试路径，不扩大生产 public API。
+    class SortProbe : public SortNode {
+    public:
+        using SortNode::setParamDirect;
+    };
+    class CounterProbe : public CounterNode {
+    public:
+        using CounterNode::setParamDirect;
+    };
+    class FilterProbe : public FilterNode {
+    public:
+        using FilterNode::setParamDirect;
+    };
+
+    // 直接写表绕过 setParam 时，创建面板与后续刷新都必须识别旧 int 索引。
+    SortProbe sort;
+    sort.init();
+    sort.setParamDirect(QStringLiteral("order"), 1);
+    QWidget *sortPanel = sort.createParamPanel();
+    QVERIFY(sortPanel);
+    auto *sortCombo = sortPanel->findChild<QComboBox *>(QStringLiteral("order"));
+    QVERIFY(sortCombo);
+    QCOMPARE(sortCombo->currentIndex(), 1);
+    sort.setParamDirect(QStringLiteral("order"), 0);
+    sort.updateParamPanel(sortPanel);
+    QCOMPARE(sortCombo->currentIndex(), 0);
+    delete sortPanel;
+
+    CounterProbe counter;
+    counter.init();
+    counter.setParamDirect(QStringLiteral("conditionMode"), 1);
+    QWidget *counterPanel = counter.createParamPanel();
+    QVERIFY(counterPanel);
+    auto *modeCombo = counterPanel->findChild<QComboBox *>(QStringLiteral("conditionMode"));
+    QVERIFY(modeCombo);
+    QCOMPARE(modeCombo->currentIndex(), 1);
+    delete counterPanel;
+
+    FilterProbe filter;
+    filter.init();
+    filter.setParamDirect(QStringLiteral("operator"), 3);
+    QWidget *filterPanel = filter.createParamPanel();
+    QVERIFY(filterPanel);
+    auto *operatorCombo = filterPanel->findChild<QComboBox *>(QStringLiteral("operator"));
+    QVERIFY(operatorCombo);
+    QCOMPARE(operatorCombo->currentIndex(), 3);   // "!="
+    auto *threshold = filterPanel->findChild<QDoubleSpinBox *>(QStringLiteral("threshold"));
+    QVERIFY(threshold);
+    filter.setParam(QStringLiteral("threshold"), 12.5);
+    filter.updateParamPanel(filterPanel);
+    QCOMPARE(threshold->value(), 12.5);
+    delete filterPanel;
 }
 
 void NodeCoreTest::testThresholdBasic()
@@ -3153,6 +3395,54 @@ void NodeCoreTest::testResultNgRoundStartReset()
     QVERIFY(stats.isResultNg());
     stats.setResultNg(false);
     QVERIFY(!stats.isResultNg());
+}
+
+namespace {
+// 自定义 process() 覆写的探针：不经过 HalconNode::process() 的轮首清理。
+// 第 1 轮写 lastError 与两条 *Note 并判失败；第 2 轮判成功，只重写其中一条 Note。
+class RoundReasonProbeNode : public HalconNode
+{
+public:
+    using HalconNode::HalconNode;
+    void init() override { HalconNode::init(); }
+    bool process() override
+    {
+        ++m_rounds;
+        if (m_rounds == 1) {
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_params[QStringLiteral("lastError")] = QStringLiteral("第一轮失败");
+            m_params[QStringLiteral("probeNote")] = QStringLiteral("第一轮说明");
+            m_params[QStringLiteral("staleNote")] = QStringLiteral("只写第一轮");
+            return false;
+        }
+        m_params[QStringLiteral("moduleStatus")] = true;
+        m_params[QStringLiteral("probeNote")] = QStringLiteral("第二轮说明");
+        return true;
+    }
+    int m_rounds = 0;
+};
+} // namespace
+
+// 原因字段属于"本轮结果"：自定义 process() 覆写不经过基类清理时，NodeBase::execute()
+// 必须在轮首统一作废，否则成功轮会继续发布上一轮的 lastError/*Note。
+// 同时钉住反向边界：本轮新写的原因必须保留（清理在轮首，不在轮末）。
+void NodeCoreTest::testCustomProcessRoundReasonInvalidation()
+{
+    RoundReasonProbeNode probe;
+    probe.init();
+    QVERIFY2(!probe.execute(), "第 1 轮应判失败");
+    QCOMPARE(probe.getParam(QStringLiteral("lastError")).toString(),
+             QStringLiteral("第一轮失败"));
+    QCOMPARE(probe.getParam(QStringLiteral("probeNote")).toString(),
+             QStringLiteral("第一轮说明"));
+
+    QVERIFY2(probe.execute(), "第 2 轮应判成功");
+    QVERIFY2(probe.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "成功轮不得保留上一轮的 lastError");
+    QVERIFY2(probe.getParam(QStringLiteral("staleNote")).toString().isEmpty(),
+             "成功轮不得保留上一轮的 *Note 原因");
+    QCOMPARE(probe.getParam(QStringLiteral("probeNote")).toString(),
+             QStringLiteral("第二轮说明"));
 }
 
 // 覆写过 execute() 的节点也必须走 NodeBase::execute() 的统一判断入口。

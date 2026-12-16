@@ -15,6 +15,7 @@
 using namespace HalconCpp;
 
 class QFormLayout;
+class QLineEdit;
 class QTimer;
 
 class HalconNode : public NodeBase
@@ -101,6 +102,9 @@ public:
     void registerParams(const ParamSpecList &specs);
     /// 获取参数描述列表
     const ParamSpecList &paramSpecs() const { return m_paramSpecs; }
+    /// 运行时动态候选（如通信设备名）。仅用于面板补全提示，空列表**不表示**参数非法，
+    /// 也不构成合法值白名单；默认无候选。实现须允许在 GUI 线程调用。
+    virtual QStringList paramCandidates(const QString &name) const;
     /// 每轮执行前按 ParamSpec 归一化运行时参数：覆盖 setParamDirect / fromJson /
     /// 参数引用解析 / 直接写 m_params 等绕过 setParam 范围钳制的路径，
     /// 避免越界值直达算法造成除零、负 vector size、巨核分配或循环爆炸。
@@ -148,6 +152,9 @@ signals:
     void executionTimeMeasured(NodeBase *node, qint64 elapsedMs);
 
 protected:
+    /// 按参数表作废上一轮原因字段：自定义 process() 覆写不经过本类 process() 的清理，
+    /// 由 NodeBase::execute() 轮首统一调用（口径仍是 NodeResultFields.h 的 isNodeReasonKey）。
+    void invalidateRoundReasonFields() override;
     /// 数据型节点的 process() 契约实现（W-2）：把 `bool process() { run(); return true; }`
     /// 换成 `return processDataOutputs();`。四步与 process() 对图像侧做的事一一对应：
     /// 空载守卫 → 预置成功位 → run() + 失败传播 → 产出守卫；并每轮先清空输出，
@@ -183,6 +190,10 @@ protected:
 
     /// 加锁写入、不触发延迟预览（供子类写状态类参数）
     void setParamDirect(const QString &name, const QVariant &value);
+
+    /// 为手写面板的 QLineEdit 挂接/刷新动态候选补全：候选来自 paramCandidates(name)。
+    /// 无候选时保留控件原值且不创建空补全器；已有补全器则只替换候选表。
+    void attachParamCandidates(QLineEdit *edit, const QString &paramName) const;
 
     // 实时预览相关
     bool m_autoPreviewEnabled = false;  /// 是否启用自动预览

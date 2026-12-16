@@ -24,6 +24,17 @@ void ClassifyNode::init()
     m_params[QStringLiteral("nameLow")] = QStringLiteral("\u4F4E");
     m_params[QStringLiteral("nameMid")] = QStringLiteral("\u4E2D");
     m_params[QStringLiteral("nameHigh")] = QStringLiteral("\u9AD8");
+    registerParams({
+        makeDoubleParam(QStringLiteral("thresholdLow"), 0.0, -1e12, 1e12,
+                        QStringLiteral("低限阈值")),
+        makeDoubleParam(QStringLiteral("thresholdHigh"), 100.0, -1e12, 1e12,
+                        QStringLiteral("高限阈值")),
+        makeStringParam(QStringLiteral("nameLow"), QStringLiteral("\u4F4E"),
+                        QStringLiteral("低分类名")),
+        makeStringParam(QStringLiteral("nameMid"), QStringLiteral("\u4E2D"),
+                        QStringLiteral("中分类名")),
+        makeStringParam(QStringLiteral("nameHigh"), QStringLiteral("\u9AD8"),
+                        QStringLiteral("高分类名"))});
 }
 
 bool ClassifyNode::process()
@@ -89,7 +100,7 @@ QWidget *ClassifyNode::createParamPanel()
 
     layout->addWidget(new QLabel(QStringLiteral("\u4F4E\u9650\u9608\u503C:")));
     m_lowSpin = new QDoubleSpinBox();
-    m_lowSpin->setObjectName(QStringLiteral("classifyLow"));
+    m_lowSpin->setObjectName(QStringLiteral("thresholdLow"));
     m_lowSpin->setRange(-1e12, 1e12);
     m_lowSpin->setDecimals(4);
     m_lowSpin->setValue(getParam(QStringLiteral("thresholdLow")).toDouble());
@@ -97,7 +108,7 @@ QWidget *ClassifyNode::createParamPanel()
 
     layout->addWidget(new QLabel(QStringLiteral("\u9AD8\u9650\u9608\u503C:")));
     m_highSpin = new QDoubleSpinBox();
-    m_highSpin->setObjectName(QStringLiteral("classifyHigh"));
+    m_highSpin->setObjectName(QStringLiteral("thresholdHigh"));
     m_highSpin->setRange(-1e12, 1e12);
     m_highSpin->setDecimals(4);
     m_highSpin->setValue(getParam(QStringLiteral("thresholdHigh")).toDouble());
@@ -111,11 +122,11 @@ QWidget *ClassifyNode::createParamPanel()
         layout->addWidget(edit);
         return edit;
     };
-    m_lowNameEdit  = addNameRow(QStringLiteral("classifyNameLow"),  QStringLiteral("\u4F4E\u5206\u7C7B\u540D:"),
+    m_lowNameEdit  = addNameRow(QStringLiteral("nameLow"),  QStringLiteral("\u4F4E\u5206\u7C7B\u540D:"),
                                 getParam(QStringLiteral("nameLow")).toString());
-    m_midNameEdit  = addNameRow(QStringLiteral("classifyNameMid"),  QStringLiteral("\u4E2D\u5206\u7C7B\u540D:"),
+    m_midNameEdit  = addNameRow(QStringLiteral("nameMid"),  QStringLiteral("\u4E2D\u5206\u7C7B\u540D:"),
                                 getParam(QStringLiteral("nameMid")).toString());
-    m_highNameEdit = addNameRow(QStringLiteral("classifyNameHigh"), QStringLiteral("\u9AD8\u5206\u7C7B\u540D:"),
+    m_highNameEdit = addNameRow(QStringLiteral("nameHigh"), QStringLiteral("\u9AD8\u5206\u7C7B\u540D:"),
                                 getParam(QStringLiteral("nameHigh")).toString());
 
     connect(m_lowSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
@@ -141,23 +152,23 @@ QWidget *ClassifyNode::createParamPanel()
 void ClassifyNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *s = panel->findChild<QDoubleSpinBox *>(QStringLiteral("classifyLow"))) {
+    if (auto *s = panel->findChild<QDoubleSpinBox *>(QStringLiteral("thresholdLow"))) {
         QSignalBlocker b(s);
         s->setValue(getParam(QStringLiteral("thresholdLow")).toDouble());
     }
-    if (auto *s = panel->findChild<QDoubleSpinBox *>(QStringLiteral("classifyHigh"))) {
+    if (auto *s = panel->findChild<QDoubleSpinBox *>(QStringLiteral("thresholdHigh"))) {
         QSignalBlocker b(s);
         s->setValue(getParam(QStringLiteral("thresholdHigh")).toDouble());
     }
-    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("classifyNameLow"))) {
+    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("nameLow"))) {
         QSignalBlocker b(e);
         e->setText(getParam(QStringLiteral("nameLow")).toString());
     }
-    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("classifyNameMid"))) {
+    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("nameMid"))) {
         QSignalBlocker b(e);
         e->setText(getParam(QStringLiteral("nameMid")).toString());
     }
-    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("classifyNameHigh"))) {
+    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("nameHigh"))) {
         QSignalBlocker b(e);
         e->setText(getParam(QStringLiteral("nameHigh")).toString());
     }

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "HalconNode.h"
-#include <QTextEdit>
+#include <QPlainTextEdit>
 #include <QLineEdit>
 
 /// 公式计算算子 — 表达式求值，支持 p0/p1... 引用输入端口数值
@@ -34,5 +34,5 @@ private:
     // S1 残留收口：expression 的唯一来源是参数表（默认值在 init() 写入），不再保留无锁成员镜像。
     // 本类此前还重写 getParam 直接返回该成员——收口后该重写已无意义，一并删除（直接走基类）。
 
-    QTextEdit *m_expressionEdit = nullptr;
+    QPlainTextEdit *m_expressionEdit = nullptr;
 };

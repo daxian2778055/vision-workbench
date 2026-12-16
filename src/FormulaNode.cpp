@@ -226,6 +226,12 @@ void FormulaNode::init()
     addOutputPort(QStringLiteral("\u8BA1\u7B97\u7ED3\u679C"), PortDataType::Number);
 
     m_params[QStringLiteral("expression")] = QStringLiteral("p0 + p1");
+    ParamSpec expressionSpec;
+    expressionSpec.name = QStringLiteral("expression");
+    expressionSpec.type = ParamType::MultiLine;
+    expressionSpec.defaultValue = QStringLiteral("p0 + p1");
+    expressionSpec.label = QStringLiteral("表达式");
+    registerParam(expressionSpec);
 }
 
 bool FormulaNode::process()
@@ -299,13 +305,13 @@ QWidget *FormulaNode::createParamPanel()
     layout->addWidget(info);
 
     layout->addWidget(new QLabel(QStringLiteral("\u8868\u8FBE\u5F0F:")));
-    m_expressionEdit = new QTextEdit();
-    m_expressionEdit->setObjectName(QStringLiteral("formulaExpression"));
+    m_expressionEdit = new QPlainTextEdit();
+    m_expressionEdit->setObjectName(QStringLiteral("expression"));
     m_expressionEdit->setPlainText(getParam(QStringLiteral("expression")).toString());
     m_expressionEdit->setMinimumHeight(70);
     layout->addWidget(m_expressionEdit);
 
-    connect(m_expressionEdit, &QTextEdit::textChanged, this, [this]() {
+    connect(m_expressionEdit, &QPlainTextEdit::textChanged, this, [this]() {
         setParam(QStringLiteral("expression"), m_expressionEdit->toPlainText());
     });
 
@@ -316,7 +322,7 @@ QWidget *FormulaNode::createParamPanel()
 void FormulaNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *edit = panel->findChild<QTextEdit *>(QStringLiteral("formulaExpression"))) {
+    if (auto *edit = panel->findChild<QPlainTextEdit *>(QStringLiteral("expression"))) {
         QSignalBlocker b(edit);
         edit->setPlainText(getParam(QStringLiteral("expression")).toString());
     }

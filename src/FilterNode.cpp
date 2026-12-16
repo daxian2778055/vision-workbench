@@ -18,8 +18,17 @@ void FilterNode::init()
     addInputPort(QStringLiteral("\u6570\u503C\u8F93\u5165"), PortDataType::Number);
     addOutputPort(QStringLiteral("\u7B5B\u9009\u7ED3\u679C"), PortDataType::Bool);
 
-    m_params[QStringLiteral("operator")] = QStringLiteral(">=");   // >= <= == > < !=
+    m_params[QStringLiteral("operator")] = QStringLiteral(">=");   // >= <= == != > <
     m_params[QStringLiteral("threshold")] = 0.0;
+    registerParams({
+        makeEnumDataParam(QStringLiteral("operator"), QStringLiteral(">="),
+                          {QStringLiteral(">="), QStringLiteral("<="), QStringLiteral("=="),
+                           QStringLiteral("!="), QStringLiteral(">"), QStringLiteral("<")},
+                          {QStringLiteral(">="), QStringLiteral("<="), QStringLiteral("=="),
+                           QStringLiteral("!="), QStringLiteral(">"), QStringLiteral("<")},
+                          QStringLiteral("比较符")),
+        makeDoubleParam(QStringLiteral("threshold"), 0.0, -1e12, 1e12,
+                        QStringLiteral("阈值"))});
 }
 
 bool FilterNode::process()
@@ -75,15 +84,24 @@ QWidget *FilterNode::createParamPanel()
 
     layout->addWidget(new QLabel(QStringLiteral("\u6BD4\u8F83\u7B26:")));
     m_opCombo = new QComboBox();
-    m_opCombo->setObjectName(QStringLiteral("filterOp"));
+    m_opCombo->setObjectName(QStringLiteral("operator"));
     m_opCombo->addItems({QStringLiteral(">="), QStringLiteral("<="), QStringLiteral("=="),
                          QStringLiteral("!="), QStringLiteral(">"), QStringLiteral("<")});
-    m_opCombo->setCurrentText(getParam(QStringLiteral("operator")).toString());
+    const ParamSpec *operatorSpec = nullptr;
+    for (const ParamSpec &spec : paramSpecs()) {
+        if (spec.name == QStringLiteral("operator")) {
+            operatorSpec = &spec;
+            break;
+        }
+    }
+    m_opCombo->setCurrentIndex(qBound(
+        0, operatorSpec ? enumDisplayIndexForValue(*operatorSpec, getParam(QStringLiteral("operator"))) : 0,
+        m_opCombo->count() - 1));
     layout->addWidget(m_opCombo);
 
     layout->addWidget(new QLabel(QStringLiteral("\u9608\u503C:")));
     m_thresholdSpin = new QDoubleSpinBox();
-    m_thresholdSpin->setObjectName(QStringLiteral("filterThreshold"));
+    m_thresholdSpin->setObjectName(QStringLiteral("threshold"));
     m_thresholdSpin->setRange(-1e12, 1e12);
     m_thresholdSpin->setDecimals(6);
     m_thresholdSpin->setValue(getParam(QStringLiteral("threshold")).toDouble());
@@ -92,6 +110,7 @@ QWidget *FilterNode::createParamPanel()
     connect(m_opCombo, &QComboBox::currentTextChanged, this, [this](const QString &t) {
         setParam(QStringLiteral("operator"), t);
     });
+    // 比较符候选就是实际存储值；显式 enumData 同时接受旧 int 索引。
     connect(m_thresholdSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
         setParam(QStringLiteral("threshold"), v);
     });
@@ -103,11 +122,20 @@ QWidget *FilterNode::createParamPanel()
 void FilterNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *c = panel->findChild<QComboBox *>(QStringLiteral("filterOp"))) {
+    if (auto *c = panel->findChild<QComboBox *>(QStringLiteral("operator"))) {
         QSignalBlocker b(c);
-        c->setCurrentText(getParam(QStringLiteral("operator")).toString());
+        const ParamSpec *operatorSpec = nullptr;
+        for (const ParamSpec &spec : paramSpecs()) {
+            if (spec.name == QStringLiteral("operator")) {
+                operatorSpec = &spec;
+                break;
+            }
+        }
+        c->setCurrentIndex(qBound(
+            0, operatorSpec ? enumDisplayIndexForValue(*operatorSpec, getParam(QStringLiteral("operator"))) : 0,
+            c->count() - 1));
     }
-    if (auto *s = panel->findChild<QDoubleSpinBox *>(QStringLiteral("filterThreshold"))) {
+    if (auto *s = panel->findChild<QDoubleSpinBox *>(QStringLiteral("threshold"))) {
         QSignalBlocker b(s);
         s->setValue(getParam(QStringLiteral("threshold")).toDouble());
     }

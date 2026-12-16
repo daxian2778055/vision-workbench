@@ -21,6 +21,9 @@ void DelayNode::init()
     addOutputPort(QStringLiteral("\u6570\u636E\u8F93\u51FA"), PortDataType::Any);
 
     m_params[QStringLiteral("delayMs")] = 100;   // 默认值与旧成员初值一致（原先写在构造函数附近）
+    // 延时是配置参数：登记 spec 后修改它才推进配置版本，并进入描述/加载归一化契约。
+    registerParams({makeIntParam(QStringLiteral("delayMs"), 100, 0, 3600000,
+                                 QStringLiteral("延时时间"), QStringLiteral("ms"))});
 }
 
 bool DelayNode::process()
@@ -73,7 +76,7 @@ QWidget *DelayNode::createParamPanel()
     layout->addWidget(new QLabel(QStringLiteral("\u5EF6\u65F6\u65F6\u95F4 (ms):")));
 
     m_delaySpin = new QSpinBox();
-    m_delaySpin->setObjectName(QStringLiteral("delaySpin"));
+    m_delaySpin->setObjectName(QStringLiteral("delayMs"));
     m_delaySpin->setRange(0, 3600000);
     m_delaySpin->setValue(getParam(QStringLiteral("delayMs")).toInt());
     m_delaySpin->setSuffix(QStringLiteral(" ms"));
@@ -90,7 +93,7 @@ QWidget *DelayNode::createParamPanel()
 void DelayNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *spin = panel->findChild<QSpinBox *>(QStringLiteral("delaySpin"))) {
+    if (auto *spin = panel->findChild<QSpinBox *>(QStringLiteral("delayMs"))) {
         QSignalBlocker b(spin);
         spin->setValue(getParam(QStringLiteral("delayMs")).toInt());
     }

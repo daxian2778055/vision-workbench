@@ -386,9 +386,9 @@ h2 { color:#52c41a; margin-top:20px; }
                                "<th>范围 / 默认</th><th>说明</th></tr>");
         for (const ParamSpec &spec : specs) {
             const QString label = spec.label.isEmpty() ? spec.name : spec.label;
-            QString current = halcon->getParam(spec.name).toString();
+            QString current = paramDisplayText(halcon->getParam(spec.name));
             if (spec.type == ParamType::Enum && !spec.enumValues.isEmpty()) {
-                const int idx = halcon->getParam(spec.name).toInt();
+                const int idx = enumDisplayIndexForValue(spec, halcon->getParam(spec.name));
                 current = enumValueText(spec.enumValues, idx);
             }
             if (!spec.unit.isEmpty() && !current.isEmpty())
@@ -399,7 +399,7 @@ h2 { color:#52c41a; margin-top:20px; }
                 range = QStringLiteral("%1 ~ %2").arg(spec.minValue.toString(),
                                                       spec.maxValue.toString());
             }
-            const QString def = spec.defaultValue.toString();
+            const QString def = paramDisplayText(spec.defaultValue);
             if (!def.isEmpty())
                 range += range.isEmpty() ? QStringLiteral("默认 %1").arg(def)
                                          : QStringLiteral("，默认 %1").arg(def);

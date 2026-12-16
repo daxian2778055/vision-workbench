@@ -9,6 +9,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QHBoxLayout>
+#include <QFormLayout>
 #include <QFileDialog>
 #include <QSignalBlocker>
 
@@ -24,6 +25,9 @@ void WriteFileNode::init()
 {
     HalconNode::init();
     m_params[QStringLiteral("filePath")] = QStringLiteral("output.png");
+    // 保留手写“路径 + 浏览”面板；声明用于配置版本、加载校验和控件契约扫描。
+    registerParams({makeFilePathParam(QStringLiteral("filePath"), QStringLiteral("output.png"),
+                                       QStringLiteral("输出文件路径"))});
 }
 
 void WriteFileNode::run(bool /*autoSwitch*/)
@@ -81,14 +85,21 @@ QWidget *WriteFileNode::createParamPanel()
     auto *layout = new QVBoxLayout(panel);
     layout->addWidget(new QLabel(QStringLiteral("<b>\u5199\u5165\u6587\u4EF6</b>")));
 
-    auto *hb = new QHBoxLayout();
-    auto *le = new QLineEdit();
-    le->setObjectName(QStringLiteral("writeFilePath"));
+    auto *formHost = new QWidget(panel);
+    auto *form = new QFormLayout(formHost);
+    form->setContentsMargins(0, 0, 0, 0);
+    auto *pathEditor = new QWidget(formHost);
+    auto *hb = new QHBoxLayout(pathEditor);
+    hb->setContentsMargins(0, 0, 0, 0);
+    auto *le = new QLineEdit(pathEditor);
+    le->setObjectName(QStringLiteral("filePath"));
     le->setText(m_params.value(QStringLiteral("filePath"), QStringLiteral("output.png")).toString());
-    auto *browse = new QPushButton(QStringLiteral("\u6D4F\u89C8\u2026"));
+    auto *browse = new QPushButton(QStringLiteral("\u6D4F\u89C8\u2026"), pathEditor);
+    browse->setProperty("_fileParamName", QStringLiteral("filePath"));
     hb->addWidget(le, 1);
     hb->addWidget(browse);
-    layout->addLayout(hb);
+    form->addRow(QStringLiteral("输出路径:"), pathEditor);
+    layout->addWidget(formHost);
 
     connect(le, &QLineEdit::editingFinished, this, [this, le]() {
         setParam(QStringLiteral("filePath"), le->text());
@@ -114,7 +125,7 @@ QWidget *WriteFileNode::createParamPanel()
 void WriteFileNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *le = panel->findChild<QLineEdit *>(QStringLiteral("writeFilePath"))) {
+    if (auto *le = panel->findChild<QLineEdit *>(QStringLiteral("filePath"))) {
         QSignalBlocker b(le);
         le->setText(m_params.value(QStringLiteral("filePath"), QStringLiteral("output.png")).toString());
     }

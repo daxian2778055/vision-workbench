@@ -1586,8 +1586,8 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(cb.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 CommunicationNodeBase.cpp");
     const QString cbSrc = QString::fromUtf8(cb.readAll());
     cb.close();
-    QVERIFY2(cbSrc.count(QStringLiteral("sendFlowContext()")) >= 1,
-             "同步寄存器写入仍须有归属回退；异步路径改用入队时冻结的 key");
+    QVERIFY2(cbSrc.contains(QStringLiteral("token = currentSendToken();")),
+             "同步寄存器写入必须冻结流程 key 与 runId/roundId；异步路径使用入队时冻结的身份");
     // AH1：归属 key 必须在入队时冻结并随事件传递，异步结算不得重读可变成员
     const QString cbHead = []() {
         QFile f(QStringLiteral(SRC_DIR "/include/CommunicationNodeBase.h"));

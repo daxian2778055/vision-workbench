@@ -24,6 +24,12 @@ void RecordNode::init()
     m_params[QStringLiteral("flowName")] = QStringLiteral("\u6D41\u7A0B 1");
     m_params[QStringLiteral("nodeName")] = QStringLiteral("\u6570\u636E\u8BB0\u5F55");
     m_params[QStringLiteral("passed")] = true;
+    registerParams({
+        makeStringParam(QStringLiteral("flowName"), QStringLiteral("\u6D41\u7A0B 1"),
+                        QStringLiteral("流程名")),
+        makeStringParam(QStringLiteral("nodeName"), QStringLiteral("\u6570\u636E\u8BB0\u5F55"),
+                        QStringLiteral("节点名")),
+        makeBoolParam(QStringLiteral("passed"), true, QStringLiteral("记录为通过"))});
 }
 
 bool RecordNode::process()
@@ -110,18 +116,18 @@ QWidget *RecordNode::createParamPanel()
 
     layout->addWidget(new QLabel(QStringLiteral("\u6D41\u7A0B\u540D:")));
     m_flowNameEdit = new QLineEdit();
-    m_flowNameEdit->setObjectName(QStringLiteral("recordFlow"));
+    m_flowNameEdit->setObjectName(QStringLiteral("flowName"));
     m_flowNameEdit->setText(getParam(QStringLiteral("flowName")).toString());
     layout->addWidget(m_flowNameEdit);
 
     layout->addWidget(new QLabel(QStringLiteral("\u8282\u70B9\u540D:")));
     m_nodeNameEdit = new QLineEdit();
-    m_nodeNameEdit->setObjectName(QStringLiteral("recordNode"));
+    m_nodeNameEdit->setObjectName(QStringLiteral("nodeName"));
     m_nodeNameEdit->setText(getParam(QStringLiteral("nodeName")).toString());
     layout->addWidget(m_nodeNameEdit);
 
     m_passedCheck = new QCheckBox(QStringLiteral("\u901A\u8FC7"));
-    m_passedCheck->setObjectName(QStringLiteral("recordPassed"));
+    m_passedCheck->setObjectName(QStringLiteral("passed"));
     m_passedCheck->setChecked(getParam(QStringLiteral("passed")).toBool());
     layout->addWidget(m_passedCheck);
 
@@ -142,15 +148,15 @@ QWidget *RecordNode::createParamPanel()
 void RecordNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("recordFlow"))) {
+    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("flowName"))) {
         QSignalBlocker b(e);
         e->setText(getParam(QStringLiteral("flowName")).toString());
     }
-    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("recordNode"))) {
+    if (auto *e = panel->findChild<QLineEdit *>(QStringLiteral("nodeName"))) {
         QSignalBlocker b(e);
         e->setText(getParam(QStringLiteral("nodeName")).toString());
     }
-    if (auto *cb = panel->findChild<QCheckBox *>(QStringLiteral("recordPassed"))) {
+    if (auto *cb = panel->findChild<QCheckBox *>(QStringLiteral("passed"))) {
         QSignalBlocker b(cb);
         cb->setChecked(getParam(QStringLiteral("passed")).toBool());
     }

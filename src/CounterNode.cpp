@@ -20,6 +20,14 @@ void CounterNode::init()
 
     m_params[QStringLiteral("conditionMode")] = QStringLiteral("bool");   // bool / number
     m_params[QStringLiteral("threshold")] = 0.0;
+    registerParams({
+        makeEnumDataParam(QStringLiteral("conditionMode"), QStringLiteral("bool"),
+                          {QStringLiteral("bool（输入非零即计数）"),
+                           QStringLiteral("number（输入≥阈值即计数）")},
+                          {QStringLiteral("bool"), QStringLiteral("number")},
+                          QStringLiteral("条件模式")),
+        makeDoubleParam(QStringLiteral("threshold"), 0.0, -1e12, 1e12,
+                        QStringLiteral("数值阈值"))});
 }
 
 bool CounterNode::process()
@@ -80,16 +88,24 @@ QWidget *CounterNode::createParamPanel()
     layout->addWidget(new QLabel(QStringLiteral("\u6761\u4EF6\u6A21\u5F0F:")));
 
     m_modeCombo = new QComboBox();
-    m_modeCombo->setObjectName(QStringLiteral("counterMode"));
+    m_modeCombo->setObjectName(QStringLiteral("conditionMode"));
     m_modeCombo->addItem(QStringLiteral("bool (\u8F93\u5165\u975E\u96F6\u5373\u8BA1\u6570)"), QStringLiteral("bool"));
     m_modeCombo->addItem(QStringLiteral("number (\u8F93\u5165\u2265\u9608\u503C\u5373\u8BA1\u6570)"), QStringLiteral("number"));
-    int idx = getParam(QStringLiteral("conditionMode")).toString() == QStringLiteral("number") ? 1 : 0;
-    m_modeCombo->setCurrentIndex(idx);
+    const ParamSpec *modeSpec = nullptr;
+    for (const ParamSpec &spec : paramSpecs()) {
+        if (spec.name == QStringLiteral("conditionMode")) {
+            modeSpec = &spec;
+            break;
+        }
+    }
+    m_modeCombo->setCurrentIndex(qBound(
+        0, modeSpec ? enumDisplayIndexForValue(*modeSpec, getParam(QStringLiteral("conditionMode"))) : 0,
+        m_modeCombo->count() - 1));
     layout->addWidget(m_modeCombo);
 
     layout->addWidget(new QLabel(QStringLiteral("\u9608\u503C:")));
     m_thresholdSpin = new QDoubleSpinBox();
-    m_thresholdSpin->setObjectName(QStringLiteral("counterThreshold"));
+    m_thresholdSpin->setObjectName(QStringLiteral("threshold"));
     m_thresholdSpin->setRange(-1e12, 1e12);
     m_thresholdSpin->setDecimals(6);
     m_thresholdSpin->setValue(getParam(QStringLiteral("threshold")).toDouble());
@@ -109,12 +125,19 @@ QWidget *CounterNode::createParamPanel()
 void CounterNode::updateParamPanel(QWidget *panel)
 {
     if (!panel) return;
-    if (auto *combo = panel->findChild<QComboBox *>(QStringLiteral("counterMode"))) {
+    if (auto *combo = panel->findChild<QComboBox *>(QStringLiteral("conditionMode"))) {
         QSignalBlocker b(combo);
-        combo->setCurrentIndex(
-            getParam(QStringLiteral("conditionMode")).toString() == QStringLiteral("number") ? 1 : 0);
+        // 直接查真实 ParamSpec：手造临时 spec 会在标签/映射改动后与建面板侧悄悄分叉。
+        for (const ParamSpec &spec : m_paramSpecs) {
+            if (spec.name != QStringLiteral("conditionMode"))
+                continue;
+            combo->setCurrentIndex(qBound(
+                0, enumIndexForValue(spec, getParam(QStringLiteral("conditionMode"))),
+                combo->count() - 1));
+            break;
+        }
     }
-    if (auto *spin = panel->findChild<QDoubleSpinBox *>(QStringLiteral("counterThreshold"))) {
+    if (auto *spin = panel->findChild<QDoubleSpinBox *>(QStringLiteral("threshold"))) {
         QSignalBlocker b(spin);
         spin->setValue(getParam(QStringLiteral("threshold")).toDouble());
     }

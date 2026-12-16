@@ -2,7 +2,7 @@
 
 #include "HalconNode.h"
 #include <QLineEdit>
-#include <QTextEdit>
+#include <QPlainTextEdit>
 
 /// 格式化算子 — 将多个输入拼装为格式化字符串
 /// 对应 VM 4.4 的「格式化」工具
@@ -26,5 +26,5 @@ private:
     // S1 残留收口：template / outputSuffix 的唯一来源是参数表（默认值在 init() 写入），
     // 不再保留无锁成员镜像——此前 setParam 写成员、run() 读成员，与界面线程写参数构成无保护竞态。
 
-    QTextEdit *m_templateEdit = nullptr;
+    QPlainTextEdit *m_templateEdit = nullptr;
 };

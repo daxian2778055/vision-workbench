@@ -964,6 +964,7 @@ void FlowExecutor::run()
         // 本轮计时（运行期统计用）
         QElapsedTimer roundTimer;
         roundTimer.start();
+        m_queueUiNs = 0;   // OP-070：本轮对外广播耗时从零累计
 
         // S1：本轮捕获一次拓扑快照（RAII 句柄，随迭代结束 / break / continue 自动释放）。
         // 持快照期间删除节点/连边只做墓碑延迟析构，整轮可安全使用这批裸指针；轮内不再访问场景容器。
@@ -1487,8 +1488,11 @@ void FlowExecutor::run()
         // EXEC-09 在该信号回调中 stop+start 的合法快速重启必须继续可用。
         m_roundActive.store(false, std::memory_order_release);
         emit executionFinished(workerSession);
-        if (roundEndProfiling)
+        if (roundEndProfiling) {
+            // OP-070 第七段：本轮对外广播（队列/UI 事件投递）累计；轮末三条信号本身仍计入 round_end。
+            recordPhaseSample(QStringLiteral("queue_ui"), m_queueUiNs / 1000);
             recordPhaseSample(QStringLiteral("round_end"), roundEndTimer.nsecsElapsed() / 1000);
+        }
         m_diagPhase.store(9, std::memory_order_relaxed);   // 诊断：轮末·信号后（接下来是节拍/回转）
 
         // 连续模式 / 硬触发模式：自动循环执行（硬触发模式由相机触发帧门控每次循环）
@@ -2088,6 +2092,19 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
     qint64 resolveNs = 0;
     qint64 executeNs = 0;
     QElapsedTimer phaseTimer;
+    // OP-070 第七段「队列/UI 事件」：对外广播（信号投递）在 worker 侧的耗时。
+    // 只在分段画像开启时计时；直连槽的槽内耗时也计入（emit 同步调用槽），
+    // 队列连接只计投递。消费者线程处理事件的耗时不在本段（worker 不可观测）。
+    QElapsedTimer emitTimer;
+    const auto timedEmit = [&](auto &&fn) {
+        if (!profiling) {
+            fn();
+            return;
+        }
+        emitTimer.start();
+        fn();
+        m_queueUiNs += emitTimer.nsecsElapsed();
+    };
 
     // OP-033：进入节点时冻结正式参数。当前线程后续读取 m_params/getParam 都使用这份
     // 执行视图；界面线程在节点执行期间修改正式表，不会改变本节点本轮行为，也不会被
@@ -2168,13 +2185,17 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                 node->setParam(QStringLiteral("lastError"),
                                QStringLiteral("参数订阅 %1 的来源无效或本轮尚无值：%2")
                                    .arg(targetKey, expression));
-                emit executionError(QStringLiteral("节点 %1 的参数订阅无法解析：%2")
-                                        .arg(node->fullName(), expression),
-                                    controlSignalSession());
+                timedEmit([&] {
+                    emit executionError(QStringLiteral("节点 %1 的参数订阅无法解析：%2")
+                                            .arg(node->fullName(), expression),
+                                        controlSignalSession());
+                });
                 paramRefs.restore();
                 clearNodeCachesOnException(node);
-                emit nodeExecuted(QPointer<NodeBase>(node), false,
-                                  m_executionGeneration.load(std::memory_order_acquire));
+                timedEmit([&] {
+                    emit nodeExecuted(QPointer<NodeBase>(node), false,
+                                      m_executionGeneration.load(std::memory_order_acquire));
+                });
                 m_lastNodeSuccess = false;
                 return;
             }
@@ -2193,13 +2214,17 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                 node->setParam(QStringLiteral("lastError"),
                                QStringLiteral("参数订阅 %1 的值不符合参数类型/范围：%2")
                                    .arg(targetKey, expression));
-                emit executionError(QStringLiteral("节点 %1 的参数订阅值无效：%2")
-                                        .arg(node->fullName(), expression),
-                                    controlSignalSession());
+                timedEmit([&] {
+                    emit executionError(QStringLiteral("节点 %1 的参数订阅值无效：%2")
+                                            .arg(node->fullName(), expression),
+                                        controlSignalSession());
+                });
                 paramRefs.restore();
                 clearNodeCachesOnException(node);
-                emit nodeExecuted(QPointer<NodeBase>(node), false,
-                                  m_executionGeneration.load(std::memory_order_acquire));
+                timedEmit([&] {
+                    emit nodeExecuted(QPointer<NodeBase>(node), false,
+                                      m_executionGeneration.load(std::memory_order_acquire));
+                });
                 m_lastNodeSuccess = false;
                 return;
             }
@@ -2218,8 +2243,10 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             m_roundHadFailure = true;
             paramRefs.restore();
             clearNodeCachesOnException(node);
-            emit nodeExecuted(QPointer<NodeBase>(node), false,
-                              m_executionGeneration.load(std::memory_order_acquire));
+            timedEmit([&] {
+                emit nodeExecuted(QPointer<NodeBase>(node), false,
+                                  m_executionGeneration.load(std::memory_order_acquire));
+            });
             m_lastNodeSuccess = false;
             return;
         }
@@ -2269,7 +2296,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         // 只传指针；参数此刻仍是本轮解析值，订阅方不应读参数（见头文件声明）。
         // 放在 execute() 之前而非 executeNode() 入口，是为了保证参数解析、输出清空
         // 都已完成，订阅方看到的就是「马上要跑这个节点」。
-        emit nodeExecutionStarted(QPointer<NodeBase>(node));
+        timedEmit([&] { emit nodeExecutionStarted(QPointer<NodeBase>(node)); });
 
         if (profiling) phaseTimer.restart();
         success = node->execute();
@@ -2396,12 +2423,16 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         paramRefs.restore();
 
         // 发出nodeExecuted信号，通知UI更新
-        emit nodeExecuted(QPointer<NodeBase>(node), success || m_lastNodeAborted,
-                          m_executionGeneration.load(std::memory_order_acquire));
+        timedEmit([&] {
+            emit nodeExecuted(QPointer<NodeBase>(node), success || m_lastNodeAborted,
+                              m_executionGeneration.load(std::memory_order_acquire));
+        });
 
         // 发出节点执行耗时信号
-        emit nodeExecutionTime(node->name(), static_cast<int>(node->type()),
-                               node->moduleId(), nodeElapsed);
+        timedEmit([&] {
+            emit nodeExecutionTime(node->name(), static_cast<int>(node->type()),
+                                   node->moduleId(), nodeElapsed);
+        });
 
         // 输出变量快照 → 结果数据表（成功时带本轮各输出项；失败时带算子本轮写下的「原因」字段）
         {
@@ -2458,8 +2489,10 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                 else
                     m_roundReferenceableModules.remove(node->moduleId());
             }
-            emit nodeOutputsUpdated(QPointer<NodeBase>(node), varsSuccess, nodeElapsed, vars,
-                                    m_executionGeneration.load(std::memory_order_acquire));
+            timedEmit([&] {
+                emit nodeOutputsUpdated(QPointer<NodeBase>(node), varsSuccess, nodeElapsed, vars,
+                                        m_executionGeneration.load(std::memory_order_acquire));
+            });
         }
 
         // Phase 4: 保存检测结果到数据库
@@ -2530,8 +2563,10 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             if (nodeOut0) {
                 HalconCpp::HImage img = nodeOut0->getHImage();
                 if (img.IsInitialized()) {
-                    emit imageAvailable(QPointer<NodeBase>(node), img,
-                                        m_executionGeneration.load(std::memory_order_acquire));
+                    timedEmit([&] {
+                        emit imageAvailable(QPointer<NodeBase>(node), img,
+                                            m_executionGeneration.load(std::memory_order_acquire));
+                    });
                 }
             }
 
@@ -2581,8 +2616,10 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             if (nodeOut0) {
                 HalconCpp::HImage image = nodeOut0->getHImage();
                 if (image.IsInitialized()) {
-                    emit imageReady(QPointer<NodeBase>(node), image,
-                                    m_executionGeneration.load(std::memory_order_acquire));
+                    timedEmit([&] {
+                        emit imageReady(QPointer<NodeBase>(node), image,
+                                        m_executionGeneration.load(std::memory_order_acquire));
+                    });
                 }
             }
         }
@@ -2590,10 +2627,14 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         paramRefs.restore();   // 幂等：正常路径已在第一条 emit 前还原，这里兜"还原之前抛出"的路径
         success = false;        // 见函数尾注释：异常一律按失败收口，不再被 m_lastNodeSuccess 覆盖回 true
         clearNodeCachesOnException(node);   // P2-5：异常出口与正常失败路径同一套收口
-        emit executionError(tr("Error executing node %1: %2").arg(node->name()).arg(e.what()),
-                            controlSignalSession());
-        emit nodeExecuted(QPointer<NodeBase>(node), false,
-                          m_executionGeneration.load(std::memory_order_acquire));
+        timedEmit([&] {
+            emit executionError(tr("Error executing node %1: %2").arg(node->name()).arg(e.what()),
+                                controlSignalSession());
+        });
+        timedEmit([&] {
+            emit nodeExecuted(QPointer<NodeBase>(node), false,
+                              m_executionGeneration.load(std::memory_order_acquire));
+        });
     } catch (...) {
         // E1 残留②：这个 `try` 原来只捕 `const std::exception &`。逃出它的异常会一路离开 executeNode
         // （run() 里没有 catch ⇒ std::terminate），而参数就永久停在解析出的常量上。
@@ -2602,10 +2643,14 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         paramRefs.restore();
         success = false;
         clearNodeCachesOnException(node);   // P2-5：同上
-        emit executionError(tr("算子 %1 执行期间抛出非标准异常（类型未知），本轮按失败处理").arg(node->name()),
-                            controlSignalSession());
-        emit nodeExecuted(QPointer<NodeBase>(node), false,
-                          m_executionGeneration.load(std::memory_order_acquire));
+        timedEmit([&] {
+            emit executionError(tr("算子 %1 执行期间抛出非标准异常（类型未知），本轮按失败处理").arg(node->name()),
+                                controlSignalSession());
+        });
+        timedEmit([&] {
+            emit nodeExecuted(QPointer<NodeBase>(node), false,
+                              m_executionGeneration.load(std::memory_order_acquire));
+        });
     }
 
     // 异常路径已在上面把 success 置假 ⇒ 失败一定拦停（旧写法在 handler 里写 m_lastNodeSuccess=false，
