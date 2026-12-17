@@ -11,10 +11,13 @@
   python tools/measure_pipeline_bench.py --json out.json
   python tools/measure_pipeline_bench.py --selfcheck         # 自证每条闸能单独变红
   python tools/measure_pipeline_bench.py --emit-baseline     # 显式重冻（需人工审阅）
+  python tools/measure_pipeline_bench.py --ui-profile build/ui_profile.json
+                                                             # 校验 UI 画像导出结构并输出摘要
 
 退出码：0=GREEN，1=RED，2=工具自身异常。
 """
 import argparse
+import copy
 import json
 import math
 import os
@@ -188,6 +191,154 @@ def check(row, baseline):
 
 COPY_STAGES = ("himage_to_mat_copy", "mat_to_himage_split", "mat_to_himage_gen")
 COPY_FIELDS = ("allocations", "allocated_bytes", "copied_bytes")
+UI_PROFILE_SCHEMA = "vfp-ui-profile-v1"
+UI_PROFILE_KINDS = (
+    "nodeExecuted",
+    "nodeOutputsUpdated",
+    "imageAvailable",
+    "imageReady",
+    "nodeExecutionTime",
+    "executionError",
+)
+UI_PROFILE_STAGE_VALUE_FIELDS = ("total_us", "mean_us", "p50_us", "p95_us", "p99_us", "max_us")
+
+
+def _is_finite_number(value):
+    return (not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value))
+
+
+def _is_nonnegative_int(value):
+    return _is_finite_number(value) and float(value) == int(value) and value >= 0
+
+
+def _ui_stage_problems(kind, stage_name, stage):
+    """校验单个 latency/handle 阶段对象；返回问题列表（空=完整且自洽）。"""
+    prefix = "%s.%s" % (kind, stage_name)
+    if not isinstance(stage, dict):
+        return ["not_object_" + prefix]
+    problems = []
+    if stage.get("phase") != kind:
+        problems.append("phase_mismatch_" + prefix)
+    calls_ok = "calls" in stage and _is_nonnegative_int(stage.get("calls"))
+    if "calls" not in stage:
+        problems.append("missing_%s.calls" % prefix)
+    elif not calls_ok:
+        problems.append("not_nonnegative_int_%s.calls" % prefix)
+    values_ok = True
+    for field in UI_PROFILE_STAGE_VALUE_FIELDS:
+        if field not in stage:
+            problems.append("missing_%s.%s" % (prefix, field))
+            values_ok = False
+            continue
+        value = stage[field]
+        if not _is_finite_number(value):
+            problems.append("not_number_%s.%s" % (prefix, field))
+            values_ok = False
+        elif value < 0:
+            problems.append("negative_%s.%s" % (prefix, field))
+            values_ok = False
+    if "samples_truncated" not in stage:
+        problems.append("missing_%s.samples_truncated" % prefix)
+    elif not isinstance(stage["samples_truncated"], bool):
+        problems.append("not_bool_%s.samples_truncated" % prefix)
+    if calls_ok and values_ok:
+        calls = int(stage["calls"])
+        total = stage["total_us"]
+        mean = stage["mean_us"]
+        p50 = stage["p50_us"]
+        p95 = stage["p95_us"]
+        p99 = stage["p99_us"]
+        max_us = stage["max_us"]
+        if calls == 0:
+            if any(float(v) != 0.0 for v in (total, mean, p50, p95, p99, max_us)):
+                problems.append("zero_calls_nonzero_values_" + prefix)
+        else:
+            if abs(mean * calls - total) > max(0.05, abs(float(total)) * 1e-6):
+                problems.append("mean_total_mismatch_" + prefix)
+            if not (0 <= p50 <= p95 <= p99 <= max_us):
+                problems.append("percentile_order_" + prefix)
+    return problems
+
+
+def ui_profile_problems(doc):
+    """校验 vfp-ui-profile-v1 导出 JSON；缺失字段或计数不自洽均返回问题，不以 0 兜底。"""
+    if not isinstance(doc, dict):
+        return ["profile_not_object"]
+    problems = []
+    if "schema" not in doc:
+        problems.append("missing_schema")
+    elif doc["schema"] != UI_PROFILE_SCHEMA:
+        problems.append("schema_mismatch")
+    if "dropped_pending" not in doc:
+        problems.append("missing_dropped_pending")
+    elif not _is_nonnegative_int(doc["dropped_pending"]):
+        problems.append("not_nonnegative_int_dropped_pending")
+    kinds = doc.get("kinds")
+    if not isinstance(kinds, dict):
+        problems.append("missing_kinds" if "kinds" not in doc else "kinds_not_object")
+        return problems
+    for kind in UI_PROFILE_KINDS:
+        if kind not in kinds:
+            problems.append("missing_kind_" + kind)
+            continue
+        entry = kinds[kind]
+        if not isinstance(entry, dict):
+            problems.append("not_object_kind_" + kind)
+            continue
+        for stage_name in ("latency", "handle"):
+            if stage_name not in entry:
+                problems.append("missing_%s.%s" % (kind, stage_name))
+            else:
+                problems.extend(_ui_stage_problems(kind, stage_name, entry[stage_name]))
+        for field in ("orphans", "pending"):
+            if field not in entry:
+                problems.append("missing_%s.%s" % (kind, field))
+            elif not _is_nonnegative_int(entry[field]):
+                problems.append("not_nonnegative_int_%s.%s" % (kind, field))
+        latency = entry.get("latency")
+        handle = entry.get("handle")
+        if (isinstance(latency, dict) and isinstance(handle, dict)
+                and _is_nonnegative_int(latency.get("calls"))
+                and _is_nonnegative_int(handle.get("calls"))
+                and _is_nonnegative_int(entry.get("orphans"))
+                and int(handle["calls"]) > int(latency["calls"]) + int(entry["orphans"])):
+            problems.append("handle_exceeds_latency_and_orphans_" + kind)
+    for name in sorted(kinds):
+        if name not in UI_PROFILE_KINDS:
+            problems.append("unknown_kind_" + name)
+    return problems
+
+
+def report_ui_profile(path):
+    """校验并通过时打印各 kind 摘要；结构问题逐条打印为 finding。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as exc:
+        say("[UI-PROFILE] error=unreadable path=%s detail=%r" % (path, exc))
+        say("[UI-PROFILE-INV] findings=1 verdict=RED")
+        return 1
+    problems = ui_profile_problems(doc)
+    kinds = doc.get("kinds") if isinstance(doc, dict) else None
+    if isinstance(kinds, dict):
+        for kind in UI_PROFILE_KINDS:
+            entry = kinds.get(kind)
+            if not isinstance(entry, dict):
+                continue
+            latency = entry.get("latency") if isinstance(entry.get("latency"), dict) else {}
+            handle = entry.get("handle") if isinstance(entry.get("handle"), dict) else {}
+            say("[UI-PROFILE] kind=%s latency_calls=%s handle_calls=%s "
+                "latency_mean_us=%s handle_mean_us=%s orphans=%s pending=%s"
+                % (kind, latency.get("calls", "?"), handle.get("calls", "?"),
+                   latency.get("mean_us", "?"), handle.get("mean_us", "?"),
+                   entry.get("orphans", "?"), entry.get("pending", "?")))
+    for problem in problems:
+        say("[UI-PROFILE] finding=%s" % problem)
+    say("[UI-PROFILE-INV] findings=%d verdict=%s"
+        % (len(problems), "RED" if problems else "GREEN"))
+    return 1 if problems else 0
 
 
 def _valid_copy_stage(acc):
@@ -321,6 +472,71 @@ def selfcheck():
             say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
         else:
             say("[SELFCHECK] case=%s ok" % name)
+    def ui_stage(kind, calls=0, total_us=0, mean_us=0.0, p50_us=0, p95_us=0,
+                 p99_us=0, max_us=0, truncated=False):
+        return {"phase": kind, "calls": calls, "total_us": total_us,
+                "mean_us": mean_us, "p50_us": p50_us, "p95_us": p95_us,
+                "p99_us": p99_us, "max_us": max_us,
+                "samples_truncated": truncated}
+
+    ui_good = {
+        "schema": UI_PROFILE_SCHEMA,
+        "dropped_pending": 0,
+        "kinds": {
+            kind: {"latency": ui_stage(kind), "handle": ui_stage(kind),
+                   "orphans": 0, "pending": 0}
+            for kind in UI_PROFILE_KINDS
+        },
+    }
+    ui_good["kinds"]["nodeExecuted"] = {
+        "latency": ui_stage("nodeExecuted", 2, 100, 50.0, 40, 90, 90, 90),
+        "handle": ui_stage("nodeExecuted", 1, 20, 20.0, 20, 20, 20, 20),
+        "orphans": 1,
+        "pending": 0,
+    }
+
+    def ui_bad(mutate):
+        doc = copy.deepcopy(ui_good)
+        mutate(doc)
+        return doc
+
+    ui_cases = [
+        ("ui_profile_good", ui_good, False),
+        ("ui_schema_missing", ui_bad(lambda d: d.pop("schema")), True),
+        ("ui_schema_mismatch", ui_bad(lambda d: d.update({"schema": "v0"})), True),
+        ("ui_missing_kind", ui_bad(lambda d: d["kinds"].pop("imageReady")), True),
+        ("ui_unknown_kind", ui_bad(lambda d: d["kinds"].update(
+            {"nodeExecutionStarted": {}})), True),
+        ("ui_missing_stage", ui_bad(lambda d: d["kinds"]["nodeExecuted"].pop("handle")), True),
+        ("ui_missing_field", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"]["latency"].pop("p95_us")), True),
+        ("ui_negative_count", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"].update({"pending": -1})), True),
+        ("ui_float_count", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"].update({"orphans": 1.5})), True),
+        ("ui_bool_count", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"].update({"pending": True})), True),
+        ("ui_nan_value", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"]["latency"].update(
+                {"mean_us": float("nan")})), True),
+        ("ui_mean_mismatch", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"]["latency"].update({"mean_us": 99.0})), True),
+        ("ui_percentile_order", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"]["latency"].update({"p95_us": 100})), True),
+        ("ui_empty_nonzero", ui_bad(
+            lambda d: d["kinds"]["imageReady"]["latency"].update({"max_us": 3})), True),
+        ("ui_handle_exceeds", ui_bad(lambda d: d["kinds"]["nodeExecuted"].update({
+            "latency": ui_stage("nodeExecuted", 2, 100, 50.0, 40, 90, 90, 90),
+            "handle": ui_stage("nodeExecuted", 3, 60, 20.0, 20, 20, 20, 20),
+            "orphans": 0,
+        })), True),
+    ]
+    for name, profile, want_problem in ui_cases:
+        if bool(ui_profile_problems(profile)) != want_problem:
+            problems.append(name + "_dead")
+            say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
+        else:
+            say("[SELFCHECK] case=%s ok" % name)
     say("[SELFCHECK-INV] problems=%d verdict=%s" % (len(problems), "RED" if problems else "GREEN"))
     return 1 if problems else 0
 
@@ -332,6 +548,9 @@ def main():
     ap.add_argument("--log-dir", default=os.path.join(REPO, "build", "u44_probe", "pipeline_bench"))
     ap.add_argument("--json", default="")
     ap.add_argument("--selfcheck", action="store_true")
+    ap.add_argument("--ui-profile", default="", metavar="PATH",
+                    help="校验 MainWindowPlanUiTest 导出的 vfp-ui-profile-v1 JSON 并输出各 kind 摘要；"
+                         "不运行流水线基准")
     ap.add_argument("--emit-baseline", action="store_true")
     ap.add_argument("--phases", action="store_true",
                     help="采集 OP-070 分段耗时并写入每臂 phase_profile_db*.json")
@@ -348,6 +567,8 @@ def main():
 
     if args.selfcheck:
         return selfcheck()
+    if args.ui_profile:
+        return report_ui_profile(args.ui_profile)
     if args.emit_baseline:
         say("[PB] --emit-baseline is intentional: edit BASELINE in this file with a dated reason.")
         return 2
