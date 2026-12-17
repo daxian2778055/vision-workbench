@@ -729,6 +729,47 @@ void IntegrationTest::testUiEventProfilerBoundsAndToggle()
         QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(1));
         QVERIFY2(snap.pending.isEmpty(), "关闭必须清掉未消费时间戳");
     }
+    // ⑥ 处理中途关闭再开启：旧会话 scope 在出口不得写入重新开启的新会话。
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+    UiEventProfiler::setEnabled(true);
+    {
+        UiEventScope scope(&source, UiEventKinds::NodeExecuted);
+        UiEventProfiler::setEnabled(false);
+        UiEventProfiler::setEnabled(true);
+    }
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        const QString kind = QString::fromLatin1(UiEventKinds::NodeExecuted);
+        QVERIFY2(snap.handle.value(kind).calls == 0,
+                 "关闭再开启后旧 scope 不得向新会话追加处理样本");
+        QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(1));
+        QVERIFY2(snap.pending.isEmpty(), "关闭再开启必须清掉未消费时间戳");
+    }
+    // ⑦ reset 推进会话世代：其他线程在途 scope 不得向复位后的新会话写入样本。
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+    UiEventProfiler::setEnabled(true);
+    {
+        std::atomic<bool> scopeEntered{false};
+        std::atomic<bool> releaseScope{false};
+        std::thread worker([&] {
+            UiEventScope scope(&source, UiEventKinds::ImageReady);
+            scopeEntered.store(true, std::memory_order_release);
+            while (!releaseScope.load(std::memory_order_acquire))
+                std::this_thread::yield();
+        });
+        while (!scopeEntered.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        UiEventProfiler::reset();
+        releaseScope.store(true, std::memory_order_release);
+        worker.join();
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        const QString kind = QString::fromLatin1(UiEventKinds::ImageReady);
+        QVERIFY2(snap.handle.value(kind).calls == 0,
+                 "复位前已在途的 scope 不得向复位后的新会话追加处理样本");
+        QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(0));
+    }
     UiEventProfiler::setEnabled(false);
     UiEventProfiler::reset();
 }

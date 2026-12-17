@@ -204,13 +204,22 @@ UI_PROFILE_STAGE_VALUE_FIELDS = ("total_us", "mean_us", "p50_us", "p95_us", "p99
 
 
 def _is_finite_number(value):
-    return (not isinstance(value, bool)
-            and isinstance(value, (int, float))
-            and math.isfinite(value))
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def _is_nonnegative_int(value):
-    return _is_finite_number(value) and float(value) == int(value) and value >= 0
+    if not _is_finite_number(value):
+        return False
+    if isinstance(value, int):
+        return value >= 0
+    return value >= 0 and value.is_integer()
 
 
 def _ui_stage_problems(kind, stage_name, stage):
@@ -252,7 +261,7 @@ def _ui_stage_problems(kind, stage_name, stage):
         p99 = stage["p99_us"]
         max_us = stage["max_us"]
         if calls == 0:
-            if any(float(v) != 0.0 for v in (total, mean, p50, p95, p99, max_us)):
+            if any(v != 0 for v in (total, mean, p50, p95, p99, max_us)):
                 problems.append("zero_calls_nonzero_values_" + prefix)
         else:
             if abs(mean * calls - total) > max(0.05, abs(float(total)) * 1e-6):
@@ -345,12 +354,7 @@ def _valid_copy_stage(acc):
     if not isinstance(acc, dict):
         return False
     for field in COPY_FIELDS:
-        if field not in acc:
-            return False
-        v = acc[field]
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-            return False
-        if float(v) != int(v) or v < 0:
+        if field not in acc or not _is_nonnegative_int(acc[field]):
             return False
     return True
 
@@ -389,9 +393,9 @@ def phase_profile_problems(phase_profile, expected_fixture=None):
                 problems.append("missing_%s.%s" % (stage, field))
                 continue
             v = acc[field]
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            if not _is_finite_number(v):
                 problems.append("not_number_%s.%s" % (stage, field))
-            elif float(v) != int(v) or v < 0:
+            elif not _is_nonnegative_int(v):
                 problems.append("not_nonnegative_int_%s.%s" % (stage, field))
     return problems
 
@@ -437,6 +441,9 @@ def selfcheck():
         ("copy_float_count", {"phases": [], "conversion_copy": dict(
             good_copy["conversion_copy"],
             himage_to_mat_copy={"allocations": 1.5, "allocated_bytes": 1, "copied_bytes": 1})}, True),
+        ("copy_huge_int", {"phases": [], "conversion_copy": dict(
+            good_copy["conversion_copy"],
+            himage_to_mat_copy={"allocations": 1, "allocated_bytes": 10 ** 400, "copied_bytes": 1})}, True),
     ]
     for name, profile, want_problem in copy_cases:
         if bool(phase_profile_problems(profile)) != want_problem:
@@ -530,6 +537,8 @@ def selfcheck():
             "handle": ui_stage("nodeExecuted", 3, 60, 20.0, 20, 20, 20, 20),
             "orphans": 0,
         })), True),
+        ("ui_huge_int", ui_bad(
+            lambda d: d["kinds"]["nodeExecuted"]["latency"].update({"calls": 10 ** 400})), True),
     ]
     for name, profile, want_problem in ui_cases:
         if bool(ui_profile_problems(profile)) != want_problem:

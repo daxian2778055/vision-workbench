@@ -28,7 +28,9 @@ inline constexpr char NodeExecutionStarted[] = "nodeExecutionStarted";
 /// 没有匹配发出时间戳的消费计入 orphans，不伪造 0 延迟；未消费时间戳超过上限时丢最旧并计
 /// droppedPending，避免消费者停摆时长跑内存无界增长。
 /// 计时只在 setEnabled(true) 期间进行；默认关闭时热路径只多一次原子读。样本上限与
-/// FlowRuntimeStats 同为 200000/阶段。reset()/setEnabled() 必须在无在途事件时调用。
+/// FlowRuntimeStats 同为 200000/阶段。reset()/setEnabled() 递增会话世代：切换或复位前
+/// 已在途的 scope 在出口被丢弃，不会写入新会话；reset() 仍建议在消费者排空后调用，
+/// 避免复位前已发出的时间戳在复位后被消费而计为 orphan。
 ///
 /// 配对前提（当前生产接线满足）：同一 (source, kind) 只有一个被画像消费者，且该 kind 的
 /// emit 投递顺序与 noteEmit 顺序一致（同一发射线程/单一队列）。若后续增加第二个消费槽，

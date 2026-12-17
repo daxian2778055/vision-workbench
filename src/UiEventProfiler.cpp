@@ -20,6 +20,7 @@ struct State
     QHash<QString, PhaseProfile> latency;
     QHash<QString, quint64> orphans;
     quint64 droppedPending = 0;
+    quint64 session = 0;   ///< 开关切换/复位递增，使旧会话的在途 scope 退出时不写入新会话
 };
 
 State &state()
@@ -99,6 +100,7 @@ struct ActiveHandle
 {
     QString kind;
     qint64 startNs = 0;
+    quint64 session = 0;
 };
 
 thread_local QVector<ActiveHandle> t_activeHandles;
@@ -113,9 +115,11 @@ void UiEventProfiler::setEnabled(bool enabled)
     QMutexLocker<QMutex> locker(&s.mutex);
     if (isEnabled() == enabled)
         return;
-    // 开关切换在锁内完成：先丢弃在途时间戳，再发布启停状态；
-    // noteEmit/beginHandle/endHandle 也在同一把锁内复查状态，避免刚入队即被清掉。
+    // 开关切换在锁内完成：先丢弃在途时间戳并推进会话世代，再发布启停状态；
+    // noteEmit/beginHandle/endHandle 也在同一把锁内复查状态，避免刚入队即被清掉，
+    // 旧会话已入栈的 scope 在 endHandle 时因世代不匹配被丢弃。
     s.pending.clear();
+    ++s.session;
     s_enabled.store(enabled, std::memory_order_relaxed);
 }
 
@@ -128,6 +132,7 @@ void UiEventProfiler::reset()
     s.latency.clear();
     s.orphans.clear();
     s.droppedPending = 0;
+    ++s.session;
     t_activeHandles.clear();
 }
 
@@ -158,12 +163,14 @@ bool UiEventProfiler::beginHandle(const void *source, const char *kind)
     const quint64 key = pendingKey(source, kind);
     const QString kindText = QString::fromLatin1(kind);
     qint64 now = 0;
+    quint64 sessionAtBegin = 0;
     {
         State &s = state();
         QMutexLocker<QMutex> locker(&s.mutex);
         if (!isEnabled())
             return false;
         now = nowNs();
+        sessionAtBegin = s.session;
         auto it = s.pending.find(key);
         if (it != s.pending.end() && !it->isEmpty()) {
             const qint64 emitNs = it->dequeue();
@@ -179,6 +186,7 @@ bool UiEventProfiler::beginHandle(const void *source, const char *kind)
     ActiveHandle active;
     active.kind = kindText;
     active.startNs = now;
+    active.session = sessionAtBegin;
     t_activeHandles.push_back(active);
     return true;
 }
@@ -191,8 +199,8 @@ void UiEventProfiler::endHandle()
     const qint64 handleUs = qMax<qint64>(0, nowNs() - active.startNs) / 1000;
     State &s = state();
     QMutexLocker<QMutex> locker(&s.mutex);
-    // 处理中途被关闭：不再向已关闭的画像追加样本，避免关闭后读数继续增长。
-    if (!isEnabled())
+    // 处理中途被关闭或开关切换/复位：不再向新会话追加旧会话开始的样本。
+    if (!isEnabled() || active.session != s.session)
         return;
     appendSample(s.handle[active.kind], active.kind, handleUs);
 }

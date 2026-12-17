@@ -33,6 +33,17 @@
 # Watch progress from another terminal while it runs:
 #   Get-Content logs\soak_progress.txt -Wait
 #
+# Exit codes:
+#   0 = PASS (all requested artifacts, including the record JSON, were written)
+#   1 = FAIL (test exit nonzero or script-level finding)
+#   2 = soak child timed out / exit code unavailable
+#   3 = soak report missing (child exited 0 without producing the report)
+#   4 = preflight BLOCKED (CPU/forbidden-process/artifact cleanup failure)
+#   5 = record JSON was requested but could not be written (when no earlier failure code applies)
+# Earlier nonzero codes take precedence over later ones; record_write_failed is still
+# reported as a finding. Preflight BLOCKED always exits 4, even if its blocked record
+# cannot be written (that write error is printed separately).
+#
 # NOTE: this file is intentionally **pure ASCII**. PowerShell 5.1 reads .ps1 as ANSI unless a BOM
 # is present, so non-ASCII string literals can be mangled into parser errors (hit twice already).
 # ============================================================
@@ -57,17 +68,50 @@ Set-Location $RepoRoot
 
 function Write-RecordFile {
     param([string]$Path, $Record)
-    if (-not $Path) { return }
+    if (-not $Path) { return $true }
+    $tmpPath = $Path + ".tmp"
     try {
+        if (Test-Path -LiteralPath $Path -PathType Container) {
+            throw ("destination is a directory: {0}" -f $Path)
+        }
         $dir = Split-Path -Parent $Path
         if ($dir -and -not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
         }
         $json = $Record | ConvertTo-Json -Depth 8
-        [System.IO.File]::WriteAllText($Path, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tmpPath, $json + "`n", $utf8)
+        if (Test-Path -LiteralPath $Path) {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        }
+        [System.IO.File]::Move($tmpPath, $Path)
         Write-Host ("record   : {0}" -f $Path) -ForegroundColor Green
+        return $true
     } catch {
-        Write-Host ("WARNING: failed to write record JSON {0}: {1}" -f $Path, $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host ("ERROR: failed to write record JSON {0}: {1}" -f $Path, $_.Exception.Message) -ForegroundColor Red
+        try {
+            if (Test-Path -LiteralPath $tmpPath) {
+                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction Stop
+            }
+        } catch { }
+        return $false
+    }
+}
+
+function Remove-StaleArtifact {
+    param([string]$Path, [string]$Label)
+    if (-not $Path) { return $true }
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $true }
+        if (Test-Path -LiteralPath $Path -PathType Container) {
+            Write-Host ("ERROR: stale {0} path is a directory: {1}" -f $Label, $Path) -ForegroundColor Red
+            return $false
+        }
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return $true
+    } catch {
+        Write-Host ("ERROR: failed to remove stale {0} {1}: {2}" -f $Label, $Path, $_.Exception.Message) -ForegroundColor Red
+        return $false
     }
 }
 
@@ -288,15 +332,31 @@ if ($ForbidProcess) {
         if ($cleanName) { $forbidNames += $cleanName }
     }
 }
+foreach ($artifact in @(
+    @{ Label = "report"; Path = $ReportPath },
+    @{ Label = "csv"; Path = $CsvPath },
+    @{ Label = "record"; Path = $RecordJsonPath })) {
+    if ($artifact.Path -and -not (Remove-StaleArtifact -Path $artifact.Path -Label $artifact.Label)) {
+        $preflightFindings.Add(("artifact_cleanup_failed:{0}" -f $artifact.Label)) | Out-Null
+    }
+}
+
 $forbiddenSeen = @()
-foreach ($name in $forbidNames) {
+$forbiddenProcessCheckError = $null
+if ($forbidNames.Count -gt 0) {
     try {
-        $found = Get-Process -Name $name -ErrorAction SilentlyContinue
-        if ($found) {
-            $forbiddenSeen += $name
-            $preflightFindings.Add(("forbidden_process_running:{0}" -f $name)) | Out-Null
+        $runningProcessNames = @(Get-Process -ErrorAction Stop | ForEach-Object { $_.ProcessName })
+        foreach ($name in $forbidNames) {
+            if ($runningProcessNames -contains $name) {
+                $forbiddenSeen += $name
+                $preflightFindings.Add(("forbidden_process_running:{0}" -f $name)) | Out-Null
+            }
         }
-    } catch { }
+    } catch {
+        $forbiddenProcessCheckError = $_.Exception.Message
+        $preflightFindings.Add("forbidden_process_check_failed") | Out-Null
+        Write-Host ("ERROR: forbidden process check failed: {0}" -f $forbiddenProcessCheckError) -ForegroundColor Red
+    }
 }
 
 $cpuSamples = @()
@@ -359,6 +419,7 @@ if (-not $preflightOk) {
                 free_memory_mb_before = $freeMemMb
                 forbidden_processes = @($forbidNames)
                 forbidden_processes_seen = @($forbiddenSeen)
+                forbidden_process_check_error = $forbiddenProcessCheckError
             }
             artifacts = [ordered]@{
                 progress = $ProgressPath
@@ -369,7 +430,9 @@ if (-not $preflightOk) {
             test_exit_code = $null
             reading = $null
         }
-        Write-RecordFile -Path $RecordJsonPath -Record $blockedRecord
+        if (-not (Write-RecordFile -Path $RecordJsonPath -Record $blockedRecord)) {
+            Write-Host "ERROR: blocked record was not written; preflight remains BLOCKED" -ForegroundColor Red
+        }
     }
     exit 4
 }
@@ -468,17 +531,32 @@ $sw.Stop()
 $finishedAt = (Get-Date).ToString("yyyy-MM-ddTHH:mm:sszzz")
 $findings = New-Object System.Collections.Generic.List[string]
 if (-not $ok) {
-    $p.Kill()
+    try { $p.Kill() } catch { }
     $findings.Add("soak_timeout") | Out-Null
     Write-Host ("soak did not exit within {0} h + 30 min allowance - killed" -f $Hours) -ForegroundColor Red
+    $killed = $false
+    try { $killed = $p.WaitForExit(5000) } catch { }
+    if (-not $killed) {
+        $findings.Add("soak_timeout_kill_unconfirmed") | Out-Null
+        Write-Host "soak process did not exit within 5 s after Kill()" -ForegroundColor Red
+    }
+    $exitCode = 2
+} else {
+    $testExit = $null
+    try { $testExit = [int]$p.ExitCode } catch { }
+    if ($null -eq $testExit) {
+        $findings.Add("test_exit_code_unavailable") | Out-Null
+        Write-Host "ERROR: soak test exit code unavailable after exit" -ForegroundColor Red
+        $exitCode = 2
+    } else {
+        $exitCode = $testExit
+    }
+    Write-Host ("finished: exit code {0}, elapsed {1} min" -f $exitCode, [math]::Round($sw.Elapsed.TotalMinutes, 1))
+    if ($exitCode -ne 0) {
+        $findings.Add(("test_exit_nonzero:{0}" -f $exitCode)) | Out-Null
+    }
 }
-$exitCode = $p.ExitCode
-if (-not $ok) { $exitCode = 2 }
 $finalExitCode = $exitCode
-
-if ($ok) {
-    Write-Host ("finished: exit code {0}, elapsed {1} min" -f $p.ExitCode, [math]::Round($sw.Elapsed.TotalMinutes, 1))
-}
 
 $reportExists = Test-Path -LiteralPath $ReportPath
 if ($reportExists) {
@@ -498,13 +576,21 @@ if ($reportExists) {
     if ($finalExitCode -eq 0) { $finalExitCode = 3 }
 }
 
-if ($p.ExitCode -ne 0) {
-    $findings.Add(("test_exit_nonzero:{0}" -f $p.ExitCode)) | Out-Null
-}
-
-if ($CsvPath -and $csvRows.Count -gt 1) {
-    $csvRows | Out-File -FilePath $CsvPath -Encoding UTF8
-    Write-Host ("sample CSV: {0} ({1} rows)" -f $CsvPath, ($csvRows.Count - 1)) -ForegroundColor Green
+$csvWriteFailed = $false
+if ($CsvPath) {
+    try {
+        $csvRows | Out-File -FilePath $CsvPath -Encoding UTF8 -ErrorAction Stop
+        Write-Host ("sample CSV: {0} ({1} rows)" -f $CsvPath, ($csvRows.Count - 1)) -ForegroundColor Green
+    } catch {
+        $csvWriteFailed = $true
+        $findings.Add("csv_write_failed") | Out-Null
+        Write-Host ("ERROR: failed to write sample CSV {0}: {1}" -f $CsvPath, $_.Exception.Message) -ForegroundColor Red
+        try {
+            if (Test-Path -LiteralPath $CsvPath -PathType Leaf) {
+                Remove-Item -LiteralPath $CsvPath -Force -ErrorAction Stop
+            }
+        } catch { }
+    }
 }
 
 # Parse artifacts and build the machine-readable window record.
@@ -542,13 +628,14 @@ if ($reportExists) {
         $findings.Add(("working_set_growth_exceeds_contract:{0}>300" -f $reportReading.working_set_mb_delta)) | Out-Null
     }
 }
-if ($CsvPath -and -not $csvSummary.available) {
+if ($CsvPath -and -not $csvSummary.available -and -not $csvWriteFailed) {
     $findings.Add("csv_unavailable") | Out-Null
 }
 
 $verdict = "PASS"
 if ($findings.Count -gt 0) { $verdict = "FAIL" }
 
+$recordWriteFailed = $false
 if ($RecordJsonPath) {
     $record = [ordered]@{
         schema = "vfp-soak-window-v1"
@@ -571,6 +658,7 @@ if ($RecordJsonPath) {
             free_memory_mb_before = $freeMemMb
             forbidden_processes = @($forbidNames)
             forbidden_processes_seen = @($forbiddenSeen)
+            forbidden_process_check_error = $forbiddenProcessCheckError
         }
         artifacts = [ordered]@{
             progress = $ProgressPath
@@ -585,7 +673,23 @@ if ($RecordJsonPath) {
             csv_summary = $csvSummary
         }
     }
-    Write-RecordFile -Path $RecordJsonPath -Record $record
+    if (-not (Write-RecordFile -Path $RecordJsonPath -Record $record)) {
+        $recordWriteFailed = $true
+        $findings.Add("record_write_failed") | Out-Null
+        $verdict = "FAIL"
+        if ($finalExitCode -eq 0) { $finalExitCode = 5 }
+    }
+}
+
+if ($verdict -eq "FAIL" -and $finalExitCode -eq 0) {
+    $finalExitCode = 1
+}
+
+foreach ($f in $findings) {
+    Write-Host ("finding : {0}" -f $f) -ForegroundColor Red
+}
+Write-Host ("verdict : {0} findings={1}" -f $verdict, $findings.Count) -ForegroundColor $(if ($verdict -eq "PASS") { "Green" } else { "Red" })
+if ($RecordJsonPath -and -not $recordWriteFailed) {
     Write-Host ("record verdict: {0} findings={1}" -f $verdict, $findings.Count) -ForegroundColor $(if ($verdict -eq "PASS") { "Green" } else { "Red" })
 }
 
