@@ -46,7 +46,15 @@ void FindCircleNode::run(bool)
         HTuple handle;
     bool metroHandleCreated = false;
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆查找：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         const double row = pv(QStringLiteral("row"), 200);
         const double col = pv(QStringLiteral("column"), 200);
@@ -55,6 +63,15 @@ void FindCircleNode::run(bool)
         const double mw = pv(QStringLiteral("measureWidth"), 10);
         const double sg = pv(QStringLiteral("sigma"), 1.0);
         const double th = pv(QStringLiteral("threshold"), 30);
+        if (!(rad > 0.0)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆查找：搜索半径必须大于 0（当前 %1）").arg(rad);
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         const QString transition =
             m_params.value(QStringLiteral("transition"), QStringLiteral("all")).toString();
         const QString selectMode =
@@ -80,15 +97,36 @@ void FindCircleNode::run(bool)
 
         HTuple n;
         TupleLength(score, &n);
+        if (n.I() <= 0 || rRow.Length() <= 0 || rCol.Length() <= 0
+            || rRad.Length() <= 0) {
+            if (metroHandleCreated) { try { ClearMetrologyModel(handle); } catch (...) {} metroHandleCreated = false; }
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆查找未检测到有效边缘，无法输出圆");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
+        if (!std::isfinite(rRow[0].D()) || !std::isfinite(rCol[0].D())
+            || !std::isfinite(rRad[0].D()) || !std::isfinite(score[0].D())
+            || !(rRad[0].D() > 0.0)) {
+            if (metroHandleCreated) { try { ClearMetrologyModel(handle); } catch (...) {} metroHandleCreated = false; }
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆查找返回的圆心/半径不是有效有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         MeasureResult res;
         res.type = QStringLiteral("circle");
         res.valueName = QStringLiteral("半径");
-        res.valid = n.I() > 0;
-        if (n.I() > 0) {
-            res.value = rRad.D();
-            res.point1 = QPointF(rCol.D(), rRow.D());
-            res.extraValues = QVector<double>({rRow.D(), rCol.D(), score.D()});
-        }
+        res.valid = true;
+        res.value = rRad[0].D();
+        res.point1 = QPointF(rCol[0].D(), rRow[0].D());
+        res.extraValues = QVector<double>({rRow[0].D(), rCol[0].D(), score[0].D()});
         HObject fitted;
         GetMetrologyObjectResultContour(&fitted, handle, index, "all", 1.0);
         ClearMetrologyModel(handle);
@@ -102,8 +140,11 @@ void FindCircleNode::run(bool)
         setOutputData(2, xldObj);
 
         m_outputImage = m_inputImage;
-    } catch (const HException &) {
+    } catch (const HException &e) {
         if (metroHandleCreated) { try { ClearMetrologyModel(handle); } catch (...) {} metroHandleCreated = false; }
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("圆查找执行异常：%1")
+                .arg(QString::fromStdString(e.ErrorMessage().Text()));
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());

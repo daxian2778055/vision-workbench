@@ -67,6 +67,8 @@
 #include "CircleCircleMeasureNode.h"
 #include "FitLineNode.h"
 #include "FitCircleNode.h"
+#include "FindLineNode.h"
+#include "FindCircleNode.h"
 #include "OpencvFitLineNode.h"
 #include <QDateTime>
 #include <QTemporaryDir>
@@ -2009,6 +2011,52 @@ void NodeExecuteSmokeTest::measurementFamilyFailuresAndChain()
         check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
               QStringLiteral("圆拟合：失败必须写 lastError"));
         check(!node.getOutputData(1), QStringLiteral("圆拟合：失败轮不得发布测量结果"));
+    }
+
+    {
+        FindLineNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(!node.execute(),
+              QStringLiteral("线段查找：无边缘必须失败，不得发布空直线成功结果"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("线段查找：无结果必须写 lastError"));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("线段查找：失败轮不得发布 Measure/XLD"));
+    }
+    {
+        FindLineNode node;
+        node.init();
+        node.setInputData(0, image);
+        node.setParam(QStringLiteral("row2"), 100.0);
+        node.setParam(QStringLiteral("col2"), 100.0);
+        check(!node.execute(), QStringLiteral("线段查找：搜索线两端点重合必须失败"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("重合")),
+              QStringLiteral("线段查找：退化搜索线原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+    {
+        FindCircleNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(!node.execute(),
+              QStringLiteral("圆查找：无边缘必须失败，不得发布空圆成功结果"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("圆查找：无结果必须写 lastError"));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("圆查找：失败轮不得发布 Measure/XLD"));
+    }
+    {
+        FindCircleNode node;
+        node.init();
+        node.setInputData(0, image);
+        node.setParam(QStringLiteral("radius"), 0.0);
+        check(!node.execute(), QStringLiteral("圆查找：搜索半径 0 必须失败"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("半径")),
+              QStringLiteral("圆查找：半径 0 原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
     }
 
     // 4) 订阅到非有限几何：NaN/Inf 不得穿过端点/半径校验

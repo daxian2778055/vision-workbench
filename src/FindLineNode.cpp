@@ -48,7 +48,15 @@ void FindLineNode::run(bool)
         HTuple handle;
     bool metroHandleCreated = false;
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("线段查找：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         const double r1 = pv(QStringLiteral("row1"), 100);
         const double c1 = pv(QStringLiteral("col1"), 100);
@@ -58,6 +66,15 @@ void FindLineNode::run(bool)
         const double mw = pv(QStringLiteral("measureWidth"), 10);
         const double sg = pv(QStringLiteral("sigma"), 1.0);
         const double th = pv(QStringLiteral("threshold"), 30);
+        if (!(std::hypot(r2 - r1, c2 - c1) >= 1e-9)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("线段查找：搜索线两端点重合，无法确定搜索方向");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         const QString transition =
             m_params.value(QStringLiteral("transition"), QStringLiteral("all")).toString();
         const QString selectMode =
@@ -84,20 +101,41 @@ void FindLineNode::run(bool)
 
         HTuple n;
         TupleLength(score, &n);
+        if (n.I() <= 0 || rowB.Length() <= 0 || colB.Length() <= 0
+            || rowE.Length() <= 0 || colE.Length() <= 0) {
+            if (metroHandleCreated) { try { ClearMetrologyModel(handle); } catch (...) {} metroHandleCreated = false; }
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("线段查找未检测到有效边缘，无法输出直线");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
+        HTuple ang;
+        GetMetrologyObjectResult(handle, index, "all", "angle", HTuple(), &ang);
+        if (ang.Length() <= 0 || !std::isfinite(ang.D())
+            || !std::isfinite(rowB[0].D()) || !std::isfinite(colB[0].D())
+            || !std::isfinite(rowE[0].D()) || !std::isfinite(colE[0].D())
+            || !std::isfinite(score[0].D())) {
+            if (metroHandleCreated) { try { ClearMetrologyModel(handle); } catch (...) {} metroHandleCreated = false; }
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("线段查找返回的直线参数不是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         MeasureResult res;
         res.type = QStringLiteral("line");
         res.valueName = QStringLiteral("角度");
-        res.valid = n.I() > 0;
-        if (n.I() > 0) {
-            double angleRad = 0.0;
-            HTuple ang;
-            GetMetrologyObjectResult(handle, index, "all", "angle", HTuple(), &ang);
-            angleRad = ang.D();
-            res.value = angleRad * 180.0 / 3.14159265358979323846;
-            res.point1 = QPointF(colB.D(), rowB.D());
-            res.point2 = QPointF(colE.D(), rowE.D());
-            res.extraValues = QVector<double>({rowB.D(), colB.D(), rowE.D(), colE.D(), score.D()});
-        }
+        res.valid = true;
+        res.value = ang.D() * 180.0 / 3.14159265358979323846;
+        res.point1 = QPointF(colB[0].D(), rowB[0].D());
+        res.point2 = QPointF(colE[0].D(), rowE[0].D());
+        res.extraValues = QVector<double>({rowB[0].D(), colB[0].D(), rowE[0].D(), colE[0].D(),
+                                           score[0].D()});
         HObject fitted;
         GetMetrologyObjectResultContour(&fitted, handle, index, "all", 1.0);
         ClearMetrologyModel(handle);
@@ -111,8 +149,11 @@ void FindLineNode::run(bool)
         setOutputData(2, xldObj);
 
         m_outputImage = m_inputImage;
-    } catch (const HException &) {
+    } catch (const HException &e) {
         if (metroHandleCreated) { try { ClearMetrologyModel(handle); } catch (...) {} metroHandleCreated = false; }
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("线段查找执行异常：%1")
+                .arg(QString::fromStdString(e.ErrorMessage().Text()));
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());
