@@ -1,6 +1,7 @@
 #include <QMutex>
 #include <QMap>
 #include "DeepOcrNode.h"
+#include "NodeResultFields.h"
 #include <algorithm>
 #include "DataObject.h"
 #include "AppLog.h"
@@ -82,10 +83,15 @@ void DeepOcrNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("ocrAvgConfidence")] = 0.0;
     m_params[QStringLiteral("ocrRawWordCount")] = 0;
     m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("HALCON DeepOCR：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         const int modeIdx = m_params.value(QStringLiteral("mode"), 0).toInt();
@@ -240,12 +246,19 @@ void DeepOcrNode::run(bool /*autoSwitch*/)
         setOutputData(2, resObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "DeepOcrNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.what());
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("HALCON DeepOCR 失败：") + QString::fromLocal8Bit(e.what());
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+        setOutputData(2, QSharedPointer<DataObject>());
     } catch (...) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("HALCON DeepOCR 失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+        setOutputData(2, QSharedPointer<DataObject>());
     }
 }
 

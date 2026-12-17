@@ -35,8 +35,35 @@ void CornerNode::run(bool)
         if (!m_inputImage.IsInitialized()) return;
         cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (src.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("角点检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
             return;
+        }
+        if (src.channels() != 1 && src.channels() != 3) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("角点检测：仅支持单通道或三通道图像（当前 %1 通道）")
+                    .arg(src.channels());
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
+        {
+            QString depthWhy;
+            if (!OpencvUtil::requireGray8(src, &depthWhy)) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("角点检测：") + depthWhy;
+                m_params[QStringLiteral("moduleStatus")] = false;
+                m_outputImage.Clear();
+                setOutputData(1, QSharedPointer<DataObject>());
+                setOutputData(2, QSharedPointer<DataObject>());
+                return;
+            }
         }
         cv::Mat gray;
         if (src.channels() == 3)
@@ -64,9 +91,12 @@ void CornerNode::run(bool)
         setOutputData(2, strObj);
         setOutputData(1, QSharedPointer<DataObject>());
         m_outputImage = OpencvUtil::matToHimage(vis);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("角点检测：") + QString::fromUtf8(e.what());
+        m_params[QStringLiteral("moduleStatus")] = false;
     }
 }

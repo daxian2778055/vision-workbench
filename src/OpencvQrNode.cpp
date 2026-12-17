@@ -27,14 +27,31 @@ void OpencvQrNode::init()
 
 void OpencvQrNode::run(bool /*autoSwitch*/)
 {
+    // 每轮先清结果与子输出，失败轮不得残留上一轮二维码内容或计数
+    m_params[QStringLiteral("qrText")] = QString();
+    m_params[QStringLiteral("decodeCount")] = 0;
+    m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("二维码解码：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat gray = OpencvUtil::himageToMat(input);
         if (gray.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "二维码解码：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
+            m_params["moduleStatus"] = false;
+            return;
+        }
+        QString depthWhy;
+        if (!OpencvUtil::requireGray8(gray, &depthWhy)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("二维码解码：") + depthWhy;
             m_params["moduleStatus"] = false;
             return;
         }
@@ -63,10 +80,16 @@ void OpencvQrNode::run(bool /*autoSwitch*/)
             }
         }
         const bool ok = !text.empty();
+        if (!ok) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("二维码解码：未识别到二维码");
+            m_params["moduleStatus"] = false;
+            return;
+        }
 
         m_params[QStringLiteral("qrText")] = QString::fromStdString(text);
-        m_params[QStringLiteral("decodeCount")] = ok ? 1 : 0;
-        m_params["moduleStatus"] = ok;
+        m_params[QStringLiteral("decodeCount")] = 1;
+        m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
 
         // 输出解码内容
@@ -75,15 +98,22 @@ void OpencvQrNode::run(bool /*autoSwitch*/)
         strObj->setData(QString::fromStdString(text));
         setOutputData(1, strObj);
     } catch (const std::exception &e) {
+        m_params[QStringLiteral("qrText")] = QString();
+        m_params[QStringLiteral("decodeCount")] = 0;
         m_params[QStringLiteral("lastError")] =
-            QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
+            QStringLiteral("二维码解码失败：") + QString::fromUtf8(e.what());
         VFP_DEBUG << "OpencvQrNode error:" << e.what();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("qrText")] = QString();
+        m_params[QStringLiteral("decodeCount")] = 0;
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("二维码解码失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

@@ -30,16 +30,25 @@ void OpencvCropNode::init()
 
 void OpencvCropNode::run(bool /*autoSwitch*/)
 {
+    m_params[QStringLiteral("lastError")] = QString();
+    m_params.remove(QStringLiteral("roiEffectiveCol"));
+    m_params.remove(QStringLiteral("roiEffectiveRow"));
+    m_params.remove(QStringLiteral("roiEffectiveWidth"));
+    m_params.remove(QStringLiteral("roiEffectiveHeight"));
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("ROI裁剪：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);
         if (mat.empty()) {
-            m_params[QStringLiteral("lastError")] =
-                QStringLiteral("裁剪：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "ROI裁剪：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -62,7 +71,14 @@ void OpencvCropNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("roiEffectiveRow")] = y;
         m_params[QStringLiteral("roiEffectiveWidth")] = cw;
         m_params[QStringLiteral("roiEffectiveHeight")] = ch;
-        m_params["moduleStatus"] = !cropped.empty();
+        if (cropped.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("ROI裁剪：裁剪结果为空");
+            m_params["moduleStatus"] = false;
+            m_outputImage.Clear();
+            return;
+        }
+        m_params["moduleStatus"] = true;
         m_outputImage = OpencvUtil::matToHimage(cropped);
 
         auto outObj = QSharedPointer<DataObject>::create();
@@ -70,14 +86,17 @@ void OpencvCropNode::run(bool /*autoSwitch*/)
         setOutputData(1, outObj);
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =
-            QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
+            QStringLiteral("ROI裁剪失败：") + QString::fromUtf8(e.what());
         VFP_DEBUG << "OpencvCropNode error:" << e.what();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("ROI裁剪失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

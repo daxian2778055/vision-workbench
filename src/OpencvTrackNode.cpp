@@ -43,16 +43,32 @@ void OpencvTrackNode::init()
 
 void OpencvTrackNode::run(bool /*autoSwitch*/)
 {
+    m_params[QStringLiteral("trackRow")] = 0.0;
+    m_params[QStringLiteral("trackCol")] = 0.0;
+    m_params[QStringLiteral("trackScore")] = 0.0;
     m_params[QStringLiteral("trackLost")] = false;
     m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("目标跟踪：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat gray = OpencvUtil::himageToMat(input);
         if (gray.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "目标跟踪：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
+            m_params["moduleStatus"] = false;
+            return;
+        }
+        QString depthWhy;
+        if (!OpencvUtil::requireGray8(gray, &depthWhy)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("目标跟踪：") + depthWhy;
             m_params["moduleStatus"] = false;
             return;
         }
@@ -94,7 +110,7 @@ void OpencvTrackNode::run(bool /*autoSwitch*/)
                     .arg(score, 0, 'f', 3)
                     .arg(minScore, 0, 'f', 2);
             m_params["moduleStatus"] = false;
-            m_outputImage = m_inputImage;
+            setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
 
@@ -130,13 +146,17 @@ void OpencvTrackNode::run(bool /*autoSwitch*/)
         setOutputData(1, resObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "OpencvTrackNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.what());
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("目标跟踪失败：") + QString::fromLocal8Bit(e.what());
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("目标跟踪失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

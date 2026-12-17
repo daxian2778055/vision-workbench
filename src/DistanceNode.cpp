@@ -37,21 +37,24 @@ void DistanceNode::init()
 
 void DistanceNode::run(bool /*autoSwitch*/)
 {
+    // 每轮先清读数/原因/输出，失败轮不得残留上一轮距离
+    m_params[QStringLiteral("distancePixel")] = 0.0;
+    m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         if (!m_inputImage.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("距离节点：输入图像尚未初始化");
             m_params[QStringLiteral("moduleStatus")] = false;
-            setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
         cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (src.empty()) {
-            m_params[QStringLiteral("lastError")] =
-                QStringLiteral("距离节点：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "距离节点：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
-            setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
 
@@ -66,9 +69,23 @@ void DistanceNode::run(bool /*autoSwitch*/)
             r2 = src.rows * 3.0 / 4.0;
             c2 = src.cols * 3.0 / 4.0;
         }
+        if (!std::isfinite(r1) || !std::isfinite(c1) || !std::isfinite(r2)
+            || !std::isfinite(c2)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("距离节点：坐标参数必须是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            return;
+        }
 
         const double dist = std::hypot(r2 - r1, c2 - c1);
+        if (!std::isfinite(dist)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("距离节点：距离结果超出有限范围");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            return;
+        }
         m_params[QStringLiteral("distancePixel")] = dist;
+        m_params[QStringLiteral("moduleStatus")] = true;
         m_outputImage = m_inputImage;
 
         auto distObj = QSharedPointer<DataObject>::create();
@@ -81,7 +98,8 @@ void DistanceNode::run(bool /*autoSwitch*/)
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("距离节点执行异常：") + unknownExceptionReason();
         m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());

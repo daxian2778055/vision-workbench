@@ -28,13 +28,29 @@ void OpencvPixelStatsNode::init()
 void OpencvPixelStatsNode::run(bool /*autoSwitch*/)
 {
     try {
+        // 每轮先清空上一轮统计结果与输出端口，失败时不得残留旧读数。
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+        setOutputData(2, QSharedPointer<DataObject>());
+        setOutputData(3, QSharedPointer<DataObject>());
+        m_params[QStringLiteral("minGray")] = 0.0;
+        m_params[QStringLiteral("maxGray")] = 0.0;
+        m_params[QStringLiteral("meanGray")] = 0.0;
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);
         if (mat.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("灰度统计：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
+            m_params["moduleStatus"] = false;
+            return;
+        }
+        if (mat.channels() != 1 && mat.channels() != 3) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("灰度统计：仅支持单通道或三通道图像（当前 %1 通道）")
+                    .arg(mat.channels());
             m_params["moduleStatus"] = false;
             return;
         }

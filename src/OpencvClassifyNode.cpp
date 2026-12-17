@@ -59,10 +59,14 @@ void OpencvClassifyNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("className")] = QString();
     m_params[QStringLiteral("confidence")] = 0.0;
     m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("分类推理：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         const QString modelPath = ProjectPaths::resolveExecutionPath(
@@ -81,6 +85,14 @@ void OpencvClassifyNode::run(bool /*autoSwitch*/)
         }
         cv::Mat gray = OpencvUtil::himageToMat(input);
         if (gray.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "分类推理：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
+            m_params["moduleStatus"] = false;
+            return;
+        }
+        if (gray.depth() != CV_8U) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("分类推理：仅支持 8 位图像（当前输入位深不受支持）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -109,13 +121,17 @@ void OpencvClassifyNode::run(bool /*autoSwitch*/)
         setOutputData(1, resObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "OpencvClassifyNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.what());
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("分类推理失败：") + QString::fromLocal8Bit(e.what());
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("分类推理失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

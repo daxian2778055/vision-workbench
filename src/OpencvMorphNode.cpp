@@ -63,9 +63,16 @@ void OpencvMorphNode::run(bool /*autoSwitch*/)
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
     try {
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+        m_params[QStringLiteral("elapsedMs")] = 0.0;
+        m_params[QStringLiteral("roiCenterX")] = 0.0;
+        m_params[QStringLiteral("roiCenterY")] = 0.0;
+        m_params[QStringLiteral("roiWidth")] = 0.0;
+        m_params[QStringLiteral("roiHeight")] = 0.0;
+        m_params[QStringLiteral("roiAngle")] = 0.0;
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);

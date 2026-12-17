@@ -126,7 +126,8 @@ public:
     CloseStatus finishClose();
     /// 预览/生产/重连统一仲裁：同一时刻只允许一个角色/消费者持有相机。
     bool acquireConsumer(const QString &consumerId, CameraConsumerRole role);
-    /// 释放 owner；仍有在途读取时拒绝，避免消费者离开后句柄仍被回调使用。
+    /// 释放 owner；仍有在途读取时拒绝（Open 与 Draining 均如此），避免消费者离开后句柄仍被回调使用。
+    /// Draining 且在途已归零时允许释放：可先解除 owner 再 finishClose，但不会恢复入口或提前归还句柄。
     bool releaseConsumer(const QString &consumerId, CameraConsumerRole role);
     /// 领取在途读取票据；仅 Open、链路正常、匹配当前可读 owner 时成功。
     Ticket beginRead(const QString &consumerId, CameraConsumerRole role);

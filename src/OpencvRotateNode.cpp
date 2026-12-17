@@ -7,6 +7,7 @@
 #include <opencv2/imgproc.hpp>
 #include <QWidget>
 #include <algorithm>
+#include <cmath>
 
 OpencvRotateNode::OpencvRotateNode(QObject *parent) : HalconNode(parent)
 {
@@ -49,27 +50,37 @@ void OpencvRotateNode::init()
 void OpencvRotateNode::run(bool /*autoSwitch*/)
 {
     try {
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
             return;
         }
         cv::Mat src = OpencvUtil::himageToMat(input);
         if (src.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像旋转：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
-            m_outputImage.Clear();
             return;
         }
         if (src.channels() == 3)
             cv::cvtColor(src, src, cv::COLOR_BGR2GRAY);
 
-        const double angle = qBound(0.0, m_params.value(QStringLiteral("rotateAngle"), 0.0).toDouble(), 360.0);
+        const double angleValue = m_params.value(QStringLiteral("rotateAngle"), 0.0).toDouble();
+        if (!std::isfinite(angleValue)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像旋转：旋转角度必须是有限数");
+            m_params["moduleStatus"] = false;
+            return;
+        }
+        const double angle = qBound(0.0, angleValue, 360.0);
         const int interp = qBound(0, m_params.value(QStringLiteral("interpolation"), 1).toInt(), 1);
         const int ext = qBound(0, m_params.value(QStringLiteral("extensionType"), 0).toInt(), 1);
         const int fill = qBound(0, m_params.value(QStringLiteral("extensionValue"), 0).toInt(), 255);
         const bool lockSize = m_params.value(QStringLiteral("lockOutputImageSize"), false).toBool();
 
-        cv::Point2f center(src.cols / 2.0f, src.rows / 2.0f);
+        // 像素中心坐标系：奇数尺寸 5x5 的几何中心是 (2,2)，不是 (2.5,2.5)。
+        cv::Point2f center((src.cols - 1) / 2.0f, (src.rows - 1) / 2.0f);
         cv::Mat m = cv::getRotationMatrix2D(center, angle, 1.0);
         cv::Mat dst = OpencvUtil::warpAffineVm(src, m, lockSize, interp, ext, fill);
 

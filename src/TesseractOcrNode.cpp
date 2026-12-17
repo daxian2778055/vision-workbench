@@ -1,4 +1,5 @@
 #include "TesseractOcrNode.h"
+#include "NodeResultFields.h"
 #include "OpencvUtil.h"
 #include "DataObject.h"
 #include "AppLog.h"
@@ -53,14 +54,27 @@ void TesseractOcrNode::init()
 
 void TesseractOcrNode::run(bool /*autoSwitch*/)
 {
+    // 每轮先清读数与子输出，失败轮不得残留上一轮文本/置信度/长度
+    m_params[QStringLiteral("ocrText")] = QString();
+    m_params[QStringLiteral("confidence")] = 0.0;
+    m_params[QStringLiteral("ocrTextLength")] = 0;
+    m_params[QStringLiteral("ocrLineCount")] = 0;
+    m_params[QStringLiteral("ocrWordCount")] = 0;
+    m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("TesseractOCR：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat gray = OpencvUtil::himageToMat(input);
         if (gray.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "TesseractOCR：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -68,8 +82,12 @@ void TesseractOcrNode::run(bool /*autoSwitch*/)
         // 而这里的阈值 0-255 / at<uchar> / 外部 8 位入口都按 8 位写死——静默错值比判红更糟。
         {
             QString depthWhy;
-            if (!OpencvUtil::requireGray8(gray, &depthWhy))
-                throw std::runtime_error(depthWhy.toStdString());
+            if (!OpencvUtil::requireGray8(gray, &depthWhy)) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("TesseractOCR：") + depthWhy;
+                m_params["moduleStatus"] = false;
+                return;
+            }
         }
         if (gray.channels() == 3) {
             cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
@@ -99,11 +117,9 @@ void TesseractOcrNode::run(bool /*autoSwitch*/)
             if (m_api->Init(tessdata.toLocal8Bit().constData(), lang.toLocal8Bit().constData())) {
                 delete m_api;
                 m_api = nullptr;
-                m_params[QStringLiteral("ocrText")] =
-                    QStringLiteral("Tesseract 初始化失败（检查语言数据目录）");
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("TesseractOCR：初始化失败（检查语言数据目录：%1）").arg(tessdata);
                 m_params["moduleStatus"] = false;
-                m_outputImage = m_inputImage;
-                setOutputData(1, QSharedPointer<DataObject>());
                 return;
             }
             m_loadedLang = lang;
@@ -157,15 +173,21 @@ void TesseractOcrNode::run(bool /*autoSwitch*/)
                                 Qt::SkipEmptyParts).size();
 
         // 置信度门槛：低于阈值判红（文本照样输出，原因写进 lastError）
-        if (!trimmed.isEmpty() && minConf > 0.0 && meanConf < minConf) {
+        if (trimmed.isEmpty()) {
             m_params[QStringLiteral("lastError")] =
-                QStringLiteral("识别平均置信度 %1 低于阈值 %2")
+                QStringLiteral("TesseractOCR：未识别到文字");
+            m_params["moduleStatus"] = false;
+            return;
+        }
+        if (minConf > 0.0 && meanConf < minConf) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("TesseractOCR：识别平均置信度 %1 低于阈值 %2")
                     .arg(meanConf, 0, 'f', 1)
                     .arg(minConf, 0, 'f', 1);
             m_params["moduleStatus"] = false;
-        } else {
-            m_params["moduleStatus"] = !trimmed.isEmpty();
+            return;
         }
+        m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
 
         auto strObj = QSharedPointer<DataObject>::create();
@@ -174,12 +196,27 @@ void TesseractOcrNode::run(bool /*autoSwitch*/)
         setOutputData(1, strObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "TesseractOcrNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
+        m_params[QStringLiteral("ocrText")] = QString();
+        m_params[QStringLiteral("confidence")] = 0.0;
+        m_params[QStringLiteral("ocrTextLength")] = 0;
+        m_params[QStringLiteral("ocrLineCount")] = 0;
+        m_params[QStringLiteral("ocrWordCount")] = 0;
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("TesseractOCR 失败：") + QString::fromUtf8(e.what());
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
+        m_params[QStringLiteral("ocrText")] = QString();
+        m_params[QStringLiteral("confidence")] = 0.0;
+        m_params[QStringLiteral("ocrTextLength")] = 0;
+        m_params[QStringLiteral("ocrLineCount")] = 0;
+        m_params[QStringLiteral("ocrWordCount")] = 0;
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("TesseractOCR 失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

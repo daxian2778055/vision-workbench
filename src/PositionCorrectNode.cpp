@@ -1,4 +1,5 @@
 #include "PositionCorrectNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "Port.h"
 #include "FlowScene.h"
@@ -32,8 +33,18 @@ void PositionCorrectNode::init()
 
 void PositionCorrectNode::run(bool)
 {
+    // 每轮清原因/输出；失败轮不得保留上一轮坐标结果
+    m_params[QStringLiteral("correctNote")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("correctNote")] =
+                QStringLiteral("位置修正：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         double sx = pv(QStringLiteral("srcX"), 100);
         double sy = pv(QStringLiteral("srcY"), 100);
@@ -44,7 +55,6 @@ void PositionCorrectNode::run(bool)
 
         const QString fixtureName =
             m_params.value(QStringLiteral("fixtureName")).toString().trimmed();
-        m_params[QStringLiteral("correctNote")] = QString();
         if (!fixtureName.isEmpty()) {
             FlowScene *fs = flowSceneRef();
             const FlowFixture fx = fs ? fs->fixture(fixtureName) : FlowFixture();
@@ -69,7 +79,20 @@ void PositionCorrectNode::run(bool)
                 m_params["moduleStatus"] = false;
                 return;
             }
+            bool homFinite = true;
+            for (double v : hom) {
+                if (!std::isfinite(v)) {
+                    homFinite = false;
+                    break;
+                }
+            }
             const QPointF w = CalibrationManager::applyHomography(hom, sx, sy);
+            if (!homFinite || !std::isfinite(w.x()) || !std::isfinite(w.y())) {
+                m_params[QStringLiteral("correctNote")] =
+                    QStringLiteral("位置修正：夹具仿射矩阵或变换结果包含非有限数");
+                m_params["moduleStatus"] = false;
+                return;
+            }
             sx = w.x();
             sy = w.y();
             ox = 0;
@@ -77,12 +100,25 @@ void PositionCorrectNode::run(bool)
             angleDeg = 0;
             scale = 1;
         }
+        if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(angleDeg)
+            || !std::isfinite(scale) || !std::isfinite(ox) || !std::isfinite(oy)) {
+            m_params[QStringLiteral("correctNote")] =
+                QStringLiteral("位置修正：坐标/角度/缩放/偏移必须是有限数");
+            m_params["moduleStatus"] = false;
+            return;
+        }
         const double angle = angleDeg * 3.14159265358979323846 / 180.0;
 
         const double c = std::cos(angle);
         const double s = std::sin(angle);
         const double qx = scale * (c * sx - s * sy) + ox;
         const double qy = scale * (s * sx + c * sy) + oy;
+        if (!std::isfinite(qx) || !std::isfinite(qy)) {
+            m_params[QStringLiteral("correctNote")] =
+                QStringLiteral("位置修正：变换结果超出有限范围");
+            m_params["moduleStatus"] = false;
+            return;
+        }
 
         auto ptObj = QSharedPointer<DataObject>::create();
         ptObj->setPoint(QPointF(qx, qy));
@@ -93,8 +129,19 @@ void PositionCorrectNode::run(bool)
         strObj->setData(QStringLiteral("修正坐标: (%1, %2)").arg(qx, 0, 'f', 2).arg(qy, 0, 'f', 2));
         setOutputData(2, strObj);
 
+        m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("correctNote")] =
+            QStringLiteral("位置修正失败：") + QString::fromUtf8(e.what());
+        m_params["moduleStatus"] = false;
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+        setOutputData(2, QSharedPointer<DataObject>());
+    } catch (...) {
+        m_params[QStringLiteral("correctNote")] =
+            QStringLiteral("位置修正失败：") + unknownExceptionReason();
+        m_params["moduleStatus"] = false;
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());

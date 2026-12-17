@@ -95,14 +95,31 @@ void OpencvDefectNode::init()
 
 void OpencvDefectNode::run(bool)
 {
+    // 每轮先复位结果与判 NG 标志，失败轮不得沿用上一轮缺陷读数/对齐回显/输出
+    m_params[QStringLiteral("lastError")] = QString();
+    m_params[QStringLiteral("trainStatus")] = QString();
+    m_params[QStringLiteral("defectCount")] = 0;
+    m_params[QStringLiteral("defectArea")] = 0.0;
+    m_params[QStringLiteral("alignApplied")] = false;
+    m_params[QStringLiteral("alignDx")] = 0.0;
+    m_params[QStringLiteral("alignDy")] = 0.0;
+    m_params[QStringLiteral("alignAngle")] = 0.0;
+    m_params[QStringLiteral("alignResponse")] = 0.0;
+    setResultNg(false);
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("缺陷检测：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat gray = OpencvUtil::himageToMat(input);
         if (gray.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "缺陷检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -145,8 +162,13 @@ void OpencvDefectNode::run(bool)
                 ? QStringLiteral("黄金图加载失败") : QStringLiteral("已加载黄金图");
         }
         if (golden.empty()) {
+            m_params[QStringLiteral("lastError")] = train
+                ? QStringLiteral("缺陷检测：当前图教学失败，未得到黄金图")
+                : (goldenPath.isEmpty()
+                       ? QStringLiteral("缺陷检测：未配置黄金图路径且未开启教学")
+                       : QStringLiteral("缺陷检测：黄金图加载失败（%1）").arg(goldenPath));
             m_params["moduleStatus"] = false;
-            m_outputImage = m_inputImage;
+            m_outputImage.Clear();
             setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
@@ -239,14 +261,19 @@ void OpencvDefectNode::run(bool)
         setOutputData(1, obj);
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =
-            QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
+            QStringLiteral("缺陷检测失败：") + QString::fromUtf8(e.what());
         VFP_DEBUG << "OpencvDefectNode error:" << e.what();
         m_params["moduleStatus"] = false;
+        setResultNg(false);
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("缺陷检测失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
+        setResultNg(false);
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

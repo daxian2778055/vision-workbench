@@ -5,6 +5,7 @@
 #include "AppLog.h"
 #include <opencv2/imgproc.hpp>
 #include <QWidget>
+#include <cmath>
 
 OpencvImageArithNode::OpencvImageArithNode(QObject *parent) : HalconNode(parent)
 {
@@ -32,16 +33,21 @@ void OpencvImageArithNode::init()
 
 void OpencvImageArithNode::run(bool /*autoSwitch*/)
 {
+    m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像运算：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat a = OpencvUtil::himageToMat(input);
         if (a.empty()) {
-            m_params[QStringLiteral("lastError")] =
-                QStringLiteral("图像运算：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "图像运算：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -50,6 +56,12 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
         const int op = m_params.value(QStringLiteral("op"), 0).toInt();
         const int operandType = m_params.value(QStringLiteral("operandType"), 0).toInt();
         const double c = m_params.value(QStringLiteral("constant"), 0.0).toDouble();
+        if (!std::isfinite(c)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像运算：常数必须是有限数");
+            m_params["moduleStatus"] = false;
+            return;
+        }
 
         cv::Mat b;
         if (operandType == 1) {
@@ -63,8 +75,8 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
             }
             b = OpencvUtil::himageToMat(m_inputData[1]->getHImage());
             if (b.empty()) {
-                m_params[QStringLiteral("lastError")] =
-                    QStringLiteral("图像运算：第二图像无法转换为 OpenCV 矩阵");
+                m_params[QStringLiteral("lastError")] = QStringLiteral(
+                    "图像运算：第二图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
                 m_params["moduleStatus"] = false;
                 return;
             }
@@ -121,21 +133,31 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
             }
             break;
         }
-        m_params["moduleStatus"] = !out.empty();
+        if (out.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("图像运算：结果为空");
+            m_params["moduleStatus"] = false;
+            m_outputImage.Clear();
+            return;
+        }
+        m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
         auto outObj = QSharedPointer<DataObject>::create();
         outObj->setHImage(OpencvUtil::matToHimage(out));
         setOutputData(1, outObj);
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =
-            QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
+            QStringLiteral("图像运算失败：") + QString::fromUtf8(e.what());
         VFP_DEBUG << "OpencvImageArithNode error:" << e.what();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("图像运算失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

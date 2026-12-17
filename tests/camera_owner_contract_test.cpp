@@ -3,6 +3,9 @@
 #include <QtTest/QtTest>
 
 #include "CameraOwnerContract.h"
+#include "ProductionCaptureAdapter.h"
+#include "ProductionFrameQueue.h"
+#include "RoundResult.h"
 
 #include <atomic>
 #include <thread>
@@ -11,6 +14,8 @@
 using vfp::domain::CameraConsumerRole;
 using vfp::domain::CameraOwnedFrame;
 using vfp::domain::CameraOwnerArbiter;
+using vfp::domain::ProductionCaptureAdapter;
+using vfp::domain::RoundResult;
 using vfp::domain::SimulatedSdkCamera;
 
 class CameraOwnerContractTest : public QObject
@@ -27,6 +32,8 @@ private slots:
     void releaseConsumerRequiresNoInFlightReads();
     void reopenInvalidatesOldGenerationTickets();
     void concurrentCallbacksAndClosePreserveConservation();
+    void drainingReleaseBoundaryAndFailedCommitClearOut();
+    void ownerArbiterDrivesProductionRoundAndDrainFailure();
 };
 
 void CameraOwnerContractTest::openRejectsInvalidAndDuplicate()
@@ -485,6 +492,209 @@ void CameraOwnerContractTest::concurrentCallbacksAndClosePreserveConservation()
     QVERIFY(a.finishClose() == CameraOwnerArbiter::CloseStatus::ClosedNow);
     QCOMPARE(a.stats().handleReleases, quint64(1));
     QCOMPARE(a.handle(), quintptr(0));
+}
+
+// OP-040 契约确认点：Draining 期间仍有在途读取时不得释放 owner；在途归零后允许先释放 owner
+// 再由 finishClose 归还句柄，且不会恢复入口或提前释放。失败/丢弃提交必须清空调用方输出。
+void CameraOwnerContractTest::drainingReleaseBoundaryAndFailedCommitClearOut()
+{
+    CameraOwnerArbiter a(QStringLiteral("CAM_DRAIN_RELEASE"));
+    QVERIFY(a.open(0xD001));
+    QVERIFY(a.acquireConsumer(QStringLiteral("flow-A"), CameraConsumerRole::Production));
+    const CameraOwnerArbiter::Ticket t1 =
+        a.beginRead(QStringLiteral("flow-A"), CameraConsumerRole::Production);
+    const CameraOwnerArbiter::Ticket t2 =
+        a.beginRead(QStringLiteral("flow-A"), CameraConsumerRole::Production);
+    QVERIFY(t1.isValid() && t2.isValid());
+    QCOMPARE(a.inFlightReads(), 2);
+
+    QVERIFY(a.beginClose() == CameraOwnerArbiter::CloseStatus::DrainPending);
+    // Draining 且在途未归零：释放 owner 必须拒绝，不得留下无人负责的句柄读取。
+    QVERIFY(!a.releaseConsumer(QStringLiteral("flow-A"), CameraConsumerRole::Production));
+    QCOMPARE(a.stats().leaseReleaseRejects, quint64(1));
+    QVERIFY(a.hasActiveConsumer());
+
+    // 丢弃提交仍消费 ticket 并清空调用方输出（包括 sequence/timestamp/readId/generation）。
+    CameraOwnedFrame discarded;
+    discarded.bytes = QByteArray("stale");
+    discarded.sequence = 77;
+    discarded.timestampMs = 1234;
+    discarded.readId = 55;
+    discarded.generation = 66;
+    QVERIFY(a.commitRead(t1, QByteArray("FRAME-A"), 1, 10, discarded)
+            == CameraOwnerArbiter::CommitStatus::DrainingDiscarded);
+    QVERIFY(discarded.bytes.isEmpty());
+    QCOMPARE(discarded.sequence, quint64(0));
+    QCOMPARE(discarded.timestampMs, qint64(0));
+    QCOMPARE(discarded.readId, quint64(0));
+    QCOMPARE(discarded.generation, quint64(0));
+    QCOMPARE(a.inFlightReads(), 1);
+    QVERIFY(!a.releaseConsumer(QStringLiteral("flow-A"), CameraConsumerRole::Production));
+    QCOMPARE(a.stats().leaseReleaseRejects, quint64(2));
+
+    QVERIFY(a.abortRead(t2));
+    QCOMPARE(a.inFlightReads(), 0);
+    // 在途归零后允许在 Draining 解除 owner；状态仍是 Draining，句柄未归还。
+    QVERIFY(a.releaseConsumer(QStringLiteral("flow-A"), CameraConsumerRole::Production));
+    QVERIFY(!a.hasActiveConsumer());
+    QVERIFY(a.state() == CameraOwnerArbiter::State::Draining);
+    QCOMPARE(a.handle(), quintptr(0xD001));
+    QCOMPARE(a.stats().handleReleases, quint64(0));
+    // 不恢复入口：清空 owner 后不能重新申请，也不能再释放。
+    QVERIFY(!a.acquireConsumer(QStringLiteral("preview-ui"), CameraConsumerRole::Preview));
+    QVERIFY(!a.releaseConsumer(QStringLiteral("flow-A"), CameraConsumerRole::Production));
+    QVERIFY(a.finishClose() == CameraOwnerArbiter::CloseStatus::ClosedNow);
+    QVERIFY(a.state() == CameraOwnerArbiter::State::Closed);
+    QCOMPARE(a.handle(), quintptr(0));
+    QCOMPARE(a.stats().handleReleases, quint64(1));
+    QVERIFY(a.finishClose() == CameraOwnerArbiter::CloseStatus::AlreadyClosed);
+
+    // 重开新会话：旧 ticket 已因关闭/世代推进失效，且失败提交仍清空 out。
+    QVERIFY(a.open(0xD002));
+    QCOMPARE(a.generation(), quint64(2));
+    QVERIFY(a.acquireConsumer(QStringLiteral("preview-ui"), CameraConsumerRole::Preview));
+    const CameraOwnerArbiter::Ticket oldTicket =
+        a.beginRead(QStringLiteral("preview-ui"), CameraConsumerRole::Preview);
+    // 注意：t1/t2 属于世代 1，不能在世代 2 消费；上面的 oldTicket 是世代 2。
+    CameraOwnedFrame staleOut;
+    staleOut.bytes = QByteArray("stale");
+    staleOut.sequence = 88;
+    QVERIFY(a.commitRead(t1, QByteArray("OLD"), 1, 1, staleOut)
+            == CameraOwnerArbiter::CommitStatus::StaleTicket);
+    QVERIFY(staleOut.bytes.isEmpty());
+    QCOMPARE(staleOut.sequence, quint64(0));
+    QVERIFY(oldTicket.isValid());
+    // 断流期间在途回调仍须完成消费：返回 LinkDownDiscarded 并清空 out。
+    QVERIFY(a.markLinkDown());
+    QVERIFY(!a.beginRead(QStringLiteral("preview-ui"), CameraConsumerRole::Preview).isValid());
+    CameraOwnedFrame linkOut;
+    linkOut.bytes = QByteArray("stale-link");
+    linkOut.sequence = 99;
+    QVERIFY(a.commitRead(oldTicket, QByteArray("LINK"), 2, 2, linkOut)
+            == CameraOwnerArbiter::CommitStatus::LinkDownDiscarded);
+    QVERIFY(linkOut.bytes.isEmpty());
+    QCOMPARE(linkOut.sequence, quint64(0));
+    QCOMPARE(a.inFlightReads(), 0);
+    QVERIFY(a.markLinkUp());
+    const CameraOwnerArbiter::Ticket fresh =
+        a.beginRead(QStringLiteral("preview-ui"), CameraConsumerRole::Preview);
+    QVERIFY(fresh.isValid());
+    QCOMPARE(fresh.generation, quint64(2));
+    CameraOwnedFrame frame;
+    QVERIFY(a.commitRead(fresh, QByteArray("FRESH"), 3, 3, frame)
+            == CameraOwnerArbiter::CommitStatus::Committed);
+    QCOMPARE(frame.bytes, QByteArray("FRESH"));
+    QCOMPARE(frame.sequence, quint64(3));
+}
+
+// OP-040/041 离线联调：owner 仲裁 + 自有帧深拷贝 + 生产 FIFO/适配器轮末结算。
+// 不接真实 SDK；验证投递成功、断流少帧、关闭排空丢弃帧都正确影响 finalPassed 而不改写算法 passed。
+void CameraOwnerContractTest::ownerArbiterDrivesProductionRoundAndDrainFailure()
+{
+    ProductionFrameQueue queue(4);
+    ProductionCaptureAdapter adapter(queue, QStringLiteral("CAM_BRIDGE"));
+    CameraOwnerArbiter owner(QStringLiteral("CAM_BRIDGE"));
+    QVERIFY(owner.open(0xB001));
+    QVERIFY(owner.acquireConsumer(QStringLiteral("flow-prod"), CameraConsumerRole::Production));
+    const QString consumer = QStringLiteral("flow-prod");
+    SimulatedSdkCamera sdk(0xB001);
+
+    auto deliver = [&](quint64 sequence, const QByteArray &data,
+                       const QString &runId, quint64 roundId, quint64 triggerId) {
+        const CameraOwnerArbiter::Ticket ticket =
+            owner.beginRead(consumer, CameraConsumerRole::Production);
+        if (!ticket.isValid())
+            return false;
+        sdk.setBuffer(data);
+        CameraOwnedFrame owned;
+        const CameraOwnerArbiter::CommitStatus status =
+            owner.commitRead(ticket, sdk.sdkBuffer(), sequence,
+                             static_cast<qint64>(sequence) * 10, owned);
+        sdk.poisonBuffer();   // 回调返回后驱动复用缓冲：桥接必须已深拷贝
+        if (status != CameraOwnerArbiter::CommitStatus::Committed)
+            return false;
+        ProductionFrame frame;
+        frame.sequence = owned.sequence;
+        frame.triggerId = triggerId;
+        frame.roundId = roundId;
+        frame.runId = runId;
+        frame.bytes = owned.bytes;
+        frame.width = 8;
+        frame.height = 8;
+        frame.pixelType = 0;
+        frame.timestampMs = owned.timestampMs;
+        return adapter.acceptFrame(frame);
+    };
+
+    // 成功轮：两帧经 owner ticket 深拷贝进入生产 FIFO，轮末采集健康
+    const ProductionCaptureAdapter::CaptureContext ctx1{QStringLiteral("run-1"), 1, 100, true};
+    QVERIFY(adapter.beginRound(ctx1));
+    adapter.setExpectedFrames(2);
+    QVERIFY(deliver(1, QByteArray("FRAME-ONE"), ctx1.runId, ctx1.roundId, ctx1.triggerId));
+    QVERIFY(deliver(2, QByteArray("FRAME-TWO"), ctx1.runId, ctx1.roundId, ctx1.triggerId));
+    ProductionFrame taken;
+    QVERIFY(adapter.takeFrame(&taken) && taken.bytes == QByteArray("FRAME-ONE"));
+    QVERIFY(adapter.takeFrame(&taken) && taken.bytes == QByteArray("FRAME-TWO"));
+    RoundResult okResult;
+    okResult.runId = ctx1.runId;
+    okResult.roundId = ctx1.roundId;
+    okResult.passed = true;
+    okResult.finalPassed = true;
+    const auto okSettlement = adapter.finishRound(okResult);
+    QVERIFY(okSettlement.ok && okSettlement.identityMatched);
+    QCOMPARE(okSettlement.missingFrames, quint64(0));
+    QVERIFY(okResult.passed && okResult.finalPassed && okResult.diagnostics.isEmpty());
+
+    // 断流轮：第二帧无法读取 → 少帧只改 finalPassed/诊断，不改写算法 passed
+    const ProductionCaptureAdapter::CaptureContext ctx2{QStringLiteral("run-2"), 2, 200, true};
+    QVERIFY(adapter.beginRound(ctx2));
+    adapter.setExpectedFrames(2);
+    QVERIFY(deliver(1, QByteArray("RUN2-ONE"), ctx2.runId, ctx2.roundId, ctx2.triggerId));
+    QVERIFY(owner.markLinkDown());
+    QVERIFY(!owner.beginRead(consumer, CameraConsumerRole::Production).isValid());
+    RoundResult linkResult;
+    linkResult.runId = ctx2.runId;
+    linkResult.roundId = ctx2.roundId;
+    linkResult.passed = true;
+    linkResult.finalPassed = true;
+    const auto linkSettlement = adapter.finishRound(linkResult);
+    QVERIFY(!linkSettlement.ok);
+    QCOMPARE(linkSettlement.missingFrames, quint64(1));
+    QVERIFY(linkResult.passed && !linkResult.finalPassed);
+    bool linkDiagFound = false;
+    for (const QString &d : linkResult.diagnostics)
+        if (d.contains(QStringLiteral("少收到")))
+            linkDiagFound = true;
+    QVERIFY(linkDiagFound);
+    QVERIFY(owner.markLinkUp());
+
+    // 关闭排空轮：在途 ticket 被 DrainingDiscarded 消费并清空 out，帧未进 FIFO → 少帧且 finalPassed=false
+    const ProductionCaptureAdapter::CaptureContext ctx3{QStringLiteral("run-3"), 3, 300, true};
+    QVERIFY(adapter.beginRound(ctx3));
+    adapter.setExpectedFrames(1);
+    const CameraOwnerArbiter::Ticket ticket3 =
+        owner.beginRead(consumer, CameraConsumerRole::Production);
+    QVERIFY(ticket3.isValid());
+    QVERIFY(owner.beginClose() == CameraOwnerArbiter::CloseStatus::DrainPending);
+    sdk.setBuffer(QByteArray("FRAME-DRAIN"));
+    CameraOwnedFrame drained;
+    drained.bytes = QByteArray("STALE");
+    drained.sequence = 99;
+    QVERIFY(owner.commitRead(ticket3, sdk.sdkBuffer(), 3, 30, drained)
+            == CameraOwnerArbiter::CommitStatus::DrainingDiscarded);
+    QVERIFY(drained.bytes.isEmpty() && drained.sequence == 0);
+    QVERIFY(owner.finishClose() == CameraOwnerArbiter::CloseStatus::ClosedNow);
+    QCOMPARE(owner.handle(), quintptr(0));
+    RoundResult drainResult;
+    drainResult.runId = ctx3.runId;
+    drainResult.roundId = ctx3.roundId;
+    drainResult.passed = true;
+    drainResult.finalPassed = true;
+    const auto drainSettlement = adapter.finishRound(drainResult);
+    QVERIFY(!drainSettlement.ok);
+    QCOMPARE(drainSettlement.missingFrames, quint64(1));
+    QVERIFY(drainResult.passed && !drainResult.finalPassed);
+    QCOMPARE(queue.stats().pushed, quint64(3));   // 成功轮 2 帧 + 断流轮 1 帧；排空丢弃帧不入队
 }
 
 QTEST_MAIN(CameraOwnerContractTest)

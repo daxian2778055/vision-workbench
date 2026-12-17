@@ -1,4 +1,5 @@
 #include "ZxingBarcodeNode.h"
+#include "NodeResultFields.h"
 #include "OpencvUtil.h"
 #include "DataObject.h"
 #include "AppLog.h"
@@ -26,14 +27,24 @@ void ZxingBarcodeNode::init()
 
 void ZxingBarcodeNode::run(bool /*autoSwitch*/)
 {
+    // 每轮先清结果与子输出，失败轮不得残留上一轮条码内容或格式
+    m_params[QStringLiteral("barcodeText")] = QString();
+    m_params[QStringLiteral("barcodeFormat")] = QString();
+    m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("ZXing条码解码：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat gray = OpencvUtil::himageToMat(input);
         if (gray.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "ZXing条码解码：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -41,8 +52,12 @@ void ZxingBarcodeNode::run(bool /*autoSwitch*/)
         // 而这里的阈值 0-255 / at<uchar> / 外部 8 位入口都按 8 位写死——静默错值比判红更糟。
         {
             QString depthWhy;
-            if (!OpencvUtil::requireGray8(gray, &depthWhy))
-                throw std::runtime_error(depthWhy.toStdString());
+            if (!OpencvUtil::requireGray8(gray, &depthWhy)) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("ZXing条码解码：") + depthWhy;
+                m_params["moduleStatus"] = false;
+                return;
+            }
         }
         if (gray.channels() == 3) {
             cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
@@ -65,10 +80,16 @@ void ZxingBarcodeNode::run(bool /*autoSwitch*/)
             fmt = QString::fromStdString(ZXing::ToString(r.format()));
         }
         const bool ok = !text.isEmpty();
+        if (!ok) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("ZXing条码解码：未识别到条码");
+            m_params["moduleStatus"] = false;
+            return;
+        }
 
         m_params[QStringLiteral("barcodeText")] = text;
         m_params[QStringLiteral("barcodeFormat")] = fmt;
-        m_params["moduleStatus"] = ok;
+        m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
 
         auto strObj = QSharedPointer<DataObject>::create();
@@ -77,12 +98,21 @@ void ZxingBarcodeNode::run(bool /*autoSwitch*/)
         setOutputData(1, strObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "ZxingBarcodeNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
+        m_params[QStringLiteral("barcodeText")] = QString();
+        m_params[QStringLiteral("barcodeFormat")] = QString();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("ZXing条码解码失败：") + QString::fromUtf8(e.what());
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
+        m_params[QStringLiteral("barcodeText")] = QString();
+        m_params[QStringLiteral("barcodeFormat")] = QString();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("ZXing条码解码失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

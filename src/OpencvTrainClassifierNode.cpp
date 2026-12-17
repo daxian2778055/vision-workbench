@@ -50,6 +50,8 @@ void OpencvTrainClassifierNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("sampleCount")] = 0;
     m_params[QStringLiteral("classCount")] = 0;
     m_params[QStringLiteral("featDim")] = 0;
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         const QString trainDir = ProjectPaths::resolveExecutionPath(
             m_params.value(QStringLiteral("trainDir"), QString()).toString()).trimmed();
@@ -96,13 +98,17 @@ void OpencvTrainClassifierNode::run(bool /*autoSwitch*/)
         setOutputData(1, resObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "OpencvTrainClassifierNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.what());
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("分类器训练失败：") + QString::fromLocal8Bit(e.what());
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("分类器训练失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

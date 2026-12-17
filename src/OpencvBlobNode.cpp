@@ -478,14 +478,52 @@ void OpencvBlobNode::run(bool /*autoSwitch*/)
 {
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
+    // 每轮先清上一轮结果字段与端口，异常/失败轮不得残留旧计数或逐斑点数组。
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
+    setOutputData(3, QSharedPointer<DataObject>());
+    setOutputData(4, QSharedPointer<DataObject>());
+    m_params[QStringLiteral("elapsedMs")] = 0.0;
+    m_params[QStringLiteral("blobCount")] = 0;
+    m_params[QStringLiteral("totalBlobArea")] = 0.0;
+    m_params[QStringLiteral("minBlobArea")] = 0.0;
+    m_params[QStringLiteral("maxBlobArea")] = 0.0;
+    m_params[QStringLiteral("meanBlobArea")] = 0.0;
+    m_params[QStringLiteral("maxBlobCentroidRow")] = 0.0;
+    m_params[QStringLiteral("maxBlobCentroidCol")] = 0.0;
+    m_params[QStringLiteral("maxBlobWidth")] = 0.0;
+    m_params[QStringLiteral("maxBlobHeight")] = 0.0;
+    m_params[QStringLiteral("otsuThreshold")] = 0.0;
+    m_params[QStringLiteral("inscribedRects")] = QString();
+    m_params[QStringLiteral("blobStatuses")] = QString();
+    m_params[QStringLiteral("blobAreas")] = QString();
+    m_params[QStringLiteral("blobCentroids")] = QString();
+    m_params[QStringLiteral("blobCentroidXs")] = QString();
+    m_params[QStringLiteral("blobCentroidYs")] = QString();
+    m_params[QStringLiteral("blobMinRectWidths")] = QString();
+    m_params[QStringLiteral("blobMinRectHeights")] = QString();
+    m_params[QStringLiteral("blobBoxAngles")] = QString();
+    m_params[QStringLiteral("blobBboxCenterXs")] = QString();
+    m_params[QStringLiteral("blobBboxCenterYs")] = QString();
+    m_params[QStringLiteral("blobBboxWidths")] = QString();
+    m_params[QStringLiteral("blobBboxHeights")] = QString();
+    m_params[QStringLiteral("blobAxisAngles")] = QString();
+    m_params[QStringLiteral("blobPerimeters")] = QString();
+    m_params[QStringLiteral("blobLongAxes")] = QString();
+    m_params[QStringLiteral("blobShortAxes")] = QString();
+    m_params[QStringLiteral("blobCircularities")] = QString();
+    m_params[QStringLiteral("blobRectangularities")] = QString();
+    m_params[QStringLiteral("judgeReason")] = QString();
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);
         if (mat.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("Blob分析(OpenCV)：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }

@@ -78,16 +78,27 @@ void FeatureSearchNode::run(bool /*autoSwitch*/)
 {
     m_params[QStringLiteral("lastError")] = QString();
     m_params[QStringLiteral("searchNote")] = QString();
+    m_params[QStringLiteral("hitCount")] = 0;
+    m_params[QStringLiteral("topName")] = QString();
+    m_params[QStringLiteral("topScore")] = 0.0;
+    m_params[QStringLiteral("topMatches")] = 0;
+    m_params[QStringLiteral("topInliers")] = 0;
     setParamDirect(QStringLiteral("moduleStatus"), false);
+    m_outputImage.Clear();
+    setOutputData(0, QSharedPointer<DataObject>());
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
 
     HImage input(m_inputImage);
     if (!input.IsInitialized()) {
-        m_params[QStringLiteral("lastError")] = QStringLiteral("没有输入图像");
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("特征检索：缺少输入图像");
         return;
     }
     const cv::Mat mat = OpencvUtil::himageToMat(input);
     if (mat.empty()) {
-        m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空或桥接失败");
+        m_params[QStringLiteral("lastError")] = QStringLiteral(
+            "特征检索：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
         return;
     }
 
@@ -106,7 +117,8 @@ void FeatureSearchNode::run(bool /*autoSwitch*/)
         std::vector<cv::KeyPoint> kps;
         cv::Mat desc;
         if (!FeatureIndex::extract(detector, mat, kps, desc)) {
-            m_params[QStringLiteral("lastError")] = QStringLiteral("提取不到特征（图像纹理不足？）");
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("特征检索：提取不到特征（图像纹理不足？）");
             return;
         }
         FeatureSample s;

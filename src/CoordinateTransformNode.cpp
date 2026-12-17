@@ -1,6 +1,8 @@
 #include "CoordinateTransformNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "Port.h"
+#include <cmath>
 #include "FlowScene.h"
 #include "CalibrationManager.h"
 
@@ -35,8 +37,18 @@ void CoordinateTransformNode::init()
 
 void CoordinateTransformNode::run(bool)
 {
+    // 每轮清原因/输出；失败轮不得保留上一轮变换坐标结果
+    m_params[QStringLiteral("transformNote")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("transformNote")] =
+                QStringLiteral("坐标系变换：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         double x = pv(QStringLiteral("x"), 0);
         double y = pv(QStringLiteral("y"), 0);
@@ -49,7 +61,6 @@ void CoordinateTransformNode::run(bool)
 
         const QString fixtureName =
             m_params.value(QStringLiteral("fixtureName")).toString().trimmed();
-        m_params[QStringLiteral("transformNote")] = QString();
         if (!fixtureName.isEmpty()) {
             FlowScene *fs = flowSceneRef();
             const FlowFixture fx = fs ? fs->fixture(fixtureName) : FlowFixture();
@@ -77,8 +88,22 @@ void CoordinateTransformNode::run(bool)
             }
         }
 
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(m11)
+            || !std::isfinite(m12) || !std::isfinite(m13) || !std::isfinite(m21)
+            || !std::isfinite(m22) || !std::isfinite(m23)) {
+            m_params[QStringLiteral("transformNote")] =
+                QStringLiteral("坐标系变换：输入坐标或仿射矩阵参数必须是有限数");
+            m_params["moduleStatus"] = false;
+            return;
+        }
         const double qx = m11 * x + m12 * y + m13;
         const double qy = m21 * x + m22 * y + m23;
+        if (!std::isfinite(qx) || !std::isfinite(qy)) {
+            m_params[QStringLiteral("transformNote")] =
+                QStringLiteral("坐标系变换：变换结果超出有限范围");
+            m_params["moduleStatus"] = false;
+            return;
+        }
 
         auto ptObj = QSharedPointer<DataObject>::create();
         ptObj->setPoint(QPointF(qx, qy));
@@ -89,8 +114,19 @@ void CoordinateTransformNode::run(bool)
         strObj->setData(QStringLiteral("变换坐标: (%1, %2)").arg(qx, 0, 'f', 2).arg(qy, 0, 'f', 2));
         setOutputData(2, strObj);
 
+        m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("transformNote")] =
+            QStringLiteral("坐标系变换失败：") + QString::fromUtf8(e.what());
+        m_params["moduleStatus"] = false;
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+        setOutputData(2, QSharedPointer<DataObject>());
+    } catch (...) {
+        m_params[QStringLiteral("transformNote")] =
+            QStringLiteral("坐标系变换失败：") + unknownExceptionReason();
+        m_params["moduleStatus"] = false;
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());

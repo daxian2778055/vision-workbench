@@ -70,6 +70,33 @@
 #include "FindLineNode.h"
 #include "FindCircleNode.h"
 #include "OpencvFitLineNode.h"
+#include "OpencvPixelStatsNode.h"
+#include "OpencvThresholdNode.h"
+#include "OpencvAdaptiveThresholdNode.h"
+#include "OpencvMorphNode.h"
+#include "OpencvEdgeNode.h"
+#include "OpencvBlobNode.h"
+#include "OpencvRotateNode.h"
+#include "CornerNode.h"
+#include "OpencvQrNode.h"
+#include "ZxingBarcodeNode.h"
+#include "TesseractOcrNode.h"
+#include "OpencvClassifyNode.h"
+#include "OpencvTrackNode.h"
+#include "DeepOcrNode.h"
+#include "OpencvCropNode.h"
+#include "OpencvImageArithNode.h"
+#include "OpencvTrainClassifierNode.h"
+#include "FeatureSearchNode.h"
+#include "OpencvDefectNode.h"
+#include "AnomalyDetectNode.h"
+#include "PositionCorrectNode.h"
+#include "CoordinateTransformNode.h"
+#include "ClassifierTrainer.h"
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <opencv2/objdetect.hpp>
 #include <QDateTime>
 #include <QTemporaryDir>
 #include <QLabel>
@@ -1317,6 +1344,11 @@ private slots:
     void logicFamilyChainHasIndependentTruthAndFailurePaths();
     void preprocessFamilyFailuresAndChain();
     void measurementFamilyFailuresAndChain();
+    void openCvRegionAndRotateFamilyFailuresAndChain();
+    void recognitionAndTrackingFamilyFailuresAndChain();
+    void cropArithTrainingAndFeatureSearchFamilyFailuresAndChain();
+    void defectAndAnomalyFamilyFailureCleanup();
+    void positionTransformAndDistanceFiniteGuards();
 
 private:
     /// 「数据记录」算子落库用的临时库目录（与生产 data/visionflow.db 隔离）。
@@ -2514,6 +2546,1157 @@ void NodeExecuteSmokeTest::spillBatchWritesJsonl()
     }
 
     QVERIFY(FlowExecutor::spillBatchToDisk(dbPath, QList<InspectionRecord>(), nullptr));
+}
+
+// OP-054 OpenCV 日常算法纵切（遵循 VisionIntegrationPolicy：日常算法只测/只改 OpenCV 节点）：
+// 统计/阈值/自适应/形态学/边缘/角点/Blob/旋转独立真值、失败清场与阈值→统计组合链。
+void NodeExecuteSmokeTest::openCvRegionAndRotateFamilyFailuresAndChain()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto imageOf = [](HalconNode &node, int port = 0) {
+        auto obj = node.getOutputData(port);
+        if (!obj)
+            return cv::Mat();
+        const HalconCpp::HImage img = obj->getHImage();
+        return img.IsInitialized() ? OpencvUtil::himageToMat(img) : cv::Mat();
+    };
+    auto numberAt = [](HalconNode &node, int port) {
+        auto obj = node.getOutputData(port);
+        return obj ? obj->getData().toDouble()
+                   : std::numeric_limits<double>::quiet_NaN();
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    // 1) OpencvPixelStats：min/max/mean 真值，4 通道失败清读数与输出
+    {
+        cv::Mat grid(4, 4, CV_8UC1);
+        for (int r = 0; r < grid.rows; ++r)
+            for (int c = 0; c < grid.cols; ++c)
+                grid.at<uchar>(r, c) = static_cast<uchar>(r * 4 + c);
+        OpencvPixelStatsNode stats;
+        stats.init();
+        stats.setInputData(0, makeImage(grid));
+        check(stats.execute(), QStringLiteral("灰度统计(OpenCV)：合法输入应成功"));
+        check(qAbs(numberAt(stats, 1) - 0.0) < 1e-9
+                  && qAbs(numberAt(stats, 2) - 15.0) < 1e-9
+                  && qAbs(numberAt(stats, 3) - 7.5) < 1e-9,
+              QStringLiteral("灰度统计(OpenCV)：min/max/mean 真值应为 (0,15,7.5)，实际=(%1,%2,%3)")
+                  .arg(numberAt(stats, 1)).arg(numberAt(stats, 2)).arg(numberAt(stats, 3)));
+        stats.setInputData(0, makeFourChannel(8, 8));
+        check(!stats.execute(), QStringLiteral("灰度统计(OpenCV)：4 通道必须失败"));
+        check(stats.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("通道")),
+              QStringLiteral("灰度统计(OpenCV)：4 通道必须写可读原因，实际=%1")
+                  .arg(stats.getParam(QStringLiteral("lastError")).toString()));
+        check(qAbs(stats.getParam(QStringLiteral("minGray")).toDouble()) < 1e-9
+                  && qAbs(stats.getParam(QStringLiteral("maxGray")).toDouble()) < 1e-9
+                  && qAbs(stats.getParam(QStringLiteral("meanGray")).toDouble()) < 1e-9
+                  && !stats.getOutputData(0) && !stats.getOutputData(1)
+                  && !stats.getOutputData(2) && !stats.getOutputData(3),
+              QStringLiteral("灰度统计(OpenCV)：失败轮不得残留上一轮读数/输出"));
+    }
+
+    // 2) OpencvThreshold：硬阈值区间/反向/自动 OTSU 真值，16 位失败清读数
+    {
+        cv::Mat src(8, 8, CV_8UC1, cv::Scalar(50));
+        src.colRange(4, 8).setTo(cv::Scalar(120));
+        OpencvThresholdNode node;
+        node.init();
+        node.setParam(QStringLiteral("binaryType"), 0);
+        node.setParam(QStringLiteral("lowThreshold"), 100);
+        node.setParam(QStringLiteral("highThreshold"), 150);
+        node.setInputData(0, makeImage(src));
+        check(node.execute(), QStringLiteral("二值化(OpenCV)：硬阈值应成功"));
+        cv::Mat out = imageOf(node);
+        check(out.size() == src.size() && cv::countNonZero(out) == 32
+                  && out.at<uchar>(0, 0) == 0 && out.at<uchar>(0, 7) == 255,
+              QStringLiteral("二值化(OpenCV)：硬阈值区间真值不符"));
+        check(qAbs(node.getParam(QStringLiteral("foregroundPixels")).toDouble() - 32.0) < 1e-9
+                  && qAbs(numberAt(node, 2) - 32.0) < 1e-9,
+              QStringLiteral("二值化(OpenCV)：前景像素数应为 32"));
+        node.setParam(QStringLiteral("lowThreshold"), 120);
+        node.setParam(QStringLiteral("highThreshold"), 100);
+        check(node.execute(), QStringLiteral("二值化(OpenCV)：反向硬阈值应成功"));
+        out = imageOf(node);
+        check(cv::countNonZero(out) == 32 && out.at<uchar>(0, 0) == 255
+                  && out.at<uchar>(0, 7) == 0,
+              QStringLiteral("二值化(OpenCV)：反向硬阈值真值不符"));
+        node.setParam(QStringLiteral("binaryType"), 4);
+        check(node.execute(), QStringLiteral("二值化(OpenCV)：自动 OTSU 应成功"));
+        out = imageOf(node);
+        check(cv::countNonZero(out) == 32 && out.at<uchar>(0, 0) == 0
+                  && out.at<uchar>(0, 7) == 255,
+              QStringLiteral("二值化(OpenCV)：OTSU 真值不符"));
+        node.setInputData(0, makeImage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
+        check(!node.execute(), QStringLiteral("二值化(OpenCV)：16 位输入必须失败"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("8 位")),
+              QStringLiteral("二值化(OpenCV)：16 位拒绝原因应说明只支持 8 位"));
+        check(qAbs(node.getParam(QStringLiteral("foregroundPixels")).toDouble()) < 1e-9
+                  && !node.getOutputData(0) && !node.getOutputData(1)
+                  && !node.getOutputData(2),
+              QStringLiteral("二值化(OpenCV)：失败轮不得残留前景像素数/输出"));
+    }
+
+    // 3) OpencvAdaptiveThreshold：暗方块 9 像素真值，4 通道/16 位失败清读数
+    {
+        cv::Mat src(15, 15, CV_8UC1, cv::Scalar(200));
+        cv::rectangle(src, cv::Rect(6, 6, 3, 3), cv::Scalar(0), cv::FILLED);
+        OpencvAdaptiveThresholdNode node;
+        node.init();
+        node.setParam(QStringLiteral("direction"), 0);
+        node.setParam(QStringLiteral("blockSize"), 9);
+        node.setParam(QStringLiteral("offset"), 5);
+        node.setInputData(0, makeImage(src));
+        check(node.execute(), QStringLiteral("自适应阈值：合法输入应成功"));
+        const cv::Mat bin = imageOf(node, 1);
+        check(bin.size() == src.size() && cv::countNonZero(bin) == 9
+                  && bin.at<uchar>(6, 6) == 255 && bin.at<uchar>(0, 0) == 0,
+              QStringLiteral("自适应阈值：暗方块真值 9 像素不符，实际=%1")
+                  .arg(cv::countNonZero(bin)));
+        check(qAbs(numberAt(node, 2) - 9.0) < 1e-9
+                  && qAbs(node.getParam(QStringLiteral("foregroundPixels")).toDouble() - 9.0) < 1e-9,
+              QStringLiteral("自适应阈值：前景像素数应为 9"));
+        node.setInputData(0, makeFourChannel(15, 15));
+        check(!node.execute(), QStringLiteral("自适应阈值：4 通道必须失败"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("通道")),
+              QStringLiteral("自适应阈值：4 通道必须写可读原因"));
+        check(qAbs(node.getParam(QStringLiteral("foregroundPixels")).toDouble()) < 1e-9
+                  && !node.getOutputData(0) && !node.getOutputData(1)
+                  && !node.getOutputData(2),
+              QStringLiteral("自适应阈值：失败轮不得残留前景像素数/输出"));
+        node.setInputData(0, makeImage(cv::Mat(15, 15, CV_16UC1, cv::Scalar(1000))));
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("8 位"))
+                  && qAbs(node.getParam(QStringLiteral("foregroundPixels")).toDouble()) < 1e-9,
+              QStringLiteral("自适应阈值：16 位必须失败、写 8 位原因并清读数"));
+    }
+
+    // 4) OpencvMorph：3x3 膨胀 9 像素/腐蚀归零/迭代 0 保持原图
+    {
+        cv::Mat single(5, 5, CV_8UC1, cv::Scalar(0));
+        single.at<uchar>(2, 2) = 255;
+        OpencvMorphNode morph;
+        morph.init();
+        morph.setParam(QStringLiteral("morphType"), 0);
+        morph.setParam(QStringLiteral("morphShape"), 0);
+        morph.setParam(QStringLiteral("kernelWidth"), 3);
+        morph.setParam(QStringLiteral("kernelHeight"), 3);
+        morph.setParam(QStringLiteral("iterations"), 1);
+        morph.setInputData(0, makeImage(single));
+        check(morph.execute(), QStringLiteral("形态学(OpenCV) 膨胀：应成功"));
+        cv::Mat out = imageOf(morph);
+        check(out.size() == single.size() && cv::countNonZero(out) == 9
+                  && out.at<uchar>(1, 1) == 255,
+              QStringLiteral("形态学(OpenCV) 膨胀：3x3 真值应为 9 像素"));
+        morph.setParam(QStringLiteral("morphType"), 1);
+        check(morph.execute() && cv::countNonZero(imageOf(morph)) == 0,
+              QStringLiteral("形态学(OpenCV) 腐蚀：单像素应归零"));
+        morph.setParam(QStringLiteral("iterations"), 0);
+        check(morph.execute() && cv::countNonZero(imageOf(morph)) == 1,
+              QStringLiteral("形态学(OpenCV)：迭代 0 应保持原图"));
+    }
+
+    // 5) OpencvEdge 与 Corner：合成图形真值、16 位/4 通道失败
+    {
+        cv::Mat src(15, 15, CV_8UC1, cv::Scalar(0));
+        cv::rectangle(src, cv::Rect(4, 4, 7, 7), cv::Scalar(255), cv::FILLED);
+        OpencvEdgeNode edge;
+        edge.init();
+        edge.setInputData(0, makeImage(src));
+        check(edge.execute(), QStringLiteral("边缘检测(OpenCV)：合法输入应成功"));
+        const cv::Mat edges = imageOf(edge, 1);
+        check(edges.size() == src.size() && cv::countNonZero(edges) > 0
+                  && qAbs(numberAt(edge, 2) - double(cv::countNonZero(edges))) < 1e-9
+                  && qAbs(edge.getParam(QStringLiteral("edgePixels")).toDouble()
+                          - double(cv::countNonZero(edges))) < 1e-9,
+              QStringLiteral("边缘检测(OpenCV)：边缘像素数与图不一致"));
+        edge.setInputData(0, makeImage(cv::Mat(15, 15, CV_16UC1, cv::Scalar(1000))));
+        check(!edge.execute()
+                  && edge.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("8 位"))
+                  && qAbs(edge.getParam(QStringLiteral("edgePixels")).toDouble()) < 1e-9
+                  && !edge.getOutputData(0) && !edge.getOutputData(1)
+                  && !edge.getOutputData(2),
+              QStringLiteral("边缘检测(OpenCV)：16 位必须失败、写 8 位原因并清读数/输出"));
+
+        cv::Mat cornersImg(32, 32, CV_8UC1, cv::Scalar(255));
+        cv::rectangle(cornersImg, cv::Rect(8, 8, 16, 4), cv::Scalar(0), cv::FILLED);
+        cv::rectangle(cornersImg, cv::Rect(8, 8, 4, 16), cv::Scalar(0), cv::FILLED);
+        CornerNode corner;
+        corner.init();
+        corner.setInputData(0, makeImage(cornersImg));
+        check(corner.execute(), QStringLiteral("角点检测：合法输入应成功"));
+        const auto cornerObj = corner.getOutputData(2);
+        const QString cornerText = cornerObj ? cornerObj->getData().toString() : QString();
+        check(cornerText.contains(QStringLiteral("角点数: "))
+                  && !cornerText.contains(QStringLiteral("角点数: 0")),
+              QStringLiteral("角点检测：L 形应检出角点，实际=%1").arg(cornerText));
+        corner.setInputData(0, makeImage(cv::Mat(32, 32, CV_16UC1, cv::Scalar(1000))));
+        check(!corner.execute(), QStringLiteral("角点检测：16 位必须失败"));
+        check(corner.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("8 位"))
+                  && !corner.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !corner.getOutputData(0) && !corner.getOutputData(1)
+                  && !corner.getOutputData(2),
+              QStringLiteral("角点检测：16 位失败必须写原因且不残留输出"));
+        corner.setInputData(0, makeFourChannel(32, 32));
+        check(!corner.execute()
+                  && corner.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("通道")),
+              QStringLiteral("角点检测：4 通道必须写可读原因失败"));
+    }
+
+    // 6) OpencvBlob：双连通域真值/面积筛选/判 NG 保留结果/16 位失败清场
+    {
+        cv::Mat src(40, 40, CV_8UC1, cv::Scalar(0));
+        cv::rectangle(src, cv::Rect(5, 5, 10, 10), cv::Scalar(255), cv::FILLED);
+        cv::rectangle(src, cv::Rect(25, 25, 5, 5), cv::Scalar(255), cv::FILLED);
+        OpencvBlobNode blob;
+        blob.init();
+        blob.setInputData(0, makeImage(src));
+        check(blob.execute(), QStringLiteral("Blob分析(OpenCV)：合法输入应成功，原因=%1")
+                                  .arg(blob.getParam(QStringLiteral("lastError")).toString()));
+        check(blob.getParam(QStringLiteral("blobCount")).toInt() == 2
+                  && qAbs(blob.getParam(QStringLiteral("totalBlobArea")).toDouble() - 125.0) < 1e-9
+                  && qAbs(blob.getParam(QStringLiteral("minBlobArea")).toDouble() - 25.0) < 1e-9
+                  && qAbs(blob.getParam(QStringLiteral("maxBlobArea")).toDouble() - 100.0) < 1e-9
+                  && qAbs(blob.getParam(QStringLiteral("meanBlobArea")).toDouble() - 62.5) < 1e-9,
+              QStringLiteral("Blob分析(OpenCV)：数量/面积统计真值不符"));
+        check(qAbs(numberAt(blob, 2) - 2.0) < 1e-9 && qAbs(numberAt(blob, 3) - 100.0) < 1e-9
+                  && blob.getParam(QStringLiteral("blobAreas")).toString() == QStringLiteral("100,25")
+                  && blob.getParam(QStringLiteral("maxBlobWidth")).toInt() == 10
+                  && blob.getParam(QStringLiteral("maxBlobHeight")).toInt() == 10,
+              QStringLiteral("Blob分析(OpenCV)：端口/逐斑点数组/最大宽高真值不符"));
+        const cv::Mat vis = imageOf(blob, 1);
+        check(vis.size() == src.size() && cv::countNonZero(vis) == 125,
+              QStringLiteral("Blob分析(OpenCV)：标记图应保留 125 个前景像素"));
+        blob.setParam(QStringLiteral("minArea"), 50);
+        check(blob.execute() && blob.getParam(QStringLiteral("blobCount")).toInt() == 1
+                  && qAbs(blob.getParam(QStringLiteral("totalBlobArea")).toDouble() - 100.0) < 1e-9
+                  && blob.getParam(QStringLiteral("blobAreas")).toString() == QStringLiteral("100"),
+              QStringLiteral("Blob分析(OpenCV)：minArea=50 应只保留 100 像素区域"));
+        blob.setParam(QStringLiteral("blobNumLimitEnable"), true);
+        blob.setParam(QStringLiteral("blobNumLimitLow"), 2);
+        blob.setParam(QStringLiteral("blobNumLimitHigh"), 5);
+        check(!blob.execute(), QStringLiteral("Blob分析(OpenCV)：数量越限应判 NG"));
+        check(blob.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("Blob 数量 1 超出"))
+                  && !blob.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && blob.getOutputData(1) != nullptr
+                  && qAbs(numberAt(blob, 2) - 1.0) < 1e-9
+                  && qAbs(numberAt(blob, 3) - 100.0) < 1e-9,
+              QStringLiteral("Blob分析(OpenCV)：判 NG 应写原因并保留标记图/数量/面积端口"));
+        blob.setParam(QStringLiteral("blobNumLimitEnable"), false);
+        blob.setParam(QStringLiteral("minArea"), 10);
+        blob.setInputData(0, makeImage(cv::Mat(40, 40, CV_16UC1, cv::Scalar(1000))));
+        check(!blob.execute()
+                  && blob.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("8 位"))
+                  && !blob.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && blob.getParam(QStringLiteral("blobCount")).toInt() == 0
+                  && qAbs(blob.getParam(QStringLiteral("totalBlobArea")).toDouble()) < 1e-9
+                  && qAbs(blob.getParam(QStringLiteral("meanBlobArea")).toDouble()) < 1e-9
+                  && blob.getParam(QStringLiteral("blobAreas")).toString().isEmpty()
+                  && !blob.getOutputData(0) && !blob.getOutputData(1)
+                  && !blob.getOutputData(2) && !blob.getOutputData(3)
+                  && !blob.getOutputData(4),
+              QStringLiteral("Blob分析(OpenCV)：16 位失败必须写 8 位原因并清计数/面积/数组/输出"));
+    }
+
+    // 7) OpencvRotate：0° 保持、180° 最近邻像素位移真值、4 通道与 NaN 角度显式失败
+    {
+        cv::Mat src(5, 5, CV_8UC1, cv::Scalar(0));
+        src.at<uchar>(1, 2) = 255;
+        OpencvRotateNode rot;
+        rot.init();
+        rot.setParam(QStringLiteral("lockOutputImageSize"), true);
+        rot.setInputData(0, makeImage(src));
+        check(rot.execute(), QStringLiteral("图像旋转(OpenCV)：0° 应成功，原因=%1")
+                                 .arg(rot.getParam(QStringLiteral("lastError")).toString()));
+        cv::Mat out = imageOf(rot);
+        check(out.size() == src.size() && cv::countNonZero(out) == 1
+                  && out.at<uchar>(1, 2) > 200,
+              QStringLiteral("图像旋转(OpenCV)：0° 应保持 (1,2) 单白点"));
+        rot.setParam(QStringLiteral("rotateAngle"), 180.0);
+        rot.setParam(QStringLiteral("interpolation"), 0);
+        check(rot.execute(), QStringLiteral("图像旋转(OpenCV)：180° 最近邻应成功，原因=%1")
+                                 .arg(rot.getParam(QStringLiteral("lastError")).toString()));
+        out = imageOf(rot);
+        cv::Point nonZeroPt(-1, -1);
+        if (!out.empty()) {
+            std::vector<cv::Point> pts;
+            cv::findNonZero(out, pts);
+            if (pts.size() == 1)
+                nonZeroPt = pts.front();
+        }
+        check(out.size() == src.size() && cv::countNonZero(out) == 1
+                  && nonZeroPt == cv::Point(2, 3),
+              QStringLiteral("图像旋转(OpenCV)：180° 最近邻应把 (1,2) 映到 (3,2)，尺寸=%1x%2 非零=%3 位置=(%4,%5)")
+                  .arg(out.cols).arg(out.rows).arg(cv::countNonZero(out))
+                  .arg(nonZeroPt.y).arg(nonZeroPt.x));
+        rot.setInputData(0, makeFourChannel(5, 5));
+        check(!rot.execute(), QStringLiteral("图像旋转(OpenCV)：4 通道必须失败"));
+        check(rot.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("通道"))
+                  && !rot.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !rot.getOutputData(0) && !rot.getOutputData(1),
+              QStringLiteral("图像旋转(OpenCV)：4 通道必须写原因且不残留输出"));
+        RawParamAccessNode<OpencvRotateNode> raw;
+        raw.init();
+        raw.setRawInputImage(makeImage(src));
+        raw.setRawParam(QStringLiteral("rotateAngle"), nan);
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("有限数"))
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getOutputData(0).isNull()
+                  && raw.getOutputData(1).isNull(),
+              QStringLiteral("图像旋转(OpenCV)：非有限角度必须写原因且不残留输出"));
+    }
+
+    // 8) 组合链：OpenCV 硬阈值输出二值图 → OpenCV 灰度统计，检查均值/最值真值
+    {
+        cv::Mat src(8, 8, CV_8UC1, cv::Scalar(50));
+        src.colRange(4, 8).setTo(cv::Scalar(120));   // 32 个区间内像素 → 255
+        OpencvThresholdNode threshold;
+        threshold.init();
+        threshold.setParam(QStringLiteral("binaryType"), 0);
+        threshold.setParam(QStringLiteral("lowThreshold"), 100);
+        threshold.setParam(QStringLiteral("highThreshold"), 150);
+        threshold.setInputData(0, makeImage(src));
+        check(threshold.execute(), QStringLiteral("组合链：OpenCV 阈值应成功"));
+        const bool thValid = threshold.getOutputData(0)
+            && threshold.getOutputData(0)->getHImage().IsInitialized();
+        auto binaryObject = QSharedPointer<DataObject>::create();
+        if (thValid)
+            binaryObject->setHImage(threshold.getOutputData(0)->getHImage());
+        OpencvPixelStatsNode stats;
+        stats.init();
+        stats.setInputData(0, binaryObject);
+        const bool statsOk = stats.execute();
+        check(thValid && statsOk
+                  && qAbs(numberAt(stats, 1) - 0.0) < 1e-9
+                  && qAbs(numberAt(stats, 2) - 255.0) < 1e-9
+                  && qAbs(numberAt(stats, 3) - 127.5) < 1e-9,
+              QStringLiteral("组合链：二值图统计 min/max/mean 应为 (0,255,127.5)，实际=(%1,%2,%3) thValid=%4 exec=%5 原因=%6")
+                  .arg(numberAt(stats, 1)).arg(numberAt(stats, 2)).arg(numberAt(stats, 3))
+                  .arg(thValid).arg(statsOk)
+                  .arg(stats.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 识别/分类/跟踪族纵切：QR/ZXing 编解码真值与失败清场、Tesseract 失败与资源恢复、
+// 分类训练→推理闭环、跟踪中心真值与非法输入清场、DeepOCR 缺输入守卫。
+void NodeExecuteSmokeTest::recognitionAndTrackingFamilyFailuresAndChain()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    cv::Ptr<cv::QRCodeEncoder> encoder = cv::QRCodeEncoder::create();
+    cv::Mat qrBase;
+    if (encoder)
+        encoder->encode("VFP-QR-2026", qrBase);
+    cv::Mat qrImage;
+    if (!qrBase.empty())
+        cv::resize(qrBase, qrImage, cv::Size(), 4.0, 4.0, cv::INTER_NEAREST);
+    check(!qrImage.empty(), QStringLiteral("识别族：QR 测试图生成失败"));
+
+    // 1) OpencvQrNode：编码→解码真值、无码/4 通道/16 位失败原因与参数/输出清场
+    if (!qrImage.empty()) {
+        OpencvQrNode qr;
+        qr.init();
+        qr.setInputData(0, makeImage(qrImage));
+        check(qr.execute(), QStringLiteral("二维码解码：真实二维码应成功"));
+        check(qr.getParam(QStringLiteral("qrText")).toString() == QStringLiteral("VFP-QR-2026")
+                  && qr.getParam(QStringLiteral("decodeCount")).toInt() == 1
+                  && qr.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && qr.getOutputData(1)
+                  && qr.getOutputData(1)->getData().toString() == QStringLiteral("VFP-QR-2026"),
+              QStringLiteral("二维码解码：内容/计数/字符串输出真值不符，实际=%1")
+                  .arg(qr.getParam(QStringLiteral("qrText")).toString()));
+        qr.setInputData(0, makeImage(cv::Mat(120, 120, CV_8UC1, cv::Scalar(255))));
+        check(!qr.execute(), QStringLiteral("二维码解码：空白图必须失败"));
+        check(qr.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("未识别到二维码"))
+                  && qr.getParam(QStringLiteral("qrText")).toString().isEmpty()
+                  && qr.getParam(QStringLiteral("decodeCount")).toInt() == 0
+                  && !qr.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !qr.getOutputData(0) && !qr.getOutputData(1),
+              QStringLiteral("二维码解码：无结果轮不得残留上一轮文本/计数/输出，原因=%1")
+                  .arg(qr.getParam(QStringLiteral("lastError")).toString()));
+        qr.setInputData(0, makeFourChannel(16, 16));
+        check(!qr.execute()
+                  && qr.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && qr.getParam(QStringLiteral("decodeCount")).toInt() == 0
+                  && qr.getParam(QStringLiteral("qrText")).toString().isEmpty(),
+              QStringLiteral("二维码解码：4 通道必须失败并说明通道限制，原因=%1")
+                  .arg(qr.getParam(QStringLiteral("lastError")).toString()));
+        qr.setInputData(0, makeImage(cv::Mat(16, 16, CV_16UC1, cv::Scalar(1000))));
+        check(!qr.execute()
+                  && qr.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("8 位")),
+              QStringLiteral("二维码解码：16 位必须失败并说明位深限制，原因=%1")
+                  .arg(qr.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 2) ZxingBarcodeNode：同一二维码解码真值、无码/4 通道/16 位失败清场
+    if (!qrImage.empty()) {
+        ZxingBarcodeNode zx;
+        zx.init();
+        zx.setInputData(0, makeImage(qrImage));
+        check(zx.execute(), QStringLiteral("ZXing条码解码：真实二维码应成功"));
+        check(zx.getParam(QStringLiteral("barcodeText")).toString() == QStringLiteral("VFP-QR-2026")
+                  && zx.getParam(QStringLiteral("barcodeFormat")).toString().contains(
+                      QStringLiteral("QR"))
+                  && zx.getOutputData(1)
+                  && zx.getOutputData(1)->getData().toString() == QStringLiteral("VFP-QR-2026"),
+              QStringLiteral("ZXing条码解码：内容/格式/字符串输出真值不符，实际=%1|%2")
+                  .arg(zx.getParam(QStringLiteral("barcodeText")).toString(),
+                       zx.getParam(QStringLiteral("barcodeFormat")).toString()));
+        zx.setInputData(0, makeImage(cv::Mat(120, 120, CV_8UC1, cv::Scalar(255))));
+        check(!zx.execute()
+                  && zx.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("未识别到条码"))
+                  && zx.getParam(QStringLiteral("barcodeText")).toString().isEmpty()
+                  && zx.getParam(QStringLiteral("barcodeFormat")).toString().isEmpty()
+                  && !zx.getOutputData(0) && !zx.getOutputData(1),
+              QStringLiteral("ZXing条码解码：无结果轮不得残留上一轮内容/格式/输出，原因=%1")
+                  .arg(zx.getParam(QStringLiteral("lastError")).toString()));
+        zx.setInputData(0, makeFourChannel(16, 16));
+        check(!zx.execute()
+                  && zx.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && zx.getParam(QStringLiteral("barcodeText")).toString().isEmpty(),
+              QStringLiteral("ZXing条码解码：4 通道必须失败并说明通道限制，原因=%1")
+                  .arg(zx.getParam(QStringLiteral("lastError")).toString()));
+        zx.setInputData(0, makeImage(cv::Mat(16, 16, CV_16UC1, cv::Scalar(1000))));
+        check(!zx.execute()
+                  && zx.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("8 位")),
+              QStringLiteral("ZXing条码解码：16 位必须失败并说明位深限制，原因=%1")
+                  .arg(zx.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 3) TesseractOcrNode：缺资源初始化失败写原因且不污染文本；16 位/4 通道显式拒绝；
+    //    资源可用时验证真实识别与成功→失败清场（不可用时不把缺资源伪装成通过）
+    {
+        TesseractOcrNode tess;
+        tess.init();
+        tess.setParam(QStringLiteral("tessdataPath"),
+                      QStringLiteral("__vfp_missing_tessdata__"));
+        tess.setInputData(0, makeImage(cv::Mat(64, 160, CV_8UC1, cv::Scalar(255))));
+        check(!tess.execute()
+                  && tess.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("初始化失败"))
+                  && tess.getParam(QStringLiteral("ocrText")).toString().isEmpty()
+                  && !tess.getOutputData(0) && !tess.getOutputData(1),
+              QStringLiteral("TesseractOCR：缺语言数据应失败并写初始化原因，原因=%1")
+                  .arg(tess.getParam(QStringLiteral("lastError")).toString()));
+        tess.setInputData(0, makeImage(cv::Mat(16, 16, CV_16UC1, cv::Scalar(1000))));
+        check(!tess.execute()
+                  && tess.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("8 位")),
+              QStringLiteral("TesseractOCR：16 位必须失败并说明位深限制"));
+        tess.setInputData(0, makeFourChannel(16, 16));
+        check(!tess.execute()
+                  && tess.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道")),
+              QStringLiteral("TesseractOCR：4 通道必须失败并说明通道限制"));
+
+        QString tessdata;
+        for (const QString &candidate : {QStringLiteral("../thirdparty/tesseract/tessdata"),
+                                         QStringLiteral("thirdparty/tesseract/tessdata"),
+                                         QStringLiteral("tessdata")}) {
+            if (QFileInfo::exists(candidate + QStringLiteral("/eng.traineddata"))) {
+                tessdata = candidate;
+                break;
+            }
+        }
+        if (!tessdata.isEmpty()) {
+            tess.setParam(QStringLiteral("tessdataPath"), tessdata);
+            cv::Mat textImg(120, 480, CV_8UC1, cv::Scalar(255));
+            cv::putText(textImg, "VFP OCR 2026", cv::Point(20, 75),
+                        cv::FONT_HERSHEY_SIMPLEX, 1.6, cv::Scalar(0), 3);
+            tess.setInputData(0, makeImage(textImg));
+            const bool ok = tess.execute();
+            const QString recognized = tess.getParam(QStringLiteral("ocrText")).toString();
+            check(ok && recognized.contains(QStringLiteral("VFP"))
+                      && tess.getParam(QStringLiteral("ocrTextLength")).toInt() > 0
+                      && tess.getParam(QStringLiteral("confidence")).toDouble() > 0.0
+                      && tess.getOutputData(1),
+                  QStringLiteral("TesseractOCR：真实文字图应识别含 VFP，实际=%1 原因=%2")
+                      .arg(recognized, tess.getParam(QStringLiteral("lastError")).toString()));
+            tess.setParam(QStringLiteral("tessdataPath"),
+                          QStringLiteral("__vfp_missing_tessdata__"));
+            check(!tess.execute()
+                      && tess.getParam(QStringLiteral("ocrText")).toString().isEmpty()
+                      && qAbs(tess.getParam(QStringLiteral("confidence")).toDouble()) < 1e-9
+                      && tess.getParam(QStringLiteral("ocrTextLength")).toInt() == 0
+                      && tess.getParam(QStringLiteral("ocrLineCount")).toInt() == 0
+                      && tess.getParam(QStringLiteral("ocrWordCount")).toInt() == 0
+                      && !tess.getOutputData(0) && !tess.getOutputData(1),
+                  QStringLiteral("TesseractOCR：成功后失败不得残留文本/置信度/计数/输出，原因=%1")
+                      .arg(tess.getParam(QStringLiteral("lastError")).toString()));
+        }
+    }
+
+    // 4) OpencvClassifyNode：训练小模型→成功推理；无模型/坏模型/4 通道/16 位失败清场
+    {
+        QTemporaryDir dir;
+        check(dir.isValid(), QStringLiteral("分类推理：临时目录不可用"));
+        const QString modelPath = dir.filePath(QStringLiteral("model.yaml"));
+        OpencvClassifyNode cls;
+        cls.init();
+        cls.setInputData(0, makeImage(cv::Mat(64, 64, CV_8UC1, cv::Scalar(128))));
+        check(!cls.execute()
+                  && !cls.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && cls.getParam(QStringLiteral("classId")).toInt() == -1,
+              QStringLiteral("分类推理：无模型必须失败并写原因"));
+
+        bool trained = false;
+        if (dir.isValid()) {
+            QDir root(dir.path());
+            root.mkpath(QStringLiteral("train/bright"));
+            root.mkpath(QStringLiteral("train/dark"));
+            for (int i = 0; i < 3; ++i) {
+                cv::Mat bright(64, 64, CV_8UC1, cv::Scalar(220));
+                cv::Mat dark(64, 64, CV_8UC1, cv::Scalar(25));
+                bright(cv::Rect(8 + i * 4, 10, 18, 22)).setTo(cv::Scalar(120));
+                dark(cv::Rect(8 + i * 4, 10, 18, 22)).setTo(cv::Scalar(25));
+                cv::imwrite(root.filePath(QStringLiteral("train/bright/%1.png").arg(i)).toLocal8Bit().toStdString(), bright);
+                cv::imwrite(root.filePath(QStringLiteral("train/dark/%1.png").arg(i)).toLocal8Bit().toStdString(), dark);
+            }
+            const ClsTrainer::TrainStats stats = ClsTrainer::trainFromDir(
+                root.filePath(QStringLiteral("train")).toLocal8Bit().toStdString(),
+                modelPath.toLocal8Bit().toStdString(), 1, 4, 60);
+            trained = stats.ok;
+            check(trained, QStringLiteral("分类推理：测试模型训练失败：%1")
+                               .arg(QString::fromStdString(stats.error)));
+        }
+        if (trained) {
+            cls.setParam(QStringLiteral("modelPath"), modelPath);
+            cv::Mat dark(64, 64, CV_8UC1, cv::Scalar(25));
+            dark(cv::Rect(8, 10, 18, 22)).setTo(cv::Scalar(25));
+            cls.setInputData(0, makeImage(dark));
+            const bool ok = cls.execute();
+            check(ok && cls.getParam(QStringLiteral("className")).toString() == QStringLiteral("dark")
+                      && cls.getParam(QStringLiteral("classId")).toInt() >= 0
+                      && cls.getParam(QStringLiteral("confidence")).toDouble() > 0.0
+                      && cls.getOutputData(1),
+                  QStringLiteral("分类推理：暗图应归为 dark，实际=%1 id=%2 conf=%3 原因=%4")
+                      .arg(cls.getParam(QStringLiteral("className")).toString())
+                      .arg(cls.getParam(QStringLiteral("classId")).toInt())
+                      .arg(cls.getParam(QStringLiteral("confidence")).toDouble())
+                      .arg(cls.getParam(QStringLiteral("lastError")).toString()));
+            cls.setInputData(0, makeFourChannel(64, 64));
+            check(!cls.execute()
+                      && cls.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                      && cls.getParam(QStringLiteral("classId")).toInt() == -1
+                      && cls.getParam(QStringLiteral("className")).toString().isEmpty()
+                      && !cls.getOutputData(0) && !cls.getOutputData(1),
+                  QStringLiteral("分类推理：4 通道必须失败清读数与输出，原因=%1")
+                      .arg(cls.getParam(QStringLiteral("lastError")).toString()));
+            cls.setInputData(0, makeImage(cv::Mat(64, 64, CV_16UC1, cv::Scalar(1000))));
+            check(!cls.execute()
+                      && cls.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("8 位"))
+                      && cls.getParam(QStringLiteral("classId")).toInt() == -1
+                      && !cls.getOutputData(1),
+                  QStringLiteral("分类推理：16 位必须失败清读数与输出，原因=%1")
+                      .arg(cls.getParam(QStringLiteral("lastError")).toString()));
+        }
+        const QString badModel = dir.filePath(QStringLiteral("bad.yaml"));
+        QFile badFile(badModel);
+        if (badFile.open(QIODevice::WriteOnly)) {
+            badFile.write("not a valid classifier model");
+            badFile.close();
+        }
+        cls.setParam(QStringLiteral("modelPath"), badModel);
+        cls.setInputData(0, makeImage(cv::Mat(64, 64, CV_8UC1, cv::Scalar(128))));
+        check(!cls.execute()
+                  && !cls.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && cls.getParam(QStringLiteral("classId")).toInt() == -1
+                  && cls.getParam(QStringLiteral("className")).toString().isEmpty(),
+              QStringLiteral("分类推理：坏模型必须失败并写原因"));
+    }
+
+    // 5) OpencvTrackNode：同图/平移图跟踪中心真值；非法区域/4 通道/16 位失败清场
+    {
+        auto makeTrackScene = [](int rectX, int rectY) {
+            cv::Mat img(100, 100, CV_8UC1, cv::Scalar(30));
+            cv::rectangle(img, cv::Rect(rectX, rectY, 20, 20), cv::Scalar(220), cv::FILLED);
+            cv::rectangle(img, cv::Rect(rectX + 4, rectY + 4, 8, 8), cv::Scalar(80), cv::FILLED);
+            return img;
+        };
+        OpencvTrackNode track;
+        track.init();
+        track.setParam(QStringLiteral("initX"), 30.0);
+        track.setParam(QStringLiteral("initY"), 30.0);
+        track.setParam(QStringLiteral("initW"), 20.0);
+        track.setParam(QStringLiteral("initH"), 20.0);
+        track.setParam(QStringLiteral("searchMargin"), 20);
+        track.setParam(QStringLiteral("minScore"), 0.5);
+        track.setParam(QStringLiteral("drawBox"), false);
+        track.setInputData(0, makeImage(makeTrackScene(30, 30)));
+        check(track.execute(), QStringLiteral("目标跟踪：初始帧应成功"));
+        check(qAbs(track.getParam(QStringLiteral("trackCol")).toDouble() - 40.0) < 0.51
+                  && qAbs(track.getParam(QStringLiteral("trackRow")).toDouble() - 40.0) < 0.51
+                  && track.getParam(QStringLiteral("trackScore")).toDouble() > 0.8
+                  && track.getOutputData(1),
+              QStringLiteral("目标跟踪：初始中心应≈(40,40)，实际=(%1,%2) score=%3")
+                  .arg(track.getParam(QStringLiteral("trackCol")).toDouble())
+                  .arg(track.getParam(QStringLiteral("trackRow")).toDouble())
+                  .arg(track.getParam(QStringLiteral("trackScore")).toDouble()));
+        track.setInputData(0, makeImage(makeTrackScene(35, 32)));
+        check(track.execute(), QStringLiteral("目标跟踪：平移帧应成功"));
+        check(qAbs(track.getParam(QStringLiteral("trackCol")).toDouble() - 45.0) < 0.51
+                  && qAbs(track.getParam(QStringLiteral("trackRow")).toDouble() - 42.0) < 0.51
+                  && track.getParam(QStringLiteral("trackScore")).toDouble() > 0.8,
+              QStringLiteral("目标跟踪：平移后中心应≈(45,42)，实际=(%1,%2)")
+                  .arg(track.getParam(QStringLiteral("trackCol")).toDouble())
+                  .arg(track.getParam(QStringLiteral("trackRow")).toDouble()));
+
+        track.setParam(QStringLiteral("initX"), 500.0);
+        track.setInputData(0, makeImage(makeTrackScene(30, 30)));
+        check(!track.execute()
+                  && track.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("跟踪区域无效"))
+                  && qAbs(track.getParam(QStringLiteral("trackCol")).toDouble()) < 1e-9
+                  && qAbs(track.getParam(QStringLiteral("trackRow")).toDouble()) < 1e-9
+                  && qAbs(track.getParam(QStringLiteral("trackScore")).toDouble()) < 1e-9
+                  && !track.getOutputData(0) && !track.getOutputData(1),
+              QStringLiteral("目标跟踪：非法区域必须失败清读数与输出，原因=%1")
+                  .arg(track.getParam(QStringLiteral("lastError")).toString()));
+        track.setParam(QStringLiteral("initX"), 30.0);
+        track.setInputData(0, makeFourChannel(100, 100));
+        check(!track.execute()
+                  && track.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && qAbs(track.getParam(QStringLiteral("trackScore")).toDouble()) < 1e-9
+                  && !track.getOutputData(1),
+              QStringLiteral("目标跟踪：4 通道必须失败清读数与输出，原因=%1")
+                  .arg(track.getParam(QStringLiteral("lastError")).toString()));
+        track.setInputData(0, makeImage(cv::Mat(100, 100, CV_16UC1, cv::Scalar(1000))));
+        check(!track.execute()
+                  && track.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("8 位"))
+                  && qAbs(track.getParam(QStringLiteral("trackScore")).toDouble()) < 1e-9,
+              QStringLiteral("目标跟踪：16 位必须失败清读数，原因=%1")
+                  .arg(track.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 6) DeepOcrNode（项目唯一获批的 HALCON 算法）：缺输入直接执行必须写原因且不残留输出
+    {
+        DeepOcrNode ocr;
+        ocr.init();
+        ocr.run(false);
+        check(ocr.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("缺少输入图像"))
+                  && !ocr.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && ocr.getParam(QStringLiteral("ocrText")).toString().isEmpty()
+                  && ocr.getParam(QStringLiteral("ocrCount")).toInt() == 0
+                  && !ocr.getOutputData(0) && !ocr.getOutputData(1) && !ocr.getOutputData(2),
+              QStringLiteral("HALCON DeepOCR：缺输入必须写原因并清输出，原因=%1")
+                  .arg(ocr.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 裁剪/图像算术/分类训练/特征检索纵切：真值、边界钳制、失败清读数与输出、
+// 训练落盘→推理输入可用、特征检索异常守卫与旧结果清场。
+void NodeExecuteSmokeTest::cropArithTrainingAndFeatureSearchFamilyFailuresAndChain()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    auto imageOf = [](HalconNode &node, int port) {
+        auto obj = node.getOutputData(port);
+        if (!obj)
+            return cv::Mat();
+        const HalconCpp::HImage img = obj->getHImage();
+        return img.IsInitialized() ? OpencvUtil::himageToMat(img) : cv::Mat();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 1) OpencvCropNode：ROI 真值、越界钳制回显同口径、4 通道失败清有效 ROI 与输出
+    {
+        cv::Mat src(20, 30, CV_8UC1);
+        for (int r = 0; r < src.rows; ++r)
+            for (int c = 0; c < src.cols; ++c)
+                src.at<uchar>(r, c) = static_cast<uchar>((r * 7 + c * 3) % 251);
+        OpencvCropNode crop;
+        crop.init();
+        crop.setParam(QStringLiteral("row"), 5);
+        crop.setParam(QStringLiteral("column"), 7);
+        crop.setParam(QStringLiteral("height"), 6);
+        crop.setParam(QStringLiteral("width"), 4);
+        crop.setInputData(0, makeImage(src));
+        check(crop.execute(), QStringLiteral("ROI裁剪：合法 ROI 应成功"));
+        cv::Mat out = imageOf(crop, 1);
+        bool pixelsMatch = (out.rows == 6 && out.cols == 4);
+        if (pixelsMatch) {
+            for (int r = 0; r < out.rows && pixelsMatch; ++r)
+                for (int c = 0; c < out.cols; ++c)
+                    if (out.at<uchar>(r, c) != src.at<uchar>(r + 5, c + 7)) {
+                        pixelsMatch = false;
+                        break;
+                    }
+        }
+        check(pixelsMatch
+                  && crop.getParam(QStringLiteral("roiEffectiveCol")).toInt() == 7
+                  && crop.getParam(QStringLiteral("roiEffectiveRow")).toInt() == 5
+                  && crop.getParam(QStringLiteral("roiEffectiveWidth")).toInt() == 4
+                  && crop.getParam(QStringLiteral("roiEffectiveHeight")).toInt() == 6,
+              QStringLiteral("ROI裁剪：内容/有效区域真值不符，尺寸=%1x%2")
+                  .arg(out.cols).arg(out.rows));
+        crop.setParam(QStringLiteral("row"), 19);
+        crop.setParam(QStringLiteral("column"), 29);
+        crop.setParam(QStringLiteral("height"), 100);
+        crop.setParam(QStringLiteral("width"), 100);
+        check(crop.execute(), QStringLiteral("ROI裁剪：越界 ROI 应按边界钳制成功"));
+        out = imageOf(crop, 1);
+        check(out.rows == 1 && out.cols == 1
+                  && out.at<uchar>(0, 0) == src.at<uchar>(19, 29)
+                  && crop.getParam(QStringLiteral("roiEffectiveCol")).toInt() == 29
+                  && crop.getParam(QStringLiteral("roiEffectiveRow")).toInt() == 19
+                  && crop.getParam(QStringLiteral("roiEffectiveWidth")).toInt() == 1
+                  && crop.getParam(QStringLiteral("roiEffectiveHeight")).toInt() == 1,
+              QStringLiteral("ROI裁剪：越界钳制回显应与实际输出同口径"));
+        crop.setInputData(0, makeFourChannel(20, 30));
+        check(!crop.execute()
+                  && crop.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && !crop.hasParam(QStringLiteral("roiEffectiveCol"))
+                  && !crop.hasParam(QStringLiteral("roiEffectiveRow"))
+                  && !crop.hasParam(QStringLiteral("roiEffectiveWidth"))
+                  && !crop.hasParam(QStringLiteral("roiEffectiveHeight"))
+                  && !crop.getOutputData(0) && !crop.getOutputData(1),
+              QStringLiteral("ROI裁剪：4 通道必须失败并清有效 ROI/输出，原因=%1")
+                  .arg(crop.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 2) OpencvImageArithNode：四则运算真值、图像操作数、尺寸不一致/除零/4 通道/NaN 常数失败清场
+    {
+        OpencvImageArithNode arith;
+        arith.init();
+        arith.setInputData(0, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(100))));
+        arith.setParam(QStringLiteral("operandType"), 0);
+        arith.setParam(QStringLiteral("constant"), 50.0);
+        arith.setParam(QStringLiteral("op"), 0);
+        check(arith.execute() && imageOf(arith, 1).at<uchar>(0, 0) == 150,
+              QStringLiteral("图像运算：100+50 应为 150"));
+        arith.setParam(QStringLiteral("op"), 1);
+        check(arith.execute() && imageOf(arith, 1).at<uchar>(0, 0) == 50,
+              QStringLiteral("图像运算：100-50 应为 50"));
+        arith.setParam(QStringLiteral("op"), 2);
+        arith.setParam(QStringLiteral("constant"), 2.0);
+        check(arith.execute() && imageOf(arith, 1).at<uchar>(0, 0) == 200,
+              QStringLiteral("图像运算：100*2 应为 200"));
+        arith.setParam(QStringLiteral("op"), 3);
+        check(arith.execute() && imageOf(arith, 1).at<uchar>(0, 0) == 50,
+              QStringLiteral("图像运算：100/2 应为 50"));
+        arith.setParam(QStringLiteral("operandType"), 1);
+        arith.setParam(QStringLiteral("op"), 0);
+        arith.setInputData(1, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(20))));
+        check(arith.execute() && imageOf(arith, 1).at<uchar>(0, 0) == 120,
+              QStringLiteral("图像运算：100+20 应为 120"));
+        arith.setInputData(1, makeImage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(20))));
+        check(!arith.execute()
+                  && arith.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("尺寸"))
+                  && !arith.getOutputData(0) && !arith.getOutputData(1),
+              QStringLiteral("图像运算：尺寸不一致必须失败并清输出，原因=%1")
+                  .arg(arith.getParam(QStringLiteral("lastError")).toString()));
+        arith.setParam(QStringLiteral("operandType"), 0);
+        arith.setParam(QStringLiteral("op"), 3);
+        arith.setParam(QStringLiteral("constant"), 0.0);
+        check(!arith.execute()
+                  && arith.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("除数"))
+                  && !arith.getOutputData(1),
+              QStringLiteral("图像运算：除数常数为 0 必须失败并清输出"));
+        arith.setParam(QStringLiteral("op"), 0);
+        arith.setInputData(0, makeFourChannel(8, 8));
+        check(!arith.execute()
+                  && arith.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && !arith.getOutputData(0) && !arith.getOutputData(1),
+              QStringLiteral("图像运算：4 通道必须失败并清输出，原因=%1")
+                  .arg(arith.getParam(QStringLiteral("lastError")).toString()));
+        RawParamAccessNode<OpencvImageArithNode> raw;
+        raw.init();
+        raw.setRawInputImage(makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(100))));
+        raw.setRawParam(QStringLiteral("constant"), std::numeric_limits<double>::quiet_NaN());
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数"))
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getOutputData(0).isNull() && raw.getOutputData(1).isNull(),
+              QStringLiteral("图像运算：非有限常数必须失败并清输出，原因=%1")
+                  .arg(raw.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 3) OpencvTrainClassifierNode：训练成功落盘与读数真值；成功后失败清训练状态/读数/输出
+    {
+        QTemporaryDir dir;
+        check(dir.isValid(), QStringLiteral("分类器训练：临时目录不可用"));
+        OpencvTrainClassifierNode trainer;
+        trainer.init();
+        trainer.setInputData(0, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(128))));
+        check(!trainer.execute()
+                  && !trainer.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && trainer.getParam(QStringLiteral("sampleCount")).toInt() == 0
+                  && !trainer.getOutputData(0) && !trainer.getOutputData(1),
+              QStringLiteral("分类器训练：缺少目录/保存路径必须失败清读数与输出"));
+        bool trained = false;
+        if (dir.isValid()) {
+            QDir root(dir.path());
+            root.mkpath(QStringLiteral("train/bright"));
+            root.mkpath(QStringLiteral("train/dark"));
+            for (int i = 0; i < 3; ++i) {
+                cv::Mat bright(64, 64, CV_8UC1, cv::Scalar(220));
+                cv::Mat dark(64, 64, CV_8UC1, cv::Scalar(25));
+                bright(cv::Rect(8 + i * 4, 10, 18, 22)).setTo(cv::Scalar(120));
+                cv::imwrite(root.filePath(QStringLiteral("train/bright/%1.png").arg(i)).toLocal8Bit().toStdString(), bright);
+                cv::imwrite(root.filePath(QStringLiteral("train/dark/%1.png").arg(i)).toLocal8Bit().toStdString(), dark);
+            }
+            const QString modelPath = dir.filePath(QStringLiteral("trained.yaml"));
+            trainer.setParam(QStringLiteral("trainDir"), root.filePath(QStringLiteral("train")));
+            trainer.setParam(QStringLiteral("saveModelPath"), modelPath);
+            trainer.setParam(QStringLiteral("featureMode"), 1);
+            trainer.setParam(QStringLiteral("hiddenNeurons"), 4);
+            trainer.setParam(QStringLiteral("maxIterations"), 60);
+            trained = trainer.execute();
+            check(trained
+                      && trainer.getParam(QStringLiteral("sampleCount")).toInt() == 6
+                      && trainer.getParam(QStringLiteral("classCount")).toInt() == 2
+                      && trainer.getParam(QStringLiteral("featDim")).toInt() == 1024
+                      && !trainer.getParam(QStringLiteral("trainStatus")).toString().isEmpty()
+                      && QFileInfo::exists(modelPath)
+                      && trainer.getOutputData(1),
+                  QStringLiteral("分类器训练：应训练 6 样本/2 类/1024 维并落盘，原因=%1")
+                      .arg(trainer.getParam(QStringLiteral("lastError")).toString()));
+            trainer.setParam(QStringLiteral("trainDir"), dir.filePath(QStringLiteral("missing_dir")));
+            check(!trainer.execute()
+                      && !trainer.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                      && trainer.getParam(QStringLiteral("trainStatus")).toString().isEmpty()
+                      && trainer.getParam(QStringLiteral("sampleCount")).toInt() == 0
+                      && trainer.getParam(QStringLiteral("classCount")).toInt() == 0
+                      && trainer.getParam(QStringLiteral("featDim")).toInt() == 0
+                      && !trainer.getOutputData(0) && !trainer.getOutputData(1),
+                  QStringLiteral("分类器训练：成功后失败不得残留训练状态/读数/输出，原因=%1")
+                      .arg(trainer.getParam(QStringLiteral("lastError")).toString()));
+        }
+    }
+
+    // 4) FeatureSearchNode：4 通道失败清旧命中明细/输出，原因明确
+    {
+        RawParamAccessNode<FeatureSearchNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("hitCount"), 7);
+        raw.setRawParam(QStringLiteral("topName"), QStringLiteral("stale"));
+        raw.setRawParam(QStringLiteral("topScore"), 0.9);
+        raw.setRawParam(QStringLiteral("topMatches"), 11);
+        raw.setRawParam(QStringLiteral("topInliers"), 5);
+        raw.setRawInputImage(makeFourChannel(64, 64));
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getParam(QStringLiteral("hitCount")).toInt() == 0
+                  && raw.getParam(QStringLiteral("topName")).toString().isEmpty()
+                  && qAbs(raw.getParam(QStringLiteral("topScore")).toDouble()) < 1e-9
+                  && raw.getParam(QStringLiteral("topMatches")).toInt() == 0
+                  && raw.getParam(QStringLiteral("topInliers")).toInt() == 0
+                  && raw.getOutputData(0).isNull()
+                  && raw.getOutputData(1).isNull()
+                  && raw.getOutputData(2).isNull(),
+              QStringLiteral("特征检索：4 通道必须失败并清命中明细/输出，原因=%1")
+                  .arg(raw.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 缺陷/异常检测族失败清理：每轮清读数/对齐回显/输出，缺图/4 通道/缺黄金图/坏基线写原因。
+void NodeExecuteSmokeTest::defectAndAnomalyFamilyFailureCleanup()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 1) OpencvDefectNode：成功后失败清缺陷读数/对齐回显/输出并写原因
+    {
+        QTemporaryDir dir;
+        check(dir.isValid(), QStringLiteral("缺陷检测：临时目录不可用"));
+        cv::Mat golden(40, 40, CV_8UC1, cv::Scalar(40));
+        cv::rectangle(golden, cv::Rect(10, 10, 16, 16), cv::Scalar(200), cv::FILLED);
+        const QString goldenPath = dir.filePath(QStringLiteral("golden.png"));
+        check(cv::imwrite(goldenPath.toStdString(), golden), QStringLiteral("缺陷检测：黄金图落盘失败"));
+        OpencvDefectNode node;
+        node.init();
+        node.setParam(QStringLiteral("goldenPath"), goldenPath);
+        node.setParam(QStringLiteral("trainGolden"), false);
+        node.setParam(QStringLiteral("alignMode"), 0);
+        node.setParam(QStringLiteral("edgeGuard"), 0);
+        node.setInputData(0, makeImage(golden));
+        check(node.execute(), QStringLiteral("缺陷检测：与黄金图相同应成功"));
+        check(node.getParam(QStringLiteral("defectCount")).toInt() == 0
+                  && qAbs(node.getParam(QStringLiteral("defectArea")).toDouble()) < 1e-9
+                  && node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getOutputData(1),
+              QStringLiteral("缺陷检测：无缺陷轮读数/输出不符"));
+        node.setInputData(0, makeFourChannel(40, 40));
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && node.getParam(QStringLiteral("defectCount")).toInt() == 0
+                  && qAbs(node.getParam(QStringLiteral("defectArea")).toDouble()) < 1e-9
+                  && !node.getParam(QStringLiteral("alignApplied")).toBool()
+                  && qAbs(node.getParam(QStringLiteral("alignDx")).toDouble()) < 1e-9
+                  && !node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputData(0) && !node.getOutputData(1),
+              QStringLiteral("缺陷检测：4 通道必须失败清读数/回显/输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        node.setInputData(0, makeImage(golden));
+        node.setParam(QStringLiteral("goldenPath"),
+                      dir.filePath(QStringLiteral("missing_golden.png")));
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("黄金图"))
+                  && node.getParam(QStringLiteral("trainStatus")).toString().contains(
+                      QStringLiteral("加载失败"))
+                  && node.getParam(QStringLiteral("defectCount")).toInt() == 0
+                  && qAbs(node.getParam(QStringLiteral("defectArea")).toDouble()) < 1e-9
+                  && !node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputData(0) && !node.getOutputData(1),
+              QStringLiteral("缺陷检测：黄金图加载失败必须写原因且不残留输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 2) AnomalyDetectNode：4 通道与坏基线失败清读数/对齐回显/输出并写原因
+    {
+        AnomalyDetectNode node;
+        node.init();
+        node.setInputData(0, makeFourChannel(32, 32));
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("通道"))
+                  && node.getParam(QStringLiteral("anomalyCount")).toInt() == 0
+                  && qAbs(node.getParam(QStringLiteral("anomalyArea")).toDouble()) < 1e-9
+                  && qAbs(node.getParam(QStringLiteral("scoreMax")).toDouble()) < 1e-9
+                  && qAbs(node.getParam(QStringLiteral("scoreMean")).toDouble()) < 1e-9
+                  && node.getParam(QStringLiteral("sampleCount")).toInt() == 0
+                  && !node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputData(0) && !node.getOutputData(1),
+              QStringLiteral("异常检测：4 通道必须失败清读数/回显/输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        QTemporaryDir dir;
+        check(dir.isValid(), QStringLiteral("异常检测：临时目录不可用"));
+        node.setParam(QStringLiteral("trainMode"), 0);
+        node.setParam(QStringLiteral("baselinePath"),
+                      dir.filePath(QStringLiteral("missing_baseline.bin")));
+        node.setInputData(0, makeImage(cv::Mat(32, 32, CV_8UC1, cv::Scalar(80))));
+        check(!node.execute()
+                  && !node.getParam(QStringLiteral("baselineStatus")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("异常检测"))
+                  && node.getParam(QStringLiteral("anomalyCount")).toInt() == 0
+                  && node.getParam(QStringLiteral("sampleCount")).toInt() == 0
+                  && !node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputData(0) && !node.getOutputData(1),
+              QStringLiteral("异常检测：基线加载失败必须写原因且清读数/输出，基线=%1 原因=%2")
+                  .arg(node.getParam(QStringLiteral("baselineStatus")).toString(),
+                       node.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 位置修正/坐标变换/距离族：真值、非有限参数守卫、失败清输出与原因。
+void NodeExecuteSmokeTest::positionTransformAndDistanceFiniteGuards()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 1) 位置修正：90° 旋转真值，原始 NaN 参数守卫，失败清输出
+    {
+        PositionCorrectNode node;
+        node.init();
+        node.setInputData(0, makeImage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(90))));
+        node.setParam(QStringLiteral("srcX"), 100.0);
+        node.setParam(QStringLiteral("srcY"), 100.0);
+        node.setParam(QStringLiteral("angle"), 90.0);
+        node.setParam(QStringLiteral("scale"), 1.0);
+        node.setParam(QStringLiteral("offsetX"), 0.0);
+        node.setParam(QStringLiteral("offsetY"), 0.0);
+        check(node.execute(), QStringLiteral("位置修正：合法参数应成功"));
+        const auto ptObj = node.getOutputData(1);
+        const QPointF pt = ptObj ? ptObj->getPoint() : QPointF(1e9, 1e9);
+        check(ptObj && qAbs(pt.x() + 100.0) < 1e-6 && qAbs(pt.y() - 100.0) < 1e-6
+                  && node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("correctNote")).toString().isEmpty(),
+              QStringLiteral("位置修正：90° 旋转应为 (-100,100)，实际=(%1,%2)")
+                  .arg(pt.x()).arg(pt.y()));
+        RawParamAccessNode<PositionCorrectNode> raw;
+        raw.init();
+        raw.setRawInputImage(makeImage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(90))));
+        raw.setRawParam(QStringLiteral("srcX"), 100.0);
+        raw.setRawParam(QStringLiteral("srcY"), 100.0);
+        raw.setRawParam(QStringLiteral("srcX"), std::numeric_limits<double>::quiet_NaN());
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("correctNote")).toString().contains(
+                  QStringLiteral("有限数"))
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getOutputData(1).isNull() && raw.getOutputData(2).isNull(),
+              QStringLiteral("位置修正：NaN 参数必须失败清输出，原因=%1")
+                  .arg(raw.getParam(QStringLiteral("correctNote")).toString()));
+    }
+
+    // 2) 坐标系变换：仿射真值、Inf 矩阵守卫、失败清输出
+    {
+        CoordinateTransformNode node;
+        node.init();
+        node.setInputData(0, makeImage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(90))));
+        node.setParam(QStringLiteral("x"), 4.0);
+        node.setParam(QStringLiteral("y"), 6.0);
+        node.setParam(QStringLiteral("m11"), 2.0);
+        node.setParam(QStringLiteral("m12"), 0.0);
+        node.setParam(QStringLiteral("m13"), 10.0);
+        node.setParam(QStringLiteral("m21"), 0.0);
+        node.setParam(QStringLiteral("m22"), 3.0);
+        node.setParam(QStringLiteral("m23"), -5.0);
+        check(node.execute(), QStringLiteral("坐标系变换：合法参数应成功"));
+        const auto ptObj = node.getOutputData(1);
+        const QPointF pt = ptObj ? ptObj->getPoint() : QPointF(1e9, 1e9);
+        check(ptObj && qAbs(pt.x() - 18.0) < 1e-6 && qAbs(pt.y() - 13.0) < 1e-6
+                  && node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("transformNote")).toString().isEmpty(),
+              QStringLiteral("坐标系变换：应为 (18,13)，实际=(%1,%2)")
+                  .arg(pt.x()).arg(pt.y()));
+        RawParamAccessNode<CoordinateTransformNode> raw;
+        raw.init();
+        raw.setRawInputImage(makeImage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(90))));
+        raw.setRawParam(QStringLiteral("x"), 4.0);
+        raw.setRawParam(QStringLiteral("y"), 6.0);
+        raw.setRawParam(QStringLiteral("m11"), std::numeric_limits<double>::infinity());
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("transformNote")).toString().contains(
+                  QStringLiteral("有限数"))
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getOutputData(1).isNull() && raw.getOutputData(2).isNull(),
+              QStringLiteral("坐标系变换：Inf 矩阵参数必须失败清输出，原因=%1")
+                  .arg(raw.getParam(QStringLiteral("transformNote")).toString()));
+    }
+
+    // 3) 距离节点：显式两点真值 50、4 通道原因、NaN 坐标守卫与失败清读数/输出
+    {
+        DistanceNode node;
+        node.init();
+        node.setInputData(0, makeImage(cv::Mat(32, 32, CV_8UC1, cv::Scalar(80))));
+        node.setParam(QStringLiteral("useImageDiag"), false);
+        node.setParam(QStringLiteral("row1"), 0.0);
+        node.setParam(QStringLiteral("col1"), 0.0);
+        node.setParam(QStringLiteral("row2"), 30.0);
+        node.setParam(QStringLiteral("col2"), 40.0);
+        check(node.execute()
+                  && qAbs(node.getParam(QStringLiteral("distancePixel")).toDouble() - 50.0) < 1e-9
+                  && node.getOutputData(1)
+                  && qAbs(node.getOutputData(1)->getData().toDouble() - 50.0) < 1e-9,
+              QStringLiteral("距离节点：两点 (0,0)-(30,40) 应为 50，实际=%1")
+                  .arg(node.getParam(QStringLiteral("distancePixel")).toDouble()));
+        RawParamAccessNode<DistanceNode> raw;
+        raw.init();
+        raw.setRawInputImage(makeImage(cv::Mat(32, 32, CV_8UC1, cv::Scalar(80))));
+        raw.setRawParam(QStringLiteral("useImageDiag"), false);
+        raw.setRawParam(QStringLiteral("row1"), 0.0);
+        raw.setRawParam(QStringLiteral("col1"), 0.0);
+        raw.setRawParam(QStringLiteral("row2"), 30.0);
+        raw.setRawParam(QStringLiteral("col2"), 40.0);
+        raw.run(false);
+        check(qAbs(raw.getParam(QStringLiteral("distancePixel")).toDouble() - 50.0) < 1e-9
+                  && raw.getOutputData(1),
+              QStringLiteral("距离节点：直接 run 显式两点真值应为 50"));
+        raw.setRawParam(QStringLiteral("row2"), std::numeric_limits<double>::quiet_NaN());
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("有限数"))
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && qAbs(raw.getParam(QStringLiteral("distancePixel")).toDouble()) < 1e-9
+                  && raw.getOutputData(0).isNull() && raw.getOutputData(1).isNull(),
+              QStringLiteral("距离节点：NaN 坐标必须失败清读数/输出，原因=%1")
+                  .arg(raw.getParam(QStringLiteral("lastError")).toString()));
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(30 + i * 20))));
+        check(merge.execute(), QStringLiteral("距离节点：4 通道测试图合成失败"));
+        node.setInputData(0, merge.getOutputData(0));
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("通道"))
+                  && qAbs(node.getParam(QStringLiteral("distancePixel")).toDouble()) < 1e-9
+                  && !node.getOutputData(0) && !node.getOutputData(1),
+              QStringLiteral("距离节点：空矩阵/4 通道必须失败并清读数/输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
 }
 
 QTEST_MAIN(NodeExecuteSmokeTest)

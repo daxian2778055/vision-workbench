@@ -111,16 +111,28 @@ void AnomalyDetectNode::run(bool)
         m_params[QStringLiteral("anomalyArea")] = 0.0;
         m_params[QStringLiteral("scoreMax")] = 0.0;
         m_params[QStringLiteral("scoreMean")] = 0.0;
+        m_params[QStringLiteral("sampleCount")] = 0;
         m_params[QStringLiteral("trainStatus")] = QString();
         m_params[QStringLiteral("baselineStatus")] = QString();
+        m_params[QStringLiteral("alignApplied")] = false;
+        m_params[QStringLiteral("alignDx")] = 0.0;
+        m_params[QStringLiteral("alignDy")] = 0.0;
+        m_params[QStringLiteral("alignAngle")] = 0.0;
+        m_params[QStringLiteral("alignResponse")] = 0.0;
+        m_params[QStringLiteral("lastError")] = QString();
+        setResultNg(false);
 
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("异常检测：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat gray = OpencvUtil::himageToMat(input);
         if (gray.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "异常检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -158,7 +170,9 @@ void AnomalyDetectNode::run(bool)
                 if (!loaded) {
                     m_params["moduleStatus"] = false;
                     m_params[QStringLiteral("baselineStatus")] = err;
-                    m_outputImage = m_inputImage;
+                    m_params[QStringLiteral("lastError")] =
+                        QStringLiteral("异常检测：基线加载失败（%1）")
+                            .arg(err.isEmpty() ? path : err);
                     setOutputData(1, QSharedPointer<DataObject>());
                     return;
                 }
@@ -189,7 +203,10 @@ void AnomalyDetectNode::run(bool)
             m_params["moduleStatus"] = false;
             if (!modelError.isEmpty())
                 m_params[QStringLiteral("baselineStatus")] = modelError;
-            m_outputImage = m_inputImage;
+            const QString why = !modelError.isEmpty() ? modelError : status;
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("异常检测：未获得有效异常分数（%1）")
+                    .arg(why.isEmpty() ? QStringLiteral("基线未建立或模型加载失败") : why);
             setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
@@ -295,11 +312,19 @@ void AnomalyDetectNode::run(bool)
         setOutputData(1, obj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "AnomalyDetectNode error:" << e.what();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("异常检测失败：") + QString::fromUtf8(e.what());
         m_params["moduleStatus"] = false;
+        setResultNg(false);
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("异常检测失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
+        setResultNg(false);
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

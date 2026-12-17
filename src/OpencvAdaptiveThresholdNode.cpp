@@ -31,15 +31,19 @@ void OpencvAdaptiveThresholdNode::init()
 void OpencvAdaptiveThresholdNode::run(bool /*autoSwitch*/)
 {
     try {
+        // 每轮先清空上一轮结果字段/端口，失败时不得残留旧像素数。
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+        setOutputData(2, QSharedPointer<DataObject>());
+        m_params[QStringLiteral("foregroundPixels")] = 0;
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
-                QStringLiteral("自适应阈值：输入图像无法转换为 OpenCV 矩阵");
+                QStringLiteral("自适应阈值：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -49,6 +53,13 @@ void OpencvAdaptiveThresholdNode::run(bool /*autoSwitch*/)
             QString depthWhy;
             if (!OpencvUtil::requireGray8(mat, &depthWhy))
                 throw std::runtime_error(depthWhy.toStdString());
+        }
+        if (mat.channels() != 1 && mat.channels() != 3) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("自适应阈值：仅支持单通道或三通道图像（当前 %1 通道）")
+                    .arg(mat.channels());
+            m_params["moduleStatus"] = false;
+            return;
         }
         if (mat.channels() == 3) {
             cv::cvtColor(mat, mat, cv::COLOR_BGR2GRAY);
