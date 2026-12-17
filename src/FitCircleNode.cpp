@@ -5,6 +5,7 @@
 #include <QLabel>
 #include <QSpinBox>
 #include <QSignalBlocker>
+#include <cmath>
 
 using namespace HalconCpp;
 
@@ -30,7 +31,11 @@ void FitCircleNode::run(bool /*autoSwitch*/)
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆拟合：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
 
@@ -90,7 +95,9 @@ void FitCircleNode::run(bool /*autoSwitch*/)
             FitCircleContourXld(contour, "algebraic", -1, 0, 0, 3, 2,
                               &row, &col, &radius, &startPhi, &endPhi, &pointOrder);
 
-            if (radius.Length() > 0 && radius[0].D() > 0) {
+            if (radius.Length() > 0 && row.Length() > 0 && col.Length() > 0
+                && std::isfinite(row[0].D()) && std::isfinite(col[0].D())
+                && std::isfinite(radius[0].D()) && radius[0].D() > 0) {
                 // 加回 ROI 偏移：圆心对外始终是整图坐标；半径不受平移影响，原样带出
                 const double fitRow = row[0].D() + roiOffsetRow;
                 const double fitCol = col[0].D() + roiOffsetCol;
@@ -123,6 +130,8 @@ void FitCircleNode::run(bool /*autoSwitch*/)
             // 随后无条件 moduleStatus=true——测量端口为空却绿灯，正是"静默绿灯"族。
             m_outputImage = gray;
             measurementOk = false;
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆拟合：圆参数拟合失败");
         }
 
         HalconCpp::HImage output(m_outputImage);
@@ -135,11 +144,19 @@ void FitCircleNode::run(bool /*autoSwitch*/)
         // 测量端口，两种都是静默绿灯（S-1 产出守卫拦不住）。异常路径已由 measurementOk
         // 覆盖，这里再加"有结果"这条，把整族收掉。
         const bool haveMeasurement = !getOutputData(1).isNull();
+        if (measurementOk && !haveMeasurement) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆拟合未找到满足条件的轮廓");
+        }
         m_params["moduleStatus"] = measurementOk && haveMeasurement;
     } catch (const HException &e) {
         VFP_DEBUG << "FitCircleNode error:" << e.ErrorMessage().TextA();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("圆拟合执行异常：%1")
+                .arg(QString::fromStdString(e.ErrorMessage().Text()));
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

@@ -1,4 +1,5 @@
 #include "PointCircleDistanceNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "Port.h"
 #include <cmath>
@@ -27,11 +28,26 @@ void PointCircleDistanceNode::init()
 void PointCircleDistanceNode::run(bool)
 {
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("点圆距离：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         const double pr = pv(QStringLiteral("pRow"), 100), pc = pv(QStringLiteral("pCol"), 100);
         const double cr = pv(QStringLiteral("cRow"), 150), cc = pv(QStringLiteral("cCol"), 150);
         const double rad = pv(QStringLiteral("radius"), 40);
+        if (!std::isfinite(rad) || !(rad > 0.0)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("点圆距离：圆半径必须大于 0（当前 %1）").arg(rad);
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
 
         const double d = std::sqrt((pr - cr) * (pr - cr) + (pc - cc) * (pc - cc));
         const double dist = std::fabs(d - rad);
@@ -49,7 +65,15 @@ void PointCircleDistanceNode::run(bool)
         setOutputData(1, resObj);
 
         m_outputImage = m_inputImage;
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("点圆距离计算异常：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
     }

@@ -1,4 +1,5 @@
 #include "DistanceMeasureNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "Port.h"
 #include <cmath>
@@ -31,13 +32,28 @@ void DistanceMeasureNode::init()
 void DistanceMeasureNode::run(bool)
 {
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("两点距离：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         const double r1 = pv(QStringLiteral("p1Row"), 100);
         const double c1 = pv(QStringLiteral("p1Col"), 100);
         const double r2 = pv(QStringLiteral("p2Row"), 200);
         const double c2 = pv(QStringLiteral("p2Col"), 200);
         const double dist = std::hypot(r2 - r1, c2 - c1);
+        if (!(dist > 0.0)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("两点距离：两个测量点重合，角度无定义");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
 
         // 官方角度：两点连线与水平线的夹角，顺时针为正（图像 y 向下，
         // atan2(dy,dx) 正值即视觉顺时针，与 LineCircleMeasureNode::lineAngle 同口径）。
@@ -64,10 +80,25 @@ void DistanceMeasureNode::run(bool)
         setOutputData(1, resObj);
 
         m_outputImage = m_inputImage;
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("两点距离计算异常：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
     }
+}
+
+bool DistanceMeasureNode::process()
+{
+    // 失败/早退轮不得把上一轮角度留在结果表里
+    m_params[QStringLiteral("lineAngle")] = 0.0;
+    return HalconNode::process();
 }
 
 QVector<NodeResultField> DistanceMeasureNode::resultDisplayFields() const

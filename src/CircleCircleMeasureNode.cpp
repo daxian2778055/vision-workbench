@@ -31,6 +31,11 @@ bool circleFromMeasure(const QSharedPointer<DataObject> &data, const QString &la
                       .arg(label, measure.type.isEmpty() ? QStringLiteral("空") : measure.type);
         return false;
     }
+    if (!std::isfinite(measure.point1.x()) || !std::isfinite(measure.point1.y())
+        || !std::isfinite(measure.value)) {
+        *reason = QStringLiteral("%1的订阅结果坐标或半径含非有限值").arg(label);
+        return false;
+    }
     circle->center = measure.point1;
     circle->radius = measure.value;
     if (!(circle->radius > 0.0)) {
@@ -166,14 +171,14 @@ void CircleCircleMeasureNode::run(bool /*autoSwitch*/)
             circle2.radius = pv(QStringLiteral("drawCircle2Radius"), 80.0);
         }
 
-        if (!(circle1.radius > 0.0)) {
+        if (!std::isfinite(circle1.radius) || !(circle1.radius > 0.0)) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("圆1半径必须大于 0（当前 %1）").arg(circle1.radius);
             m_params[QStringLiteral("moduleStatus")] = false;
             setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
-        if (!(circle2.radius > 0.0)) {
+        if (!std::isfinite(circle2.radius) || !(circle2.radius > 0.0)) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("圆2半径必须大于 0（当前 %1）").arg(circle2.radius);
             m_params[QStringLiteral("moduleStatus")] = false;

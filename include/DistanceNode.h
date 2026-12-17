@@ -10,6 +10,7 @@ public:
     explicit DistanceNode(QObject *parent = nullptr);
 
     void init() override;
+    bool process() override;
     void run(bool autoSwitch = true) override;
     QWidget *createParamPanel() override;
     void updateParamPanel(QWidget *panel) override;

@@ -52,6 +52,11 @@ bool lineFromMeasure(const QSharedPointer<DataObject> &data, const QString &line
                                                              : measure.type);
         return false;
     }
+    if (!std::isfinite(measure.point1.x()) || !std::isfinite(measure.point1.y())
+        || !std::isfinite(measure.point2.x()) || !std::isfinite(measure.point2.y())) {
+        *reason = QStringLiteral("%1的端点坐标含非有限值").arg(lineLabel);
+        return false;
+    }
     Line2D candidate;
     candidate.a = measure.point1;
     candidate.b = measure.point2;

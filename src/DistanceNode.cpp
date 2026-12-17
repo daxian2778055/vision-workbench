@@ -1,4 +1,5 @@
 #include "DistanceNode.h"
+#include "NodeResultFields.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <QVBoxLayout>
@@ -37,10 +38,20 @@ void DistanceNode::init()
 void DistanceNode::run(bool /*autoSwitch*/)
 {
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("距离节点：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
         cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (src.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("距离节点：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
 
@@ -63,9 +74,25 @@ void DistanceNode::run(bool /*autoSwitch*/)
         auto distObj = QSharedPointer<DataObject>::create();
         distObj->setValue(dist);
         setOutputData(1, distObj);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("距离节点执行异常：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
+}
+
+bool DistanceNode::process()
+{
+    // 失败/早退轮不得把上一轮距离留在结果字段里
+    m_params[QStringLiteral("distancePixel")] = 0.0;
+    return HalconNode::process();
 }
 
 QWidget *DistanceNode::createParamPanel()

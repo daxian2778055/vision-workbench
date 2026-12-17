@@ -32,7 +32,11 @@ void FitLineNode::run(bool /*autoSwitch*/)
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("直线拟合：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
 
@@ -99,7 +103,10 @@ void FitLineNode::run(bool /*autoSwitch*/)
                             &rowBegin, &colBegin, &rowEnd, &colEnd,
                             &nr, &nc, &dist);
 
-            if (rowBegin.Length() > 0) {
+            if (rowBegin.Length() > 0 && colBegin.Length() > 0
+                && rowEnd.Length() > 0 && colEnd.Length() > 0
+                && std::isfinite(rowBegin[0].D()) && std::isfinite(colBegin[0].D())
+                && std::isfinite(rowEnd[0].D()) && std::isfinite(colEnd[0].D())) {
                 // 两个端点都加回 ROI 偏移：对外始终是整图坐标。
                 // 角度写成两平移后端点之差——与原始表达式数值完全一致（平移相互抵消）。
                 const double r1 = rowBegin[0].D() + roiOffsetRow;
@@ -137,6 +144,8 @@ void FitLineNode::run(bool /*autoSwitch*/)
             // 随后无条件 moduleStatus=true——测量端口为空却绿灯，正是"静默绿灯"族。
             m_outputImage = gray;
             measurementOk = false;
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("直线拟合：轮廓参数拟合失败");
         }
 
         HalconCpp::HImage output(m_outputImage);
@@ -149,11 +158,19 @@ void FitLineNode::run(bool /*autoSwitch*/)
         // 测量端口，两种都是静默绿灯（S-1 产出守卫拦不住）。异常路径已由 measurementOk
         // 覆盖，这里再加"有结果"这条，把整族收掉。
         const bool haveMeasurement = !getOutputData(1).isNull();
+        if (measurementOk && !haveMeasurement) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("直线拟合未找到满足条件的轮廓");
+        }
         m_params["moduleStatus"] = measurementOk && haveMeasurement;
     } catch (const HException &e) {
         VFP_DEBUG << "FitLineNode error:" << e.ErrorMessage().TextA();
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("直线拟合执行异常：%1")
+                .arg(QString::fromStdString(e.ErrorMessage().Text()));
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

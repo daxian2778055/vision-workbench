@@ -56,6 +56,18 @@
 #include "FlowExecutor.h"    // r19 P1-1：落库失败兜底（spillBatchToDisk）的腿
 #include "RecordNode.h"
 #include "ProtocolParseNode.h"
+#include "PointLineDistanceNode.h"
+#include "PointCircleDistanceNode.h"
+#include "DistanceMeasureNode.h"
+#include "DistanceNode.h"
+#include "AngleMeasureNode.h"
+#include "CaliperMeasureNode.h"
+#include "LineLineMeasureNode.h"
+#include "LineCircleMeasureNode.h"
+#include "CircleCircleMeasureNode.h"
+#include "FitLineNode.h"
+#include "FitCircleNode.h"
+#include "OpencvFitLineNode.h"
 #include <QDateTime>
 #include <QTemporaryDir>
 #include <QLabel>
@@ -67,6 +79,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -1301,6 +1314,7 @@ private slots:
     void dataObjectInfersStringType();
     void logicFamilyChainHasIndependentTruthAndFailurePaths();
     void preprocessFamilyFailuresAndChain();
+    void measurementFamilyFailuresAndChain();
 
 private:
     /// 「数据记录」算子落库用的临时库目录（与生产 data/visionflow.db 隔离）。
@@ -1819,6 +1833,361 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
 
     QVERIFY2(failures.isEmpty(),
              qPrintable(QStringLiteral("预处理族契约失败 %1 项：\n%2")
+                            .arg(failures.size())
+                            .arg(failures.join(QStringLiteral("\n")))));
+}
+
+// OP-054 测量/几何族纵切：退化几何与非有限订阅数据必须显式失败并给原因、
+// 早退/失败轮不得把上一轮读数留在结果字段、无结果不得发布 Measure/XLD、
+// 合法几何的独立真值、参数序列化往返与跨节点组合链。
+void NodeExecuteSmokeTest::measurementFamilyFailuresAndChain()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeMeasure = [](const QString &type, const QPointF &p1, const QPointF &p2,
+                          double value) {
+        MeasureResult measure;
+        measure.type = type;
+        measure.valid = true;
+        measure.value = value;
+        measure.point1 = p1;
+        measure.point2 = p2;
+        auto data = QSharedPointer<DataObject>::create();
+        data->setMeasureResult(measure);
+        return data;
+    };
+    auto numberArray = [](const QVector<double> &values) {
+        return QSharedPointer<DataObject>::create(DataObject::DataType::Array,
+                                                  QVariant::fromValue(values));
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+    const auto image = makeImage(cv::Mat(64, 64, CV_8UC1, cv::Scalar(128)));
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // 1) 退化几何：不得把端点距离/零半径当成成功测量
+    {
+        PointLineDistanceNode node;
+        node.init();
+        node.setInputData(0, image);
+        node.setParam(QStringLiteral("lRow2"), 50.0);
+        node.setParam(QStringLiteral("lCol2"), 50.0);
+        check(!node.execute(), QStringLiteral("点线距离：直线两端点重合必须失败"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("点线距离：退化直线必须写 lastError"));
+        check(!node.getOutputData(1), QStringLiteral("点线距离：失败轮不得发布结果"));
+    }
+    {
+        PointCircleDistanceNode node;
+        node.init();
+        node.setInputData(0, image);
+        node.setParam(QStringLiteral("radius"), 0.0);
+        check(!node.execute(), QStringLiteral("点圆距离：半径 0 必须失败"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("点圆距离：半径 0 必须写 lastError"));
+        check(!node.getOutputData(1), QStringLiteral("点圆距离：失败轮不得发布结果"));
+    }
+    {
+        DistanceMeasureNode node;
+        node.init();
+        node.setInputData(0, image);
+        node.setParam(QStringLiteral("p2Row"), 100.0);
+        node.setParam(QStringLiteral("p2Col"), 100.0);
+        check(!node.execute(), QStringLiteral("两点距离：两点重合时角度无定义，必须失败"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("两点距离：重合点必须写 lastError"));
+        check(!node.getOutputData(1), QStringLiteral("两点距离：失败轮不得发布结果"));
+    }
+
+    // 2) 失败/早退轮不得残留上一轮读数
+    {
+        DistanceMeasureNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(node.execute(), QStringLiteral("两点距离：合法两点必须成功"));
+        check(qAbs(node.getParam(QStringLiteral("lineAngle")).toDouble() - 45.0) < 1e-9,
+              QStringLiteral("两点距离：45° 真值不符，实际=%1")
+                  .arg(node.getParam(QStringLiteral("lineAngle")).toDouble()));
+        // 下一轮没有图像：基类在 run() 之前判失败，结果字段只能靠 process() 复位
+        node.setInputData(0, QSharedPointer<DataObject>());
+        check(!node.execute(), QStringLiteral("两点距离：缺图轮必须失败"));
+        check(node.getParam(QStringLiteral("lineAngle")).toDouble() == 0.0,
+              QStringLiteral("两点距离：失败轮残留上一轮角度=%1")
+                  .arg(node.getParam(QStringLiteral("lineAngle")).toDouble()));
+    }
+    {
+        DistanceNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(node.execute(), QStringLiteral("距离：合法图像必须成功"));
+        check(node.getParam(QStringLiteral("distancePixel")).toDouble() > 0.0,
+              QStringLiteral("距离：成功轮应写像素距离"));
+        ChannelMergeNode merge;
+        merge.init();
+        merge.setInputData(0, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(50))));
+        merge.setInputData(1, makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(60))));
+        check(merge.execute(), QStringLiteral("距离：2 通道合成图应成功"));
+        node.setInputData(0, merge.getOutputData(0));
+        check(!node.execute(), QStringLiteral("距离：2 通道图无法转换为矩阵必须失败"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("距离：转换失败必须写 lastError"));
+        check(node.getParam(QStringLiteral("distancePixel")).toDouble() == 0.0,
+              QStringLiteral("距离：失败轮残留上一轮像素距离=%1")
+                  .arg(node.getParam(QStringLiteral("distancePixel")).toDouble()));
+        check(!node.getOutputData(1), QStringLiteral("距离：失败轮不得发布结果"));
+    }
+    // 直接调 run()（无图像早退路径）：不得安静返回
+    {
+        PointLineDistanceNode node;
+        node.init();
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("点线距离：无图像早退必须判红"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("点线距离：无图像早退必须写 lastError"));
+        check(!node.getOutputData(1), QStringLiteral("点线距离：早退不得发布结果"));
+
+        DistanceMeasureNode node2;
+        node2.init();
+        node2.run(false);
+        check(!node2.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("两点距离：无图像早退必须判红"));
+        check(!node2.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("两点距离：无图像早退必须写 lastError"));
+    }
+
+    // 3) 无测量结果：不得发布 0 值成功结果，必须判红并给原因
+    {
+        AngleMeasureNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(!node.execute(), QStringLiteral("角度测量：无边缘必须失败，不得发布 0° 成功结果"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("角度测量：失败必须写 lastError"));
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("角度测量：失败轮 moduleStatus 必须为 false"));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("角度测量：失败轮不得发布 Measure/XLD"));
+    }
+    {
+        CaliperMeasureNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(!node.execute(), QStringLiteral("卡尺测量：无边缘点必须失败，不得发布 0 点成功结果"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("卡尺测量：失败必须写 lastError"));
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("卡尺测量：失败轮 moduleStatus 必须为 false"));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("卡尺测量：失败轮不得发布 Measure/XLD"));
+    }
+    {
+        FitLineNode node;
+        node.init();
+        node.setParam(QStringLiteral("minGray"), 200);
+        node.setParam(QStringLiteral("maxGray"), 255);
+        node.setInputData(0, image);
+        check(!node.execute(), QStringLiteral("直线拟合：无轮廓必须失败"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("直线拟合：失败必须写 lastError"));
+        check(!node.getOutputData(1), QStringLiteral("直线拟合：失败轮不得发布测量结果"));
+    }
+    {
+        FitCircleNode node;
+        node.init();
+        node.setParam(QStringLiteral("minGray"), 200);
+        node.setParam(QStringLiteral("maxGray"), 255);
+        node.setInputData(0, image);
+        check(!node.execute(), QStringLiteral("圆拟合：无轮廓必须失败"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+              QStringLiteral("圆拟合：失败必须写 lastError"));
+        check(!node.getOutputData(1), QStringLiteral("圆拟合：失败轮不得发布测量结果"));
+    }
+
+    // 4) 订阅到非有限几何：NaN/Inf 不得穿过端点/半径校验
+    {
+        LineLineMeasureNode node;
+        node.init();
+        node.setParam(QStringLiteral("sourceMode"), 0);
+        node.setInputData(LineLineMeasureNode::kLine1Slot,
+                          makeMeasure(QStringLiteral("line"), QPointF(nan, 0), QPointF(100, 0), 0));
+        node.setInputData(LineLineMeasureNode::kLine2Slot,
+                          makeMeasure(QStringLiteral("line"), QPointF(0, 50), QPointF(100, 50), 0));
+        node.setInputBinding(LineLineMeasureNode::kLine1Slot, 42, 0);
+        node.setInputBinding(LineLineMeasureNode::kLine2Slot, 42, 0);
+        check(!node.execute(), QStringLiteral("线线测量：非有限端点必须失败"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("非有限")),
+              QStringLiteral("线线测量：非有限端点原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+    {
+        LineCircleMeasureNode node;
+        node.init();
+        node.setParam(QStringLiteral("sourceMode"), 0);
+        node.setInputData(LineCircleMeasureNode::kLineSlot,
+                          makeMeasure(QStringLiteral("line"), QPointF(0, 0), QPointF(100, 0), 0));
+        node.setInputData(LineCircleMeasureNode::kCircleSlot,
+                          makeMeasure(QStringLiteral("circle"), QPointF(50, 30), QPointF(), inf));
+        node.setInputBinding(LineCircleMeasureNode::kLineSlot, 42, 0);
+        node.setInputBinding(LineCircleMeasureNode::kCircleSlot, 43, 0);
+        check(!node.execute(), QStringLiteral("线圆测量：无限大半径必须失败"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("非有限")),
+              QStringLiteral("线圆测量：非有限半径原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+
+        LineCircleMeasureNode lineNode;
+        lineNode.init();
+        lineNode.setParam(QStringLiteral("sourceMode"), 0);
+        lineNode.setInputData(LineCircleMeasureNode::kLineSlot,
+                              makeMeasure(QStringLiteral("line"), QPointF(0, 0),
+                                          QPointF(nan, 0), 0));
+        lineNode.setInputData(LineCircleMeasureNode::kCircleSlot,
+                              makeMeasure(QStringLiteral("circle"), QPointF(50, 30),
+                                          QPointF(), 50));
+        lineNode.setInputBinding(LineCircleMeasureNode::kLineSlot, 42, 0);
+        lineNode.setInputBinding(LineCircleMeasureNode::kCircleSlot, 43, 0);
+        check(!lineNode.execute(), QStringLiteral("线圆测量：非有限直线端点必须失败"));
+        check(lineNode.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("非有限")),
+              QStringLiteral("线圆测量：非有限直线端点原因不可读=%1")
+                  .arg(lineNode.getParam(QStringLiteral("lastError")).toString()));
+    }
+    {
+        CircleCircleMeasureNode node;
+        node.init();
+        node.setParam(QStringLiteral("sourceMode"), 0);
+        node.setInputData(CircleCircleMeasureNode::kCircle1Slot,
+                          makeMeasure(QStringLiteral("circle"), QPointF(nan, 150), QPointF(), 80));
+        node.setInputData(CircleCircleMeasureNode::kCircle2Slot,
+                          makeMeasure(QStringLiteral("circle"), QPointF(260, 150), QPointF(), 80));
+        node.setInputBinding(CircleCircleMeasureNode::kCircle1Slot, 42, 0);
+        node.setInputBinding(CircleCircleMeasureNode::kCircle2Slot, 43, 0);
+        check(!node.execute(), QStringLiteral("圆圆测量：非有限圆心必须失败"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("非有限")),
+              QStringLiteral("圆圆测量：非有限圆心原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 5) 合法几何独立真值（不是"跑成功就算对"）
+    {
+        PointLineDistanceNode node;
+        node.init();
+        node.setInputData(0, image);
+        node.setParam(QStringLiteral("lRow1"), 50.0);
+        node.setParam(QStringLiteral("lCol1"), 50.0);
+        node.setParam(QStringLiteral("lRow2"), 50.0);
+        node.setParam(QStringLiteral("lCol2"), 150.0);
+        node.setParam(QStringLiteral("pRow"), 100.0);
+        node.setParam(QStringLiteral("pCol"), 100.0);
+        check(node.execute(), QStringLiteral("点线距离：合法直线应成功"));
+        const auto out = node.getOutputData(1);
+        check(out && out->hasMeasureResult(), QStringLiteral("点线距离：成功轮应发布测量结果"));
+        if (out && out->hasMeasureResult()) {
+            check(qAbs(out->getMeasureResult().value - 50.0) < 1e-9,
+                  QStringLiteral("点线距离：点到 y=50 直线真值 50，实际=%1")
+                      .arg(out->getMeasureResult().value));
+        }
+    }
+    {
+        PointCircleDistanceNode node;
+        node.init();
+        node.setInputData(0, image);
+        node.setParam(QStringLiteral("pRow"), 100.0);
+        node.setParam(QStringLiteral("pCol"), 100.0);
+        node.setParam(QStringLiteral("cRow"), 150.0);
+        node.setParam(QStringLiteral("cCol"), 150.0);
+        node.setParam(QStringLiteral("radius"), 40.0);
+        check(node.execute(), QStringLiteral("点圆距离：合法圆应成功"));
+        const auto out = node.getOutputData(1);
+        check(out && out->hasMeasureResult(), QStringLiteral("点圆距离：成功轮应发布测量结果"));
+        if (out && out->hasMeasureResult()) {
+            const double expected = std::sqrt(5000.0) - 40.0;
+            check(qAbs(out->getMeasureResult().value - expected) < 1e-9,
+                  QStringLiteral("点圆距离：真值 %1，实际=%2")
+                      .arg(expected).arg(out->getMeasureResult().value));
+        }
+    }
+    {
+        DistanceNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(node.execute(), QStringLiteral("距离：64x64 对角线应成功"));
+        check(qAbs(node.getParam(QStringLiteral("distancePixel")).toDouble()
+                   - std::hypot(32.0, 32.0)) < 1e-9,
+              QStringLiteral("距离：图像对角两点真值 %1，实际=%2")
+                  .arg(std::hypot(32.0, 32.0))
+                  .arg(node.getParam(QStringLiteral("distancePixel")).toDouble()));
+    }
+
+    // 6) 参数序列化往返：恢复后配置与结果一致
+    {
+        DistanceMeasureNode node;
+        node.init();
+        node.setParam(QStringLiteral("p1Row"), 10.0);
+        node.setParam(QStringLiteral("p1Col"), 20.0);
+        node.setParam(QStringLiteral("p2Row"), 110.0);
+        node.setParam(QStringLiteral("p2Col"), 120.0);
+        DistanceMeasureNode reloaded;
+        reloaded.init();
+        reloaded.fromJson(node.toJson());
+        check(reloaded.getParam(QStringLiteral("p2Row")).toDouble() == 110.0
+                  && reloaded.getParam(QStringLiteral("p2Col")).toDouble() == 120.0,
+              QStringLiteral("两点距离：序列化往返参数不一致"));
+        reloaded.setInputData(0, image);
+        check(reloaded.execute(), QStringLiteral("两点距离：往返后应可执行"));
+        check(qAbs(reloaded.getParam(QStringLiteral("lineAngle")).toDouble() - 45.0) < 1e-9,
+              QStringLiteral("两点距离：往返后角度真值不符"));
+    }
+
+    // 7) 组合链：直线拟合(订阅坐标) → 线圆测量，独立真值距离 80
+    {
+        OpencvFitLineNode fit;
+        fit.init();
+        fit.setParam(QStringLiteral("minPoints"), 5);
+        fit.setParam(QStringLiteral("inputMode"), 1);   // 按坐标
+        QVector<double> xs;
+        QVector<double> ys;
+        for (int i = 0; i < 40; ++i) {
+            xs.append(i * 2.0);
+            ys.append(100.0);   // 水平直线 y=100
+        }
+        fit.setInputData(OpencvFitLineNode::kPointXSlot, numberArray(xs));
+        fit.setInputData(OpencvFitLineNode::kPointYSlot, numberArray(ys));
+        fit.setInputBinding(OpencvFitLineNode::kPointXSlot, 42, 0);
+        fit.setInputBinding(OpencvFitLineNode::kPointYSlot, 42, 0);
+        check(fit.execute(), QStringLiteral("组合链：坐标订阅直线拟合应成功"));
+        const auto fitOut = fit.getOutputData(0);
+        check(fitOut && fitOut->hasMeasureResult(),
+              QStringLiteral("组合链：直线拟合应发布 line 结果"));
+        if (fitOut && fitOut->hasMeasureResult()) {
+            LineCircleMeasureNode node;
+            node.init();
+            node.setParam(QStringLiteral("sourceMode"), 0);
+            node.setInputData(LineCircleMeasureNode::kLineSlot, fitOut);
+            node.setInputData(LineCircleMeasureNode::kCircleSlot,
+                              makeMeasure(QStringLiteral("circle"), QPointF(200, 180),
+                                          QPointF(), 60));
+            node.setInputBinding(LineCircleMeasureNode::kLineSlot, 42, 0);
+            node.setInputBinding(LineCircleMeasureNode::kCircleSlot, 43, 0);
+            check(node.execute(), QStringLiteral("组合链：线圆测量应成功"));
+            check(qAbs(node.getParam(QStringLiteral("distance")).toDouble() - 80.0) < 1e-6,
+                  QStringLiteral("组合链：圆心(200,180) 到 y=100 直线真值 80，实际=%1")
+                      .arg(node.getParam(QStringLiteral("distance")).toDouble()));
+        }
+    }
+
+    QVERIFY2(failures.isEmpty(),
+             qPrintable(QStringLiteral("测量/几何族契约失败 %1 项：\n%2")
                             .arg(failures.size())
                             .arg(failures.join(QStringLiteral("\n")))));
 }

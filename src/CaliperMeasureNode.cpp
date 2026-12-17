@@ -4,6 +4,7 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QLabel>
+#include <cmath>
 
 using namespace HalconCpp;
 
@@ -47,7 +48,15 @@ void CaliperMeasureNode::init()
 void CaliperMeasureNode::run(bool)
 {
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("卡尺测量：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         const double r1 = pv(QStringLiteral("row1"), 100);
         const double c1 = pv(QStringLiteral("col1"), 100);
@@ -83,17 +92,36 @@ void CaliperMeasureNode::run(bool)
         GetMetrologyObjectMeasures(&measuresContours, handle, index, "all", &row, &col);
         HTuple n;
         TupleLength(row, &n);
+        if (n.I() <= 0) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("卡尺测量未检测到任何边缘点");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
+        const int edgeCount = int(n.I());
+        for (int i = 0; i < edgeCount; ++i) {
+            if (!std::isfinite(row[i].D()) || !std::isfinite(col[i].D())) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("卡尺测量返回的边缘点坐标不是有限数");
+                m_params[QStringLiteral("moduleStatus")] = false;
+                m_outputImage.Clear();
+                setOutputData(1, QSharedPointer<DataObject>());
+                setOutputData(2, QSharedPointer<DataObject>());
+                return;
+            }
+        }
 
         MeasureResult res;
         res.valueName = QStringLiteral("边缘点数");
         res.type = QStringLiteral("caliper");
-        res.valid = n.I() > 0;
+        res.valid = true;
         res.value = n.I();
-        if (n.I() > 0) {
-            res.point1 = QPointF(col[0].D(), row[0].D());
-            if (n.I() > 1)
-                res.point2 = QPointF(col[n.I() - 1].D(), row[n.I() - 1].D());
-        }
+        res.point1 = QPointF(col[0].D(), row[0].D());
+        if (n.I() > 1)
+            res.point2 = QPointF(col[n.I() - 1].D(), row[n.I() - 1].D());
         /* 释放由 modelGuard 在离开作用域时完成（RAII，异常路径同样覆盖） */
 
         auto resObj = QSharedPointer<DataObject>::create();
@@ -105,7 +133,10 @@ void CaliperMeasureNode::run(bool)
         setOutputData(2, xldObj);
 
         m_outputImage = m_inputImage;
-    } catch (const HException &) {
+    } catch (const HException &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("卡尺测量执行异常：%1")
+                .arg(QString::fromStdString(e.ErrorMessage().Text()));
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());

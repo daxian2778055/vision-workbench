@@ -20,7 +20,7 @@ inline QString unknownExceptionReason()
 }
 
 /// 规则：键 == "lastError" 或以 "Note" 结尾。
-/// 依据（2026-12-16 重测的写侧站点表，共 356 处）：lastError 275 / *Note 47 / trainStatus 34。新增站点为预处理图像族失败路径显式写 lastError（OP-054）。
+/// 依据（2026-12-17 重测的写侧站点表，共 387 处）：lastError 306 / *Note 47 / trainStatus 34。新增站点为测量/几何族失败路径显式写 lastError（OP-054）。
 /// 2026-12-04 审核修正后口径为共 316 处：lastError 235 / *Note 47 / trainStatus 34；当时新增站点为数据分类无效输入显式写原因。
 /// 接收数据有效性门控将 lastDataNote 的成功/失败出口合并，较上一表减少 1 处写侧站点。
 /// AG4c 新增 1 处 lastError：写入文件目标经目录联接指向方案目录之外时拒绝写入。

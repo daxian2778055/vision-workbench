@@ -34,7 +34,15 @@ void AngleMeasureNode::init()
 void AngleMeasureNode::run(bool)
 {
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("角度测量：输入图像尚未初始化");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
         const double ml = pv(QStringLiteral("measureLength"), 20);
         const double sg = pv(QStringLiteral("sigma"), 1.0);
@@ -73,19 +81,26 @@ void AngleMeasureNode::run(bool)
         GetMetrologyObjectResultContour(&c2, handle, idx2, "all", 1.0);
         ConcatObj(c1, c2, &fitted);
 
-        const bool ok1 = (a1.Length() > 0) && (a2.Length() > 0);
-        double deg = 0.0;
-        if (ok1) {
-            double d = std::fabs(a1.D() - a2.D()) * 180.0 / 3.14159265358979323846;
-            while (d > 180.0) d -= 180.0;
-            deg = d;
+        const bool ok1 = (a1.Length() > 0) && (a2.Length() > 0)
+                         && std::isfinite(a1.D()) && std::isfinite(a2.D());
+        if (!ok1) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("角度测量未检测到两条线段的边缘，无法计算夹角");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
         }
+        double d = std::fabs(a1.D() - a2.D()) * 180.0 / 3.14159265358979323846;
+        while (d > 180.0) d -= 180.0;
+        const double deg = d;
         /* 释放由 modelGuard 在离开作用域时完成（RAII，异常路径同样覆盖） */
 
         MeasureResult res;
         res.type = QStringLiteral("angle");
         res.valueName = QStringLiteral("夹角");
-        res.valid = ok1;
+        res.valid = true;
         res.value = deg;
         res.point1 = QPointF(pv(QStringLiteral("c1a"), 100), pv(QStringLiteral("r1a"), 100));
 
@@ -98,7 +113,10 @@ void AngleMeasureNode::run(bool)
         setOutputData(2, xldObj);
 
         m_outputImage = m_inputImage;
-    } catch (const HException &) {
+    } catch (const HException &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("角度测量执行异常：%1")
+                .arg(QString::fromStdString(e.ErrorMessage().Text()));
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());

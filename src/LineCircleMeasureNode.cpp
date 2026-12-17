@@ -36,6 +36,11 @@ bool lineFromMeasure(const QSharedPointer<DataObject> &data, Line2D *line, QStri
                       .arg(measure.type.isEmpty() ? QStringLiteral("空") : measure.type);
         return false;
     }
+    if (!std::isfinite(measure.point1.x()) || !std::isfinite(measure.point1.y())
+        || !std::isfinite(measure.point2.x()) || !std::isfinite(measure.point2.y())) {
+        *reason = QStringLiteral("直线的订阅端点坐标含非有限值");
+        return false;
+    }
     line->a = measure.point1;
     line->b = measure.point2;
     if (std::hypot(line->b.x() - line->a.x(), line->b.y() - line->a.y()) < 1e-9) {
@@ -59,6 +64,11 @@ bool circleFromMeasure(const QSharedPointer<DataObject> &data, Circle2D *circle,
     if (!measure.valid || measure.type != QStringLiteral("circle")) {
         *reason = QStringLiteral("圆的订阅结果不是有效的圆（type=%1）")
                       .arg(measure.type.isEmpty() ? QStringLiteral("空") : measure.type);
+        return false;
+    }
+    if (!std::isfinite(measure.point1.x()) || !std::isfinite(measure.point1.y())
+        || !std::isfinite(measure.value)) {
+        *reason = QStringLiteral("圆的订阅结果含非有限值");
         return false;
     }
     circle->center = measure.point1;
@@ -282,7 +292,7 @@ void LineCircleMeasureNode::run(bool /*autoSwitch*/)
             setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
-        if (!(circle.radius > 0.0)) {
+        if (!std::isfinite(circle.radius) || !(circle.radius > 0.0)) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("圆半径必须大于 0（当前 %1）").arg(circle.radius);
             m_params[QStringLiteral("moduleStatus")] = false;
