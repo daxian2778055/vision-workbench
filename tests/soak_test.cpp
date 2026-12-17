@@ -33,6 +33,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 
 #if defined(Q_OS_WIN)
 #  include <windows.h>   // GetProcessTimes：进程累计 CPU 时间（O-1 节拍基线用）
@@ -393,6 +394,9 @@ void SoakTest::testPipelineBench()
     // OP-070：分段画像默认关闭；VFP_BENCH_PHASES=1 时随基准窗口采集并输出 JSON。
     const bool withPhases = (qEnvironmentVariable("VFP_BENCH_PHASES") == QStringLiteral("1"));
     const QString phaseJsonPath = qEnvironmentVariable("VFP_BENCH_PHASE_JSON");
+    // OP-070 全链路 5MP：VFP_BENCH_5MP=1 用 2448x2048 CV_8UC3 彩色图并在采集后加颜色转换节点。
+    const bool fiveMp = (qEnvironmentVariable("VFP_BENCH_5MP") == QStringLiteral("1"));
+    const QString fixtureName = fiveMp ? QStringLiteral("color_5mp") : QStringLiteral("gray_640x480");
     // OP-070 冷热态：默认预热 1000ms 测热态；VFP_BENCH_WARMUP_MS=0 表示从启动第一轮起采集冷态。
     bool warmupOk = false;
     const int envWarmupMs = qEnvironmentVariableIntValue("VFP_BENCH_WARMUP_MS", &warmupOk);
@@ -412,10 +416,17 @@ void SoakTest::testPipelineBench()
 
     const QString imgPath = tmp.filePath(QStringLiteral("bench.png"));
     {
-        cv::Mat img(480, 640, CV_8UC1, cv::Scalar(30));
-        cv::rectangle(img, cv::Rect(200, 150, 120, 90), cv::Scalar(220), cv::FILLED);
-        cv::circle(img, cv::Point(420, 320), 40, cv::Scalar(180), cv::FILLED);
-        QVERIFY2(cv::imwrite(imgPath.toStdString(), img), "造图失败");
+        if (fiveMp) {
+            cv::Mat img(2048, 2448, CV_8UC3, cv::Scalar(30, 90, 180));
+            cv::rectangle(img, cv::Rect(800, 600, 480, 360), cv::Scalar(220, 220, 220), cv::FILLED);
+            cv::circle(img, cv::Point(1700, 1200), 160, cv::Scalar(64, 200, 128), cv::FILLED);
+            QVERIFY2(cv::imwrite(imgPath.toStdString(), img), "造 5MP 彩色图失败");
+        } else {
+            cv::Mat img(480, 640, CV_8UC1, cv::Scalar(30));
+            cv::rectangle(img, cv::Rect(200, 150, 120, 90), cv::Scalar(220), cv::FILLED);
+            cv::circle(img, cv::Point(420, 320), 40, cv::Scalar(180), cv::FILLED);
+            QVERIFY2(cv::imwrite(imgPath.toStdString(), img), "造图失败");
+        }
     }
 
     FlowScene scene;
@@ -427,7 +438,7 @@ void SoakTest::testPipelineBench()
     exec.setStatsLogIntervalMs(0);
     exec.setPlanDrivenEnabled(planDrivenBench);
 
-    const QList<FlowStep> steps = {
+    QList<FlowStep> steps = {
         { NodeBase::IMAGE_ACQUISITION, "读取图像", QPointF(0, 0) },
         { NodeBase::IMAGE_PROCESSING,  "形态学",   QPointF(180, 0) },
         { NodeBase::IMAGE_PROCESSING,  "Blob分析", QPointF(360, 0) },
@@ -435,6 +446,12 @@ void SoakTest::testPipelineBench()
         { NodeBase::LOGIC,             "条件计数", QPointF(720, 0) },
         { NodeBase::LOGIC,             "延时",     QPointF(900, 0) },
     };
+    if (fiveMp) {
+        // 三通道输入经颜色转换 → 灰度，再进入既有形态学/Blob 链，覆盖真实全链路转换。
+        steps.insert(1, { NodeBase::IMAGE_PROCESSING, "颜色转换", QPointF(180, 0) });
+        for (int i = 2; i < steps.size(); ++i)
+            steps[i].pos = QPointF(180.0 * i, 0);
+    }
     QList<NodeBase *> nodes;
     for (const FlowStep &s : steps) {
         NodeBase *n = scene.createNode(s.category, s.pos, QString::fromUtf8(s.name));
@@ -442,8 +459,8 @@ void SoakTest::testPipelineBench()
         nodes.append(n);
     }
     nodes[0]->setParam(QStringLiteral("filePath"), imgPath);
-    nodes[5]->setParam(QStringLiteral("delayMs"), 0);
-    nodes[3]->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 2"));
+    nodes.last()->setParam(QStringLiteral("delayMs"), 0);
+    nodes[nodes.size() - 3]->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 2"));
     // 计划模式编译依赖 vfpNodeTypeId；测试夹具直接按分类建节点时补齐（生产注册表建节点已写入）。
     for (NodeBase *n : nodes) {
         if (n && n->property("vfpNodeTypeId").toString().isEmpty())
@@ -519,10 +536,14 @@ void SoakTest::testPipelineBench()
             .arg(cpuUsed).arg(cpuPerRound, 0, 'f', 3).arg(cpuPct, 0, 'f', 1)
             .arg(s1.processHandleCount).arg(s1.processWorkingSetBytes / (1024 * 1024));
     qInfo().noquote() << line;
+    // OP-070：夹具标识独立成行，脚本据此确认二进制确实跑了请求的夹具，
+    // 缺行或值不符都判红，不能把旧二进制/退化夹具的读数记到新夹具上。
+    const QString fixtureLine = QStringLiteral("BENCH-FIXTURE fixture=%1").arg(fixtureName);
+    qInfo().noquote() << fixtureLine;
     if (!reportPath.isEmpty()) {
         QFile f(reportPath);
         if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
-            QTextStream(&f) << line << '\n';
+            QTextStream(&f) << line << '\n' << fixtureLine << '\n';
         }
     }
 
@@ -548,16 +569,92 @@ void SoakTest::testPipelineBench()
             direction.phase = pair.second;
             phaseArray.append(phaseProfileToJson(direction));
         }
+        // OP-070 分配/复制细项：阶段耗时进入 phases，逻辑分配/字节核算单独放在
+        // conversion_copy 对象中（与阶段键同名），供基准脚本和 JSON 直接复核。
+        const QHash<QString, PhaseProfile> copyProfiles = OpencvUtil::conversionCopyProfiles();
+        const QHash<QString, OpencvUtil::ConversionCopyAccounting> copyAccounting =
+            OpencvUtil::conversionCopyAccounting();
+        const QStringList copyKeys = {
+            QStringLiteral("himage_to_mat_copy"),
+            QStringLiteral("mat_to_himage_split"),
+            QStringLiteral("mat_to_himage_gen"),
+        };
+        QJsonObject copyAccountingJson;
+        for (const QString &key : copyKeys) {
+            PhaseProfileSummary copySummary = summarizePhaseProfile(copyProfiles.value(key));
+            copySummary.phase = key;
+            phaseArray.append(phaseProfileToJson(copySummary));
+
+            const OpencvUtil::ConversionCopyAccounting accounting = copyAccounting.value(key);
+            QJsonObject accountingJson;
+            accountingJson.insert(QStringLiteral("allocations"), qint64(accounting.allocations));
+            accountingJson.insert(QStringLiteral("allocated_bytes"), qint64(accounting.allocatedBytes));
+            accountingJson.insert(QStringLiteral("copied_bytes"), qint64(accounting.copiedBytes));
+            copyAccountingJson.insert(key, accountingJson);
+        }
         QJsonObject root;
         root.insert(QStringLiteral("schema"), QStringLiteral("vfp-phase-profile-v1"));
         root.insert(QStringLiteral("db"), withDb ? 1 : 0);
         root.insert(QStringLiteral("plan_driven"), planDrivenBench ? 1 : 0);
+        root.insert(QStringLiteral("fixture"), fixtureName);
         root.insert(QStringLiteral("seconds"), seconds);
         root.insert(QStringLiteral("warmup_ms"), warmupMs);
         root.insert(QStringLiteral("window_ms"), windowMs);
         root.insert(QStringLiteral("rounds"), qint64(rounds));
         root.insert(QStringLiteral("ms_per_round"), msPerRound);
         root.insert(QStringLiteral("phases"), phaseArray);
+        root.insert(QStringLiteral("conversion_copy"), copyAccountingJson);
+        // 结构锁（复核最终写入 root 的内容，而不是本地构造对象的自证）：
+        // ① 即使当前灰度基准没有 split 调用，三个阶段键也必须都在 phases 与 conversion_copy 里；
+        // ② 每个核算对象必须带三个数值字段，避免脚本/看板拿到缺字段的旧 schema 后把“未采集”误读成 0；
+        // ③ 该链路每轮必然发生 HImage→Mat 与 Mat→HImage：两个阶段的 allocations/copied_bytes
+        //    必须为正，否则是转换画像未开启或阶段键漂移，不能静默当成“本轮没有分配”。
+        QSet<QString> emittedPhaseNames;
+        for (const QJsonValue &entry : phaseArray)
+            emittedPhaseNames.insert(entry.toObject().value(QStringLiteral("phase")).toString());
+        const QJsonObject rootCopy = root.value(QStringLiteral("conversion_copy")).toObject();
+        QSet<QString> rootCopyKeys;
+        for (const QString &key : rootCopy.keys())
+            rootCopyKeys.insert(key);
+        QSet<QString> expectedCopyKeys;
+        for (const QString &key : copyKeys)
+            expectedCopyKeys.insert(key);
+        QVERIFY2(rootCopyKeys == expectedCopyKeys,
+                 qPrintable(QStringLiteral("conversion_copy 键集合不符：%1")
+                                .arg(QStringList(rootCopyKeys.values()).join(QStringLiteral(",")))));
+        for (const QString &key : copyKeys) {
+            QVERIFY2(emittedPhaseNames.contains(key),
+                     qPrintable(QStringLiteral("phases 缺少 copy 阶段 %1").arg(key)));
+            const QJsonObject accountingJson = rootCopy.value(key).toObject();
+            QVERIFY2(accountingJson.value(QStringLiteral("allocations")).isDouble(),
+                     qPrintable(QStringLiteral("conversion_copy.%1.allocations 缺失").arg(key)));
+            QVERIFY2(accountingJson.value(QStringLiteral("allocated_bytes")).isDouble(),
+                     qPrintable(QStringLiteral("conversion_copy.%1.allocated_bytes 缺失").arg(key)));
+            QVERIFY2(accountingJson.value(QStringLiteral("copied_bytes")).isDouble(),
+                     qPrintable(QStringLiteral("conversion_copy.%1.copied_bytes 缺失").arg(key)));
+        }
+        const OpencvUtil::ConversionCopyAccounting matCopy =
+            copyAccounting.value(QStringLiteral("himage_to_mat_copy"));
+        const OpencvUtil::ConversionCopyAccounting matGen =
+            copyAccounting.value(QStringLiteral("mat_to_himage_gen"));
+        QVERIFY2(matCopy.allocations > 0 && matCopy.copiedBytes > 0,
+                 "灰度基准链未记录到 himage_to_mat_copy 的分配/拷贝：转换画像未开启或阶段键漂移");
+        QVERIFY2(matGen.allocations > 0 && matGen.copiedBytes > 0,
+                 "灰度基准链未记录到 mat_to_himage_gen 的分配/拷贝：转换画像未开启或阶段键漂移");
+        QVERIFY2(root.value(QStringLiteral("fixture")).toString() == fixtureName,
+                 "phase JSON fixture 与本次基准夹具不一致");
+        if (fiveMp) {
+            // 全链路 5MP 三通道：每轮至少一次 3 通道 merge（3P 字节），
+            // 若夹具退化为 640x480 灰度则 himage_to_mat_copy 总字节会低于该下界。
+            // 画像在预热后开启、窗口末与执行线程并发，最多有一个跨窗口边界的在途轮
+            // 未计入转换样本但仍完成并计入 rounds，因此按 rounds-1 保守取整轮下界。
+            const quint64 pixels = quint64(2448) * quint64(2048);
+            const quint64 syncedRounds = qMax<quint64>(1, rounds - 1);
+            const quint64 minCopyBytes = syncedRounds * pixels * 3;
+            QVERIFY2(matCopy.copiedBytes >= minCopyBytes,
+                     qPrintable(QStringLiteral("5MP 全链路 himage_to_mat_copy 字节过少：%1 < %2")
+                                    .arg(matCopy.copiedBytes).arg(minCopyBytes)));
+        }
         const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
         if (!phaseJsonPath.isEmpty()) {
             QFile f(phaseJsonPath);

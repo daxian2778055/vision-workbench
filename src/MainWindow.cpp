@@ -15,6 +15,7 @@
 #include "FlowScene.h"
 #include "FlowCanvasView.h"
 #include "FlowExecutorToken.h"   // 词条切片 C P3b 期：执行器本体的唯一拥有者（令牌）
+#include "UiEventProfiler.h"   // OP-070：UI 消费者侧处理耗时与队列延迟
 #include "NodeBase.h"
 #include "NodeGroupItem.h"
 #include "FlowSnippet.h"
@@ -2385,6 +2386,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     connect(ex, &FlowExecutor::executionError, this,
             [this, exGuard, reportIdle](const QString &err, quint64 session) {
         if (!exGuard) return;
+        UiEventScope uiEventScope(exGuard.data(), UiEventKinds::ExecutionError);
         if (session != 0 && session != exGuard->sessionGeneration())
             return;
         if (exGuard.data() == m_executor) onExecutionError(err, session);
@@ -2479,6 +2481,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             [this, exGuard, nodeGate](NodeBase *node, bool ok, qint64 elapsedMs,
                                       const QVariantMap &vars, quint64 generation) {
         if (!exGuard) return;
+        UiEventScope uiEventScope(exGuard.data(), UiEventKinds::NodeOutputsUpdated);
         if (!acceptOrderedExecutionGeneration(exGuard.data(), *nodeGate, generation,
                                        &m_staleNodeEventDropCount))
             return;
@@ -2515,6 +2518,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             [this, exGuard, imageGate](NodeBase *node, const HalconCpp::HImage &image,
                                        quint64 generation) {
         if (!exGuard) return;
+        UiEventScope uiEventScope(exGuard.data(), UiEventKinds::ImageReady);
         if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
             return;
         if (!acceptImageGeneration(exGuard.data(), *imageGate, generation))
@@ -2538,6 +2542,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             [this, exGuard, imageGate](NodeBase *node, const HalconCpp::HImage &image,
                                        quint64 generation) {
         if (!exGuard) return;
+        UiEventScope uiEventScope(exGuard.data(), UiEventKinds::ImageAvailable);
         if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
             return;
         if (!acceptImageGeneration(exGuard.data(), *imageGate, generation))
@@ -2555,6 +2560,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             ++m_discardedDestroyedExecutorEvents;
             return;
         }
+        UiEventScope uiEventScope(exGuard.data(), UiEventKinds::NodeExecuted);
         if (!acceptOrderedExecutionGeneration(exGuard.data(), *nodeGate, generation,
                                        &m_staleNodeEventDropCount))
             return;

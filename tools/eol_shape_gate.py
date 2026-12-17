@@ -85,7 +85,13 @@ import sys
 # Re-frozen at 2026-12-03 230 -> 255：HEAD 5c80b03 的 M1 契约提交新增 31 个已跟踪文件，
 # 其中 25 个按仓库工具链形态以 LF 落盘（tracked 767->798, tool_written 230->255）。
 # 本轮未写任何既有文件的行尾；这是跟随新提交文件集合的重冻结，不是放宽门禁。
-EXPECTED_TOOL_WRITTEN = 255
+# Re-frozen at 2026-12-17 255 -> 257：a5ee08f 将此前未跟踪的 include/FlowCanvasStyle.h
+# 与 tests/flow_canvas_test.cpp 纳入 git，二者均为工具写出的 LF；tracked 828->830，
+# tool_written 同步 +2，既有文件行尾形状未改变。
+# Re-frozen at 2026-12-17 257 -> 259：OP-070 消费者侧画像新增的 include/UiEventProfiler.h
+# 与 src/UiEventProfiler.cpp 由编辑工具以 LF 落盘，暂存纳入 git 后首次计入；tracked 830->832，
+# tool_written 同步 +2，既有文件行尾形状未改变。
+EXPECTED_TOOL_WRITTEN = 259
 TAG = "EOL"
 
 

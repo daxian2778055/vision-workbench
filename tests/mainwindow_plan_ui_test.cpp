@@ -27,6 +27,8 @@
 #include "MvsImageSourceNode.h"
 #include "FlowExecutor.h"
 #include "FlowExecutorToken.h"
+#include "UiEventProfiler.h"
+#include "PerformancePanel.h"
 #include "FlowScene.h"
 #include "DataObject.h"
 #include "FormulaNode.h"
@@ -134,6 +136,8 @@ private slots:
     void projectSwitchWithMultipleExecutorsDiscardsAllOldRounds();
     void savedProjectContextMenuRequestsExecuteOnlyRequestedSubgraph();
     void replayInspectionJsonlActionAndOutcomeCounters();
+    void uiEventConsumerProfileIsOptInAndMeasuresRealWindowSlots();
+    void uiEventConsumerProfileCoversExecutionErrorPath();
 
 private:
     // 构造函数是测试私有权限；直接在本友元测试类里 new/delete，避免 make_unique
@@ -213,6 +217,198 @@ void MainWindowPlanUiTest::menuActionTogglesAllExecutorsAndNewFlows()
     const QVector<FlowExecutor *> disabled = m_window->registeredExecutorsForDiagnostics();
     for (FlowExecutor *executor : disabled)
         QVERIFY2(!executor->planDrivenEnabled(), "菜单关闭后仍有执行器停留在计划模式");
+}
+
+void MainWindowPlanUiTest::uiEventConsumerProfileIsOptInAndMeasuresRealWindowSlots()
+{
+    // OP-070 消费者侧：默认关闭；开启后真实 MainWindow 槽必须记录 emit→槽入口延迟与槽内处理耗时。
+    QVERIFY2(!UiEventProfiler::isEnabled(), "UI 事件画像必须默认关闭");
+    UiEventProfiler::reset();
+    const auto restoreProfiler = qScopeGuard([] {
+        UiEventProfiler::setEnabled(false);
+        UiEventProfiler::reset();
+    });
+
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    executor->setPlanDrivenEnabled(false);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    // 用本地图像源跑真实一轮：MainWindow 的 nodeExecuted / nodeOutputsUpdated /
+    // imageAvailable / imageReady 四个消费者槽都会被队列投递到并计时。
+    auto *source = scene->createNodeByTypeIdOrName(
+        QStringLiteral("MvsImageSourceNode"), NodeBase::IMAGE_ACQUISITION,
+        QStringLiteral("MVS图像源"));
+    QVERIFY(source);
+    scene->adoptNode(source, QPointF(0, 0));
+    auto *imageSource = dynamic_cast<MvsImageSourceNode *>(source);
+    QVERIFY(imageSource);
+    QTemporaryDir images;
+    QVERIFY(images.isValid());
+    const QString imageFile = images.filePath(QStringLiteral("profile-frame.png"));
+    QImage frame(64, 48, QImage::Format_Grayscale8);
+    frame.fill(96);
+    QVERIFY(frame.save(imageFile));
+    QVERIFY(imageSource->addLocalImageFiles(QStringList{imageFile}));
+    // 打开性能面板并绑定执行器，覆盖 nodeExecutionTime 的消费者槽计时接线。
+    m_window->onOpenPerformancePanel();
+    auto *perfPanel = m_window->findChild<PerformancePanel *>();
+    QVERIFY(perfPanel);
+    QCOMPARE(perfPanel->boundExecutor(), executor);
+
+    // 关闭画像：真实执行一轮，槽照常处理，但不得留下样本、孤儿或待配对时间戳。
+    {
+        QSignalSpy offRounds(executor, &FlowExecutor::roundFinished);
+        QVERIFY(m_window->triggerSingleShotForUiSmoke());
+        QVERIFY(executor->wait(15000));
+        QTRY_COMPARE(offRounds.size(), 1);
+        QTRY_VERIFY(m_window->lastTypedRoundIdForDiagnostics() != 0);
+        QCoreApplication::processEvents();
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        QVERIFY2(snap.handle.isEmpty() && snap.latency.isEmpty() && snap.orphans.isEmpty()
+                     && snap.droppedPending == 0,
+                 "画像关闭时 MainWindow 槽不得产生任何样本/孤儿/丢弃计数");
+    }
+
+    // 开启画像：真实队列投递到 MainWindow 槽，样本按信号种类落到 nodeExecuted/nodeOutputsUpdated。
+    UiEventProfiler::setEnabled(true);
+    UiEventProfiler::reset();
+    {
+        QSignalSpy onRounds(executor, &FlowExecutor::roundFinished);
+        QVERIFY(m_window->triggerSingleShotForUiSmoke());
+        QVERIFY(executor->wait(15000));
+        QTRY_COMPARE(onRounds.size(), 1);
+        QTRY_VERIFY(!UiEventProfiler::snapshot().handle.isEmpty());
+        QCoreApplication::processEvents();
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        for (const char *kindText : {UiEventKinds::NodeExecuted,
+                                     UiEventKinds::NodeExecutionTime,
+                                     UiEventKinds::NodeOutputsUpdated,
+                                     UiEventKinds::ImageAvailable,
+                                     UiEventKinds::ImageReady}) {
+            const QString kind = QString::fromLatin1(kindText);
+            const PhaseProfileSummary handle =
+                summarizePhaseProfile(snap.handle.value(kind));
+            const PhaseProfileSummary latency =
+                summarizePhaseProfile(snap.latency.value(kind));
+            QVERIFY2(handle.calls >= 1,
+                     qPrintable(QStringLiteral("MainWindow 槽未记录处理段：%1").arg(kind)));
+            QVERIFY2(latency.calls == handle.calls,
+                     qPrintable(QStringLiteral("延迟样本与槽处理样本数不一致：%1 handle=%2 latency=%3")
+                                    .arg(kind).arg(handle.calls).arg(latency.calls)));
+            QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(0));
+            QVERIFY2(handle.meanUs >= 0.0 && latency.meanUs >= 0.0,
+                     qPrintable(QStringLiteral("样本均值不得为负：%1").arg(kind)));
+            qInfo().noquote() << QStringLiteral(
+                "UI-PROFILE kind=%1 latency_calls=%2 mean_us=%3 p95_us=%4 max_us=%5 "
+                "handle_calls=%6 mean_us=%7 p95_us=%8 max_us=%9")
+                .arg(kind).arg(latency.calls).arg(latency.meanUs, 0, 'f', 1)
+                .arg(latency.p95Us).arg(latency.maxUs)
+                .arg(handle.calls).arg(handle.meanUs, 0, 'f', 1)
+                .arg(handle.p95Us).arg(handle.maxUs);
+        }
+        QCOMPARE(snap.droppedPending, quint64(0));
+
+        // OP-070 离线导出结构：真实 MainWindow 槽样本必须能进入 vfp-ui-profile-v1 JSON，
+        // 且临时文件写入→读回解析后与内存对象一致。
+        const QJsonObject profileJson = UiEventProfiler::snapshotToJson(snap);
+        QCOMPARE(profileJson.value(QStringLiteral("schema")).toString(),
+                 QStringLiteral("vfp-ui-profile-v1"));
+        const QJsonObject profileKinds =
+            profileJson.value(QStringLiteral("kinds")).toObject();
+        QCOMPARE(profileKinds.size(), 6);
+        const QJsonObject nodeExecutedEntry =
+            profileKinds.value(QString::fromLatin1(UiEventKinds::NodeExecuted)).toObject();
+        QVERIFY(nodeExecutedEntry.value(QStringLiteral("latency")).toObject()
+                    .value(QStringLiteral("calls")).toInteger() >= 1);
+        QVERIFY(nodeExecutedEntry.value(QStringLiteral("handle")).toObject()
+                    .value(QStringLiteral("calls")).toInteger() >= 1);
+
+        const QByteArray profileBytes =
+            QJsonDocument(profileJson).toJson(QJsonDocument::Indented);
+        const QString tempProfilePath = images.filePath(QStringLiteral("ui_profile.json"));
+        QFile tempFile(tempProfilePath);
+        QVERIFY2(tempFile.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                 qPrintable(tempFile.errorString()));
+        QCOMPARE(tempFile.write(profileBytes), qint64(profileBytes.size()));
+        tempFile.close();
+        QFile readBack(tempProfilePath);
+        QVERIFY2(readBack.open(QIODevice::ReadOnly), qPrintable(readBack.errorString()));
+        QJsonParseError exportError{};
+        const QJsonDocument exportedDoc =
+            QJsonDocument::fromJson(readBack.readAll(), &exportError);
+        QCOMPARE(exportError.error, QJsonParseError::NoError);
+        QCOMPARE(exportedDoc.object(), profileJson);
+
+        // 可选外部导出：VFP_UI_PROFILE_JSON 指向目标文件时同时落盘（离线可复核）。
+        const QString exportPath = qEnvironmentVariable("VFP_UI_PROFILE_JSON");
+        if (!exportPath.isEmpty()) {
+            QFile exportFile(exportPath);
+            QVERIFY2(exportFile.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                     qPrintable(QStringLiteral("无法写 UI 画像导出文件 %1：%2")
+                                    .arg(exportPath, exportFile.errorString())));
+            QCOMPARE(exportFile.write(profileBytes), qint64(profileBytes.size()));
+            exportFile.close();
+            qInfo().noquote() << QStringLiteral("UI-PROFILE exported=%1 bytes=%2")
+                                     .arg(exportPath).arg(profileBytes.size());
+        }
+    }
+}
+
+void MainWindowPlanUiTest::uiEventConsumerProfileCoversExecutionErrorPath()
+{
+    // OP-070 消费者侧：用真实参数订阅缺失触发 FlowExecutor::timedEmit(ExecutionError)，
+    // 验证 MainWindow 的 executionError 消费槽也记录 emit→槽入口延迟与槽内处理耗时。
+    QVERIFY2(!UiEventProfiler::isEnabled(), "UI 事件画像必须默认关闭");
+    const auto restoreProfiler = qScopeGuard([] {
+        UiEventProfiler::setEnabled(false);
+        UiEventProfiler::reset();
+    });
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+    FlowScene *scene = executor->flowScene();
+    QVERIFY(scene);
+    auto *node = adoptBlockingFormula(scene, 7721, QStringLiteral("1"));
+    QVERIFY(node);
+    // 订阅一个不存在的数字模块：executeNode 内走参数订阅校验失败分支并 emit executionError。
+    node->setParam(QStringLiteral("__sub__expression"), QStringLiteral("{987654321.value}"));
+
+    UiEventProfiler::setEnabled(true);
+    UiEventProfiler::reset();
+    QSignalSpy errorSpy(executor, &FlowExecutor::executionError);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_VERIFY(errorSpy.count() >= 1);
+    QTRY_VERIFY(UiEventProfiler::snapshot().handle.contains(
+        QString::fromLatin1(UiEventKinds::ExecutionError)));
+    QCoreApplication::processEvents();
+
+    const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+    const QString kind = QString::fromLatin1(UiEventKinds::ExecutionError);
+    const PhaseProfileSummary handle = summarizePhaseProfile(snap.handle.value(kind));
+    const PhaseProfileSummary latency = summarizePhaseProfile(snap.latency.value(kind));
+    QVERIFY2(handle.calls >= 1, "executionError 消费槽未记录处理段");
+    QVERIFY2(latency.calls == handle.calls,
+             qPrintable(QStringLiteral("executionError 延迟样本与槽处理样本数不一致：handle=%1 latency=%2")
+                            .arg(handle.calls).arg(latency.calls)));
+    QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(0));
+    QCOMPARE(snap.droppedPending, quint64(0));
+    QVERIFY2(handle.meanUs >= 0.0 && latency.meanUs >= 0.0,
+             "executionError 样本均值不得为负");
+    qInfo().noquote() << QStringLiteral(
+        "UI-PROFILE kind=executionError latency_calls=%1 mean_us=%2 p95_us=%3 max_us=%4 "
+        "handle_calls=%5 mean_us=%6 p95_us=%7 max_us=%8")
+        .arg(latency.calls).arg(latency.meanUs, 0, 'f', 1)
+        .arg(latency.p95Us).arg(latency.maxUs)
+        .arg(handle.calls).arg(handle.meanUs, 0, 'f', 1)
+        .arg(handle.p95Us).arg(handle.maxUs);
 }
 
 void MainWindowPlanUiTest::realProjectPlanAndLegacyRoundsProduceSameValues()

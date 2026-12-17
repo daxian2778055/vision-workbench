@@ -116,6 +116,7 @@ set(SOURCES
     src/AppLog.cpp
     src/SingleInstanceLock.cpp
     src/FlowRuntimeStats.cpp
+    src/UiEventProfiler.cpp
     src/StatisticsReport.cpp
     src/StatisticsReportDialog.cpp
     src/AppDatabase.cpp
@@ -384,6 +385,8 @@ set(HEADERS
     include/VmSharedText.h        # VM 对标批次共享 UI 文案（G-4 重复中文句闸）
     include/ProjectLoadNotes.h   # U-34：载入留痕接可见面的唯一接线
     include/FlowRuntimeStats.h
+    include/UiEventProfiler.h
+    include/FlowCanvasStyle.h
     include/StatisticsReport.h
     include/StatisticsReportDialog.h
     include/AppDatabase.h

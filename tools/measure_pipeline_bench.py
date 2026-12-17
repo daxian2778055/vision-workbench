@@ -16,6 +16,7 @@
 """
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -27,11 +28,18 @@ except Exception:
     pass
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LINE_RE = re.compile(r"BENCH-RESULT\s+(.*\S)\s*$")
+LINE_RE = re.compile(r"BENCH-RESULT\s+(.*\S)\s*$", re.MULTILINE)
+FIXTURE_RE = re.compile(r"BENCH-FIXTURE\s+fixture=(\S+)\s*$", re.MULTILINE)
 KV_RE = re.compile(r"(\w+)=(-?\d+(?:\.\d+)?)")
 FIELDS = ("db", "seconds", "window_ms", "rounds", "failed", "rounds_per_s",
           "ms_per_round", "cpu_ms", "cpu_ms_per_round", "cpu_core_pct",
           "handles", "working_set_mb")
+DEFAULT_FIXTURE = "gray_640x480"
+# 夹具名 -> SoakTest 的 VFP_BENCH_5MP 环境值（None 表示不设置）。
+FIXTURES = {
+    "gray_640x480": None,
+    "color_5mp": "1",
+}
 
 # Re-frozen 2026-11-27 AG1：同机同口径（640x480 合成图、6 节点链、满速、预热 1s、
 # 窗口 8s），DB 两臂分别取一次实测。重冻必须人工审阅并保持日期/原因注释。
@@ -67,13 +75,39 @@ def parse_reading(text):
     return kv
 
 
-def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_driven=False):
+def parse_fixture(text):
+    hits = FIXTURE_RE.findall(text)
+    return hits[-1] if hits else None
+
+
+def fixture_line_problem(text, expected_fixture):
+    actual = parse_fixture(text)
+    if actual is None:
+        return "BENCH-FIXTURE missing"
+    if actual != expected_fixture:
+        return "fixture mismatch: requested %s, got %s" % (expected_fixture, actual)
+    return ""
+
+
+def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_driven=False,
+            fixture=DEFAULT_FIXTURE):
+    if fixture not in FIXTURES:
+        return None, "unknown fixture: %s (db=%d)" % (fixture, with_db)
     os.makedirs(log_dir, exist_ok=True)
     report = os.path.join(log_dir, "pipeline_bench_db%d.txt" % with_db)
     env = os.environ.copy()
     env["VFP_BENCH_SECONDS"] = str(seconds)
     env["VFP_BENCH_DB"] = "1" if with_db else "0"
+    # 旧报告文件必须先删：本次二进制若未写入报告却退出 0，不能把上次读数/夹具记到本次臂上。
+    try:
+        os.remove(report)
+    except FileNotFoundError:
+        pass
     env["VFP_BENCH_REPORT"] = report
+    if FIXTURES[fixture] is None:
+        env.pop("VFP_BENCH_5MP", None)
+    else:
+        env["VFP_BENCH_5MP"] = FIXTURES[fixture]
     # OP-070 冷热态：0=冷态（启动首轮即采集），默认 1000=热态（预热后采集）
     env["VFP_BENCH_WARMUP_MS"] = str(warmup_ms)
     if plan_driven:
@@ -117,6 +151,10 @@ def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_d
     row = parse_reading(text)
     if row is None:
         return None, "BENCH-RESULT missing/incomplete (db=%d)" % with_db
+    fixture_problem = fixture_line_problem(text, fixture)
+    if fixture_problem:
+        return None, "%s (db=%d)" % (fixture_problem, with_db)
+    row["fixture"] = parse_fixture(text)
     if phases:
         if not os.path.isfile(phase_json):
             return None, "phase profile JSON missing (db=%d)" % with_db
@@ -148,6 +186,65 @@ def check(row, baseline):
     return findings
 
 
+COPY_STAGES = ("himage_to_mat_copy", "mat_to_himage_split", "mat_to_himage_gen")
+COPY_FIELDS = ("allocations", "allocated_bytes", "copied_bytes")
+
+
+def _valid_copy_stage(acc):
+    if not isinstance(acc, dict):
+        return False
+    for field in COPY_FIELDS:
+        if field not in acc:
+            return False
+        v = acc[field]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return False
+        if float(v) != int(v) or v < 0:
+            return False
+    return True
+
+
+def phase_profile_problems(phase_profile, expected_fixture=None):
+    """校验本工具消费的 phase profile 字段；返回问题列表（空=完整）。
+
+    缺失字段必须报问题，不能像旧实现那样用 .get(..., 0) 把“未采集”打印成 0。
+    """
+    if not isinstance(phase_profile, dict):
+        return ["profile_not_object"]
+    problems = []
+    fixture = phase_profile.get("fixture")
+    if not isinstance(fixture, str) or not fixture:
+        problems.append("missing_fixture")
+    elif fixture not in FIXTURES:
+        problems.append("unknown_fixture")
+    elif expected_fixture is not None and fixture != expected_fixture:
+        problems.append("fixture_mismatch")
+    if not isinstance(phase_profile.get("phases"), list):
+        problems.append("missing_phases")
+    copy = phase_profile.get("conversion_copy")
+    if not isinstance(copy, dict):
+        problems.append("missing_conversion_copy")
+        return problems
+    for stage in COPY_STAGES:
+        if stage not in copy:
+            problems.append("missing_" + stage)
+            continue
+        acc = copy[stage]
+        if not isinstance(acc, dict):
+            problems.append("not_object_" + stage)
+            continue
+        for field in COPY_FIELDS:
+            if field not in acc:
+                problems.append("missing_%s.%s" % (stage, field))
+                continue
+            v = acc[field]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                problems.append("not_number_%s.%s" % (stage, field))
+            elif float(v) != int(v) or v < 0:
+                problems.append("not_nonnegative_int_%s.%s" % (stage, field))
+    return problems
+
+
 def selfcheck():
     good = {"rounds": 100, "failed": 0, "cpu_ms": 1000, "cpu_ms_per_round": 10,
             "ms_per_round": 6.0, "rounds_per_s": 150.0}
@@ -170,6 +267,60 @@ def selfcheck():
             say("[SELFCHECK] case=%s FAIL (gate did not fire)" % name)
         else:
             say("[SELFCHECK] case=%s ok" % name)
+    good_copy = {"phases": [], "fixture": DEFAULT_FIXTURE,
+                 "conversion_copy": {stage: {"allocations": 2, "allocated_bytes": 100,
+                                             "copied_bytes": 100}
+                                     for stage in COPY_STAGES}}
+    copy_cases = [
+        ("copy_complete", good_copy, False),
+        ("copy_missing_object", {"phases": []}, True),
+        ("copy_missing_stage", {"phases": [], "conversion_copy": {
+            stage: {"allocations": 1, "allocated_bytes": 1, "copied_bytes": 1}
+            for stage in COPY_STAGES[:2]}}, True),
+        ("copy_missing_field", {"phases": [], "conversion_copy": dict(
+            good_copy["conversion_copy"],
+            himage_to_mat_copy={"allocations": 1, "allocated_bytes": 1})}, True),
+        ("copy_negative", {"phases": [], "conversion_copy": dict(
+            good_copy["conversion_copy"],
+            himage_to_mat_copy={"allocations": -1, "allocated_bytes": 1, "copied_bytes": 1})}, True),
+        ("copy_float_count", {"phases": [], "conversion_copy": dict(
+            good_copy["conversion_copy"],
+            himage_to_mat_copy={"allocations": 1.5, "allocated_bytes": 1, "copied_bytes": 1})}, True),
+    ]
+    for name, profile, want_problem in copy_cases:
+        if bool(phase_profile_problems(profile)) != want_problem:
+            problems.append(name + "_dead")
+            say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
+        else:
+            say("[SELFCHECK] case=%s ok" % name)
+    fixture_only = {"phases": [], "conversion_copy": good_copy["conversion_copy"]}
+    fixture_cases = [
+        ("fixture_missing", fixture_only, None, True),
+        ("fixture_unknown", dict(good_copy, fixture="color_4mp"), None, True),
+        ("fixture_mismatch", good_copy, "color_5mp", True),
+        ("fixture_match", good_copy, DEFAULT_FIXTURE, False),
+    ]
+    for name, profile, expected_fixture, want_problem in fixture_cases:
+        if bool(phase_profile_problems(profile, expected_fixture)) != want_problem:
+            problems.append(name + "_dead")
+            say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
+        else:
+            say("[SELFCHECK] case=%s ok" % name)
+    fixture_line_cases = [
+        ("fixture_line_missing", "BENCH-RESULT rounds=1\n", DEFAULT_FIXTURE, True),
+        ("fixture_line_mismatch",
+         "BENCH-RESULT rounds=1\nBENCH-FIXTURE fixture=gray_640x480\n",
+         "color_5mp", True),
+        ("fixture_line_match",
+         "BENCH-RESULT rounds=1\nBENCH-FIXTURE fixture=color_5mp\n",
+         "color_5mp", False),
+    ]
+    for name, text, expected_fixture, want_problem in fixture_line_cases:
+        if bool(fixture_line_problem(text, expected_fixture)) != want_problem:
+            problems.append(name + "_dead")
+            say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
+        else:
+            say("[SELFCHECK] case=%s ok" % name)
     say("[SELFCHECK-INV] problems=%d verdict=%s" % (len(problems), "RED" if problems else "GREEN"))
     return 1 if problems else 0
 
@@ -190,6 +341,9 @@ def main():
     ap.add_argument("--plan-driven", action="store_true",
                     help="OP-070：开启计划模式执行（量出 plan_compile 每轮编译开销）；"
                          "与默认冻结基线不可比，只做结构校验与画像读数")
+    ap.add_argument("--fixture", choices=sorted(FIXTURES), default=DEFAULT_FIXTURE,
+                    help="OP-070：基准夹具（默认 gray_640x480 对应冻结基线；color_5mp 为 "
+                         "2448x2048 三通道全链路，不套用冻结基线，仅做结构校验与画像读数）")
     args = ap.parse_args()
 
     if args.selfcheck:
@@ -200,30 +354,51 @@ def main():
 
     all_findings = []
     rows = {}
-    use_baseline = (args.warmup_ms == 1000 and not args.plan_driven)
+    use_baseline = (args.fixture == DEFAULT_FIXTURE and args.warmup_ms == 1000
+                    and not args.plan_driven)
     if not use_baseline:
-        say("[PB] warmup_ms=%d plan_driven=%d: 跳过冻结热态基线对照，仅采集画像与结构校验"
-            % (args.warmup_ms, 1 if args.plan_driven else 0))
+        say("[PB] fixture=%s warmup_ms=%d plan_driven=%d: 跳过冻结热态基线对照，"
+            "仅采集画像与结构校验"
+            % (args.fixture, args.warmup_ms, 1 if args.plan_driven else 0))
     for arm in ("0", "1"):
         row, err = run_arm(args.exe, args.seconds, arm == "1", args.log_dir,
                            phases=args.phases, warmup_ms=args.warmup_ms,
-                           plan_driven=args.plan_driven)
+                           plan_driven=args.plan_driven, fixture=args.fixture)
         if err:
             say("[PB] arm=%s error=%s" % (arm, err))
         if row:
             rows[arm] = row
-            say("[PB] arm=%s db=%s warmup_ms=%d plan_driven=%d rounds=%d rounds_per_s=%.2f "
-                "ms_per_round=%.3f cpu_ms_per_round=%.3f"
-                % (arm, row["db"], args.warmup_ms, 1 if args.plan_driven else 0,
+            say("[PB] arm=%s db=%s fixture=%s warmup_ms=%d plan_driven=%d rounds=%d "
+                "rounds_per_s=%.2f ms_per_round=%.3f cpu_ms_per_round=%.3f"
+                % (arm, row["db"], row["fixture"], args.warmup_ms, 1 if args.plan_driven else 0,
                    row["rounds"], row["rounds_per_s"], row["ms_per_round"],
                    row["cpu_ms_per_round"]))
-            if args.phases and row.get("phase_profile"):
-                for phase in row["phase_profile"].get("phases", []):
+            if args.phases and "phase_profile" in row:
+                profile = row["phase_profile"]
+                for problem in phase_profile_problems(profile, args.fixture):
+                    say("[PROFILE] db=%s INVALID %s" % (arm, problem))
+                    all_findings.append("db%s:phase_profile_%s" % (arm, problem))
+                phases = profile.get("phases") if isinstance(profile, dict) else None
+                for phase in phases if isinstance(phases, list) else []:
+                    if not isinstance(phase, dict):
+                        continue
+                    if not all(k in phase for k in ("phase", "calls", "mean_us", "p50_us",
+                                                    "p95_us", "p99_us", "max_us",
+                                                    "samples_truncated")):
+                        continue
                     say("[PHASE] db=%s %-18s calls=%d mean=%.0fus p50=%dus p95=%dus "
                         "p99=%dus max=%dus truncated=%s"
                         % (arm, phase["phase"], phase["calls"], phase["mean_us"],
                            phase["p50_us"], phase["p95_us"], phase["p99_us"],
                            phase["max_us"], phase["samples_truncated"]))
+                copy_accounting = profile.get("conversion_copy") if isinstance(profile, dict) else None
+                for name in sorted(copy_accounting) if isinstance(copy_accounting, dict) else []:
+                    acc = copy_accounting[name]
+                    if not _valid_copy_stage(acc):
+                        continue
+                    say("[COPY]  db=%s %-22s allocations=%d allocated_bytes=%d copied_bytes=%d"
+                        % (arm, name, int(acc["allocations"]),
+                           int(acc["allocated_bytes"]), int(acc["copied_bytes"])))
         baseline = BASELINE["arms"].get(arm) if use_baseline else None
         findings = check(row, baseline)
         for f in findings:
@@ -232,7 +407,8 @@ def main():
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump({"baseline": BASELINE, "warmup_ms": args.warmup_ms,
+            json.dump({"baseline": BASELINE, "fixture": args.fixture,
+                       "warmup_ms": args.warmup_ms,
                        "plan_driven": bool(args.plan_driven),
                        "rows": rows, "findings": all_findings},
                       fh, ensure_ascii=False, indent=2)

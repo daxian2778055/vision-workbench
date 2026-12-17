@@ -2,6 +2,7 @@
 #include "CsvEscape.h"
 #include "ComputeBackend.h"
 #include "FlowExecutor.h"
+#include "UiEventProfiler.h"   // OP-070：UI 消费者侧事件画像
 #include "NodeBase.h"
 #include <QHeaderView>
 #include <QFileDialog>
@@ -30,7 +31,8 @@ void PerformancePanel::bindExecutor(FlowExecutor *executor)
     if (executor) {
         m_nodeTimeConnection = connect(
             executor, &FlowExecutor::nodeExecutionTime, this,
-            [this, generation](const QString &name, int type, int moduleId, qint64 ms) {
+            [this, generation, executor](const QString &name, int type, int moduleId, qint64 ms) {
+                UiEventScope uiEventScope(executor, UiEventKinds::NodeExecutionTime);
                 if (generation == m_bindGeneration)
                     onNodeExecutionTime(name, type, moduleId, ms);
             });

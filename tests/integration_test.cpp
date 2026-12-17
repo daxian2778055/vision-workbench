@@ -12,6 +12,7 @@
 #include "FlowScene.h"
 #include "FlowExecutor.h"
 #include "FlowExecutorToken.h"
+#include "UiEventProfiler.h"   // OP-070：消费者侧处理耗时与队列延迟
 #include "NodeBase.h"
 #include "NodeRegistry.h"   // U-38：从在册算子表里挑一个多出端口的算子作样本
 #include <QSet>              // U-38：连线换算成模块号四元组后比集合
@@ -173,6 +174,9 @@ private slots:
     void testLoopIterationOrder();
     void testDelayStopCancellable();
     void testQueueUiPhaseProfile();   // OP-070 第七段：对外广播耗时只在画像开启时记录
+    void testUiEventConsumerProfile();   // OP-070 消费者侧：队列延迟 + 槽内处理耗时
+    void testUiEventProfilerBoundsAndToggle(); // OP-070 消费者侧：待配对上界/开关/样本上限
+    void testUiEventProfileJsonSchema(); // OP-070：UI 画像导出 JSON 结构
     void testLocalExecutionGateExcludesRound();
     void testSubscriptionSemanticsInPlanMode();
     void testPlanModeIncrementalExecutionKeepsRoundState();
@@ -538,6 +542,291 @@ void IntegrationTest::testQueueUiPhaseProfile()
     QCoreApplication::processEvents();
     QVERIFY2(exec.runtimeStats().phases.isEmpty(),
              "分段画像关闭时不得产生任何阶段样本");
+}
+
+void IntegrationTest::testUiEventConsumerProfile()
+{
+    // OP-070 消费者侧：生产者在 worker 线程记下 emit 时间戳，消费者在 GUI 线程槽入口
+    // 用 UiEventScope 记录队列延迟与槽内处理耗时。用 invokeMethod(QueuedConnection)
+    // 模拟真实排队事件，避免依赖 MainWindow 的完整夹具。
+    const auto restore = qScopeGuard([] {
+        UiEventProfiler::setEnabled(false);
+        UiEventProfiler::reset();
+    });
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+
+    QObject consumer;
+    std::atomic<int> handled{0};
+
+    // 关闭时：时间戳与样本都不记录，槽照常执行。
+    QThread *offThread = QThread::create([&consumer, &handled] {
+        UiEventProfiler::noteEmit(&consumer, UiEventKinds::NodeExecuted);
+        QMetaObject::invokeMethod(&consumer, [&consumer, &handled] {
+            UiEventScope scope(&consumer, UiEventKinds::NodeExecuted);
+            ++handled;
+        }, Qt::QueuedConnection);
+    });
+    offThread->start();
+    QVERIFY(offThread->wait(5000));
+    delete offThread;
+    QTRY_COMPARE(handled.load(), 1);
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        QVERIFY2(snap.handle.isEmpty() && snap.latency.isEmpty(),
+                 "画像关闭时不得记录消费者样本");
+        QVERIFY2(snap.orphans.isEmpty(), "画像关闭时不得记录孤儿");
+        QVERIFY2(snap.pending.isEmpty(), "画像关闭时不得留下待配对时间戳");
+    }
+
+    // 开启时：每个事件都有延迟与处理耗时；槽睡 15ms ⇒ handle mean ≥ 15000us。
+    UiEventProfiler::setEnabled(true);
+    UiEventProfiler::reset();
+    handled.store(0);
+    const int events = 3;
+    QThread *onThread = QThread::create([&consumer, &handled, events] {
+        for (int i = 0; i < events; ++i) {
+            UiEventProfiler::noteEmit(&consumer, UiEventKinds::NodeExecuted);
+            QMetaObject::invokeMethod(&consumer, [&consumer, &handled] {
+                UiEventScope scope(&consumer, UiEventKinds::NodeExecuted);
+                QThread::msleep(15);
+                ++handled;
+            }, Qt::QueuedConnection);
+        }
+    });
+    onThread->start();
+    QVERIFY(onThread->wait(5000));
+    delete onThread;
+    QTRY_COMPARE(handled.load(), events);
+
+    const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+    const PhaseProfileSummary handle =
+        summarizePhaseProfile(snap.handle.value(QStringLiteral("nodeExecuted")));
+    const PhaseProfileSummary latency =
+        summarizePhaseProfile(snap.latency.value(QStringLiteral("nodeExecuted")));
+    QCOMPARE(handle.calls, quint64(events));
+    QVERIFY2(handle.meanUs >= 15000.0,
+             qPrintable(QStringLiteral("槽内 15ms 应计入消费者处理段，实测 mean=%1us")
+                            .arg(handle.meanUs)));
+    QCOMPARE(latency.calls, quint64(events));
+    QVERIFY2(latency.meanUs >= 0.0, "延迟样本不得为负");
+    QCOMPARE(snap.orphans.value(QStringLiteral("nodeExecuted"), quint64(0)), quint64(0));
+
+    // 没有发出时间戳的消费：只计孤儿，不得生成 0us 延迟样本。
+    handled.store(0);
+    QMetaObject::invokeMethod(&consumer, [&consumer, &handled] {
+        UiEventScope scope(&consumer, UiEventKinds::ImageReady);
+        ++handled;
+    }, Qt::QueuedConnection);
+    QTRY_COMPARE(handled.load(), 1);
+    const UiEventProfiler::Snapshot orphanSnap = UiEventProfiler::snapshot();
+    QCOMPARE(orphanSnap.orphans.value(QStringLiteral("imageReady"), quint64(0)), quint64(1));
+    QVERIFY2(!orphanSnap.latency.contains(QStringLiteral("imageReady")),
+             "无时间戳不得生成延迟样本（不能当成 0us）");
+
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+}
+
+void IntegrationTest::testUiEventProfilerBoundsAndToggle()
+{
+    // OP-070 消费者侧边界：未计种类忽略、待配对超上限丢最旧计 droppedPending、
+    // 开关切换清 pending 不错配旧时间戳、每类样本封顶后继续累计 calls 并标记截断。
+    const auto restore = qScopeGuard([] {
+        UiEventProfiler::setEnabled(false);
+        UiEventProfiler::reset();
+    });
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+    QObject source;
+
+    // ① nodeExecutionStarted 没有消费计时：noteEmit 与 UiEventScope 都必须忽略，
+    //    不积累待配对、不记录孤儿/样本。
+    UiEventProfiler::setEnabled(true);
+    UiEventProfiler::reset();
+    UiEventProfiler::noteEmit(&source, UiEventKinds::NodeExecutionStarted);
+    {
+        UiEventScope scope(&source, UiEventKinds::NodeExecutionStarted);
+    }
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        QVERIFY2(snap.handle.isEmpty() && snap.latency.isEmpty() && snap.orphans.isEmpty()
+                     && snap.droppedPending == 0,
+                 "nodeExecutionStarted 不应进入消费者画像");
+    }
+
+    // ② 每键待配对上限 65536：第 65537 次 emit 丢最旧计 droppedPending，
+    //    随后一次消费仍配到剩余时间戳，不产生孤儿。
+    UiEventProfiler::reset();
+    for (int i = 0; i < 65537; ++i)
+        UiEventProfiler::noteEmit(&source, UiEventKinds::NodeExecuted);
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        QCOMPARE(snap.droppedPending, quint64(1));
+        QVERIFY(snap.latency.isEmpty());
+        QVERIFY(snap.handle.isEmpty());
+    }
+    {
+        UiEventScope scope(&source, UiEventKinds::NodeExecuted);
+    }
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        const QString kind = QString::fromLatin1(UiEventKinds::NodeExecuted);
+        QCOMPARE(snap.latency.value(kind).calls, quint64(1));
+        QCOMPARE(snap.handle.value(kind).calls, quint64(1));
+        QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(0));
+        QCOMPARE(snap.droppedPending, quint64(1));
+    }
+
+    // ③ 开关切换清 pending：关闭→开启后旧 emit 时间戳不得与新消费错配，消费只计孤儿。
+    UiEventProfiler::reset();
+    UiEventProfiler::noteEmit(&source, UiEventKinds::ImageReady);
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::setEnabled(true);
+    {
+        UiEventScope scope(&source, UiEventKinds::ImageReady);
+    }
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        const QString kind = QString::fromLatin1(UiEventKinds::ImageReady);
+        QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(1));
+        QVERIFY2(!snap.latency.contains(kind), "切换开关后旧时间戳不得配对");
+        QCOMPARE(snap.handle.value(kind).calls, quint64(1));
+    }
+
+    // ④ 每类样本上限 200000：超出后 calls 继续累计、samplesTruncated=true，
+    //    不静默丢弃计数。
+    UiEventProfiler::reset();
+    for (int i = 0; i < 200001; ++i) {
+        UiEventScope scope(&source, UiEventKinds::ImageAvailable);
+    }
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        const QString kind = QString::fromLatin1(UiEventKinds::ImageAvailable);
+        const PhaseProfile handle = snap.handle.value(kind);
+        QCOMPARE(handle.calls, quint64(200001));
+        QCOMPARE(handle.samplesUs.size(), 200000);
+        QVERIFY2(handle.samplesTruncated, "样本超上限必须标记 samplesTruncated");
+        QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(200001));
+        QVERIFY2(!snap.latency.contains(kind), "无 emit 不得生成延迟样本");
+        const PhaseProfileSummary summary = summarizePhaseProfile(handle);
+        QVERIFY(summary.samplesTruncated);
+        QCOMPARE(summary.calls, quint64(200001));
+    }
+    // ⑤ 处理中途关闭：beginHandle 已入栈的 scope 在出口不得向已关闭画像追加 handle 样本。
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+    UiEventProfiler::setEnabled(true);
+    {
+        UiEventScope scope(&source, UiEventKinds::NodeExecuted);
+        UiEventProfiler::setEnabled(false);
+    }
+    {
+        const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+        const QString kind = QString::fromLatin1(UiEventKinds::NodeExecuted);
+        QVERIFY2(!snap.handle.contains(kind),
+                 "关闭后 endHandle 不得再追加处理样本");
+        QCOMPARE(snap.orphans.value(kind, quint64(0)), quint64(1));
+        QVERIFY2(snap.pending.isEmpty(), "关闭必须清掉未消费时间戳");
+    }
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+}
+
+void IntegrationTest::testUiEventProfileJsonSchema()
+{
+    // OP-070：UI 画像导出结构（vfp-ui-profile-v1）在空快照与有样本/孤儿/待配对时都稳定，
+    // 固定输出 6 个被画像 kind，字段名与 phaseProfileToJson 保持一致。
+    const auto restore = qScopeGuard([] {
+        UiEventProfiler::setEnabled(false);
+        UiEventProfiler::reset();
+    });
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
+    QObject source;
+
+    const QStringList measuredKinds = {
+        QString::fromLatin1(UiEventKinds::NodeExecuted),
+        QString::fromLatin1(UiEventKinds::NodeOutputsUpdated),
+        QString::fromLatin1(UiEventKinds::ImageAvailable),
+        QString::fromLatin1(UiEventKinds::ImageReady),
+        QString::fromLatin1(UiEventKinds::NodeExecutionTime),
+        QString::fromLatin1(UiEventKinds::ExecutionError),
+    };
+    const QJsonObject emptyRoot =
+        UiEventProfiler::snapshotToJson(UiEventProfiler::snapshot());
+    QCOMPARE(emptyRoot.value(QStringLiteral("schema")).toString(),
+             QStringLiteral("vfp-ui-profile-v1"));
+    QCOMPARE(emptyRoot.value(QStringLiteral("dropped_pending")).toInteger(), qint64(0));
+    const QJsonObject emptyKinds = emptyRoot.value(QStringLiteral("kinds")).toObject();
+    QCOMPARE(emptyKinds.size(), measuredKinds.size());
+    QVERIFY(!emptyKinds.contains(QString::fromLatin1(UiEventKinds::NodeExecutionStarted)));
+    for (const QString &kind : measuredKinds) {
+        const QJsonObject entry = emptyKinds.value(kind).toObject();
+        QVERIFY2(!entry.isEmpty(), qPrintable(QStringLiteral("缺少 kind 条目：%1").arg(kind)));
+        const QJsonObject latency = entry.value(QStringLiteral("latency")).toObject();
+        const QJsonObject handle = entry.value(QStringLiteral("handle")).toObject();
+        QCOMPARE(latency.value(QStringLiteral("phase")).toString(), kind);
+        QCOMPARE(handle.value(QStringLiteral("phase")).toString(), kind);
+        QCOMPARE(latency.value(QStringLiteral("calls")).toInteger(), qint64(0));
+        QCOMPARE(handle.value(QStringLiteral("calls")).toInteger(), qint64(0));
+        QVERIFY(latency.value(QStringLiteral("mean_us")).isDouble());
+        QVERIFY(latency.value(QStringLiteral("p95_us")).isDouble());
+        QVERIFY(latency.value(QStringLiteral("samples_truncated")).isBool());
+        QVERIFY(entry.value(QStringLiteral("orphans")).isDouble());
+        QVERIFY(entry.value(QStringLiteral("pending")).isDouble());
+    }
+
+    UiEventProfiler::setEnabled(true);
+    UiEventProfiler::reset();
+    UiEventProfiler::noteEmit(&source, UiEventKinds::NodeExecuted);
+    UiEventProfiler::noteEmit(&source, UiEventKinds::NodeExecuted);
+    { UiEventScope scope(&source, UiEventKinds::NodeExecuted); }
+    { UiEventScope scope(&source, UiEventKinds::NodeExecuted); }
+    { UiEventScope scope(&source, UiEventKinds::ImageAvailable); }   // 无时间戳：孤儿
+    UiEventProfiler::noteEmit(&source, UiEventKinds::ImageReady);
+    UiEventProfiler::noteEmit(&source, UiEventKinds::ImageReady);
+    { UiEventScope scope(&source, UiEventKinds::ImageReady); }       // 消费 1 个，剩 1 个 pending
+
+    const UiEventProfiler::Snapshot snap = UiEventProfiler::snapshot();
+    const QJsonObject root = UiEventProfiler::snapshotToJson(snap);
+    QCOMPARE(root.value(QStringLiteral("schema")).toString(),
+             QStringLiteral("vfp-ui-profile-v1"));
+    QCOMPARE(root.value(QStringLiteral("dropped_pending")).toInteger(), qint64(0));
+    const QJsonObject kinds = root.value(QStringLiteral("kinds")).toObject();
+    QCOMPARE(kinds.size(), measuredKinds.size());
+
+    const QJsonObject nodeEntry = kinds.value(QStringLiteral("nodeExecuted")).toObject();
+    QCOMPARE(nodeEntry.value(QStringLiteral("latency")).toObject()
+                 .value(QStringLiteral("calls")).toInteger(), qint64(2));
+    QCOMPARE(nodeEntry.value(QStringLiteral("handle")).toObject()
+                 .value(QStringLiteral("calls")).toInteger(), qint64(2));
+    QCOMPARE(nodeEntry.value(QStringLiteral("orphans")).toInteger(), qint64(0));
+    QCOMPARE(nodeEntry.value(QStringLiteral("pending")).toInteger(), qint64(0));
+
+    const QJsonObject orphanEntry = kinds.value(QStringLiteral("imageAvailable")).toObject();
+    QCOMPARE(orphanEntry.value(QStringLiteral("orphans")).toInteger(), qint64(1));
+    QCOMPARE(orphanEntry.value(QStringLiteral("handle")).toObject()
+                 .value(QStringLiteral("calls")).toInteger(), qint64(1));
+    QCOMPARE(orphanEntry.value(QStringLiteral("latency")).toObject()
+                 .value(QStringLiteral("calls")).toInteger(), qint64(0));
+
+    const QJsonObject pendingEntry = kinds.value(QStringLiteral("imageReady")).toObject();
+    QCOMPARE(pendingEntry.value(QStringLiteral("pending")).toInteger(), qint64(1));
+    QCOMPARE(pendingEntry.value(QStringLiteral("latency")).toObject()
+                 .value(QStringLiteral("calls")).toInteger(), qint64(1));
+    QCOMPARE(pendingEntry.value(QStringLiteral("handle")).toObject()
+                 .value(QStringLiteral("calls")).toInteger(), qint64(1));
+
+    // 写出后必须可再次解析，禁止 NaN/无穷导致非法 JSON。
+    const QByteArray encoded = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    QJsonParseError parseError{};
+    const QJsonDocument parsed = QJsonDocument::fromJson(encoded, &parseError);
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    QCOMPARE(parsed.object(), root);
+
+    UiEventProfiler::setEnabled(false);
+    UiEventProfiler::reset();
 }
 
 void IntegrationTest::testSubscriptionSemanticsInPlanMode()

@@ -10,6 +10,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include "FlowScene.h"
+#include "UiEventProfiler.h"   // OP-070：消费者侧事件画像
 #include "SessionManager.h"   // 173 行：闸开不发新跑的外部触发 idle 位判定
 #include "NodeBase.h"
 #include "HalconNode.h"
@@ -460,11 +461,13 @@ bool FlowExecutor::drainDeferredSendBeforeRound(QString *errorMessage)
     if (QCoreApplication::instance()
         && QThread::currentThread() == QCoreApplication::instance()->thread()) {
         if (CommunicationNodeBase::pendingSendCount(m_runContext.get()) > 0) {
-            if (errorMessage)
+            if (errorMessage) {
                 *errorMessage = QStringLiteral("上一轮发送仍未排空，拒绝/跳过新轮以避免错账");
-            else
+            } else {
+                UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                 emit executionError(QStringLiteral("上一轮发送仍未排空，拒绝/跳过新轮以避免错账"),
                                     controlSignalSession());
+            }
             return false;
         }
         reconcileSendFailureBaseline(m_sendFailureBaselineDeferred, true,
@@ -477,10 +480,12 @@ bool FlowExecutor::drainDeferredSendBeforeRound(QString *errorMessage)
         drained = CommunicationNodeBase::waitSendDrain(m_runContext.get(), 2000);
     if (!drained) {
         const QString message = QStringLiteral("上一轮发送仍未排空，拒绝/跳过新轮以避免错账");
-        if (errorMessage)
+        if (errorMessage) {
             *errorMessage = message;
-        else
+        } else {
+            UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
             emit executionError(message, controlSignalSession());
+        }
         return false;
     }
     reconcileSendFailureBaseline(m_sendFailureBaselineDeferred, drained,
@@ -506,8 +511,10 @@ FlowExecutor::StartOutcome FlowExecutor::startExecution()
         errorSession = controlSignalSession();
     }
     // GUI 的 executionError 槽会回调 allowsGraphEditing()；必须在 m_mutex 外发射。
-    if (!errorMessage.isEmpty())
+    if (!errorMessage.isEmpty()) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(errorMessage, errorSession);
+    }
     return outcome;
 }
 
@@ -556,6 +563,7 @@ FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked(QString *errorMess
         // 只暂存，由 startExecution/requestExternalRound 的最外层在解锁后发射。
         *errorMessage = QStringLiteral("轮首发送排空超时，上一轮可能有未记账的异步写入");
     } else if (!startDrained) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(QStringLiteral("轮首发送排空超时，上一轮可能有未记账的异步写入"),
                             controlSignalSession());
     }
@@ -808,8 +816,10 @@ bool FlowExecutor::requestExternalRound(QString *rejectionReason)
     const quint64 roundStartErrorSession = controlSignalSession();
     locker.unlock();
     // 与手动启动相同：错误信号可能同步回调 UI 并重新取 m_mutex，必须在锁外发射。
-    if (!roundStartError.isEmpty())
+    if (!roundStartError.isEmpty()) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(roundStartError, roundStartErrorSession);
+    }
     return outcome == StartOutcome::Started || outcome == StartOutcome::AlreadyRunning;
 }
 
@@ -980,6 +990,7 @@ void FlowExecutor::run()
                 QMutexLocker stateLocker(&m_mutex);
                 setRunState(ExecutionState::Stopped);
             }
+            UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
             emit executionError(tr("Flow scene is not set"), workerSession);
             emit executionStopped(workerSession);   // 终态信号：错误路径不发终态会让界面按钮停在"运行中"
             break;
@@ -1067,6 +1078,7 @@ void FlowExecutor::run()
                     QMutexLocker stateLocker(&m_mutex);
                     setRunState(ExecutionState::Stopped);
                 }
+                UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                 emit executionError(planDiagnostic, workerSession);
                 emit executionStopped(workerSession);
                 break;
@@ -1104,6 +1116,7 @@ void FlowExecutor::run()
                             QMutexLocker stateLocker(&m_mutex);
                             setRunState(ExecutionState::Stopped);
                         }
+                        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                         emit executionError(tr("流程中存在循环连接，无法确定执行顺序。"),
                                             workerSession);
                         emit executionStopped(workerSession);   // 终态信号：恢复界面按钮状态
@@ -1170,6 +1183,7 @@ void FlowExecutor::run()
                 m_roundAborted = true;
                 if (captureError.isEmpty())
                     captureError = QStringLiteral("采集会话未能建立，本轮不继续执行");
+                UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                 emit executionError(QStringLiteral("流程 %1：%2").arg(roundFlowName, captureError),
                                     workerSession);
             } else {
@@ -1316,6 +1330,7 @@ void FlowExecutor::run()
                     QMutexLocker failLocker(&m_mutex);
                     setRunState(ExecutionState::Stopped);
                 }
+                UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                 emit executionError(QStringLiteral("节点 %1 执行失败，流程已停止（可在系统菜单关闭\"失败时停止\"）")
                                         .arg(node->fullName()), workerSession);
                 break;
@@ -1425,6 +1440,7 @@ void FlowExecutor::run()
                     vfp::domain::dispatchRound(snapshot.roundResult, outputPorts, m_runContext);
                 if (summary.sendFailed) {
                     m_roundHadFailure = true;
+                    UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                     emit executionError(
                         summary.diagnostics.isEmpty()
                             ? QStringLiteral("本轮输出端口未完成交付，本轮判 NG")
@@ -1441,6 +1457,7 @@ void FlowExecutor::run()
                 }
                 if (!accepted) {
                     m_roundHadFailure = true;
+                    UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                     emit executionError(QStringLiteral("本轮自动上报未能入队，本轮判 NG"),
                                         workerSession);
                 }
@@ -1464,6 +1481,7 @@ void FlowExecutor::run()
             m_roundHadFailure = true;
             // AH2b：超时不推进基线——迟到失败属于本轮，若推进基线会在下一轮差值里再算一次。
             m_sendFailureBaselineDeferred = true;
+            UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
             emit executionError(QStringLiteral("轮末发送排空超时（2000ms），存在未完成的异步写入，本轮判 NG"),
                                 workerSession);
         }
@@ -1487,6 +1505,7 @@ void FlowExecutor::run()
         releaseRoundOutputsOverBudget();   // r19 P2-3：轮末按预算释放图像输出
         if (sendFailures > 0) {
             m_roundHadFailure = true;
+            UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
             emit executionError(QStringLiteral("本轮有 %1 次发送失败（PLC/下位机可能没收到），"
                                         "本轮按不通过记账").arg(sendFailures), workerSession);
         }
@@ -2196,7 +2215,12 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
     // 只在分段画像开启时计时；直连槽的槽内耗时也计入（emit 同步调用槽），
     // 队列连接只计投递。消费者线程处理事件的耗时不在本段（worker 不可观测）。
     QElapsedTimer emitTimer;
-    const auto timedEmit = [&](auto &&fn) {
+    // OP-070 消费者侧：UI 画像开启时，在 emit 前记下单调时间戳供消费者槽入口配对；
+    // 仅登记有 UI 消费者计时的种类。计时在 queue_ui 窗口之外，避免画像自身污染该段读数。
+    const bool uiProfiling = UiEventProfiler::isEnabled();
+    const auto timedEmit = [&](const char *kind, auto &&fn) {
+        if (uiProfiling)
+            UiEventProfiler::noteEmit(this, kind);
         if (!profiling) {
             fn();
             return;
@@ -2205,6 +2229,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         fn();
         m_queueUiNs += emitTimer.nsecsElapsed();
     };
+
 
     // OP-033：进入节点时冻结正式参数。当前线程后续读取 m_params/getParam 都使用这份
     // 执行视图；界面线程在节点执行期间修改正式表，不会改变本节点本轮行为，也不会被
@@ -2285,14 +2310,14 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                 node->setParam(QStringLiteral("lastError"),
                                QStringLiteral("参数订阅 %1 的来源无效或本轮尚无值：%2")
                                    .arg(targetKey, expression));
-                timedEmit([&] {
+                timedEmit(UiEventKinds::ExecutionError, [&] {
                     emit executionError(QStringLiteral("节点 %1 的参数订阅无法解析：%2")
                                             .arg(node->fullName(), expression),
                                         controlSignalSession());
                 });
                 paramRefs.restore();
                 clearNodeCachesOnException(node);
-                timedEmit([&] {
+                timedEmit(UiEventKinds::NodeExecuted, [&] {
                     emit nodeExecuted(QPointer<NodeBase>(node), false,
                                       m_executionGeneration.load(std::memory_order_acquire));
                 });
@@ -2314,14 +2339,14 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                 node->setParam(QStringLiteral("lastError"),
                                QStringLiteral("参数订阅 %1 的值不符合参数类型/范围：%2")
                                    .arg(targetKey, expression));
-                timedEmit([&] {
+                timedEmit(UiEventKinds::ExecutionError, [&] {
                     emit executionError(QStringLiteral("节点 %1 的参数订阅值无效：%2")
                                             .arg(node->fullName(), expression),
                                         controlSignalSession());
                 });
                 paramRefs.restore();
                 clearNodeCachesOnException(node);
-                timedEmit([&] {
+                timedEmit(UiEventKinds::NodeExecuted, [&] {
                     emit nodeExecuted(QPointer<NodeBase>(node), false,
                                       m_executionGeneration.load(std::memory_order_acquire));
                 });
@@ -2343,7 +2368,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             m_roundHadFailure = true;
             paramRefs.restore();
             clearNodeCachesOnException(node);
-            timedEmit([&] {
+            timedEmit(UiEventKinds::NodeExecuted, [&] {
                 emit nodeExecuted(QPointer<NodeBase>(node), false,
                                   m_executionGeneration.load(std::memory_order_acquire));
             });
@@ -2396,7 +2421,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         // 只传指针；参数此刻仍是本轮解析值，订阅方不应读参数（见头文件声明）。
         // 放在 execute() 之前而非 executeNode() 入口，是为了保证参数解析、输出清空
         // 都已完成，订阅方看到的就是「马上要跑这个节点」。
-        timedEmit([&] { emit nodeExecutionStarted(QPointer<NodeBase>(node)); });
+        timedEmit(UiEventKinds::NodeExecutionStarted, [&] { emit nodeExecutionStarted(QPointer<NodeBase>(node)); });
 
         if (profiling) phaseTimer.restart();
         success = node->execute();
@@ -2523,13 +2548,13 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         paramRefs.restore();
 
         // 发出nodeExecuted信号，通知UI更新
-        timedEmit([&] {
+        timedEmit(UiEventKinds::NodeExecuted, [&] {
             emit nodeExecuted(QPointer<NodeBase>(node), success || m_lastNodeAborted,
                               m_executionGeneration.load(std::memory_order_acquire));
         });
 
         // 发出节点执行耗时信号
-        timedEmit([&] {
+        timedEmit(UiEventKinds::NodeExecutionTime, [&] {
             emit nodeExecutionTime(node->name(), static_cast<int>(node->type()),
                                    node->moduleId(), nodeElapsed);
         });
@@ -2589,7 +2614,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                 else
                     m_roundReferenceableModules.remove(node->moduleId());
             }
-            timedEmit([&] {
+            timedEmit(UiEventKinds::NodeOutputsUpdated, [&] {
                 emit nodeOutputsUpdated(QPointer<NodeBase>(node), varsSuccess, nodeElapsed, vars,
                                         m_executionGeneration.load(std::memory_order_acquire));
             });
@@ -2663,7 +2688,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             if (nodeOut0) {
                 HalconCpp::HImage img = nodeOut0->getHImage();
                 if (img.IsInitialized()) {
-                    timedEmit([&] {
+                    timedEmit(UiEventKinds::ImageAvailable, [&] {
                         emit imageAvailable(QPointer<NodeBase>(node), img,
                                             m_executionGeneration.load(std::memory_order_acquire));
                     });
@@ -2716,7 +2741,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             if (nodeOut0) {
                 HalconCpp::HImage image = nodeOut0->getHImage();
                 if (image.IsInitialized()) {
-                    timedEmit([&] {
+                    timedEmit(UiEventKinds::ImageReady, [&] {
                         emit imageReady(QPointer<NodeBase>(node), image,
                                         m_executionGeneration.load(std::memory_order_acquire));
                     });
@@ -2727,11 +2752,11 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         paramRefs.restore();   // 幂等：正常路径已在第一条 emit 前还原，这里兜"还原之前抛出"的路径
         success = false;        // 见函数尾注释：异常一律按失败收口，不再被 m_lastNodeSuccess 覆盖回 true
         clearNodeCachesOnException(node);   // P2-5：异常出口与正常失败路径同一套收口
-        timedEmit([&] {
+        timedEmit(UiEventKinds::ExecutionError, [&] {
             emit executionError(tr("Error executing node %1: %2").arg(node->name()).arg(e.what()),
                                 controlSignalSession());
         });
-        timedEmit([&] {
+        timedEmit(UiEventKinds::NodeExecuted, [&] {
             emit nodeExecuted(QPointer<NodeBase>(node), false,
                               m_executionGeneration.load(std::memory_order_acquire));
         });
@@ -2743,11 +2768,11 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         paramRefs.restore();
         success = false;
         clearNodeCachesOnException(node);   // P2-5：同上
-        timedEmit([&] {
+        timedEmit(UiEventKinds::ExecutionError, [&] {
             emit executionError(tr("算子 %1 执行期间抛出非标准异常（类型未知），本轮按失败处理").arg(node->name()),
                                 controlSignalSession());
         });
-        timedEmit([&] {
+        timedEmit(UiEventKinds::NodeExecuted, [&] {
             emit nodeExecuted(QPointer<NodeBase>(node), false,
                               m_executionGeneration.load(std::memory_order_acquire));
         });
@@ -2981,6 +3006,7 @@ void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
     const bool spilledOk = !dbPath.isEmpty() && spillBatchToDisk(dbPath, batch, &spilled);
     VFP_EXEC_DEBUG << "Round results not saved:" << batch.size() << detail
                    << "spilled=" << spilledOk << spilled;
+    UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
     emit executionError(
         spilledOk
             ? QStringLiteral("本轮 %1 条检测结果未能写入数据库（报表/追溯会缺这一段）：%2。"
@@ -3176,6 +3202,7 @@ bool FlowExecutor::validateParamReferencesForExecution(NodeBase *node)
                 const QString message = QStringLiteral("节点 %1 的参数 %2 引用无效：%3（原文 %4）")
                                             .arg(node->fullName(), key, reason, match.captured(0));
                 node->setParam(QStringLiteral("lastError"), message);
+                UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                 emit executionError(message, controlSignalSession());
                 return false;
             }
@@ -3388,6 +3415,7 @@ void FlowExecutor::executeLoop(NodeBase *loopNode, int loopCount)
                     QMutexLocker failLocker(&m_mutex);
                     setRunState(ExecutionState::Stopped);
                 }
+                UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
                 emit executionError(QStringLiteral("循环体节点 %1 执行失败，流程已停止")
                                         .arg(bn->fullName()), controlSignalSession());
                 return;
@@ -3595,6 +3623,7 @@ void FlowExecutor::collectSubFlowBodies(const QList<SubFlowDef> &defs, const QLi
 bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
 {
     auto failWith = [this](const QString &msg) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(msg, controlSignalSession());
         return false;
     };
@@ -4093,6 +4122,7 @@ void FlowExecutor::executeUpTo(NodeBase *endNode)
     }
     if (!topologyError.isEmpty()) {
         qWarning().noquote() << topologyError;
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(topologyError, controlSignalSession());
         m_lastNodeSuccess = false;
         return;
@@ -4276,6 +4306,7 @@ void FlowExecutor::executeFrom(NodeBase *startNode)
     }
     if (!topologyError.isEmpty()) {
         qWarning().noquote() << topologyError;
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(topologyError, controlSignalSession());
         m_lastNodeSuccess = false;
         return;
