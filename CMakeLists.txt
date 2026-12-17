@@ -595,6 +595,7 @@ set(HEADERS
     include/RoundCapturePort.h
     include/ProductionFrameQueue.h
     include/ProductionCaptureAdapter.h
+    include/CameraOwnerContract.h
     include/RoundResultOutput.h
     include/CommunicationRoundOutputPort.h
     include/RoundSummaryRecord.h
@@ -1077,6 +1078,12 @@ if(MSVC)
     target_include_directories(production_frame_queue_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(production_frame_queue_test PRIVATE vfp_domain Qt6::Core Qt6::Test)
     vfp_add_qtest(NAME ProductionFrameQueueTest TARGET production_frame_queue_test)
+
+    # OP-040：相机 owner/句柄缓冲生命周期/预览-生产仲裁/关闭排空离线契约与模拟器。
+    add_executable(camera_owner_contract_test tests/camera_owner_contract_test.cpp)
+    target_include_directories(camera_owner_contract_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(camera_owner_contract_test PRIVATE vfp_domain Qt6::Core Qt6::Test)
+    vfp_add_qtest(NAME CameraOwnerContractTest TARGET camera_owner_contract_test)
 endif()
 
 # 相机 IO 控制功能测试（🥉：MVS 数字 IO 逻辑 + 序列化 + 缺相机降级）

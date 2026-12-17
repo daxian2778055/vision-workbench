@@ -91,7 +91,10 @@ import sys
 # Re-frozen at 2026-12-17 257 -> 259：OP-070 消费者侧画像新增的 include/UiEventProfiler.h
 # 与 src/UiEventProfiler.cpp 由编辑工具以 LF 落盘，暂存纳入 git 后首次计入；tracked 830->832，
 # tool_written 同步 +2，既有文件行尾形状未改变。
-EXPECTED_TOOL_WRITTEN = 259
+# Re-frozen at 2026-12-17 259 -> 261：OP-040 离线契约与模拟器新增 include/CameraOwnerContract.h
+# 与 tests/camera_owner_contract_test.cpp，由编辑工具以 LF 落盘；tracked 832->834，
+# tool_written 同步 +2，既有文件行尾形状未改变。
+EXPECTED_TOOL_WRITTEN = 261
 TAG = "EOL"
 
 
