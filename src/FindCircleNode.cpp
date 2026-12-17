@@ -63,6 +63,17 @@ void FindCircleNode::run(bool)
         const double mw = pv(QStringLiteral("measureWidth"), 10);
         const double sg = pv(QStringLiteral("sigma"), 1.0);
         const double th = pv(QStringLiteral("threshold"), 30);
+        // OP-054 补漏：非有限圆心/半径/测量参数不得进入 HALCON 测量模型。
+        if (!std::isfinite(row) || !std::isfinite(col) || !std::isfinite(rad)
+            || !std::isfinite(ml) || !std::isfinite(mw) || !std::isfinite(sg) || !std::isfinite(th)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("圆查找：圆心/半径/测量参数必须是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
         if (!(rad > 0.0)) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("圆查找：搜索半径必须大于 0（当前 %1）").arg(rad);
@@ -130,6 +141,8 @@ void FindCircleNode::run(bool)
         HObject fitted;
         GetMetrologyObjectResultContour(&fitted, handle, index, "all", 1.0);
         ClearMetrologyModel(handle);
+        // 正常清理后立即复位，避免后续 HXLDCont/输出构造抛异常时 catch 再次清理同一句柄。
+        metroHandleCreated = false;
 
         auto resObj = QSharedPointer<DataObject>::create();
         resObj->setMeasureResult(res);

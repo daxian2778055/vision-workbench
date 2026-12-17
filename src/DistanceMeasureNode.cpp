@@ -45,7 +45,24 @@ void DistanceMeasureNode::run(bool)
         const double c1 = pv(QStringLiteral("p1Col"), 100);
         const double r2 = pv(QStringLiteral("p2Row"), 200);
         const double c2 = pv(QStringLiteral("p2Col"), 200);
+        // OP-054 补漏：坐标可能来自绕过 setParam 钳制的路径，NaN/Inf 不得进入距离/角度计算。
+        if (!std::isfinite(r1) || !std::isfinite(c1) || !std::isfinite(r2) || !std::isfinite(c2)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("两点距离：坐标参数必须是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
         const double dist = std::hypot(r2 - r1, c2 - c1);
+        if (!std::isfinite(dist)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("两点距离：计算结果不是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
         if (!(dist > 0.0)) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("两点距离：两个测量点重合，角度无定义");

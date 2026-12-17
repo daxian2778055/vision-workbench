@@ -40,7 +40,17 @@ void PointCircleDistanceNode::run(bool)
         const double pr = pv(QStringLiteral("pRow"), 100), pc = pv(QStringLiteral("pCol"), 100);
         const double cr = pv(QStringLiteral("cRow"), 150), cc = pv(QStringLiteral("cCol"), 150);
         const double rad = pv(QStringLiteral("radius"), 40);
-        if (!std::isfinite(rad) || !(rad > 0.0)) {
+        // OP-054 补漏：坐标/半径可能来自绕过 setParam 钳制的路径，先拒绝非有限值再计算。
+        if (!std::isfinite(pr) || !std::isfinite(pc) || !std::isfinite(cr)
+            || !std::isfinite(cc) || !std::isfinite(rad)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("点圆距离：坐标与半径必须是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
+        if (!(rad > 0.0)) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("点圆距离：圆半径必须大于 0（当前 %1）").arg(rad);
             m_params[QStringLiteral("moduleStatus")] = false;
@@ -51,6 +61,14 @@ void PointCircleDistanceNode::run(bool)
 
         const double d = std::sqrt((pr - cr) * (pr - cr) + (pc - cc) * (pc - cc));
         const double dist = std::fabs(d - rad);
+        if (!std::isfinite(dist)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("点圆距离：计算结果不是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
 
         MeasureResult res;
         res.type = QStringLiteral("point_circle");

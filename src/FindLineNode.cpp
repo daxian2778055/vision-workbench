@@ -66,7 +66,28 @@ void FindLineNode::run(bool)
         const double mw = pv(QStringLiteral("measureWidth"), 10);
         const double sg = pv(QStringLiteral("sigma"), 1.0);
         const double th = pv(QStringLiteral("threshold"), 30);
-        if (!(std::hypot(r2 - r1, c2 - c1) >= 1e-9)) {
+        // OP-054 补漏：非有限搜索线/测量参数不得进入 HALCON 测量模型。
+        if (!std::isfinite(r1) || !std::isfinite(c1) || !std::isfinite(r2) || !std::isfinite(c2)
+            || !std::isfinite(ml) || !std::isfinite(mw) || !std::isfinite(sg) || !std::isfinite(th)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("线段查找：搜索线/测量参数必须是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
+        const double searchLen = std::hypot(r2 - r1, c2 - c1);
+        if (!std::isfinite(searchLen)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("线段查找：搜索线端点坐标超出可计算范围");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            return;
+        }
+        if (!(searchLen >= 1e-9)) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("线段查找：搜索线两端点重合，无法确定搜索方向");
             m_params[QStringLiteral("moduleStatus")] = false;
@@ -139,6 +160,8 @@ void FindLineNode::run(bool)
         HObject fitted;
         GetMetrologyObjectResultContour(&fitted, handle, index, "all", 1.0);
         ClearMetrologyModel(handle);
+        // 正常清理后立即复位，避免后续 HXLDCont/输出构造抛异常时 catch 再次清理同一句柄。
+        metroHandleCreated = false;
 
         auto resObj = QSharedPointer<DataObject>::create();
         resObj->setMeasureResult(res);

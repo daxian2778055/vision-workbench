@@ -1839,6 +1839,23 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
                             .arg(failures.join(QStringLiteral("\n")))));
 }
 
+namespace {
+/// 测试探针：绕过 setParam 的有限性归一/范围钳制，直接写入 m_params 与输入图像，
+/// 用于验证 run(false) 自身的 NaN/Inf 防御守卫（例如参数订阅解析等内部写入路径）。
+template <typename NodeT>
+struct RawParamAccessNode : NodeT
+{
+    void setRawParam(const QString &name, const QVariant &value)
+    {
+        this->m_params[name] = value;
+    }
+    void setRawInputImage(const QSharedPointer<DataObject> &image)
+    {
+        this->m_inputImage = image->getHImage();
+    }
+};
+} // namespace
+
 // OP-054 测量/几何族纵切：退化几何与非有限订阅数据必须显式失败并给原因、
 // 早退/失败轮不得把上一轮读数留在结果字段、无结果不得发布 Measure/XLD、
 // 合法几何的独立真值、参数序列化往返与跨节点组合链。
@@ -2124,6 +2141,176 @@ void NodeExecuteSmokeTest::measurementFamilyFailuresAndChain()
                   QStringLiteral("非有限")),
               QStringLiteral("圆圆测量：非有限圆心原因不可读=%1")
                   .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 4b) 绕过 setParam 钳制直接进入 run() 的 NaN/Inf/溢出参数：必须显式失败且不发布结果
+    {
+        RawParamAccessNode<PointLineDistanceNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("pRow"), QVariant(nan));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("点线距离：NaN 参数不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("点线距离：NaN 参数原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("点线距离：NaN 参数不得发布结果"));
+    }
+    {
+        RawParamAccessNode<PointLineDistanceNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("lRow2"), QVariant(inf));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("点线距离：Inf 端点不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("点线距离：Inf 端点原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("点线距离：Inf 端点不得发布结果"));
+    }
+    {
+        // 有限但极端坐标在减法/乘法中溢出为 Inf/NaN，同样不得发布成功结果
+        RawParamAccessNode<PointLineDistanceNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("lRow1"), QVariant(-1e308));
+        node.setRawParam(QStringLiteral("lRow2"), QVariant(1e308));
+        node.setRawParam(QStringLiteral("lCol1"), QVariant(0.0));
+        node.setRawParam(QStringLiteral("lCol2"), QVariant(0.0));
+        node.setRawParam(QStringLiteral("pRow"), QVariant(50.0));
+        node.setRawParam(QStringLiteral("pCol"), QVariant(100.0));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("点线距离：计算溢出不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("不是有限数")),
+              QStringLiteral("点线距离：溢出原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("点线距离：溢出不得发布结果"));
+    }
+    {
+        RawParamAccessNode<PointCircleDistanceNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("radius"), QVariant(inf));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("点圆距离：Inf 半径不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("点圆距离：Inf 半径原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("点圆距离：Inf 半径不得发布结果"));
+    }
+    {
+        RawParamAccessNode<PointCircleDistanceNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("pRow"), QVariant(nan));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("点圆距离：NaN 坐标不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("点圆距离：NaN 坐标原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("点圆距离：NaN 坐标不得发布结果"));
+    }
+    {
+        RawParamAccessNode<PointCircleDistanceNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("pRow"), QVariant(1e308));
+        node.setRawParam(QStringLiteral("cRow"), QVariant(-1e308));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("点圆距离：计算溢出不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("不是有限数")),
+              QStringLiteral("点圆距离：溢出原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("点圆距离：溢出不得发布结果"));
+    }
+    {
+        RawParamAccessNode<DistanceMeasureNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("p1Row"), QVariant(nan));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("两点距离：NaN 坐标不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("两点距离：NaN 坐标原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("两点距离：NaN 坐标不得发布结果"));
+    }
+    {
+        RawParamAccessNode<DistanceMeasureNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("p1Row"), QVariant(-1e308));
+        node.setRawParam(QStringLiteral("p2Row"), QVariant(1e308));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("两点距离：计算溢出不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("不是有限数")),
+              QStringLiteral("两点距离：溢出原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1), QStringLiteral("两点距离：溢出不得发布结果"));
+    }
+    {
+        RawParamAccessNode<FindLineNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("row1"), QVariant(nan));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("线段查找：NaN 搜索线参数不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("线段查找：NaN 参数原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("线段查找：NaN 参数不得发布 Measure/XLD"));
+    }
+    {
+        RawParamAccessNode<FindLineNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("col2"), QVariant(inf));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("线段查找：Inf 搜索线参数不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("线段查找：Inf 参数原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("线段查找：Inf 参数不得发布 Measure/XLD"));
+    }
+    {
+        RawParamAccessNode<FindCircleNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("radius"), QVariant(inf));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("圆查找：Inf 半径不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("圆查找：Inf 半径原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("圆查找：Inf 半径不得发布 Measure/XLD"));
+    }
+    {
+        RawParamAccessNode<FindCircleNode> node;
+        node.init();
+        node.setRawInputImage(image);
+        node.setRawParam(QStringLiteral("row"), QVariant(nan));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("圆查找：NaN 圆心不得判成功"));
+        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
+              QStringLiteral("圆查找：NaN 圆心原因不可读=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(!node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("圆查找：NaN 圆心不得发布 Measure/XLD"));
     }
 
     // 5) 合法几何独立真值（不是"跑成功就算对"）

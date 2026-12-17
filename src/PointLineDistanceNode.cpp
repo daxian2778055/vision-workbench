@@ -42,6 +42,16 @@ void PointLineDistanceNode::run(bool)
         const double c1 = pv(QStringLiteral("lCol1"), 50);
         const double r2 = pv(QStringLiteral("lRow2"), 150);
         const double c2 = pv(QStringLiteral("lCol2"), 200);
+        // OP-054 补漏：原始参数可能来自绕过 setParam 钳制的路径，任何 NaN/Inf 都不得进入几何计算。
+        if (!std::isfinite(pr) || !std::isfinite(pc) || !std::isfinite(r1)
+            || !std::isfinite(c1) || !std::isfinite(r2) || !std::isfinite(c2)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("点线距离：坐标参数必须是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
 
         const double dx = c2 - c1;
         const double dy = r2 - r1;
@@ -55,6 +65,14 @@ void PointLineDistanceNode::run(bool)
             return;
         }
         const double dist = std::fabs(dx * (pr - r1) - dy * (pc - c1)) / len;
+        if (!std::isfinite(dist)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("点线距离：计算结果不是有限数");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
 
         MeasureResult res;
         res.type = QStringLiteral("point_line");
