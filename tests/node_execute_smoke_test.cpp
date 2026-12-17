@@ -92,6 +92,9 @@
 #include "AnomalyDetectNode.h"
 #include "PositionCorrectNode.h"
 #include "CoordinateTransformNode.h"
+#include "DnnInferNode.h"
+#include "DnnDetectNode.h"
+#include "ObjectCountingNode.h"
 #include "ClassifierTrainer.h"
 #include <QDir>
 #include <QFile>
@@ -1349,6 +1352,7 @@ private slots:
     void cropArithTrainingAndFeatureSearchFamilyFailuresAndChain();
     void defectAndAnomalyFamilyFailureCleanup();
     void positionTransformAndDistanceFiniteGuards();
+    void dnnAndCountingFamilyFailureGuards();
 
 private:
     /// 「数据记录」算子落库用的临时库目录（与生产 data/visionflow.db 隔离）。
@@ -3693,6 +3697,160 @@ void NodeExecuteSmokeTest::positionTransformAndDistanceFiniteGuards()
                   && qAbs(node.getParam(QStringLiteral("distancePixel")).toDouble()) < 1e-9
                   && !node.getOutputData(0) && !node.getOutputData(1),
               QStringLiteral("距离节点：空矩阵/4 通道必须失败并清读数/输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 DNN 分类/检测与流水线计数的失败守卫：缺模型/缺输入/4 通道/非法计数线写原因并清读数输出。
+void NodeExecuteSmokeTest::dnnAndCountingFamilyFailureGuards()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+    const auto image = makeImage(cv::Mat(32, 32, CV_8UC1, cv::Scalar(80)));
+
+    // 1) DNN 分类：缺模型写原因清读数/输出；直接 run 前预置旧读数也必须被复位
+    {
+        DnnInferNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("ONNX"))
+                  && node.getParam(QStringLiteral("topClass")).toInt() == -1
+                  && qAbs(node.getParam(QStringLiteral("topConfidence")).toDouble()) < 1e-9
+                  && node.getParam(QStringLiteral("topClassName")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("topKClasses")).toString().isEmpty()
+                  && !node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputData(0) && !node.getOutputData(1),
+              QStringLiteral("DNN 分类：缺模型必须失败清读数/输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        RawParamAccessNode<DnnInferNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("topClass"), 5);
+        raw.setRawParam(QStringLiteral("topConfidence"), 0.8);
+        raw.setRawParam(QStringLiteral("topClassName"), QStringLiteral("stale"));
+        raw.setRawParam(QStringLiteral("topKClasses"), QStringLiteral("stale"));
+        raw.setRawInputImage(image);
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("ONNX"))
+                  && raw.getParam(QStringLiteral("topClass")).toInt() == -1
+                  && qAbs(raw.getParam(QStringLiteral("topConfidence")).toDouble()) < 1e-9
+                  && raw.getParam(QStringLiteral("topClassName")).toString().isEmpty()
+                  && raw.getParam(QStringLiteral("topKClasses")).toString().isEmpty()
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getOutputData(0).isNull() && raw.getOutputData(1).isNull(),
+              QStringLiteral("DNN 分类：直接 run 缺模型也不得残留旧读数/输出，原因=%1")
+                  .arg(raw.getParam(QStringLiteral("lastError")).toString()));
+        RawParamAccessNode<DnnInferNode> rawNoInput;
+        rawNoInput.init();
+        rawNoInput.run(false);
+        check(rawNoInput.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("缺少输入图像"))
+                  && !rawNoInput.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && rawNoInput.getOutputData(0).isNull() && rawNoInput.getOutputData(1).isNull(),
+              QStringLiteral("DNN 分类：直接 run 缺输入必须先报缺图并清输出，原因=%1")
+                  .arg(rawNoInput.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 2) DNN 检测：缺模型写原因清 detCount/输出；直接 run 预置旧 detCount 也复位
+    {
+        DnnDetectNode node;
+        node.init();
+        node.setInputData(0, image);
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("ONNX"))
+                  && node.getParam(QStringLiteral("detCount")).toInt() == 0
+                  && !node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputData(0) && !node.getOutputData(1)
+                  && !node.getOutputData(2) && !node.getOutputData(3),
+              QStringLiteral("DNN 检测：缺模型必须失败清读数/输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        RawParamAccessNode<DnnDetectNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("detCount"), 7);
+        raw.setRawInputImage(image);
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("ONNX"))
+                  && raw.getParam(QStringLiteral("detCount")).toInt() == 0
+                  && !raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getOutputData(1).isNull() && raw.getOutputData(2).isNull()
+                  && raw.getOutputData(3).isNull(),
+              QStringLiteral("DNN 检测：直接 run 缺模型也不得残留旧读数/输出，原因=%1")
+                  .arg(raw.getParam(QStringLiteral("lastError")).toString()));
+        RawParamAccessNode<DnnDetectNode> rawNoInput;
+        rawNoInput.init();
+        rawNoInput.run(false);
+        check(rawNoInput.getParam(QStringLiteral("lastError")).toString().contains(
+                  QStringLiteral("缺少输入图像"))
+                  && rawNoInput.getParam(QStringLiteral("detCount")).toInt() == 0
+                  && !rawNoInput.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && rawNoInput.getOutputData(1).isNull() && rawNoInput.getOutputData(2).isNull()
+                  && rawNoInput.getOutputData(3).isNull(),
+              QStringLiteral("DNN 检测：直接 run 缺输入必须先报缺图并清输出，原因=%1")
+                  .arg(rawNoInput.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 3) 流水线计数：4 通道/退化计数线/缺模型失败时本帧新增与在跟归零、清输出、note 说明未完成
+    {
+        ObjectCountingNode node;
+        node.init();
+        node.setParam(QStringLiteral("modelPath"), QString());
+        node.setParam(QStringLiteral("lineA_x"), 10);
+        node.setParam(QStringLiteral("lineA_y"), 10);
+        node.setParam(QStringLiteral("lineB_x"), 90);
+        node.setParam(QStringLiteral("lineB_y"), 10);
+        node.setInputData(0, makeFourChannel(32, 32));
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("通道"))
+                  && node.getParam(QStringLiteral("addedThisFrame")).toInt() == 0
+                  && node.getParam(QStringLiteral("activeTracks")).toInt() == 0
+                  && node.getParam(QStringLiteral("countNote")).toString().contains(
+                      QStringLiteral("本帧未完成"))
+                  && !node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputData(0) && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("流水线计数：4 通道必须失败清输出并说明通道，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        node.setInputData(0, image);
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("未配置 YOLO"))
+                  && node.getParam(QStringLiteral("addedThisFrame")).toInt() == 0
+                  && node.getParam(QStringLiteral("activeTracks")).toInt() == 0
+                  && node.getParam(QStringLiteral("countNote")).toString().contains(
+                      QStringLiteral("本帧未完成"))
+                  && !node.getOutputData(0) && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("流水线计数：缺模型必须失败清本帧输出，原因=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        node.setParam(QStringLiteral("lineB_x"), 10);
+        node.setParam(QStringLiteral("lineB_y"), 10);
+        check(!node.execute()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("计数线长度"))
+                  && node.getParam(QStringLiteral("addedThisFrame")).toInt() == 0
+                  && node.getParam(QStringLiteral("activeTracks")).toInt() == 0
+                  && node.getParam(QStringLiteral("countNote")).toString().contains(
+                      QStringLiteral("本帧未完成"))
+                  && !node.getOutputData(0) && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("流水线计数：退化计数线必须失败清本帧输出，原因=%1")
                   .arg(node.getParam(QStringLiteral("lastError")).toString()));
     }
 

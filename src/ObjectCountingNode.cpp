@@ -211,6 +211,10 @@ void ObjectCountingNode::run(bool /*autoSwitch*/)
     QMutexLocker locker(&m_countingMutex);
     m_params[QStringLiteral("lastError")] = QString();
     setParamDirect(QStringLiteral("moduleStatus"), false);
+    m_outputImage.Clear();
+    setOutputData(0, QSharedPointer<DataObject>());
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
     // AA2：失败帧的「本帧新增/在跟」必须归零，不能沿用上一帧；累计计数是跨帧语义，
     // 保留 m_totalCount 原值并通过 countNote 说明「本帧未完成」，避免把它误清成 0。
     m_params[QStringLiteral("addedThisFrame")] = 0;
@@ -228,7 +232,8 @@ void ObjectCountingNode::run(bool /*autoSwitch*/)
     }
     const cv::Mat img = OpencvUtil::himageToMat(m_inputImage);
     if (img.empty()) {
-        m_params[QStringLiteral("lastError")] = QStringLiteral("计数节点：输入图像不可用（为空或桥接失败）");
+        m_params[QStringLiteral("lastError")] = QStringLiteral(
+            "计数节点：输入图像不可用（为空、桥接失败或仅支持单通道/三通道图像）");
         return;
     }
 

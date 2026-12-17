@@ -1,6 +1,7 @@
 #include <QHash>
 #include <QMutex>
 #include "DnnDetectNode.h"
+#include "NodeResultFields.h"
 #include "DnnNetCache.h"
 #include <QMutexLocker>
 #include "OpencvUtil.h"
@@ -262,16 +263,21 @@ void DnnDetectNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("detCount")] = 0;
     m_params[QStringLiteral("lastError")] = QString();
     setParamDirect(QStringLiteral("moduleStatus"), false);
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
+    setOutputData(3, QSharedPointer<DataObject>());
     try {
+        HImage input(m_inputImage);
+        if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("DNN 目标检测：缺少输入图像");
+            return;
+        }
         const QString modelPath = ProjectPaths::resolveExecutionPath(
             m_params.value(QStringLiteral("modelPath"), QString()).toString()).trimmed();
         if (modelPath.isEmpty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("请设置 ONNX 模型路径");
-            return;
-        }
-        HImage input(m_inputImage);
-        if (!input.IsInitialized()) {
-            m_outputImage.Clear();
             return;
         }
         // 模型缓存（2026-10-30 r19 P1-9）：按模型分锁、后端只在加载时设、键含 mtime。
@@ -297,7 +303,11 @@ void DnnDetectNode::run(bool /*autoSwitch*/)
             mean = cv::Scalar(parts[0].toDouble(), parts[1].toDouble(), parts[2].toDouble());
 
         cv::Mat img = OpencvUtil::himageToMat(input);
-        if (img.empty()) return;
+        if (img.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "DNN 目标检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
+            return;
+        }
 
         // 前处理收进 yoloBlob（2026-10-29 复核 P1-7）：检测与计数共用同一套 letterbox + blob
         cv::Mat blob;
@@ -365,10 +375,21 @@ void DnnDetectNode::run(bool /*autoSwitch*/)
         m_outputImage = m_inputImage;
     } catch (const std::exception &e) {
         VFP_DEBUG << "DnnDetectNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.what());
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("DNN 目标检测失败：") + QString::fromLocal8Bit(e.what());
+        m_params[QStringLiteral("detCount")] = 0;
+        setParamDirect(QStringLiteral("moduleStatus"), false);
         m_outputImage.Clear();
+        for (int p = 1; p <= 3; ++p)
+            setOutputData(p, QSharedPointer<DataObject>());
     } catch (...) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("DNN 目标检测失败：") + unknownExceptionReason();
+        m_params[QStringLiteral("detCount")] = 0;
+        setParamDirect(QStringLiteral("moduleStatus"), false);
         m_outputImage.Clear();
+        for (int p = 1; p <= 3; ++p)
+            setOutputData(p, QSharedPointer<DataObject>());
     }
 }
 

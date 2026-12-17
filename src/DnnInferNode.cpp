@@ -1,4 +1,5 @@
 #include "DnnInferNode.h"
+#include "NodeResultFields.h"
 #include "DnnDetectNode.h"   // 共用 loadClassNames 缓存
 #include "OpencvUtil.h"
 #include "DataObject.h"
@@ -66,10 +67,14 @@ void DnnInferNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("topClassName")] = QString();
     m_params[QStringLiteral("topKClasses")] = QString();
     m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
-            m_outputImage.Clear();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("DNN 分类：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         const QString modelPath = ProjectPaths::resolveExecutionPath(
@@ -103,6 +108,8 @@ void DnnInferNode::run(bool /*autoSwitch*/)
 
         cv::Mat img = OpencvUtil::himageToMat(input);
         if (img.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "DNN 分类：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
             m_params["moduleStatus"] = false;
             return;
         }
@@ -179,12 +186,17 @@ void DnnInferNode::run(bool /*autoSwitch*/)
         setOutputData(1, resObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "DnnInferNode error:" << e.what();
-        m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.what());
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("DNN 分类推理失败：") + QString::fromLocal8Bit(e.what());
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("DNN 分类推理失败：") + unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 
