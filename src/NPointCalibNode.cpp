@@ -103,10 +103,39 @@ void NPointCalibNode::init()
     m_params[QStringLiteral("translateRow")] = 0.0;
 }
 
+bool NPointCalibNode::process()
+{
+    clearReadings();
+    return HalconNode::process();
+}
+
+void NPointCalibNode::clearReadings()
+{
+    m_params[QStringLiteral("pointCount")] = 0;
+    m_params[QStringLiteral("inlierCount")] = 0;
+    m_params[QStringLiteral("rmsError")] = 0.0;
+    m_params[QStringLiteral("maxError")] = 0.0;
+    m_params[QStringLiteral("scaleX")] = 0.0;
+    m_params[QStringLiteral("scaleY")] = 0.0;
+    m_params[QStringLiteral("rotationDeg")] = 0.0;
+    m_params[QStringLiteral("translateCol")] = 0.0;
+    m_params[QStringLiteral("translateRow")] = 0.0;
+}
+
 void NPointCalibNode::run(bool)
 {
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        // 直接 run()（参数坞/测试探针）也要先作废上一轮读数；execute() 路径由 process() 再清一次。
+        clearReadings();
+        if (!m_inputImage.IsInitialized()) {
+            clearReadings();
+            setOutputData(1, QSharedPointer<DataObject>());
+            setOutputData(2, QSharedPointer<DataObject>());
+            m_params[QStringLiteral("calibNote")] = QStringLiteral("N点标定：缺少输入图像");
+            m_params["moduleStatus"] = false;
+            m_outputImage.Clear();
+            return;
+        }
         const QString text = m_params.value(QStringLiteral("pointsText")).toString();
         const QString saveName = m_params.value(QStringLiteral("saveName"), QStringLiteral("calib1")).toString();
 
@@ -117,6 +146,7 @@ void NPointCalibNode::run(bool)
         parsePointPairs(text, pixels, worlds, &rejectNote);
         if (!rejectNote.isEmpty()) {
             const QString why = QStringLiteral("N点标定点对有坏行，拒绝标定（本节点不跳过坏行）：%1").arg(rejectNote);
+            clearReadings();
             auto strObj = QSharedPointer<DataObject>::create();
             strObj->setType(DataObject::DataType::String);
             strObj->setData(why);
@@ -128,9 +158,11 @@ void NPointCalibNode::run(bool)
             return;
         }
         if (pixels.size() < 3) {
+            clearReadings();
             auto strObj = QSharedPointer<DataObject>::create();
             strObj->setType(DataObject::DataType::String);
             strObj->setData(QStringLiteral("标定点对数不足（至少 3 对）"));
+            setOutputData(1, QSharedPointer<DataObject>());
             setOutputData(2, strObj);
             m_params[QStringLiteral("calibNote")] = QStringLiteral("标定点对数不足（至少 3 对）");
             m_params["moduleStatus"] = false;
@@ -158,6 +190,7 @@ void NPointCalibNode::run(bool)
         // 六个元素全是 -nan，原判据只查 empty/rows/cols，NaN 矩阵会一路存进标定管理器与
         // 夹具、模块状态判绿，下游只查 size()==6 照样放行。
         if (H.empty() || H.rows != 2 || H.cols != 3 || !cv::checkRange(H)) {
+            clearReadings();
             auto strObj = QSharedPointer<DataObject>::create();
             strObj->setType(DataObject::DataType::String);
             const QString why = QStringLiteral("标定失败: 仿射估计无效或含非有限值（点对共线/退化）");
@@ -196,19 +229,10 @@ void NPointCalibNode::run(bool)
         const double scaleY = std::hypot(H.at<double>(0, 1), H.at<double>(1, 1));
         const double rotationDeg = toDeg(std::atan2(H.at<double>(1, 0), H.at<double>(0, 0)));
 
-        m_params[QStringLiteral("pointCount")] = static_cast<int>(pixels.size());
-        m_params[QStringLiteral("inlierCount")] = inlierCount;
-        m_params[QStringLiteral("rmsError")] = rms;
-        m_params[QStringLiteral("maxError")] = maxError;
-        m_params[QStringLiteral("scaleX")] = scaleX;
-        m_params[QStringLiteral("scaleY")] = scaleY;
-        m_params[QStringLiteral("rotationDeg")] = rotationDeg;
-        m_params[QStringLiteral("translateCol")] = H.at<double>(0, 2);
-        m_params[QStringLiteral("translateRow")] = H.at<double>(1, 2);
-
         // 精度不达标 ⇒ 判红且不写入单例（避免把坏矩阵留给下游）
         const double maxRms = m_params.value(QStringLiteral("maxRmsError"), 0.0).toDouble();
         if (maxRms > 0.0 && rms > maxRms) {
+            clearReadings();
             auto strObj = QSharedPointer<DataObject>::create();
             strObj->setType(DataObject::DataType::String);
             const QString why =
@@ -230,6 +254,7 @@ void NPointCalibNode::run(bool)
             if (!CalibrationManager::instance()->setHomography(saveName, homVec)) {
                 // R-5：该键上已经住着另一种载荷（项数不同，例如 9 元 OpenCV 内参），单例拒绝写入。
                 // 这时矩阵算出来了却没存下 ⇒ 必须判红，静默判绿就是"自己绿、下游拿不到"（§3.15 同形态）。
+                clearReadings();
                 const auto held = CalibrationManager::instance()->homography(saveName).size();
                 const QString why = QStringLiteral("N点标定结果无法存入：键 \"%1\" 上已有 %2 项的另一种载荷，本次矩阵是 6 项")
                                         .arg(saveName).arg(held);
@@ -246,6 +271,18 @@ void NPointCalibNode::run(bool)
             if (FlowScene *fs = flowSceneRef())
                 fs->setFixtureHomography(saveName, homVec);
         }
+
+        // 只有通过 RMS 阈值与单例保存校验后才把本轮统计写入展示字段；
+        // 任何早退/失败分支都不得留下半截读数（失败轮由 clearReadings 归零）。
+        m_params[QStringLiteral("pointCount")] = static_cast<int>(pixels.size());
+        m_params[QStringLiteral("inlierCount")] = inlierCount;
+        m_params[QStringLiteral("rmsError")] = rms;
+        m_params[QStringLiteral("maxError")] = maxError;
+        m_params[QStringLiteral("scaleX")] = scaleX;
+        m_params[QStringLiteral("scaleY")] = scaleY;
+        m_params[QStringLiteral("rotationDeg")] = rotationDeg;
+        m_params[QStringLiteral("translateCol")] = H.at<double>(0, 2);
+        m_params[QStringLiteral("translateRow")] = H.at<double>(1, 2);
 
         auto matObj = QSharedPointer<DataObject>::create();
         matObj->setType(DataObject::DataType::Matrix);
@@ -275,6 +312,7 @@ void NPointCalibNode::run(bool)
         m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
     } catch (const cv::Exception &e) {
+        clearReadings();
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         auto strObj = QSharedPointer<DataObject>::create();
@@ -285,6 +323,7 @@ void NPointCalibNode::run(bool)
                                                      .arg(QString::fromUtf8(e.what()));
         m_params["moduleStatus"] = false;
     } catch (const std::exception &e) {
+        clearReadings();
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         auto strObj = QSharedPointer<DataObject>::create();

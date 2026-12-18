@@ -894,6 +894,47 @@ void NodeCoreTest::testThresholdVmModesAndRoi()
         out = runOn(img);
         QCOMPARE(int(out.at<uchar>(2, 2)), 0);
     }
+
+    // ⑧ 掩膜（白=参与、黑=忽略）：掩膜外按 nonRoiProcess 处理，前景计数只算掩膜内；
+    //    清掉掩膜恢复全量。与 allowedMask/applyGrayMask 的工具层真值互补（这里是节点级闭环）。
+    {
+        OpencvThresholdNode masked;
+        masked.init();
+        masked.setParam(QStringLiteral("binaryType"), 0);
+        masked.setParam(QStringLiteral("lowThreshold"), 100);
+        masked.setParam(QStringLiteral("highThreshold"), 255);
+        auto runMasked = [&masked](const cv::Mat &gray) -> cv::Mat {
+            masked.setInputImage(OpencvUtil::matToHimage(gray));
+            masked.run(false);
+            auto outMasked = masked.getOutputData(1);
+            return (outMasked && outMasked->getHImage().IsInitialized())
+                       ? OpencvUtil::himageToMat(outMasked->getHImage())
+                       : cv::Mat();
+        };
+
+        cv::Mat img(60, 60, CV_8U, cv::Scalar(0));
+        cv::rectangle(img, cv::Rect(10, 10, 40, 40), cv::Scalar(210), cv::FILLED);
+        QImage mask(60, 60, QImage::Format_Grayscale8);
+        mask.fill(255);
+        for (int y = 0; y < 60; ++y)
+            for (int x = 0; x < 30; ++x)
+                mask.scanLine(y)[x] = 0;   // 左半忽略
+        masked.setEditMask(mask);
+
+        masked.setParam(QStringLiteral("nonRoiProcess"), 0);   // 掩膜外：黑色
+        cv::Mat out = runMasked(img);
+        QCOMPARE(int(out.at<uchar>(20, 20)), 0);               // 掩膜黑：不参与 → 黑
+        QCOMPARE(int(out.at<uchar>(20, 40)), 255);             // 掩膜白：参与
+        QCOMPARE(masked.getParam(QStringLiteral("foregroundPixels")).toInt(), 20 * 40);
+
+        masked.setParam(QStringLiteral("nonRoiProcess"), 1);   // 掩膜外：原图
+        out = runMasked(img);
+        QCOMPARE(int(out.at<uchar>(20, 20)), 210);
+
+        masked.clearEditMask();
+        runMasked(img);
+        QCOMPARE(masked.getParam(QStringLiteral("foregroundPixels")).toInt(), 40 * 40);
+    }
 }
 
 // VM 图像二值化「模块结果」展示口径：耗时 / 模块状态 / 检测区域，配置参数不混入。

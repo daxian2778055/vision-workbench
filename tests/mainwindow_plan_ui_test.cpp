@@ -112,6 +112,7 @@ private slots:
     void cleanupTestCase();
     void menuActionTogglesAllExecutorsAndNewFlows();
     void realProjectPlanAndLegacyRoundsProduceSameValues();
+    void bundledExampleRunsThroughRealUi();
     void staleRoundFromPreviousSceneBindingIsRejected();
     void lateRoundFromPreviousGenerationCannotOverwriteNewestRound();
     void lateNodeOutputFromPreviousGenerationCannotOverwriteNewestRound();
@@ -474,6 +475,58 @@ void MainWindowPlanUiTest::realProjectPlanAndLegacyRoundsProduceSameValues()
     QTRY_VERIFY(!legacyRounds.isEmpty());
     QTRY_COMPARE(m_window->lastTypedRoundValuesForDiagnostics()
                      .value(QStringLiteral("3.maxBlobArea")).toInt(), 12);
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("3.blobCount")).toInt(), 1);
+    QVERIFY(m_window->lastTypedRoundAlgorithmPassedForDiagnostics());
+}
+
+// OP-054 示例工程验收（UI 真路径）：examples/ 里的内置示例经真实 MainWindow 加载，
+// 在真实执行器上跑一轮；值与图像内容独立复算（16×12 图中央 6×4 白块 = 24 像素、1 个 Blob）。
+void MainWindowPlanUiTest::bundledExampleRunsThroughRealUi()
+{
+    QTemporaryDir workspace;
+    QVERIFY(workspace.isValid());
+    const QString sourceExample = QFileInfo(QStringLiteral(SRC_DIR),
+        QStringLiteral("examples/opencv_basics.vfp")).absoluteFilePath();
+    const QString sourceImage = QFileInfo(QStringLiteral(SRC_DIR),
+        QStringLiteral("examples/opencv_basics.pgm")).absoluteFilePath();
+    QVERIFY2(QFileInfo::exists(sourceExample), qPrintable(sourceExample));
+    const QString project = workspace.filePath(QStringLiteral("opencv_basics.vfp"));
+    const QString image = workspace.filePath(QStringLiteral("opencv_basics.pgm"));
+    QVERIFY(QFile::copy(sourceExample, project));
+    QVERIFY(QFile::copy(sourceImage, image));
+
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restoreAnchor = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+    ProjectPaths::setCurrentSchemeFilePath(project);
+
+    const QVariant previousPlanDriven = QSettings().value(QStringLiteral("flow/planDriven"));
+    const QVariant previousRecoveryPrompt =
+        QSettings().value(QStringLiteral("recovery/promptOnStartup"));
+    const auto restoreSettings = qScopeGuard([previousPlanDriven, previousRecoveryPrompt] {
+        QSettings().setValue(QStringLiteral("flow/planDriven"), previousPlanDriven);
+        QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), previousRecoveryPrompt);
+    });
+    QSettings().setValue(QStringLiteral("flow/planDriven"), true);
+    QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), false);
+
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+    QVERIFY2(m_window->loadProjectForUiSmoke(project), "UI 加载示例工程失败");
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_VERIFY(!rounds.isEmpty());
+    QTRY_COMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                     .value(QStringLiteral("3.maxBlobArea")).toInt(), 24);
     QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
                  .value(QStringLiteral("3.blobCount")).toInt(), 1);
     QVERIFY(m_window->lastTypedRoundAlgorithmPassedForDiagnostics());

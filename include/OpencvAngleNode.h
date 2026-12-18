@@ -11,9 +11,14 @@ public:
     explicit OpencvAngleNode(QObject *parent = nullptr);
 
     void init() override;
+    bool process() override;
     void run(bool autoSwitch = true) override;
     QWidget *createParamPanel() override;
     void updateParamPanel(QWidget *panel) override;
     /// VM「模块结果」展示口径：夹角/线长/线角/交点/平行
     QVector<NodeResultField> resultDisplayFields() const override;
+
+private:
+    /// 每轮执行前作废上一轮几何读数；失败/早退轮保持有限零值，避免面板展示旧夹角
+    void clearReadings();
 };

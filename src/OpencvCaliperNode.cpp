@@ -416,13 +416,54 @@ void OpencvCaliperNode::init()
     setParamDirect(QStringLiteral("roiAngle"), 0.0);
 }
 
+bool OpencvCaliperNode::process()
+{
+    // 缺图时基类会在 run() 之前返回；上一轮边缘/宽度/ROI 读数必须先作废。
+    clearReadings();
+    return HalconNode::process();
+}
+
+void OpencvCaliperNode::clearReadings()
+{
+    m_params[QStringLiteral("edgeCount")] = 0;
+    m_params[QStringLiteral("rawEdgeCount")] = 0;
+    m_params[QStringLiteral("pairCount")] = 0;
+    m_params[QStringLiteral("avgWidth")] = 0.0;
+    m_params[QStringLiteral("minWidth")] = 0.0;
+    m_params[QStringLiteral("maxWidth")] = 0.0;
+    m_params[QStringLiteral("avgContrast")] = 0.0;
+    m_params[QStringLiteral("maxContrast")] = 0.0;
+    m_params[QStringLiteral("edgeScores")] = QString();
+    m_params[QStringLiteral("avgScore")] = 0.0;
+    m_params[QStringLiteral("elapsedMs")] = 0.0;
+    m_params[QStringLiteral("edgePolarities")] = QString();
+    m_params[QStringLiteral("edgePositions")] = QString();
+    m_params[QStringLiteral("edgeGrays")] = QString();
+    m_params[QStringLiteral("edgePoints")] = QString();
+    m_params[QStringLiteral("pairLines")] = QString();
+    m_params[QStringLiteral("roiCenterX")] = 0.0;
+    m_params[QStringLiteral("roiCenterY")] = 0.0;
+    m_params[QStringLiteral("roiWidth")] = 0.0;
+    m_params[QStringLiteral("roiHeight")] = 0.0;
+    m_params[QStringLiteral("roiAngle")] = 0.0;
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
+    setOutputData(3, QSharedPointer<DataObject>());
+}
+
 void OpencvCaliperNode::run(bool /*autoSwitch*/)
 {
     try {
+        // 直接 run()（参数坞/测试探针）也要先作废上一轮测量读数；
+        // execute() 路径由 process() 再清一次。失败/早退轮保持零值。
+        clearReadings();
         QElapsedTimer runTimer;          // 官方模块结果「耗时（ms）」
         runTimer.start();
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("卡尺：缺少输入图像");
+            m_params["moduleStatus"] = false;
             m_outputImage.Clear();
             return;
         }
@@ -431,6 +472,7 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("卡尺：输入图像无法转换为 OpenCV 矩阵");
             m_params["moduleStatus"] = false;
+            m_outputImage.Clear();
             return;
         }
         // 非 8 位输入的显式拒绝（2026-10-25 复核 P2）：桥接修好后 16 位图会如实返回 CV_16U，
@@ -977,6 +1019,17 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
         // ---- 结果字段 ----
         const int resultCount = edgeMode == 1 ? static_cast<int>(pairs.size())
                                               : static_cast<int>(hits.size());
+        if (resultCount == 0) {
+            // 「没找到」不是「成功测到 0 个」：不得发布 valid=false/value=0 的
+            // Measure/Number 端口让下游当成有效结果，也不得沿用上一轮读数。
+            clearReadings();
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("卡尺：未检测到符合条件的结果（候选边缘 %1，结果 0）")
+                    .arg(rawEdgeCount);
+            m_params["moduleStatus"] = false;
+            m_outputImage = m_inputImage;
+            return;
+        }
         double totalContrast = 0.0;
         double maxContrast = 0.0;
         for (const EdgeHit &e : hits) {
@@ -1203,10 +1256,12 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
         }
     } catch (const std::exception &e) {
         VFP_DEBUG << "OpencvCaliperNode error:" << e.what();
+        clearReadings();
         m_params[QStringLiteral("lastError")] = QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
     } catch (...) {
+        clearReadings();
         m_params[QStringLiteral("lastError")] = unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();

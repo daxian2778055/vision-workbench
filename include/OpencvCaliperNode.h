@@ -12,6 +12,7 @@ public:
     explicit OpencvCaliperNode(QObject *parent = nullptr);
 
     void init() override;
+    bool process() override;
     void run(bool autoSwitch = true) override;
     QWidget *createParamPanel() override;
     void updateParamPanel(QWidget *panel) override;
@@ -23,6 +24,8 @@ public:
     void applyGeometryRoi(const RoiShape &shape) override;
 
 private:
+    /// 每轮执行前作废上一轮测量读数；失败/早退轮保持零值，避免面板展示旧边缘/宽度
+    void clearReadings();
     /// VM 参数条件显隐：官方多处注明「边缘模式设置为边缘对时，才有该参数」。
     void applyParamVisibility(QWidget *panel);
 };

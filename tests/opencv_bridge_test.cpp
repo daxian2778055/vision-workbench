@@ -19,6 +19,7 @@
 #include <halconcpp/HalconCpp.h>
 #include <opencv2/core.hpp>
 #include <QtTest/QtTest>
+#include <QImage>
 #include <vector>
 
 class OpencvBridgeTest : public QObject
@@ -37,6 +38,7 @@ private slots:
     void colorConversion5mpCopyAccounting(); // OP-070：5MP 三通道分配/复制基准
     // r19 P1-7：每轮 imread/imdecode/重算关键点太贵，按 (键, mtime, 参数) 缓存
     void modelCacheCachesByMtime();
+    void maskAndRoiHelpersTruth();           // OP-051：掩膜/ROI 共用口径真值
 
 };
 
@@ -486,6 +488,111 @@ void OpencvBridgeTest::colorConversion5mpCopyAccounting()
                .arg(splitAcc.allocations)
                .arg(genAcc.allocations)
                .arg(copyAcc.copiedBytes + splitAcc.copiedBytes + genAcc.copiedBytes);
+}
+
+// OP-051 掩膜/ROI 契约：allowedMask/applyGrayMask/keepOriginalOutside 是十余个算子共用的
+// 掩膜口径（白=保留、黑=忽略、ROI 矩形 ∩ 掩膜、尺寸不符按最近邻缩放、位深不符按 256 换算），
+// 此前只有零散的节点级使用、没有直接真值回归。
+void OpencvBridgeTest::maskAndRoiHelpersTruth()
+{
+    // ① 无 ROI、无掩膜：全图允许
+    {
+        const cv::Mat allowed = OpencvUtil::allowedMask(cv::Size(6, 4), cv::Rect(), QImage());
+        QCOMPARE(allowed.type(), CV_8UC1);
+        QCOMPARE(allowed.size(), cv::Size(6, 4));
+        QCOMPARE(cv::countNonZero(allowed), 24);
+    }
+    // ② ROI 矩形：只在矩形内允许（OpenCV 半开区间），矩形外一律 0
+    {
+        const cv::Mat allowed = OpencvUtil::allowedMask(cv::Size(10, 8), cv::Rect(2, 3, 4, 5), QImage());
+        QCOMPARE(cv::countNonZero(allowed), 20);
+        QCOMPARE(int(allowed.at<uchar>(3, 2)), 255);   // 左上角在内
+        QCOMPARE(int(allowed.at<uchar>(2, 2)), 0);     // 上一行在外
+        QCOMPARE(int(allowed.at<uchar>(7, 5)), 255);   // 最后一行/列在内
+        QCOMPARE(int(allowed.at<uchar>(7, 6)), 0);     // 右侧一列在外
+    }
+    // ③ ROI 与掩膜取交：白=保留、黑=忽略，掩膜的灰度值原样保留（128 不拉成 255）
+    {
+        QImage mask(10, 8, QImage::Format_Grayscale8);
+        mask.fill(0);
+        for (int y = 3; y < 8; ++y)
+            for (int x = 2; x < 6; ++x)
+                mask.scanLine(y)[x] = 128;
+        const cv::Mat allowed = OpencvUtil::allowedMask(cv::Size(10, 8), cv::Rect(2, 3, 4, 5), mask);
+        QCOMPARE(cv::countNonZero(allowed), 20);
+        QCOMPARE(int(allowed.at<uchar>(3, 2)), 128);
+        QCOMPARE(int(allowed.at<uchar>(7, 5)), 128);
+        QCOMPARE(int(allowed.at<uchar>(0, 0)), 0);
+    }
+    // ④ 掩膜尺寸与图不同：最近邻缩放（2×2 → 4×4，四象限各自整块，不插值出中间灰度）
+    {
+        QImage mask(2, 2, QImage::Format_Grayscale8);
+        mask.scanLine(0)[0] = 0;
+        mask.scanLine(0)[1] = 255;
+        mask.scanLine(1)[0] = 255;
+        mask.scanLine(1)[1] = 0;
+        cv::Mat bin(4, 4, CV_8UC1, cv::Scalar(200));
+        OpencvUtil::applyGrayMask(bin, mask);
+        QCOMPARE(int(bin.at<uchar>(0, 0)), 0);
+        QCOMPARE(int(bin.at<uchar>(0, 1)), 0);      // 最近邻：仍是左半块 0（线性会插出 ~128）
+        QCOMPARE(int(bin.at<uchar>(1, 0)), 0);      // 最近邻：仍是上半块 0
+        QCOMPARE(int(bin.at<uchar>(0, 3)), 200);
+        QCOMPARE(int(bin.at<uchar>(3, 0)), 200);
+        QCOMPARE(int(bin.at<uchar>(3, 3)), 0);
+    }
+    // ⑤ 空掩膜/空图：no-op，不得改数据也不得崩
+    {
+        cv::Mat bin(2, 2, CV_8UC1, cv::Scalar(77));
+        OpencvUtil::applyGrayMask(bin, QImage());
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 2; ++x)
+                QCOMPARE(int(bin.at<uchar>(y, x)), 77);
+        cv::Mat empty;
+        OpencvUtil::applyGrayMask(empty, QImage(2, 2, QImage::Format_Grayscale8));
+        QVERIFY(empty.empty());
+    }
+    // ⑥ 彩色掩膜先转灰度：纯黑仍 0、纯白仍 255
+    {
+        QImage mask(2, 1, QImage::Format_RGB32);
+        mask.setPixel(0, 0, qRgb(0, 0, 0));
+        mask.setPixel(1, 0, qRgb(255, 255, 255));
+        cv::Mat bin(1, 2, CV_8UC1, cv::Scalar(90));
+        OpencvUtil::applyGrayMask(bin, mask);
+        QCOMPARE(int(bin.at<uchar>(0, 0)), 0);
+        QCOMPARE(int(bin.at<uchar>(0, 1)), 90);
+    }
+    // ⑦ keepOriginalOutside：允许区用处理结果、其余保留原图
+    {
+        cv::Mat src(2, 4, CV_8UC1, cv::Scalar(10));
+        cv::Mat processed(2, 4, CV_8UC1, cv::Scalar(99));
+        cv::Mat allowed(2, 4, CV_8UC1, cv::Scalar(0));
+        allowed.colRange(0, 2).setTo(255);
+        OpencvUtil::keepOriginalOutside(processed, src, allowed);
+        QCOMPARE(int(processed.at<uchar>(0, 0)), 99);
+        QCOMPARE(int(processed.at<uchar>(0, 1)), 99);
+        QCOMPARE(int(processed.at<uchar>(0, 2)), 10);
+        QCOMPARE(int(processed.at<uchar>(0, 3)), 10);
+    }
+    // ⑧ 位深不一致：16U 原图按 /256 写回 8U 结果（不是把 16 位当 8 位截断，也不是留未初始化内存）
+    {
+        cv::Mat src16(1, 2, CV_16UC1);
+        src16.at<quint16>(0, 0) = 0x1234;   // 4660 → 4660/256 ≈ 18
+        src16.at<quint16>(0, 1) = 0x0100;   // 256 → 1
+        cv::Mat processed(1, 2, CV_8UC1, cv::Scalar(99));
+        cv::Mat allowed(1, 2, CV_8UC1, cv::Scalar(0));   // 全部视为"允许区外"
+        OpencvUtil::keepOriginalOutside(processed, src16, allowed);
+        QCOMPARE(int(processed.at<uchar>(0, 0)), 18);
+        QCOMPARE(int(processed.at<uchar>(0, 1)), 1);
+    }
+    // ⑨ 尺寸不符：整体不动（宁可保留处理结果，也不按错尺寸拷贝）
+    {
+        cv::Mat src(2, 4, CV_8UC1, cv::Scalar(10));
+        cv::Mat processed(2, 4, CV_8UC1, cv::Scalar(99));
+        cv::Mat wrong(3, 4, CV_8UC1, cv::Scalar(255));
+        OpencvUtil::keepOriginalOutside(processed, src, wrong);
+        for (int x = 0; x < 4; ++x)
+            QCOMPARE(int(processed.at<uchar>(0, x)), 99);
+    }
 }
 
 QTEST_MAIN(OpencvBridgeTest)

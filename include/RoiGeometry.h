@@ -36,4 +36,10 @@ public:
     /// 图像坐标 → 控件坐标（偏移加缩放后取整）。
     static QPoint widgetPosFromImage(const QPointF &imgPos, double scaleFactor,
                                      qreal imageOffsetX, qreal imageOffsetY);
+
+    /// 控件坐标 → 图像坐标（像素格）：减偏移、除以缩放、向零截断；越界拒绝，
+    /// 右下边界夹到图像最后一格。非正/非有限缩放或空图像一律拒绝。
+    static bool imagePosFromWidget(const QPoint &widgetPos, double scaleFactor,
+                                   int imageOffsetX, int imageOffsetY,
+                                   int imageWidth, int imageHeight, QPointF &imgPos);
 };

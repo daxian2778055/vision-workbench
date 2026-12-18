@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <limits>
 
 #include "RoiGeometry.h"
 #include "RoiShape.h"
@@ -94,6 +95,7 @@ private slots:
     void testWidgetImageRoundTripBound(); // OP-051：图像↔控件往返误差上界
     void testRotatedRectAnalyticGroundTruth(); // OP-051：非零角度的解析真值
     void testThresholdIsWidgetSpaceAndTruncation(); // OP-051：阈值坐标空间与截断语义
+    void testImagePosFromWidgetTruth();  // OP-051：控件→图像反向映射真值（与正向成对）
 };
 
 void RoiGeometryTest::testWidgetImageRoundTripBound()
@@ -422,6 +424,35 @@ void RoiGeometryTest::testThresholdIsWidgetSpaceAndTruncation()
     const QPoint p = RoiGeometry::widgetPosFromImage(QPointF(-10.7, 20.9), 1.5, 3.2, -4.1);
     QCOMPARE(p, QPoint(int(3.2 + -10.7 * 1.5), int(-4.1 + 20.9 * 1.5)));
     QCOMPARE(p, QPoint(-12, 27));   // -12.85 → -12（向零），27.25 → 27
+}
+
+// OP-051：控件 → 图像反向映射。此前只有正向 widgetPosFromImage 是纯函数可测，
+// 反向埋在 HalconWindow::getImagePixelPos 里；抽进 RoiGeometry 后钉住同一套语义：
+// 减偏移 → 除以缩放 → 向零截断，右/下边界拒绝，非正/非有限缩放与空图像拒绝。
+void RoiGeometryTest::testImagePosFromWidgetTruth()
+{
+    QPointF p;
+    // scale=2、偏移 (10,20)、4×3 图 ⇒ 控件区 8×6
+    QVERIFY(RoiGeometry::imagePosFromWidget(QPoint(10, 20), 2.0, 10, 20, 4, 3, p));
+    QCOMPARE(p, QPointF(0, 0));
+    QVERIFY(RoiGeometry::imagePosFromWidget(QPoint(15, 25), 2.0, 10, 20, 4, 3, p));
+    QCOMPARE(p, QPointF(2, 2));   // 5/2=2.5 → 2（向零截断，不是四舍五入）
+    QVERIFY(RoiGeometry::imagePosFromWidget(QPoint(17, 25), 2.0, 10, 20, 4, 3, p));
+    QCOMPARE(p, QPointF(3, 2));   // x=7/2=3.5 → 3
+    QVERIFY2(!RoiGeometry::imagePosFromWidget(QPoint(18, 20), 2.0, 10, 20, 4, 3, p),
+             "控件右边界（relX == 缩放后宽度）必须拒绝");
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(9, 20), 2.0, 10, 20, 4, 3, p));
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(10, 26), 2.0, 10, 20, 4, 3, p));
+    // 缩放到小于 1：多个图像像素共享一个控件像素，反向取首个
+    QVERIFY(RoiGeometry::imagePosFromWidget(QPoint(1, 0), 0.5, 0, 0, 4, 3, p));
+    QCOMPARE(p, QPointF(2, 0));   // 1/0.5=2
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(2, 0), 0.5, 0, 0, 4, 3, p));
+    // 非正/非有限缩放、空图像：拒绝（原体 scale=0 会除零）
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(0, 0), 0.0, 0, 0, 4, 3, p));
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(0, 0), -1.0, 0, 0, 4, 3, p));
+    QVERIFY(!RoiGeometry::imagePosFromWidget(
+        QPoint(0, 0), std::numeric_limits<double>::quiet_NaN(), 0, 0, 4, 3, p));
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(0, 0), 1.0, 0, 0, 0, 3, p));
 }
 
 QTEST_MAIN(RoiGeometryTest)

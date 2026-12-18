@@ -1113,27 +1113,16 @@ bool HalconWindow::getImagePixelPos(const QPoint &widgetPos, int &imgX, int &img
     if (!m_qImage) {
         return false;
     }
-
-    int imageWidth = m_qImage->width() * m_scaleFactor;
-    int imageHeight = m_qImage->height() * m_scaleFactor;
-
-    int relX = widgetPos.x() - m_imageOffsetX;
-    int relY = widgetPos.y() - m_imageOffsetY;
-
-    if (relX < 0 || relX >= imageWidth || relY < 0 || relY >= imageHeight) {
+    // 控件 → 图像映射已收进 ROI 交互判定面（与正向 widgetPosFromImage 成对，可脱离 GUI 测）：
+    // 越界判定、向零截断与右下夹持语义原样；非正/非有限缩放现在显式拒绝而不是除零。
+    QPointF imgPos;
+    if (!RoiGeometry::imagePosFromWidget(widgetPos, m_scaleFactor, m_imageOffsetX,
+                                         m_imageOffsetY, m_qImage->width(),
+                                         m_qImage->height(), imgPos)) {
         return false;
     }
-
-    imgX = (int)(relX / m_scaleFactor);
-    imgY = (int)(relY / m_scaleFactor);
-
-    if (imgX >= m_qImage->width()) {
-        imgX = m_qImage->width() - 1;
-    }
-    if (imgY >= m_qImage->height()) {
-        imgY = m_qImage->height() - 1;
-    }
-
+    imgX = static_cast<int>(imgPos.x());
+    imgY = static_cast<int>(imgPos.y());
     return true;
 }
 

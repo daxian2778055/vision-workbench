@@ -1645,6 +1645,9 @@ vfp_add_qtest(NAME PlanCompilerTest TARGET plan_compiler_test)
 # OP-020 无界面回放腿：需要 vfp_core 里的在册算子实现，但不创建 FlowScene/FlowExecutor
 add_executable(plan_replay_test tests/plan_replay_test.cpp)
 target_link_libraries(plan_replay_test PRIVATE vfp_core Qt6::Test)
+# 示例工程验收：测试从源码树定位 examples/*.vfp（与安装目录无关，部署拷贝另由 deploy.ps1 负责）
+file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" VFP_PLAN_REPLAY_SRC_DIR)
+target_compile_definitions(plan_replay_test PRIVATE SRC_DIR="${VFP_PLAN_REPLAY_SRC_DIR}")
 vfp_add_qtest(NAME PlanReplayTest TARGET plan_replay_test)
 
 # OP-022 纯轮次结果/输出端口契约，只链 vfp_domain + QtCore/QtTest

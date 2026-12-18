@@ -3,6 +3,7 @@
 #include "DataObject.h"
 #include <algorithm>
 #include <cmath>
+#include <QStringList>
 #include <QWidget>
 
 namespace {
@@ -60,14 +61,63 @@ void OpencvAngleNode::init()
     setParamDirect(QStringLiteral("parallel"), false);
 }
 
+bool OpencvAngleNode::process()
+{
+    // 缺图时基类会在 run() 之前返回；上一轮夹角/线长/交点读数必须先作废。
+    clearReadings();
+    return HalconNode::process();
+}
+
+void OpencvAngleNode::clearReadings()
+{
+    m_params[QStringLiteral("angle")] = 0.0;
+    m_params[QStringLiteral("signedAngle")] = 0.0;
+    m_params[QStringLiteral("angle360")] = 0.0;
+    m_params[QStringLiteral("line1Length")] = 0.0;
+    m_params[QStringLiteral("line2Length")] = 0.0;
+    m_params[QStringLiteral("line1AngleDeg")] = 0.0;
+    m_params[QStringLiteral("line2AngleDeg")] = 0.0;
+    m_params[QStringLiteral("intersectionRow")] = 0.0;
+    m_params[QStringLiteral("intersectionCol")] = 0.0;
+    m_params[QStringLiteral("parallel")] = false;
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
+}
+
 void OpencvAngleNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run()（参数坞/测试探针）同样先作废上一轮读数。
+    clearReadings();
+
     const auto pv = [this](const QString &n, double d) { return m_params.value(n, d).toDouble(); };
     const double r1a = pv(QStringLiteral("r1a"), 100), c1a = pv(QStringLiteral("c1a"), 100);
     const double r1b = pv(QStringLiteral("r1b"), 200), c1b = pv(QStringLiteral("c1b"), 100);
     const double r2a = pv(QStringLiteral("r2a"), 100), c2a = pv(QStringLiteral("c2a"), 100);
     const double r2b = pv(QStringLiteral("r2b"), 200), c2b = pv(QStringLiteral("c2b"), 200);
     const int angleRange = m_params.value(QStringLiteral("angleRange"), 0).toInt();
+
+    // 参数可能来自方案文件/参数引用等非面板写入路径：非有限值不得进入几何计算，
+    // 更不能写进结果字段（NaN/Inf 会一路传到下游公式和结果表）。
+    const double coords[8] = {r1a, c1a, r1b, c1b, r2a, c2a, r2b, c2b};
+    static const char *const coordNames[8] = {"r1a", "c1a", "r1b", "c1b",
+                                              "r2a", "c2a", "r2b", "c2b"};
+    QStringList badCoords;
+    for (int i = 0; i < 8; ++i) {
+        if (!std::isfinite(coords[i]))
+            badCoords << QString::fromLatin1(coordNames[i]);
+    }
+    if (!badCoords.isEmpty()) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("线段端点参数含非有限值（nan/inf）：%1 ⇒ 无法计算夹角")
+                .arg(badCoords.join(QStringLiteral(", ")));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+        // 端口1 不发布 Measure；端口2 保持有限 0，兼容下游公式引用（与退化线段同口径）。
+        auto numObj = QSharedPointer<DataObject>::create();
+        numObj->setValue(0.0);
+        setOutputData(2, numObj);
+        return;
+    }
 
     // 两条线段的方向向量（行、列）
     const double v1r = r1b - r1a, v1c = c1b - c1a;
@@ -113,18 +163,19 @@ void OpencvAngleNode::run(bool /*autoSwitch*/)
         }
     }
 
-    m_params[QStringLiteral("angle")] = deg;
-    m_params[QStringLiteral("signedAngle")] = signedDeg;
-    m_params[QStringLiteral("angle360")] = deg360;
-    m_params[QStringLiteral("line1Length")] = len1;
-    m_params[QStringLiteral("line2Length")] = len2;
-    m_params[QStringLiteral("line1AngleDeg")] = line1Deg;
-    m_params[QStringLiteral("line2AngleDeg")] = line2Deg;
-    m_params[QStringLiteral("intersectionRow")] = interRow;
-    m_params[QStringLiteral("intersectionCol")] = interCol;
-    m_params[QStringLiteral("parallel")] = parallel;
-
     if (valid) {
+        // 只有有效几何才写读数；失败轮保持 clearReadings() 的有限零值。
+        m_params[QStringLiteral("angle")] = deg;
+        m_params[QStringLiteral("signedAngle")] = signedDeg;
+        m_params[QStringLiteral("angle360")] = deg360;
+        m_params[QStringLiteral("line1Length")] = len1;
+        m_params[QStringLiteral("line2Length")] = len2;
+        m_params[QStringLiteral("line1AngleDeg")] = line1Deg;
+        m_params[QStringLiteral("line2AngleDeg")] = line2Deg;
+        m_params[QStringLiteral("intersectionRow")] = interRow;
+        m_params[QStringLiteral("intersectionCol")] = interCol;
+        m_params[QStringLiteral("parallel")] = parallel;
+
         m_params[QStringLiteral("moduleStatus")] = true;
         // 本节点经 HalconNode::init() 对外承诺了 0 号"输出图像"端口，成功就必须吐图，
         // 否则下游"显示/写文件"会报"缺输入图像"而掩盖真因（测量值在端口1/2）。透传原图。
@@ -134,6 +185,7 @@ void OpencvAngleNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("线段长度为零（A/B 端点重合），无法计算夹角");
         m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
     }
 
     // 端口1：测量结果（extraValues 带两条线段端点，供画布同时画出两条线）

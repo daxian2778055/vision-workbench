@@ -198,13 +198,21 @@ void HandEyeCalibNode::init()
     m_params[QStringLiteral("calibRmsPx")] = -1.0;
 }
 
+bool HandEyeCalibNode::process()
+{
+    // 缺图时基类会在 run() 之前返回；残差读数必须先作废成"本轮无可报结果"。
+    // calibNote 等原因键由 HalconNode::process() 的 invalidateReasonFields 统一清掉。
+    m_params[QStringLiteral("calibMaxResidualPx")] = -1.0;
+    m_params[QStringLiteral("calibRmsPx")] = -1.0;
+    return HalconNode::process();
+}
+
 void HandEyeCalibNode::run(bool)
 {
     try {
-        if (!m_inputImage.IsInitialized()) return;
-        const QString text = m_params.value(QStringLiteral("pointsText")).toString();
-        const QString saveName = m_params.value(QStringLiteral("saveName"), QStringLiteral("handeye1")).toString();
-
+        // 直接 run() 路径同样先作废残差：成功前不展示上一轮拟合读数。
+        m_params[QStringLiteral("calibMaxResidualPx")] = -1.0;
+        m_params[QStringLiteral("calibRmsPx")] = -1.0;
         // 判红动作只此一份：端口 2 写原因 + calibNote 留档 + 残差槽清空 + 写 false + 回吐输入图。
         // ⚠️ 残差槽必须一起置 -1，否则判红轮显示的还是上一轮成功时的残差（陈旧读数）。
         auto judgeRed = [&](const QString &why) {
@@ -219,6 +227,13 @@ void HandEyeCalibNode::run(bool)
             m_params["moduleStatus"] = false;
             m_outputImage = m_inputImage;
         };
+
+        if (!m_inputImage.IsInitialized()) {
+            judgeRed(QStringLiteral("手眼标定：缺少输入图像"));
+            return;
+        }
+        const QString text = m_params.value(QStringLiteral("pointsText")).toString();
+        const QString saveName = m_params.value(QStringLiteral("saveName"), QStringLiteral("handeye1")).toString();
 
         const HandEyePairs pairs = parseHandEyePairs(text);
         if (!pairs.nonFinite.isEmpty()) {

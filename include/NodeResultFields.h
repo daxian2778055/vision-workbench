@@ -20,7 +20,7 @@ inline QString unknownExceptionReason()
 }
 
 /// 规则：键 == "lastError" 或以 "Note" 结尾。
-/// 依据（2026-12-18 重测的写侧站点表，共 482 处）：lastError 389 / *Note 58 / trainStatus 35。新增站点为测量/几何族、OpenCV 日常算法族、识别/分类/跟踪族、裁剪/图像运算/分类训练/特征检索、缺陷/异常检测族、位置修正/坐标变换/距离族与 DNN 分类/检测/流水线计数失败原因/有限性守卫；遵循 VisionIntegrationPolicy，未改动未注册 HALCON 旧算子源码。
+/// 依据（2026-12-18 重测的写侧站点表，共 490 处）：lastError 392 / *Note 63 / trainStatus 35。新增站点为测量/几何族、OpenCV 日常算法族、识别/分类/跟踪族、裁剪/图像运算/分类训练/特征检索、缺陷/异常检测族、位置修正/坐标变换/距离族、DNN 分类/检测/流水线计数与标定/卡尺/角度失败清理的原因/有限性守卫；遵循 VisionIntegrationPolicy，未改动未注册 HALCON 旧算子源码。
 /// 2026-12-04 审核修正后口径为共 316 处：lastError 235 / *Note 47 / trainStatus 34；当时新增站点为数据分类无效输入显式写原因。
 /// 接收数据有效性门控将 lastDataNote 的成功/失败出口合并，较上一表减少 1 处写侧站点。
 /// AG4c 新增 1 处 lastError：写入文件目标经目录联接指向方案目录之外时拒绝写入。

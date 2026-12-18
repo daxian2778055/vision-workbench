@@ -95,6 +95,12 @@
 #include "DnnInferNode.h"
 #include "DnnDetectNode.h"
 #include "ObjectCountingNode.h"
+#include "NPointCalibNode.h"
+#include "HandEyeCalibNode.h"
+#include "OpencvCalibNode.h"
+#include "OpencvCaliperNode.h"
+#include "OpencvAngleNode.h"
+#include "CalibrationManager.h"
 #include "ClassifierTrainer.h"
 #include <QDir>
 #include <QFile>
@@ -149,6 +155,10 @@ const QHash<QString, QString> kFailsWithoutResource = {
     {QStringLiteral("DnnDetectNode"), QStringLiteral("无 ONNX 模型")},
     {QStringLiteral("DnnSegmentNode"), QStringLiteral("无 ONNX 模型")},
     {QStringLiteral("OpencvCalibNode"), QStringLiteral("无标定数据")},
+    // 卡尺默认搜索线 (100,100)-(200,100) 落在 64×64 合成图之外：边界复制后剖面恒定 ⇒ 0 结果。
+    // 无结果不再伪装成"成功测到 0 个"（见 OpencvCaliperNode 的结果数守卫），故如实入表；
+    // 卡尺的成功路径由 calibrationAndMeasurementFailureCleanup 的白带真值专测覆盖。
+    {QStringLiteral("OpencvCaliperNode"), QStringLiteral("默认卡尺线在合成图外 ⇒ 无结果（无结果判红）")},
     // 2D 换算标定族：默认参数下 pointsText 为空 ⇒ 点对不足。这两条失败路径原先只往 String 端口
     // 写一句人话就 return（不写 moduleStatus=false），冒烟会把"什么都没标定"当成功跑；
     // 归类依据见推进计划 §3.2 结论 D，数值与改坏自证见 CalibChainTest。
@@ -1353,6 +1363,8 @@ private slots:
     void defectAndAnomalyFamilyFailureCleanup();
     void positionTransformAndDistanceFiniteGuards();
     void dnnAndCountingFamilyFailureGuards();
+    void editMaskScopesFilterFamily();
+    void calibrationAndMeasurementFailureCleanup();
 
 private:
     /// 「数据记录」算子落库用的临时库目录（与生产 data/visionflow.db 隔离）。
@@ -1818,6 +1830,76 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         splitReloaded.init();
         splitReloaded.fromJson(split.toJson());
         QCOMPARE(splitReloaded.getParam(QStringLiteral("colorSpace")).toInt(), 1);
+    }
+
+    // 5b) 几何变换最近邻真值（OP-051：缩放/镜像/平移必须验数值，不能只验尺寸或截图）。
+    //     2×2 源图 {10,20;30,40}；8×8 最近邻放大后每个源像素是 4×4 整块。
+    {
+        cv::Mat small(2, 2, CV_8UC1);
+        small.at<uchar>(0, 0) = 10;
+        small.at<uchar>(0, 1) = 20;
+        small.at<uchar>(1, 0) = 30;
+        small.at<uchar>(1, 1) = 40;
+        auto readOut = [](HalconNode &n) -> cv::Mat {
+            const auto obj = n.getOutputData(0);
+            return (obj && obj->getHImage().IsInitialized())
+                       ? OpencvUtil::himageToMat(obj->getHImage())
+                       : cv::Mat();
+        };
+
+        ResizeNode resize;
+        resize.init();
+        resize.setParam(QStringLiteral("widthValue"), 8);
+        resize.setParam(QStringLiteral("heightValue"), 8);
+        resize.setParam(QStringLiteral("interType"), 0);       // 最近邻
+        resize.setParam(QStringLiteral("antiAliasing"), false);
+        resize.setInputData(0, makeImage(small));
+        check(resize.execute(), QStringLiteral("图像缩放：最近邻放大应成功"));
+        const cv::Mat up = readOut(resize);
+        check(up.size() == cv::Size(8, 8)
+                  && int(up.at<uchar>(0, 0)) == 10 && int(up.at<uchar>(3, 3)) == 10
+                  && int(up.at<uchar>(0, 4)) == 20 && int(up.at<uchar>(4, 0)) == 30
+                  && int(up.at<uchar>(7, 7)) == 40,
+              QStringLiteral("图像缩放：2×2→8×8 最近邻应保持 4×4 整块真值"));
+
+        MirrorNode mirror;
+        mirror.init();
+        mirror.setInputData(0, makeImage(small));
+        mirror.setParam(QStringLiteral("mirrorOrientation"), 0);   // 水平
+        check(mirror.execute(), QStringLiteral("图像镜像：水平应成功"));
+        cv::Mat m = readOut(mirror);
+        check(int(m.at<uchar>(0, 0)) == 20 && int(m.at<uchar>(0, 1)) == 10
+                  && int(m.at<uchar>(1, 0)) == 40 && int(m.at<uchar>(1, 1)) == 30,
+              QStringLiteral("图像镜像：水平翻转真值不符"));
+        mirror.setParam(QStringLiteral("mirrorOrientation"), 1);   // 垂直
+        check(mirror.execute(), QStringLiteral("图像镜像：垂直应成功"));
+        m = readOut(mirror);
+        check(int(m.at<uchar>(0, 0)) == 30 && int(m.at<uchar>(0, 1)) == 40
+                  && int(m.at<uchar>(1, 0)) == 10 && int(m.at<uchar>(1, 1)) == 20,
+              QStringLiteral("图像镜像：垂直翻转真值不符"));
+        mirror.setParam(QStringLiteral("mirrorOrientation"), 2);   // 水平垂直
+        check(mirror.execute(), QStringLiteral("图像镜像：水平垂直应成功"));
+        m = readOut(mirror);
+        check(int(m.at<uchar>(0, 0)) == 40 && int(m.at<uchar>(0, 1)) == 30
+                  && int(m.at<uchar>(1, 0)) == 20 && int(m.at<uchar>(1, 1)) == 10,
+              QStringLiteral("图像镜像：水平垂直翻转真值不符"));
+
+        TranslateImageNode translate;
+        translate.init();
+        translate.setParam(QStringLiteral("moveXValue"), 1);
+        translate.setParam(QStringLiteral("moveYValue"), 1);
+        translate.setParam(QStringLiteral("interpolation"), 0);   // 最近邻
+        translate.setParam(QStringLiteral("extensionType"), 0);    // 常量填充
+        translate.setParam(QStringLiteral("extensionValue"), 0);
+        translate.setParam(QStringLiteral("lockOutputImageSize"), true);
+        translate.setInputData(0, makeImage(small));
+        check(translate.execute(), QStringLiteral("图像平移：最近邻应成功"));
+        const cv::Mat moved = readOut(translate);
+        check(moved.size() == small.size()
+                  && int(moved.at<uchar>(1, 1)) == 10
+                  && int(moved.at<uchar>(0, 0)) == 0
+                  && int(moved.at<uchar>(1, 0)) == 0,
+              QStringLiteral("图像平移：(+1,+1) 最近邻真值不符（(0,0)→(1,1)，空位填 0）"));
     }
 
     // 6) 组合链：Mirror(水平垂直) → ImageInvert → ImageSub(5) → ImageDiv(2)，逐像素独立真值
@@ -2824,6 +2906,36 @@ void NodeExecuteSmokeTest::openCvRegionAndRotateFamilyFailuresAndChain()
                   && !blob.getOutputData(2) && !blob.getOutputData(3)
                   && !blob.getOutputData(4),
               QStringLiteral("Blob分析(OpenCV)：16 位失败必须写 8 位原因并清计数/面积/数组/输出"));
+
+        // 掩膜作用域：白=参与、黑=忽略。左半掩膜只应计到左半 100 像素斑，
+        // 全黑掩膜应无目标（与 allowedMask 工具层真值互补：这里是面积测量的节点级闭环）。
+        // 读数先取到具名变量再拼消息：MSVC 实参求值顺序不定，不能在消息里读 execute() 之后的值。
+        blob.setInputData(0, makeImage(src));
+        blob.setParam(QStringLiteral("minArea"), 0);
+        QImage halfMask(40, 40, QImage::Format_Grayscale8);
+        halfMask.fill(0);
+        for (int y = 0; y < 40; ++y)
+            for (int x = 0; x < 20; ++x)
+                halfMask.scanLine(y)[x] = 255;
+        blob.setEditMask(halfMask);
+        const bool halfOk = blob.execute();
+        const int halfCount = blob.getParam(QStringLiteral("blobCount")).toInt();
+        const double halfArea = blob.getParam(QStringLiteral("totalBlobArea")).toDouble();
+        check(halfOk && halfCount == 1 && qAbs(halfArea - 100.0) < 1e-9,
+              QStringLiteral("Blob分析(OpenCV)：半掩膜应只计白半的目标（1 个、100 像素），实际 执行=%1 数量=%2 面积=%3")
+                  .arg(halfOk).arg(halfCount).arg(halfArea));
+        QImage blackMask(40, 40, QImage::Format_Grayscale8);
+        blackMask.fill(0);
+        blob.setEditMask(blackMask);
+        blob.setParam(QStringLiteral("okWhenNumIsZero"), true);   // 本腿只看"无目标"，不看无目标是否判 OK
+        const bool blackOk = blob.execute();
+        const int blackCount = blob.getParam(QStringLiteral("blobCount")).toInt();
+        const double blackArea = blob.getParam(QStringLiteral("totalBlobArea")).toDouble();
+        check(blackOk && blackCount == 0 && qAbs(blackArea) < 1e-9,
+              QStringLiteral("Blob分析(OpenCV)：全黑掩膜应无目标，实际 执行=%1 数量=%2 面积=%3")
+                  .arg(blackOk).arg(blackCount).arg(blackArea));
+        blob.setParam(QStringLiteral("okWhenNumIsZero"), false);
+        blob.clearEditMask();
     }
 
     // 7) OpencvRotate：0° 保持、180° 最近邻像素位移真值、4 通道与 NaN 角度显式失败
@@ -3524,6 +3636,31 @@ void NodeExecuteSmokeTest::defectAndAnomalyFamilyFailureCleanup()
                   && !node.getOutputData(0) && !node.getOutputData(1),
               QStringLiteral("缺陷检测：黄金图加载失败必须写原因且不残留输出，原因=%1")
                   .arg(node.getParam(QStringLiteral("lastError")).toString()));
+
+        // 掩膜作用域：差异图会被掩膜收窄；全黑掩膜应把已检出的缺陷全部抑制。
+        // 40×40 背景 40，黄金图中央 16×16 亮块；坏图在 (30,30) 加 8×8 暗块 ⇒ 差异 64 像素。
+        node.setParam(QStringLiteral("goldenPath"), goldenPath);
+        node.setParam(QStringLiteral("morphSize"), 1);   // 不做形态学开运算：差异面积即 8×8 真值
+        cv::Mat bad = golden.clone();
+        cv::rectangle(bad, cv::Rect(30, 30, 8, 8), cv::Scalar(10), cv::FILLED);
+        node.setInputData(0, makeImage(bad));
+        const bool badOk = node.execute();
+        const int badCount = node.getParam(QStringLiteral("defectCount")).toInt();
+        const double badArea = node.getParam(QStringLiteral("defectArea")).toDouble();
+        check(!badOk && badCount == 1 && qAbs(badArea - 64.0) < 1e-9
+                  && node.getOutputData(1),
+              QStringLiteral("缺陷检测：8×8 差异应检出 1 个、64 像素（判 NG 但保留结果），实际 执行=%1 数量=%2 面积=%3")
+                  .arg(badOk).arg(badCount).arg(badArea));
+        QImage blackMask(40, 40, QImage::Format_Grayscale8);
+        blackMask.fill(0);
+        node.setEditMask(blackMask);
+        const bool maskedOk = node.execute();
+        const int maskedCount = node.getParam(QStringLiteral("defectCount")).toInt();
+        const double maskedArea = node.getParam(QStringLiteral("defectArea")).toDouble();
+        check(maskedOk && maskedCount == 0 && qAbs(maskedArea) < 1e-9,
+              QStringLiteral("缺陷检测：全黑掩膜应抑制全部缺陷，实际 执行=%1 数量=%2 面积=%3")
+                  .arg(maskedOk).arg(maskedCount).arg(maskedArea));
+        node.clearEditMask();
     }
 
     // 2) AnomalyDetectNode：4 通道与坏基线失败清读数/对齐回显/输出并写原因
@@ -3854,6 +3991,383 @@ void NodeExecuteSmokeTest::dnnAndCountingFamilyFailureGuards()
                   .arg(node.getParam(QStringLiteral("lastError")).toString()));
     }
 
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 标定/测量族（N点/手眼/相机标定/卡尺/角度）失败清理纵切：
+// 成功→失败轮不得残留上一轮读数；非有限参数不得被当成成功或写进读数；
+// 无结果不得发布"valid=false/value=0"的 Measure/Number；判 NG 但结果有效仍保留输出。
+void NodeExecuteSmokeTest::calibrationAndMeasurementFailureCleanup()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+    const auto blank = makeImage(cv::Mat(64, 64, CV_8UC1, cv::Scalar(0)));
+
+    // 1) N 点标定：成功→RMS 超限失败必须清统计读数；保存冲突同样清读数并说明项数；
+    //    直接 run 无图早退也不得残留预置旧读数。
+    {
+        const double s = 0.05, deg = 20.0;
+        const double th = deg * CV_PI / 180.0, c = std::cos(th), sn = std::sin(th);
+        const QVector<QPointF> pixels = {QPointF(100, 80), QPointF(320, 90), QPointF(410, 260),
+                                         QPointF(150, 300), QPointF(250, 180)};
+        QStringList lines;
+        for (const QPointF &p : pixels) {
+            const double wx = s * c * p.x() - s * sn * p.y() + 12.5;
+            const double wy = s * sn * p.x() + s * c * p.y() - 7.25;
+            lines << QStringLiteral("%1,%2 %3,%4")
+                         .arg(p.x()).arg(p.y()).arg(wx, 0, 'f', 6).arg(wy, 0, 'f', 6);
+        }
+        NPointCalibNode node;
+        node.init();
+        node.setParam(QStringLiteral("pointsText"), lines.join(QLatin1Char('\n')));
+        node.setParam(QStringLiteral("saveName"), QString());
+        node.setInputData(0, blank);
+        check(node.execute(), QStringLiteral("N点标定：合法点对未成功，calibNote=%1")
+                                  .arg(node.getParam(QStringLiteral("calibNote")).toString()));
+        check(node.getParam(QStringLiteral("pointCount")).toInt() == 5
+                  && node.getParam(QStringLiteral("rmsError")).toDouble() < 1e-3
+                  && qAbs(node.getParam(QStringLiteral("scaleX")).toDouble() - s) < 1e-3
+                  && qAbs(node.getParam(QStringLiteral("rotationDeg")).toDouble() - deg) < 0.01,
+              QStringLiteral("N点标定：成功轮统计读数不对（scaleX=%1 rot=%2 rms=%3）")
+                  .arg(node.getParam(QStringLiteral("scaleX")).toDouble())
+                  .arg(node.getParam(QStringLiteral("rotationDeg")).toDouble())
+                  .arg(node.getParam(QStringLiteral("rmsError")).toDouble()));
+
+        node.setParam(QStringLiteral("maxRmsError"), 1e-12);
+        const bool ok = node.execute();
+        check(!ok && !node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("N点标定：RMS 超限必须判红"));
+        check(node.getParam(QStringLiteral("pointCount")).toInt() == 0
+                  && node.getParam(QStringLiteral("rmsError")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("scaleX")).toDouble() == 0.0,
+              QStringLiteral("N点标定：RMS 失败轮残留上一轮统计读数"));
+        check(!node.getParam(QStringLiteral("calibNote")).toString().isEmpty(),
+              QStringLiteral("N点标定：RMS 失败轮没有可读原因"));
+        check(node.getOutputData(1).isNull(), QStringLiteral("N点标定：失败轮仍发布变换矩阵"));
+
+        const QString key = QStringLiteral("c2smoke_np_conflict");
+        CalibrationManager *cm = CalibrationManager::instance();
+        cm->remove(key);
+        cm->setHomography(key, QVector<double>{520, 518, 320, 240, -0.45, 0.12, 0.0015, -0.001, 0.0034});
+        node.setParam(QStringLiteral("maxRmsError"), 0.0);
+        node.setParam(QStringLiteral("saveName"), key);
+        const bool conflictOk = node.execute();
+        check(!conflictOk && node.getParam(QStringLiteral("rmsError")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("scaleX")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("calibNote")).toString().contains(QStringLiteral("6 项")),
+              QStringLiteral("N点标定：保存冲突必须判红、清读数并说明项数，原因=%1")
+                  .arg(node.getParam(QStringLiteral("calibNote")).toString()));
+        cm->remove(key);
+
+        RawParamAccessNode<NPointCalibNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("pointCount"), 9);
+        raw.setRawParam(QStringLiteral("rmsError"), 1.5);
+        raw.setRawParam(QStringLiteral("scaleX"), 2.0);
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("pointCount")).toInt() == 0
+                  && raw.getParam(QStringLiteral("rmsError")).toDouble() == 0.0
+                  && raw.getParam(QStringLiteral("scaleX")).toDouble() == 0.0
+                  && !raw.getParam(QStringLiteral("calibNote")).toString().isEmpty(),
+              QStringLiteral("N点标定：无图早退残留旧读数或没有原因"));
+    }
+
+    // 2) 手眼标定：成功→退化失败残差归 -1；直接 run 无图先报缺图并清残差。
+    {
+        const double deg = 20.0, th = deg * CV_PI / 180.0;
+        const double c = std::cos(th), sn = std::sin(th);
+        const QVector<QPointF> pixels = {QPointF(120, 90), QPointF(330, 110), QPointF(210, 300)};
+        QStringList lines;
+        for (const QPointF &p : pixels) {
+            lines << QStringLiteral("%1,%2 %3,%4")
+                         .arg(p.x()).arg(p.y())
+                         .arg(c * p.x() - sn * p.y() + 30.0, 0, 'f', 6)
+                         .arg(sn * p.x() + c * p.y() - 12.0, 0, 'f', 6);
+        }
+        HandEyeCalibNode node;
+        node.init();
+        node.setParam(QStringLiteral("pointsText"), lines.join(QLatin1Char('\n')));
+        node.setParam(QStringLiteral("saveName"), QString());
+        node.setInputData(0, blank);
+        check(node.execute(), QStringLiteral("手眼标定：合法点对未成功，calibNote=%1")
+                                  .arg(node.getParam(QStringLiteral("calibNote")).toString()));
+        check(node.getParam(QStringLiteral("calibRmsPx")).toDouble() >= 0.0,
+              QStringLiteral("手眼标定：成功轮未写 RMS 残差"));
+
+        node.setParam(QStringLiteral("pointsText"),
+                      QStringLiteral("10,10 1,1\n10,10 2,2"));
+        check(!node.execute(), QStringLiteral("手眼标定：自相矛盾点对必须判红"));
+        check(node.getParam(QStringLiteral("calibMaxResidualPx")).toDouble() == -1.0
+                  && node.getParam(QStringLiteral("calibRmsPx")).toDouble() == -1.0,
+              QStringLiteral("手眼标定：失败轮残留上一轮残差"));
+        check(!node.getParam(QStringLiteral("calibNote")).toString().isEmpty(),
+              QStringLiteral("手眼标定：失败轮没有可读原因"));
+        check(node.getOutputData(1).isNull(), QStringLiteral("手眼标定：失败轮仍发布矩阵"));
+
+        RawParamAccessNode<HandEyeCalibNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("calibMaxResidualPx"), 3.0);
+        raw.setRawParam(QStringLiteral("calibRmsPx"), 2.0);
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("calibMaxResidualPx")).toDouble() == -1.0
+                  && raw.getParam(QStringLiteral("calibRmsPx")).toDouble() == -1.0
+                  && raw.getParam(QStringLiteral("calibNote")).toString().contains(
+                      QStringLiteral("缺少输入图像")),
+              QStringLiteral("手眼标定：无图早退残留残差或没有原因"));
+    }
+
+    // 3) 相机标定：无棋盘格失败必须清掉上一轮内参/误差/尺寸；缺图经 process() 同样清读数。
+    {
+        RawParamAccessNode<OpencvCalibNode> stale;
+        stale.init();
+        stale.setRawParam(QStringLiteral("calibrated"), true);
+        stale.setRawParam(QStringLiteral("reprojectionError"), 0.42);
+        stale.setRawParam(QStringLiteral("calibFx"), 500.0);
+        stale.setRawParam(QStringLiteral("calibImageWidth"), 640);
+        stale.setInputData(0, blank);
+        check(!stale.execute(), QStringLiteral("相机标定：空白帧不得判成功"));
+        check(!stale.getParam(QStringLiteral("calibrated")).toBool()
+                  && stale.getParam(QStringLiteral("reprojectionError")).toDouble() == 0.0
+                  && stale.getParam(QStringLiteral("calibFx")).toDouble() == 0.0
+                  && stale.getParam(QStringLiteral("calibImageWidth")).toInt() == 0,
+              QStringLiteral("相机标定：无棋盘格失败轮残留旧内参读数"));
+        check(!stale.getParam(QStringLiteral("calibNote")).toString().isEmpty(),
+              QStringLiteral("相机标定：无棋盘格失败轮没有可读原因"));
+
+        RawParamAccessNode<OpencvCalibNode> noInput;
+        noInput.init();
+        noInput.setRawParam(QStringLiteral("calibFx"), 500.0);
+        check(!noInput.execute()
+                  && noInput.getParam(QStringLiteral("calibFx")).toDouble() == 0.0,
+              QStringLiteral("相机标定：缺图时 process() 未清旧内参读数"));
+    }
+
+    // 4) 角度测量：90° 真值；退化保持端口 1 空/端口 2 数值 0；NaN/Inf 参数拒绝且读数保持有限。
+    {
+        OpencvAngleNode node;
+        node.init();
+        node.setParam(QStringLiteral("r1a"), 100.0);
+        node.setParam(QStringLiteral("c1a"), 100.0);
+        node.setParam(QStringLiteral("r1b"), 200.0);
+        node.setParam(QStringLiteral("c1b"), 100.0);
+        node.setParam(QStringLiteral("r2a"), 100.0);
+        node.setParam(QStringLiteral("c2a"), 100.0);
+        node.setParam(QStringLiteral("r2b"), 100.0);
+        node.setParam(QStringLiteral("c2b"), 200.0);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && qAbs(node.getParam(QStringLiteral("angle")).toDouble() - 90.0) < 1e-6
+                  && node.getOutputData(2)
+                  && qAbs(node.getOutputData(2)->getData().toDouble() - 90.0) < 1e-6,
+              QStringLiteral("角度测量：垂直两线真值不是 90°"));
+
+        node.setParam(QStringLiteral("r1b"), 100.0);
+        node.setParam(QStringLiteral("c1b"), 100.0);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getOutputData(1).isNull()
+                  && node.getOutputData(2)
+                  && node.getOutputData(2)->getData().toDouble() == 0.0
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("线段")),
+              QStringLiteral("角度测量：退化线段未判红/未保持兼容的 0 值端口/没有原因"));
+
+        RawParamAccessNode<OpencvAngleNode> nanNode;
+        nanNode.init();
+        nanNode.setRawParam(QStringLiteral("c1b"),
+                            std::numeric_limits<double>::quiet_NaN());
+        nanNode.run(false);
+        check(!nanNode.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && nanNode.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("非有限"))
+                  && nanNode.getOutputData(1).isNull()
+                  && nanNode.getOutputData(2)
+                  && std::isfinite(nanNode.getOutputData(2)->getData().toDouble())
+                  && std::isfinite(nanNode.getParam(QStringLiteral("line1Length")).toDouble()),
+              QStringLiteral("角度测量：NaN 参数未被拒绝或写进了非有限读数"));
+
+        RawParamAccessNode<OpencvAngleNode> infNode;
+        infNode.init();
+        infNode.setRawParam(QStringLiteral("r1b"),
+                            std::numeric_limits<double>::infinity());
+        infNode.run(false);
+        check(!infNode.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && infNode.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("非有限"))
+                  && std::isfinite(infNode.getParam(QStringLiteral("angle")).toDouble())
+                  && std::isfinite(infNode.getParam(QStringLiteral("line1Length")).toDouble()),
+              QStringLiteral("角度测量：Inf 参数被判成功或产出非有限读数"));
+
+        RawParamAccessNode<OpencvAngleNode> staleAngle;
+        staleAngle.init();
+        staleAngle.setRawParam(QStringLiteral("angle"), 42.0);
+        staleAngle.setRawParam(QStringLiteral("line1Length"), 7.0);
+        check(!staleAngle.execute()
+                  && staleAngle.getParam(QStringLiteral("angle")).toDouble() == 0.0
+                  && staleAngle.getParam(QStringLiteral("line1Length")).toDouble() == 0.0,
+              QStringLiteral("角度测量：缺图时 process() 未清旧读数"));
+    }
+
+    // 5) 卡尺：白带真值（宽度≈20）；成功→无结果必须失败并清读数/输出；
+    //    判 NG 但结果有效仍保留端口输出；直接 run 无图先报缺图并清读数。
+    {
+        cv::Mat band(100, 100, CV_8UC1, cv::Scalar(0));
+        band(cv::Rect(0, 40, 100, 20)).setTo(255);
+        OpencvCaliperNode node;
+        node.init();
+        node.setParam(QStringLiteral("row1"), 50.0);
+        node.setParam(QStringLiteral("col1"), 10.0);
+        node.setParam(QStringLiteral("row2"), 50.0);
+        node.setParam(QStringLiteral("col2"), 90.0);
+        node.setParam(QStringLiteral("halfWidth"), 20);
+        node.setParam(QStringLiteral("step"), 5.0);
+        node.setParam(QStringLiteral("threshold"), 30.0);
+        node.setParam(QStringLiteral("maxCount"), 1000);
+        node.setParam(QStringLiteral("edgeMode"), 1);
+        node.setInputData(0, makeImage(band));
+        check(node.execute(), QStringLiteral("卡尺：白带应成功，原因=%1")
+                                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        check(node.getParam(QStringLiteral("pairCount")).toInt() > 0
+                  && qAbs(node.getParam(QStringLiteral("avgWidth")).toDouble() - 20.0) < 2.0
+                  && node.getOutputData(1) && node.getOutputData(3),
+              QStringLiteral("卡尺：边对宽度真值不对（pairs=%1 avg=%2）")
+                  .arg(node.getParam(QStringLiteral("pairCount")).toInt())
+                  .arg(node.getParam(QStringLiteral("avgWidth")).toDouble()));
+
+        node.setInputData(0, makeImage(cv::Mat(100, 100, CV_8UC1, cv::Scalar(180))));
+        check(!node.execute() && !node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("卡尺：无结果却判成功"));
+        check(node.getParam(QStringLiteral("edgeCount")).toInt() == 0
+                  && node.getParam(QStringLiteral("pairCount")).toInt() == 0
+                  && node.getParam(QStringLiteral("avgWidth")).toDouble() == 0.0
+                  && !node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("卡尺：无结果失败轮残留读数或没有原因"));
+        check(node.getOutputData(1).isNull() && node.getOutputData(2).isNull()
+                  && node.getOutputData(3).isNull(),
+              QStringLiteral("卡尺：无结果仍发布 Measure/Number/边对端口"));
+
+        node.setInputData(0, makeImage(band));
+        node.setParam(QStringLiteral("numLimitEnable"), true);
+        node.setParam(QStringLiteral("numLimitLow"), 0);
+        node.setParam(QStringLiteral("numLimitHigh"), 1);
+        check(!node.execute() && node.isResultNg()
+                  && node.getOutputData(1) != nullptr
+                  && node.getParam(QStringLiteral("judgeNote")).toString().contains(
+                      QStringLiteral("数量判断失败")),
+              QStringLiteral("卡尺：判 NG 但结果有效必须保留输出并写 judgeNote"));
+
+        RawParamAccessNode<OpencvCaliperNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("edgeCount"), 5);
+        raw.setRawParam(QStringLiteral("avgWidth"), 1.5);
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("edgeCount")).toInt() == 0
+                  && raw.getParam(QStringLiteral("avgWidth")).toDouble() == 0.0
+                  && raw.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("缺少输入图像"))
+                  && raw.getOutputData(1).isNull() && raw.getOutputData(2).isNull()
+                  && raw.getOutputData(3).isNull(),
+              QStringLiteral("卡尺：无图早退残留旧读数/输出或没有原因"));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-051 掩膜作用域：滤波/增强族的编辑掩膜必须真的限制处理范围，而不是只写读数。
+// 统一三条口径：全黑掩膜 ⇒ 输出与输入逐像素相同；半黑半白 ⇒ 黑半原样、白半确实被处理；
+// 无掩膜 ⇒ 确实处理（与输入不同）。六个节点共用同一套断言，避免逐节点各写一份。
+void NodeExecuteSmokeTest::editMaskScopesFilterFamily()
+{
+    struct Case {
+        QString name;
+        std::function<HalconNode *()> make;
+        std::function<void(HalconNode *)> setup;
+    };
+    const QVector<Case> cases = {
+        {QStringLiteral("模糊"), [] { return new BlurNode; }, {}},
+        {QStringLiteral("中值滤波"), [] { return new MedianFilterNode; }, {}},
+        {QStringLiteral("锐化"), [] { return new SharpenNode; },
+         [](HalconNode *n) { n->setParam(QStringLiteral("sharpenStrength"), 200); }},
+        {QStringLiteral("灰度拉伸"), [] { return new GrayStretchNode; }, {}},
+        {QStringLiteral("对比度拉伸"), [] { return new ContrastStretchNode; },
+         [](HalconNode *n) { n->setParam(QStringLiteral("contrastFactor"), 200); }},
+        {QStringLiteral("直方图均衡"), [] { return new HistogramEqualizeNode; }, {}},
+        {QStringLiteral("形态学"), [] { return new OpencvMorphNode; }, {}},
+    };
+
+    // 确定性伪随机纹理：每种滤波/增强都会改变它（棋盘格对中值滤波恰好不变，会误伤口径②）
+    cv::Mat src(16, 16, CV_8UC1);
+    cv::RNG rng(12345);
+    rng.fill(src, cv::RNG::UNIFORM, 0, 256);
+
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+    auto outMat = [](HalconNode *node) -> cv::Mat {
+        const auto obj = node->getOutputData(0);
+        if (!obj || !obj->getHImage().IsInitialized())
+            return cv::Mat();
+        return OpencvUtil::himageToMat(obj->getHImage());
+    };
+
+    for (const Case &c : cases) {
+        std::unique_ptr<HalconNode> node(c.make());
+        node->init();
+        if (c.setup)
+            c.setup(node.get());
+
+        // ① 全黑掩膜：所有像素都不参与 ⇒ 输出必须逐像素等于输入
+        QImage black(16, 16, QImage::Format_Grayscale8);
+        black.fill(0);
+        node->setEditMask(black);
+        feedImage(node.get(), OpencvUtil::matToHimage(src));
+        check(node->execute(), c.name + QStringLiteral("：全黑掩膜轮必须成功"));
+        const cv::Mat blackOut = outMat(node.get());
+        check(!blackOut.empty() && blackOut.size() == src.size()
+                  && cv::norm(blackOut, src, cv::NORM_INF) == 0.0,
+              c.name + QStringLiteral("：全黑掩膜必须原样输出输入图"));
+
+        // ② 无掩膜：确实做了处理（否则 ① 可能只是"恒等算子"的巧合）
+        node->clearEditMask();
+        feedImage(node.get(), OpencvUtil::matToHimage(src));
+        check(node->execute(), c.name + QStringLiteral("：无掩膜轮必须成功"));
+        const cv::Mat freeOut = outMat(node.get());
+        check(!freeOut.empty() && cv::norm(freeOut, src, cv::NORM_INF) > 0.0,
+              c.name + QStringLiteral("：无掩膜时必须真的处理（输出不得等于输入）"));
+
+        // ③ 半黑半白：黑半保留原图，白半确实被处理
+        QImage half(16, 16, QImage::Format_Grayscale8);
+        half.fill(0);
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 8; ++x)
+                half.scanLine(y)[x] = 255;
+        node->setEditMask(half);
+        feedImage(node.get(), OpencvUtil::matToHimage(src));
+        check(node->execute(), c.name + QStringLiteral("：半掩膜轮必须成功"));
+        const cv::Mat halfOut = outMat(node.get());
+        bool rightKept = !halfOut.empty();
+        bool leftProcessed = false;
+        if (rightKept) {
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 8; x < 16; ++x)
+                    rightKept = rightKept && halfOut.at<uchar>(y, x) == src.at<uchar>(y, x);
+                for (int x = 0; x < 8 && !leftProcessed; ++x)
+                    leftProcessed = halfOut.at<uchar>(y, x) != src.at<uchar>(y, x);
+            }
+        }
+        check(rightKept, c.name + QStringLiteral("：掩膜黑半必须保留原图像素"));
+        check(leftProcessed, c.name + QStringLiteral("：掩膜白半必须被处理"));
+    }
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
 }
 

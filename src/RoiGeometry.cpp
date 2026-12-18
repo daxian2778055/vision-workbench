@@ -197,3 +197,28 @@ QPoint RoiGeometry::widgetPosFromImage(const QPointF &imgPos, double scaleFactor
     return QPoint(static_cast<int>(imageOffsetX + imgPos.x() * scaleFactor),
                   static_cast<int>(imageOffsetY + imgPos.y() * scaleFactor));
 }
+
+bool RoiGeometry::imagePosFromWidget(const QPoint &widgetPos, double scaleFactor,
+                                     int imageOffsetX, int imageOffsetY,
+                                     int imageWidth, int imageHeight, QPointF &imgPos)
+{
+    // 与 HalconWindow::getImagePixelPos 原语义逐行一致：先算缩放后的控件尺寸（截断），
+    // 越界（含右/下边界）拒绝，再向零截断回图像格，最后夹到最后一格。
+    // 唯一新增的是非正/非有限缩放守卫：原体此处会除零得到 Inf 再转 int（未定义行为）。
+    if (imageWidth <= 0 || imageHeight <= 0 || !std::isfinite(scaleFactor) || scaleFactor <= 0.0)
+        return false;
+    const int scaledWidth = static_cast<int>(imageWidth * scaleFactor);
+    const int scaledHeight = static_cast<int>(imageHeight * scaleFactor);
+    const int relX = widgetPos.x() - imageOffsetX;
+    const int relY = widgetPos.y() - imageOffsetY;
+    if (relX < 0 || relX >= scaledWidth || relY < 0 || relY >= scaledHeight)
+        return false;
+    int imgX = static_cast<int>(relX / scaleFactor);
+    int imgY = static_cast<int>(relY / scaleFactor);
+    if (imgX >= imageWidth)
+        imgX = imageWidth - 1;
+    if (imgY >= imageHeight)
+        imgY = imageHeight - 1;
+    imgPos = QPointF(imgX, imgY);
+    return true;
+}

@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QObject>
 #include <QSharedPointer>
+#include <QScopeGuard>
 #include "ExecutionPlan.h"
 #include "NodeRegistry.h"
 #include "ClassifyNode.h"
@@ -31,6 +32,7 @@ private slots:
     void missingImageIsRed();
     void pureLayerMatchesNodes();
     void classifyRejectsInvalidNumberInsteadOfMid();
+    void bundledExampleReplays();
 
 private:
     QString m_fixtureDir;
@@ -347,6 +349,55 @@ void PlanReplayTest::classifyRejectsInvalidNumberInsteadOfMid()
     node.setInputData(0, text);
     QVERIFY(!node.execute());
     QVERIFY(!node.getOutputData(0));
+}
+
+// OP-054 示例工程验收：examples/ 里的内置示例必须能被真实计划编译器/无界面回放腿跑通。
+// 数值由图像内容独立复算：16×12 图中央 6×4 白块 ⇒ 前景 24 像素、1 个 Blob、面积 24，
+// 分类区间 [20,30] ⇒ OK。示例同时是“打开示例方案”菜单的随包内容（部署拷贝见 deploy.ps1）。
+void PlanReplayTest::bundledExampleReplays()
+{
+    const QString projectPath = QFileInfo(QStringLiteral(SRC_DIR),
+        QStringLiteral("examples/opencv_basics.vfp")).absoluteFilePath();
+    QVERIFY2(QFileInfo::exists(projectPath), qPrintable(projectPath));
+    QFile file(projectPath);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto scene = QJsonDocument::fromJson(file.readAll()).object()
+                           .value(QStringLiteral("scenes")).toArray().at(0).toObject();
+
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    const auto restore = qScopeGuard([previousAnchor] {
+        ProjectPaths::setCurrentSchemeFilePath(previousAnchor);
+    });
+    ProjectPaths::setCurrentSchemeFilePath(projectPath);   // 相对图像路径以方案目录为锚
+
+    ValidateConfig cfg;
+    cfg.isKnownTypeId = [](const QString &id) { return !id.isEmpty(); };
+    const ExecutionPlan plan = compilePlan(fromLegacySceneJson(scene), cfg);
+    QVERIFY(validatePlan(plan));
+
+    ReplayChain chain(plan);
+    QCOMPARE(chain.nodes.size(), 4);
+    NodeBase *source = nullptr;
+    NodeBase *threshold = nullptr;
+    NodeBase *blob = nullptr;
+    NodeBase *cls = nullptr;
+    for (const auto &p : plan.nodes) {
+        NodeBase *n = chain.nodes.value(p.uid);
+        if (p.typeId == QStringLiteral("MvsImageSourceNode")) source = n;
+        else if (p.typeId == QStringLiteral("OpencvThresholdNode")) threshold = n;
+        else if (p.typeId == QStringLiteral("OpencvBlobNode")) blob = n;
+        else if (p.typeId == QStringLiteral("ClassifyNode")) cls = n;
+    }
+    QVERIFY2(source && threshold && blob && cls, "示例工程缺少预期节点类型");
+    // 与 W1 回放腿同口径：文件路径显式喂给源节点，不依赖计划是否搬运 source 的顶层字段。
+    source->setParam(QStringLiteral("filePath"), QStringLiteral("opencv_basics.pgm"));
+    QVERIFY2(chain.runRound(plan), "示例工程回放失败");
+
+    QCOMPARE(threshold->getParam(QStringLiteral("foregroundPixels")).toInt(), 24);
+    QCOMPARE(blob->getParam(QStringLiteral("blobCount")).toInt(), 1);
+    QCOMPARE(blob->getParam(QStringLiteral("maxBlobArea")).toInt(), 24);
+    QVERIFY(cls->getOutputData(0));
+    QCOMPARE(cls->getOutputData(0)->getData().toString(), QStringLiteral("OK"));
 }
 
 QTEST_GUILESS_MAIN(PlanReplayTest)

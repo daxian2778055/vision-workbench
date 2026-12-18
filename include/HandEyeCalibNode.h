@@ -9,5 +9,6 @@ class HandEyeCalibNode : public HalconNode
 public:
     explicit HandEyeCalibNode(QObject *parent = nullptr);
     void init() override;
+    bool process() override;
     void run(bool autoSwitch = true) override;
 };

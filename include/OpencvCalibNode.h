@@ -14,6 +14,7 @@ public:
     ~OpencvCalibNode() override;
 
     void init() override;
+    bool process() override;
     void run(bool autoSwitch = true) override;
     QWidget *createParamPanel() override;
     void updateParamPanel(QWidget *panel) override;
@@ -23,6 +24,8 @@ public:
 private:
     /// 执行标定（cornerSets 已够帧数时调用）；返回是否成功
     bool performCalibration(QString *detail);
+    /// 清空本轮成功读数（失败轮及每次解算入口调用，避免面板残留上一轮内参）
+    void clearReadings();
 
     QVector<std::vector<cv::Point2f>> m_cornerSets;    // 每帧棋盘格角点
     QVector<std::vector<cv::Point3f>> m_objectPoints;  // 对应 3D 点（mm）

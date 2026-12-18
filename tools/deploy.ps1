@@ -341,6 +341,20 @@ foreach ($docName in $docsToShip) {
 }
 Write-Host ("  -> docs/ 现有 {0} 份对外文档；清理上轮遗留 {1} 份" -f $docsCopied, $staleDocs.Count) -ForegroundColor Green
 
+# ---------- 示例方案（examples/：欢迎页与「文件 → 打开示例方案」共用） ----------
+# 内置示例是 examples/*.vfp 加同目录输入图；菜单只按目录找第一个 .vfp，
+# 所以随包必须有这一份，否则用户点「打开示例方案」只会看到“未找到内置示例方案”。
+$examplesSrc = Join-Path $RepoRoot "examples"
+$examplesDst = Join-Path $OutDir "examples"
+if (Test-Path -LiteralPath $examplesSrc) {
+    if (Test-Path -LiteralPath $examplesDst) { Remove-Item -LiteralPath $examplesDst -Recurse -Force }
+    Copy-Item -LiteralPath $examplesSrc -Destination $examplesDst -Recurse -Force
+    $exampleCount = @(Get-ChildItem -LiteralPath $examplesDst -Filter *.vfp -File -ErrorAction SilentlyContinue).Count
+    Write-Host ("  -> examples/ 已随包（{0} 份 .vfp）" -f $exampleCount) -ForegroundColor Green
+} else {
+    Write-Warning "examples/ 缺失 - 欢迎页与「打开示例方案」将没有内置示例"
+}
+
 # ---------- train-env folder (new-machine prep for the TRAIN machine) ----------
 # Why it ships in the customer package: the train machine is ours to set up, and a
 # README + install script + pre-downloaded wheels means it can be prepared offline
@@ -381,6 +395,7 @@ VisionFlowPlatform 部署说明
    data/                   数据库 (visionflow.db) 与运行数据
    logs/                   运行日志与崩溃日志
    schemes/                方案文件推荐存放目录
+   examples/               内置示例方案（欢迎页与「文件 → 打开示例方案」）
    *.dll                   依赖库 (Qt / HALCON / MVS / OpenCV)
 
 2. 目标机环境要求

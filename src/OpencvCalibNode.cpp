@@ -67,11 +67,42 @@ void OpencvCalibNode::init()
     m_params[QStringLiteral("calibNote")] = QString();
 }
 
+bool OpencvCalibNode::process()
+{
+    // 缺图时基类在 run() 之前返回：上一轮成功的内参/误差读数必须先作废。
+    clearReadings();
+    return HalconNode::process();
+}
+
+void OpencvCalibNode::clearReadings()
+{
+    m_params[QStringLiteral("calibrated")] = false;
+    m_params[QStringLiteral("framesUsed")] = 0;
+    m_params[QStringLiteral("calibImageWidth")] = 0;
+    m_params[QStringLiteral("calibImageHeight")] = 0;
+    m_params[QStringLiteral("reprojectionError")] = 0.0;
+    m_params[QStringLiteral("calibFx")] = 0.0;
+    m_params[QStringLiteral("calibFy")] = 0.0;
+    m_params[QStringLiteral("calibCx")] = 0.0;
+    m_params[QStringLiteral("calibCy")] = 0.0;
+    m_params[QStringLiteral("calibK1")] = 0.0;
+    m_params[QStringLiteral("calibK2")] = 0.0;
+    m_params[QStringLiteral("calibK3")] = 0.0;
+    m_params[QStringLiteral("calibP1")] = 0.0;
+    m_params[QStringLiteral("calibP2")] = 0.0;
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
+}
+
 void OpencvCalibNode::run(bool /*autoSwitch*/)
 {
     try {
+        clearReadings();
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            const QString why = QStringLiteral("相机标定：缺少输入图像");
+            m_params[QStringLiteral("calibNote")] = why;
+            m_params["moduleStatus"] = false;
             m_outputImage.Clear();
             return;
         }
@@ -81,6 +112,7 @@ void OpencvCalibNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("calibNote")] =
                 QStringLiteral("标定：输入图像无法转换为 OpenCV 矩阵");
             m_params["moduleStatus"] = false;
+            m_outputImage.Clear();
             return;
         }
         if (gray.channels() == 3) {
@@ -172,6 +204,7 @@ void OpencvCalibNode::run(bool /*autoSwitch*/)
             status = QStringLiteral("未检测到棋盘格（已采集 %1/%2 帧）%3")
                          .arg(collected).arg(required).arg(hint);
             m_params[QStringLiteral("collectedFrames")] = collected;
+            m_params[QStringLiteral("calibNote")] = status;
             m_params["moduleStatus"] = false;
         }
 
@@ -182,13 +215,18 @@ void OpencvCalibNode::run(bool /*autoSwitch*/)
         strObj->setData(status);
         setOutputData(1, strObj);
     } catch (const std::exception &e) {
-        m_params[QStringLiteral("lastError")] =
-            QString::fromUtf8(e.what());   // 原因到面板（2026-10-26）
+        clearReadings();
+        const QString why = QStringLiteral("标定失败: %1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("lastError")] = why;   // 原因到面板（2026-10-26）
+        m_params[QStringLiteral("calibNote")] = why;
         VFP_DEBUG << "OpencvCalibNode error:" << e.what();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
     } catch (...) {
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        clearReadings();
+        const QString why = unknownExceptionReason();
+        m_params[QStringLiteral("lastError")] = why;
+        m_params[QStringLiteral("calibNote")] = why;
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
     }
@@ -198,19 +236,7 @@ bool OpencvCalibNode::performCalibration(QString *detail)
 {
     // X3：每次解算入口先清上一轮的成功读数。失败时 resultDisplayFields 仍会展示这些键，
     // 不先清就会变成"已标定=false + 很小的旧重投影误差/旧内参"，现场误判本次标定质量。
-    m_params[QStringLiteral("reprojectionError")] = 0.0;
-    m_params[QStringLiteral("calibFx")] = 0.0;
-    m_params[QStringLiteral("calibFy")] = 0.0;
-    m_params[QStringLiteral("calibCx")] = 0.0;
-    m_params[QStringLiteral("calibCy")] = 0.0;
-    m_params[QStringLiteral("calibK1")] = 0.0;
-    m_params[QStringLiteral("calibK2")] = 0.0;
-    m_params[QStringLiteral("calibK3")] = 0.0;
-    m_params[QStringLiteral("calibP1")] = 0.0;
-    m_params[QStringLiteral("calibP2")] = 0.0;
-    m_params[QStringLiteral("framesUsed")] = 0;
-    m_params[QStringLiteral("calibImageWidth")] = 0;
-    m_params[QStringLiteral("calibImageHeight")] = 0;
+    clearReadings();
 
     if (m_cornerSets.size() < 3 || m_objectPoints.size() != m_cornerSets.size()) {
         if (detail) *detail = QStringLiteral("有效帧数不足（需 ≥3）");
