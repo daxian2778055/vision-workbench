@@ -12,6 +12,10 @@ RoiHandle RoiGeometry::hitTest(const RoiShape &shape, const QPoint &widgetPos,
 {
     if (shape.type == RoiType::None)
         return RoiHandle::None;
+    // 缩放退化（0/负/非有限）时所有手柄都塌到同一点，任何命中都是假手柄；
+    // 必须在手柄判定之前拒绝，否则后续拖拽会拿到除以 0 的图像坐标。
+    if (!std::isfinite(scaleFactor) || scaleFactor <= 1e-9)
+        return RoiHandle::None;
 
     QVector<RoiHandle> hs;
     switch (shape.type) {
@@ -44,7 +48,7 @@ RoiHandle RoiGeometry::hitTest(const RoiShape &shape, const QPoint &widgetPos,
             return h;
     }
 
-    if (!hasImage || scaleFactor <= 1e-9)
+    if (!hasImage)
         return RoiHandle::None;
     const QPointF img((widgetPos.x() - imageOffsetX) / scaleFactor,
                       (widgetPos.y() - imageOffsetY) / scaleFactor);

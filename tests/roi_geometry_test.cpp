@@ -96,6 +96,7 @@ private slots:
     void testRotatedRectAnalyticGroundTruth(); // OP-051：非零角度的解析真值
     void testThresholdIsWidgetSpaceAndTruncation(); // OP-051：阈值坐标空间与截断语义
     void testImagePosFromWidgetTruth();  // OP-051：控件→图像反向映射真值（与正向成对）
+    void testDragClampsAndNormalizes();  // OP-051：拖拽退化/反向输入归一化与最小尺寸
 };
 
 void RoiGeometryTest::testWidgetImageRoundTripBound()
@@ -252,6 +253,14 @@ void RoiGeometryTest::testNoShapeThresholdAndGuards()
     QCOMPARE(RoiGeometry::hitTest(rect, QPoint(30, 25), kScale, kOffX, kOffY, false), RoiHandle::None);
     // 守卫二：缩放退化同样不给整体移动
     QCOMPARE(RoiGeometry::hitTest(rect, QPoint(30, 25), 0.0, kOffX, kOffY, true), RoiHandle::None);
+    // 缩放退化时手柄全部塌到同一点：点在该点上也不得命中“假手柄”（旧实现返回 C0）。
+    QCOMPARE(RoiGeometry::hitTest(rect, QPoint(0, 0), 0.0, 0, 0, true), RoiHandle::None);
+    QCOMPARE(RoiGeometry::hitTest(rect, QPoint(0, 0), 1e-12, 0, 0, true), RoiHandle::None);
+    QCOMPARE(RoiGeometry::hitTest(rect, QPoint(0, 0),
+                                  std::numeric_limits<double>::quiet_NaN(), 0, 0, true),
+             RoiHandle::None);
+    // 正常缩放下同一手柄仍可命中：守卫不得把正常路径一起关掉（rect.p1=(10,10)）。
+    QCOMPARE(RoiGeometry::hitTest(rect, QPoint(10, 10), 1.0, 0, 0, true), RoiHandle::C0);
 }
 
 void RoiGeometryTest::testZoomPanFixture()
@@ -453,6 +462,39 @@ void RoiGeometryTest::testImagePosFromWidgetTruth()
     QVERIFY(!RoiGeometry::imagePosFromWidget(
         QPoint(0, 0), std::numeric_limits<double>::quiet_NaN(), 0, 0, 4, 3, p));
     QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(0, 0), 1.0, 0, 0, 0, 3, p));
+}
+
+// OP-051：拖拽退化/反向输入必须归一化并保持最小 2 像素，不得产生反序或零面积 ROI。
+void RoiGeometryTest::testDragClampsAndNormalizes()
+{
+    RoiShape inverted;
+    inverted.type = RoiType::Rect;
+    inverted.p1 = QPointF(50, 40);   // 反序：p1 在右下
+    inverted.p2 = QPointF(10, 10);
+    // 反序起点先归一化，再整体移动（delta=(5,5)）
+    const RoiShape moved = RoiGeometry::dragShape(inverted, RoiHandle::Move,
+                                                  QPointF(15, 15), QPointF(10, 10));
+    QCOMPARE(moved.p1, QPointF(15, 15));
+    QCOMPARE(moved.p2, QPointF(55, 45));
+
+    // C2 拖到左上角以内：仍保持 p1 为左上、最小 2×2（不得反序或零面积）
+    const RoiShape clamped = RoiGeometry::dragShape(inverted, RoiHandle::C2,
+                                                    QPointF(0, 0), QPointF(50, 40));
+    QCOMPARE(clamped.p1, QPointF(10, 10));
+    QCOMPARE(clamped.p2, QPointF(12, 12));
+
+    // 旋转矩形角点拖到对角点：宽高夹到最小 2
+    RoiShape rot;
+    rot.type = RoiType::RotatedRect;
+    rot.p1 = QPointF(100, 100);
+    rot.width = 40;
+    rot.height = 20;
+    rot.angleDeg = 0;
+    const QPointF corner = RoiGeometry::handleImagePos(rot, RoiHandle::C0);
+    const QPointF opposite = RoiGeometry::handleImagePos(rot, RoiHandle::C2);
+    const RoiShape tiny = RoiGeometry::dragShape(rot, RoiHandle::C0, opposite, corner);
+    QCOMPARE(tiny.width, 2.0);
+    QCOMPARE(tiny.height, 2.0);
 }
 
 QTEST_MAIN(RoiGeometryTest)
