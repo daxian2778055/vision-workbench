@@ -206,23 +206,22 @@ bool RoiGeometry::imagePosFromWidget(const QPoint &widgetPos, double scaleFactor
                                      int imageOffsetX, int imageOffsetY,
                                      int imageWidth, int imageHeight, QPointF &imgPos)
 {
-    // 与 HalconWindow::getImagePixelPos 原语义逐行一致：先算缩放后的控件尺寸（截断），
-    // 越界（含右/下边界）拒绝，再向零截断回图像格，最后夹到最后一格。
-    // 唯一新增的是非正/非有限缩放守卫：原体此处会除零得到 Inf 再转 int（未定义行为）。
+    // 与 HalconWindow::getImagePixelPos 原语义一致：越界（含右/下边界）拒绝，
+    // 再向零截断回图像格，最后夹到最后一格。
+    // 非正/非有限缩放会除零或产出 Inf；极大有限缩放的乘积也不能转 int（未定义行为）。
     if (imageWidth <= 0 || imageHeight <= 0 || !std::isfinite(scaleFactor) || scaleFactor <= 0.0)
         return false;
-    const int scaledWidth = static_cast<int>(imageWidth * scaleFactor);
-    const int scaledHeight = static_cast<int>(imageHeight * scaleFactor);
-    const int relX = widgetPos.x() - imageOffsetX;
-    const int relY = widgetPos.y() - imageOffsetY;
-    if (relX < 0 || relX >= scaledWidth || relY < 0 || relY >= scaledHeight)
+    const double scaledWidth = static_cast<double>(imageWidth) * scaleFactor;
+    const double scaledHeight = static_cast<double>(imageHeight) * scaleFactor;
+    if (!std::isfinite(scaledWidth) || !std::isfinite(scaledHeight))
         return false;
+    const double relX = static_cast<double>(widgetPos.x()) - static_cast<double>(imageOffsetX);
+    const double relY = static_cast<double>(widgetPos.y()) - static_cast<double>(imageOffsetY);
+    if (relX < 0.0 || relX >= scaledWidth || relY < 0.0 || relY >= scaledHeight)
+        return false;
+    // relX/scaledWidth < 1 ⇒ relX/scaleFactor < imageWidth ≤ INT_MAX，转换安全
     int imgX = static_cast<int>(relX / scaleFactor);
     int imgY = static_cast<int>(relY / scaleFactor);
-    if (imgX >= imageWidth)
-        imgX = imageWidth - 1;
-    if (imgY >= imageHeight)
-        imgY = imageHeight - 1;
-    imgPos = QPointF(imgX, imgY);
+    imgPos = QPointF(qBound(0, imgX, imageWidth - 1), qBound(0, imgY, imageHeight - 1));
     return true;
 }

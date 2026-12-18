@@ -425,6 +425,8 @@ bool OpencvCaliperNode::process()
 
 void OpencvCaliperNode::clearReadings()
 {
+    // 直接 run() 路径也复位原因；否则失败→成功会残留上一轮 lastError
+    m_params[QStringLiteral("lastError")] = QString();
     m_params[QStringLiteral("edgeCount")] = 0;
     m_params[QStringLiteral("rawEdgeCount")] = 0;
     m_params[QStringLiteral("pairCount")] = 0;

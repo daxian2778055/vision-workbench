@@ -462,6 +462,11 @@ void RoiGeometryTest::testImagePosFromWidgetTruth()
     QVERIFY(!RoiGeometry::imagePosFromWidget(
         QPoint(0, 0), std::numeric_limits<double>::quiet_NaN(), 0, 0, 4, 3, p));
     QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(0, 0), 1.0, 0, 0, 0, 3, p));
+    // 极大但有限缩放：不得把乘积转 int 溢出；乘积超出 double 范围成 Inf 时必须拒绝
+    QVERIFY(RoiGeometry::imagePosFromWidget(QPoint(123, 77), 1e12, 10, 20, 4, 3, p));
+    QCOMPARE(p, QPointF(0, 0));
+    QVERIFY(!RoiGeometry::imagePosFromWidget(
+        QPoint(0, 0), std::numeric_limits<double>::max(), 0, 0, 4, 3, p));
 }
 
 // OP-051：拖拽退化/反向输入必须归一化并保持最小 2 像素，不得产生反序或零面积 ROI。

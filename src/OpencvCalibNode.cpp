@@ -76,6 +76,9 @@ bool OpencvCalibNode::process()
 
 void OpencvCalibNode::clearReadings()
 {
+    // calibrated/内参是“本轮结果”：每轮先清零，历史标定保存在 CalibrationManager。
+    // 同时清 lastError，保证直接 run() 失败→成功不残留旧原因。
+    m_params[QStringLiteral("lastError")] = QString();
     m_params[QStringLiteral("calibrated")] = false;
     m_params[QStringLiteral("framesUsed")] = 0;
     m_params[QStringLiteral("calibImageWidth")] = 0;

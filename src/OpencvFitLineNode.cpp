@@ -225,6 +225,10 @@ bool OpencvFitLineNode::process()
 
 void OpencvFitLineNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 路径也复位原因；否则失败→成功会残留上一轮 lastError
+    m_params[QStringLiteral("lastError")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         const int minPoints =
             std::max(2, m_params.value(QStringLiteral("minPoints"), 20).toInt());

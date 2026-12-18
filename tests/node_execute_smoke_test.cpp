@@ -70,6 +70,7 @@
 #include "FindLineNode.h"
 #include "FindCircleNode.h"
 #include "OpencvFitLineNode.h"
+#include "OpencvFitCircleNode.h"
 #include "OpencvPixelStatsNode.h"
 #include "OpencvThresholdNode.h"
 #include "OpencvAdaptiveThresholdNode.h"
@@ -1363,6 +1364,7 @@ private slots:
     void defectAndAnomalyFamilyFailureCleanup();
     void positionTransformAndDistanceFiniteGuards();
     void dnnAndCountingFamilyFailureGuards();
+    void directRunReasonResetForMeasureAndCalib();
     void editMaskScopesFilterFamily();
     void calibrationAndMeasurementFailureCleanup();
 
@@ -4201,6 +4203,7 @@ void NodeExecuteSmokeTest::calibrationAndMeasurementFailureCleanup()
         node.setParam(QStringLiteral("r1b"), 100.0);
         node.setParam(QStringLiteral("c1b"), 100.0);
         node.run(false);
+        // 以下端口 2 的 0 值兼容口径仅针对直接 run() 探测；execute() 失败会统一清空全部输出
         check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
                   && node.getOutputData(1).isNull()
                   && node.getOutputData(2)
@@ -4397,6 +4400,139 @@ void NodeExecuteSmokeTest::editMaskScopesFilterFamily()
         check(rightKept, c.name + QStringLiteral("：掩膜黑半必须保留原图像素"));
         check(leftProcessed, c.name + QStringLiteral("：掩膜白半必须被处理"));
     }
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 直接 run() 失败→成功原因复位：卡尺/角度/相机标定/直线与圆拟合不得残留上一轮 lastError。
+void NodeExecuteSmokeTest::directRunReasonResetForMeasureAndCalib()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto numberArray = [](const QVector<double> &values) {
+        return QSharedPointer<DataObject>::create(DataObject::DataType::Array,
+                                                  QVariant::fromValue(values));
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 1) 角度测量：NaN 失败 → 修复参数再次直接 run 成功，lastError 必须清空
+    {
+        RawParamAccessNode<OpencvAngleNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("c1b"), std::numeric_limits<double>::quiet_NaN());
+        raw.run(false);
+        check(!raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !raw.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("角度测量：NaN 参数未失败或没有原因"));
+        raw.setRawParam(QStringLiteral("c1b"), 100.0);
+        raw.run(false);
+        check(raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("角度测量：失败后直接 run 成功仍残留 lastError=%1")
+                  .arg(raw.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 2) 卡尺：无结果失败 → 白带有结果直接 run 成功，lastError 必须清空
+    {
+        cv::Mat band(100, 100, CV_8UC1, cv::Scalar(0));
+        band(cv::Rect(0, 40, 100, 20)).setTo(255);
+        RawParamAccessNode<OpencvCaliperNode> node;
+        node.init();
+        node.setRawParam(QStringLiteral("row1"), 50.0);
+        node.setRawParam(QStringLiteral("col1"), 10.0);
+        node.setRawParam(QStringLiteral("row2"), 50.0);
+        node.setRawParam(QStringLiteral("col2"), 90.0);
+        node.setRawParam(QStringLiteral("halfWidth"), 20);
+        node.setRawParam(QStringLiteral("step"), 5.0);
+        node.setRawParam(QStringLiteral("threshold"), 30.0);
+        node.setRawParam(QStringLiteral("maxCount"), 1000);
+        node.setRawParam(QStringLiteral("edgeMode"), 1);
+        node.setRawInputImage(makeImage(cv::Mat(100, 100, CV_8UC1, cv::Scalar(180))));
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("卡尺：无结果直接 run 未失败或没有原因"));
+        node.setRawInputImage(makeImage(band));
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("pairCount")).toInt() > 0
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("卡尺：失败后直接 run 成功仍残留 lastError=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 3) 相机标定：直接 run 前预置旧 lastError，缺图失败轮必须清空旧原因
+    {
+        RawParamAccessNode<OpencvCalibNode> raw;
+        raw.init();
+        raw.setRawParam(QStringLiteral("lastError"), QStringLiteral("stale error"));
+        raw.run(false);
+        check(!raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && raw.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && raw.getParam(QStringLiteral("calibNote")).toString().contains(
+                      QStringLiteral("缺少输入图像")),
+              QStringLiteral("相机标定：直接 run 缺图未清旧 lastError/未写 calibNote"));
+    }
+
+    // 4) 直线拟合：缺图失败 → 订阅点集直接 run 成功，lastError 必须清空
+    {
+        QVector<double> xs, ys;
+        for (int i = 0; i < 40; ++i) {
+            xs.append(i * 2.0);
+            ys.append(100.0);
+        }
+        OpencvFitLineNode fit;
+        fit.init();
+        fit.run(false);
+        check(!fit.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !fit.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("直线拟合：缺图直接 run 未失败或没有原因"));
+        fit.setParam(QStringLiteral("minPoints"), 5);
+        fit.setParam(QStringLiteral("inputMode"), 1);
+        fit.setInputData(OpencvFitLineNode::kPointXSlot, numberArray(xs));
+        fit.setInputData(OpencvFitLineNode::kPointYSlot, numberArray(ys));
+        fit.setInputBinding(OpencvFitLineNode::kPointXSlot, 42, 0);
+        fit.setInputBinding(OpencvFitLineNode::kPointYSlot, 42, 0);
+        fit.run(false);
+        check(fit.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && fit.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("直线拟合：失败后直接 run 成功仍残留 lastError=%1")
+                  .arg(fit.getParam(QStringLiteral("lastError")).toString()));
+    }
+
+    // 5) 圆拟合：缺图失败 → 订阅圆点集直接 run 成功，lastError 必须清空
+    {
+        QVector<double> xs, ys;
+        for (int i = 0; i < 40; ++i) {
+            const double a = 2.0 * 3.14159265358979323846 * i / 40.0;
+            xs.append(50.0 + 20.0 * std::cos(a));
+            ys.append(50.0 + 20.0 * std::sin(a));
+        }
+        OpencvFitCircleNode fit;
+        fit.init();
+        fit.run(false);
+        check(!fit.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !fit.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("圆拟合：缺图直接 run 未失败或没有原因"));
+        fit.setParam(QStringLiteral("minPoints"), 10);
+        fit.setParam(QStringLiteral("inputMode"), 1);
+        fit.setInputData(OpencvFitCircleNode::kPointXSlot, numberArray(xs));
+        fit.setInputData(OpencvFitCircleNode::kPointYSlot, numberArray(ys));
+        fit.setInputBinding(OpencvFitCircleNode::kPointXSlot, 42, 0);
+        fit.setInputBinding(OpencvFitCircleNode::kPointYSlot, 42, 0);
+        fit.run(false);
+        check(fit.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && fit.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("圆拟合：失败后直接 run 成功仍残留 lastError=%1")
+                  .arg(fit.getParam(QStringLiteral("lastError")).toString()));
+    }
+
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
 }
 

@@ -70,6 +70,8 @@ bool OpencvAngleNode::process()
 
 void OpencvAngleNode::clearReadings()
 {
+    // 直接 run() 路径也复位原因；否则失败→成功会残留上一轮 lastError
+    m_params[QStringLiteral("lastError")] = QString();
     m_params[QStringLiteral("angle")] = 0.0;
     m_params[QStringLiteral("signedAngle")] = 0.0;
     m_params[QStringLiteral("angle360")] = 0.0;
@@ -112,7 +114,8 @@ void OpencvAngleNode::run(bool /*autoSwitch*/)
                 .arg(badCoords.join(QStringLiteral(", ")));
         m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
-        // 端口1 不发布 Measure；端口2 保持有限 0，兼容下游公式引用（与退化线段同口径）。
+        // 端口1 不发布 Measure；直接 run() 探测路径端口2 写有限 0（与退化线段同口径）。
+        // 注意：execute() 失败会由 HalconNode::process() 统一清空全部输出，不会保留下游端口2。
         auto numObj = QSharedPointer<DataObject>::create();
         numObj->setValue(0.0);
         setOutputData(2, numObj);
