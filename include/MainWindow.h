@@ -150,6 +150,10 @@ private:
     bool planDrivenActionCheckedForDiagnostics() const;
     bool planDrivenActionEnabledForDiagnostics() const;
     bool togglePlanDrivenActionForUiSmoke();
+    /// 示例工程验收：触发真实「打开示例方案」菜单动作；动作缺失/禁用返回 false。
+    bool triggerOpenExampleForUiSmoke();
+    /// 示例工程验收：当前示例发现结果（空 = 菜单项会置灰）。
+    QString bundledExamplePathForDiagnostics() const { return bundledExamplePath(); }
 
 private slots:
     /// 打开「结果表」面板（视图菜单）

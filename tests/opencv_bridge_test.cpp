@@ -39,6 +39,7 @@ private slots:
     // r19 P1-7：每轮 imread/imdecode/重算关键点太贵，按 (键, mtime, 参数) 缓存
     void modelCacheCachesByMtime();
     void maskAndRoiHelpersTruth();           // OP-051：掩膜/ROI 共用口径真值
+    void warpAffineVmTruth();                // OP-051：几何仿射共用核真值
 
 };
 
@@ -592,6 +593,60 @@ void OpencvBridgeTest::maskAndRoiHelpersTruth()
         OpencvUtil::keepOriginalOutside(processed, src, wrong);
         for (int x = 0; x < 4; ++x)
             QCOMPARE(int(processed.at<uchar>(0, x)), 99);
+    }
+}
+
+// OP-051：warpAffineVm 是「图像旋转 / 图像平移」两个算子的共用几何核，此前没有直接
+// 真值回归。钉住：锁定尺寸平移、扩展画布（原画布 ∪ 变换后画布）、负向平移的坐标回正、
+// 常量填充与邻近复制、空输入。
+void OpencvBridgeTest::warpAffineVmTruth()
+{
+    cv::Mat tiny(3, 3, CV_8UC1, cv::Scalar(0));
+    tiny.at<uchar>(0, 0) = 255;
+
+    // ① 锁定尺寸：平移 (+2,+1)，最近邻 ⇒ 白点 (0,0)→(1,2)，尺寸不变
+    {
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, 2, 0, 1, 1);
+        const cv::Mat out = OpencvUtil::warpAffineVm(tiny, m, true, 0, 0, 0);
+        QCOMPARE(out.size(), tiny.size());
+        QCOMPARE(int(out.at<uchar>(1, 2)), 255);
+        QCOMPARE(cv::countNonZero(out), 1);
+    }
+    // ② 扩展画布：原画布 ∪ 变换后画布 = 5×4（x 0..4、y 0..3），白点仍在 (1,2)
+    {
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, 2, 0, 1, 1);
+        const cv::Mat out = OpencvUtil::warpAffineVm(tiny, m, false, 0, 0, 0);
+        QCOMPARE(out.size(), cv::Size(5, 4));
+        QCOMPARE(int(out.at<uchar>(1, 2)), 255);
+        QCOMPARE(cv::countNonZero(out), 1);
+    }
+    // ③ 负向平移：整体坐标回正（min=-1 平移 +1），画布 4×4，白点仍在 (0,0)
+    {
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, -1, 0, 1, -1);
+        const cv::Mat out = OpencvUtil::warpAffineVm(tiny, m, false, 0, 0, 0);
+        QCOMPARE(out.size(), cv::Size(4, 4));
+        QCOMPARE(int(out.at<uchar>(0, 0)), 255);
+        QCOMPARE(cv::countNonZero(out), 1);
+    }
+    // ④ 填充方式：常量填 0 vs 邻近复制
+    {
+        cv::Mat grad(2, 2, CV_8UC1);
+        grad.at<uchar>(0, 0) = 10;
+        grad.at<uchar>(0, 1) = 20;
+        grad.at<uchar>(1, 0) = 30;
+        grad.at<uchar>(1, 1) = 40;
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, 1, 0, 1, 0);
+        const cv::Mat constant = OpencvUtil::warpAffineVm(grad, m, true, 0, 0, 0);
+        QCOMPARE(int(constant.at<uchar>(0, 0)), 0);    // 左边界：常量填充
+        QCOMPARE(int(constant.at<uchar>(0, 1)), 10);
+        QCOMPARE(int(constant.at<uchar>(1, 1)), 30);
+        const cv::Mat replicate = OpencvUtil::warpAffineVm(grad, m, true, 0, 1, 0);
+        QCOMPARE(int(replicate.at<uchar>(0, 0)), 10);  // 左边界：复制源列 0
+    }
+    // ⑤ 空输入：返回空矩阵，不崩
+    {
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, 0, 0, 1, 0);
+        QVERIFY(OpencvUtil::warpAffineVm(cv::Mat(), m, true, 0, 0, 0).empty());
     }
 }
 

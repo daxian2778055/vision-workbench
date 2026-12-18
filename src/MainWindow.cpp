@@ -5277,6 +5277,15 @@ bool MainWindow::togglePlanDrivenActionForUiSmoke()
     return m_planDrivenAction->isChecked();
 }
 
+bool MainWindow::triggerOpenExampleForUiSmoke()
+{
+    // 与真实菜单点击同一条槽（onOpenExampleProject）：示例发现、载入都走产品路径。
+    if (!m_actionOpenExample || !m_actionOpenExample->isEnabled())
+        return false;
+    m_actionOpenExample->trigger();
+    return true;
+}
+
 void MainWindow::onSingleShotExecution()
 {
     // 单次执行：仅在软触发模式可用（按钮在连续/硬触发模式下已禁用），运行一次当前流程。
@@ -9195,6 +9204,8 @@ void MainWindow::applyPermissionRestrictions()
             m_actionExportEncrypted->setEnabled(false);
         if (m_actionImportFlow)
             m_actionImportFlow->setEnabled(false);
+        if (m_actionOpenExample)
+            m_actionOpenExample->setEnabled(false);
         if (m_recentFiles && m_recentFiles->menu())
             m_recentFiles->menu()->setEnabled(false);
         if (ui->actionCodeExport)
@@ -9245,6 +9256,10 @@ void MainWindow::applyPermissionRestrictions()
         m_actionExportEncrypted->setEnabled(canEdit);
     if (m_actionImportFlow)
         m_actionImportFlow->setEnabled(canEdit);
+    // 打开示例与新建/打开同属“整体替换当前方案”的写入口：可用态必须随角色/写闸刷新，
+    // 否则写闸解除后仍置灰、写闸开启时又可能沿用旧的可用态。
+    if (m_actionOpenExample)
+        m_actionOpenExample->setEnabled(canEdit && !bundledExamplePath().isEmpty());
     if (m_recentFiles && m_recentFiles->menu())
         m_recentFiles->menu()->setEnabled(canEdit);
     if (ui->actionCodeExport)

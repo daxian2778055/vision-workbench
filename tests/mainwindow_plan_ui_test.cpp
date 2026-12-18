@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QDir>
 #include <QTemporaryDir>
 #include <QFile>
 #include <QFileInfo>
@@ -113,6 +114,7 @@ private slots:
     void menuActionTogglesAllExecutorsAndNewFlows();
     void realProjectPlanAndLegacyRoundsProduceSameValues();
     void bundledExampleRunsThroughRealUi();
+    void openExampleMenuActionLoadsAndRuns();
     void staleRoundFromPreviousSceneBindingIsRejected();
     void lateRoundFromPreviousGenerationCannotOverwriteNewestRound();
     void lateNodeOutputFromPreviousGenerationCannotOverwriteNewestRound();
@@ -517,6 +519,73 @@ void MainWindowPlanUiTest::bundledExampleRunsThroughRealUi()
     QCoreApplication::processEvents();
     QTest::qWait(20);
     QVERIFY2(m_window->loadProjectForUiSmoke(project), "UI 加载示例工程失败");
+    QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
+    FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
+    QVERIFY(executor);
+
+    QSignalSpy rounds(executor, &FlowExecutor::roundFinished);
+    QVERIFY(m_window->triggerSingleShotForUiSmoke());
+    QVERIFY(executor->wait(15000));
+    QTRY_VERIFY(!rounds.isEmpty());
+    QTRY_COMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                     .value(QStringLiteral("3.maxBlobArea")).toInt(), 24);
+    QCOMPARE(m_window->lastTypedRoundValuesForDiagnostics()
+                 .value(QStringLiteral("3.blobCount")).toInt(), 1);
+    QVERIFY(m_window->lastTypedRoundAlgorithmPassedForDiagnostics());
+}
+
+// OP-054 示例工程验收（菜单真动作）：examples/ 放在当前工作目录下，
+// 触发真实「打开示例方案」动作 ⇒ bundledExamplePath() 命中并载入，再跑一轮核对真值。
+void MainWindowPlanUiTest::openExampleMenuActionLoadsAndRuns()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("examples")));
+    const QStringList names = {QStringLiteral("opencv_basics.vfp"),
+                               QStringLiteral("opencv_basics.pgm")};
+    for (const QString &name : names) {
+        const QString src = QFileInfo(QStringLiteral(SRC_DIR),
+            QStringLiteral("examples/") + name).absoluteFilePath();
+        QVERIFY2(QFile::copy(src, QDir(dir.path()).filePath(QStringLiteral("examples/") + name)),
+                 qPrintable(src));
+    }
+
+    const QVariant previousPlanDriven = QSettings().value(QStringLiteral("flow/planDriven"));
+    const QVariant previousRecoveryPrompt =
+        QSettings().value(QStringLiteral("recovery/promptOnStartup"));
+    const auto restoreSettings = qScopeGuard([previousPlanDriven, previousRecoveryPrompt] {
+        QSettings().setValue(QStringLiteral("flow/planDriven"), previousPlanDriven);
+        QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), previousRecoveryPrompt);
+    });
+    QSettings().setValue(QStringLiteral("flow/planDriven"), true);
+    QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), false);
+
+    // bundledExamplePath() 会查当前目录下的 examples/，而「打开示例」动作的可用性在
+    // 建菜单时就要用它判定 ⇒ 必须在构造 MainWindow 之前切到示例目录。触发（含同步载入）
+    // 结束后立刻恢复，避免影响其它用例的相对路径解析。
+    const QString previousCwd = QDir::currentPath();
+    const auto restoreCwd = qScopeGuard([previousCwd] { QDir::setCurrent(previousCwd); });
+    QDir::setCurrent(dir.path());
+
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QCoreApplication::processEvents();
+    QTest::qWait(20);
+
+    // uiSmoke 会话若仍用出厂口令会打开写闸，「打开示例」随写操作一起被禁用。
+    // 本用例只验示例发现/载入/执行，不动口令，因此显式解闸并在结束时恢复。
+    SessionManager *session = SessionManager::instance();
+    const bool wasBlocked = session->writesBlocked();
+    const auto restoreGate = qScopeGuard([session, wasBlocked] {
+        session->setWritesBlocked(wasBlocked);
+    });
+    session->setWritesBlocked(false);
+
+    QVERIFY2(!m_window->bundledExamplePathForDiagnostics().isEmpty(),
+             "示例发现为空：菜单项会置灰");
+    QVERIFY2(m_window->triggerOpenExampleForUiSmoke(), "「打开示例方案」动作不可用");
+    QDir::setCurrent(previousCwd);
+
     QCOMPARE(m_window->flowSceneCountForDiagnostics(), 1);
     FlowExecutor *executor = m_window->activeExecutorForDiagnostics();
     QVERIFY(executor);

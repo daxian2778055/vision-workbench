@@ -2935,6 +2935,35 @@ void NodeExecuteSmokeTest::openCvRegionAndRotateFamilyFailuresAndChain()
               QStringLiteral("Blob分析(OpenCV)：全黑掩膜应无目标，实际 执行=%1 数量=%2 面积=%3")
                   .arg(blackOk).arg(blackCount).arg(blackArea));
         blob.setParam(QStringLiteral("okWhenNumIsZero"), false);
+
+        // 软阈值（相对）模式：直方图必须只统计掩膜内像素（同一 allowed 的另一消费点）。
+        // 左半掩膜 ⇒ 允许区只有灰度 100，区间退化 ⇒ 按 >=100 硬阈值全为前景（255）；
+        // 若直方图把右半 200 也算进来，左半会被判成背景（0）。右半被掩膜挡住恒为 0。
+        {
+            OpencvBlobNode softBlob;
+            softBlob.init();
+            cv::Mat levels(40, 40, CV_8UC1, cv::Scalar(100));
+            levels.colRange(20, 40).setTo(cv::Scalar(200));
+            softBlob.setInputData(0, makeImage(levels));
+            softBlob.setParam(QStringLiteral("thresholdType"), 5);   // 软阈值（相对）
+            softBlob.setParam(QStringLiteral("softLeftRatio"), 0);
+            softBlob.setParam(QStringLiteral("softRightRatio"), 0);
+            softBlob.setParam(QStringLiteral("softLowRatio"), 0);
+            softBlob.setParam(QStringLiteral("softHighRatio"), 100);
+            softBlob.setParam(QStringLiteral("okWhenNumIsZero"), true);
+            softBlob.setEditMask(halfMask);
+            const bool softOk = softBlob.execute();
+            const int softCount = softBlob.getParam(QStringLiteral("blobCount")).toInt();
+            const double softArea = softBlob.getParam(QStringLiteral("totalBlobArea")).toDouble();
+            const double softCentroidCol =
+                softBlob.getParam(QStringLiteral("maxBlobCentroidCol")).toDouble();
+            check(softOk && softCount == 1 && qAbs(softArea - 800.0) < 1e-9
+                      && qAbs(softCentroidCol - 9.5) < 1e-6,
+                  QStringLiteral("Blob分析(OpenCV)：软阈值相对模式的直方图必须只统计掩膜内像素，"
+                                 "实际 ok=%1 数量=%2 面积=%3 质心列=%4（应 1/800/9.5）")
+                      .arg(softOk).arg(softCount).arg(softArea).arg(softCentroidCol));
+            softBlob.clearEditMask();
+        }
         blob.clearEditMask();
     }
 
