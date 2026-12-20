@@ -2,6 +2,7 @@
 #include "DataObject.h"
 #include "AppLog.h"
 #include "ScriptSecurityPolicy.h"
+#include "SessionManager.h"
 #include "OpencvUtil.h"
 #include "PathSafety.h"
 #include <QTemporaryDir>
@@ -38,6 +39,19 @@ void appendCappedOutput(QByteArray &dst, const QByteArray &chunk)
     const qint64 room = kMaxScriptOutputBytes - dst.size();
     if (room > 0)
         dst.append(chunk.left(static_cast<int>(qMin<qint64>(room, chunk.size()))));
+}
+
+/// OP-083：脚本沙箱开关、沙箱强度与解释器路径是全局安全边界（持久化到 QSettings，
+/// 不属于单个方案），不能靠参数面板绕过写闸或非可编辑角色。返回空串表示允许编辑。
+QString scriptPolicyRefusal()
+{
+    SessionManager *sm = SessionManager::instance();
+    const QString gate = sm->writeGateRefusal();
+    if (!gate.isEmpty())
+        return gate;
+    if (sm->isLoggedIn() && !sm->canEditScheme())
+        return QStringLiteral("脚本安全策略属于全局配置，当前角色无编辑权限");
+    return QString();
 }
 
 /// 语言输入提供 Python/Lua 候选，但旧工程可能含未知值、空值。
@@ -479,6 +493,15 @@ QWidget *ScriptNode::createParamPanel()
     warnLabel->setStyleSheet(QStringLiteral("QLabel { color: #b00020; font-size: 11px; }"));
     layout->addWidget(warnLabel);
 
+    const QString initialPolicyRefusal = scriptPolicyRefusal();
+    const bool policyEditable = initialPolicyRefusal.isEmpty();
+    if (!policyEditable) {
+        auto *lockLabel = new QLabel(initialPolicyRefusal);
+        lockLabel->setWordWrap(true);
+        lockLabel->setStyleSheet(QStringLiteral("QLabel { color: #b00020; font-size: 11px; }"));
+        layout->addWidget(lockLabel);
+    }
+
     auto *sandboxChk = new QCheckBox(QStringLiteral("进程隔离（Job Object 限制桌面/剪贴板/内存，父退出即终止脚本进程）"));
     sandboxChk->setToolTip(QStringLiteral("Windows 默认开启（受限令牌 / 低完整性 / Job Object 仅有 Windows 实现，"
                                           "非 Windows 平台默认关闭，否则脚本会因沙箱不可用被拒绝执行）。"
@@ -490,7 +513,13 @@ QWidget *ScriptNode::createParamPanel()
                                           "已定位为 Windows 自身 KERNELBASE 附加失败）。"
                                           "需要独立文件视图与网络隔离请改用下方「AppContainer 容器」。"));
     sandboxChk->setChecked(ScriptSecurityPolicy::instance().isSandboxEnabled());
-    connect(sandboxChk, &QCheckBox::toggled, this, [](bool on) {
+    sandboxChk->setEnabled(policyEditable);
+    connect(sandboxChk, &QCheckBox::toggled, this, [sandboxChk](bool on) {
+        if (!scriptPolicyRefusal().isEmpty()) {
+            const QSignalBlocker blocker(sandboxChk);
+            sandboxChk->setChecked(ScriptSecurityPolicy::instance().isSandboxEnabled());
+            return;
+        }
         ScriptSecurityPolicy::instance().setSandboxEnabled(on);
     });
     layout->addWidget(sandboxChk);
@@ -509,8 +538,17 @@ QWidget *ScriptNode::createParamPanel()
                                          "写用户目录会被拒绝。首次使用需点下方按钮做一次性准备"
                                          "（创建容器配置 + 给解释器目录授权，需要管理员权限）。"
                                          "容器不可用时脚本会被**拒绝执行**（不会静默降级）。"));
-    connect(modeCombo, &QComboBox::currentIndexChanged, this, [](int index) {
+    modeCombo->setEnabled(policyEditable);
+    connect(modeCombo, &QComboBox::currentIndexChanged, this, [modeCombo](int index) {
         auto &policy = ScriptSecurityPolicy::instance();
+        if (!scriptPolicyRefusal().isEmpty()) {
+            const QSignalBlocker blocker(modeCombo);
+            modeCombo->setCurrentIndex(policy.sandboxMode()
+                                               == ScriptSecurityPolicy::SandboxMode::AppContainer
+                                           ? 1
+                                           : 0);
+            return;
+        }
         policy.setSandboxMode(index == 1 ? ScriptSecurityPolicy::SandboxMode::AppContainer
                                          : ScriptSecurityPolicy::SandboxMode::PrivilegeStripped);
         policy.save();
@@ -525,7 +563,13 @@ QWidget *ScriptNode::createParamPanel()
     prepareBtn->setToolTip(QStringLiteral("创建 AppContainer 配置文件，并为解释器所在目录追加「读取+执行」权限"
                                           "（只追加容器 SID 的条目，不改动其它权限）。"
                                           "解释器当前按 PATH 解析的命令名为 python。"));
+    prepareBtn->setEnabled(policyEditable);
     connect(prepareBtn, &QPushButton::clicked, this, [prepareBtn]() {
+        const QString refusal = scriptPolicyRefusal();
+        if (!refusal.isEmpty()) {
+            QMessageBox::warning(prepareBtn, QStringLiteral("准备容器沙箱被拒绝"), refusal);
+            return;
+        }
         auto &policy = ScriptSecurityPolicy::instance();
         Q_UNUSED(policy)
         QString error;
@@ -560,6 +604,7 @@ QWidget *ScriptNode::createParamPanel()
     interpEdit->setObjectName(QStringLiteral("scriptInterpreterPath"));
     interpEdit->setPlaceholderText(QStringLiteral("留空 = 按 PATH 解析 python（解析不到将拒绝执行）"));
     interpEdit->setText(ScriptSecurityPolicy::instance().interpreterPath(QStringLiteral("Python")));
+    interpEdit->setEnabled(policyEditable);
     interpEdit->setToolTip(QStringLiteral("解释器可执行文件全路径，例如 C:\\Python314\\python.exe。\n"
                                           "留空则按 PATH 解析 python。\n"
                                           "沙箱（含 AppContainer 授权）与启动都使用这里的值；\n"
@@ -569,6 +614,11 @@ QWidget *ScriptNode::createParamPanel()
     layout->addLayout(interpRow);
     connect(interpEdit, &QLineEdit::editingFinished, this, [interpEdit]() {
         auto &policy = ScriptSecurityPolicy::instance();
+        if (!scriptPolicyRefusal().isEmpty()) {
+            const QSignalBlocker blocker(interpEdit);
+            interpEdit->setText(policy.interpreterPath(QStringLiteral("Python")));
+            return;
+        }
         policy.setInterpreterPath(QStringLiteral("Python"), interpEdit->text());
         policy.save();
     });

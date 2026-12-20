@@ -1,4 +1,6 @@
 #include "RuntimeInterface.h"
+#include "AppLog.h"
+#include "SessionManager.h"
 #include <QSaveFile>
 #include <QFile>
 #include <QJsonDocument>
@@ -1086,6 +1088,13 @@ bool RuntimeInterface::fromJson(const QJsonObject &json)
 
 bool RuntimeInterface::saveToFile(const QString &fileName) const
 {
+    // OP-083：运行界面布局是全局配置，保存同样过写闸与角色闸，避免绕过设计器菜单限制。
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty()
+        || (session->isLoggedIn() && !session->canEditScheme())) {
+        VFP_DEBUG << "运行界面布局保存被写操作闸或角色权限拒绝:" << fileName;
+        return false;
+    }
     // 原子写（QSaveFile）：运行界面布局是全局单文件，写坏即"界面全空"
     QSaveFile f(fileName);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) return false;

@@ -12,6 +12,7 @@
 #include "GlobalTriggerManager.h"
 #include "HeartbeatManager.h"
 #include "AppLog.h"
+#include "SessionManager.h"
 #include <QJsonDocument>
 #include <QFile>
 #include <QSaveFile>
@@ -1154,6 +1155,13 @@ bool CommunicationManager::loadFromFile(const QString &path)
 
 bool CommunicationManager::saveToFile(const QString &path)
 {
+    // OP-083：通信配置落盘受写闸与角色闸约束。
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty()
+        || (session->isLoggedIn() && !session->canEditScheme())) {
+        VFP_DEBUG << "通信配置保存被写操作闸或角色权限拒绝:" << path;
+        return false;
+    }
     // OP-081：旧通信配置若已损坏/不可解析，覆盖前先原样另存 .corrupt；备份失败拒绝覆盖。
     if (QFile::exists(path)) {
         QFile existing(path);

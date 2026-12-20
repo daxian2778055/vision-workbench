@@ -11,7 +11,16 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QScopeGuard>
+#include <QScopedPointer>
+#include <QWidget>
 #include <atomic>
+#include "ScriptNode.h"
+#include "SessionManager.h"
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -56,6 +65,7 @@ private slots:
     // 2026-11-12：GUI 线程阻塞时审批必须有界返回（旧版 BlockingQueuedConnection 会互等挂死）
     void approvalFailsClosedWhenGuiThreadBlocked();
     void maxExecutionMsClamped();           // 非法超时值不得让两条执行路径语义相反
+    void policyPanelRefusedUnderWritesBlockedAndOperator();  // OP-083：全局安全策略面板过写闸/角色闸
 };
 
 void ScriptSecurityPolicyTest::initTestCase()
@@ -463,6 +473,97 @@ void ScriptSecurityPolicyTest::maxExecutionMsClamped()
     policy.setMaxExecutionMs(5000000);
     QVERIFY2(policy.maxExecutionMs() <= 3600000, "超大值必须钳到合法上限");
     policy.setMaxExecutionMs(original);
+}
+
+void ScriptSecurityPolicyTest::policyPanelRefusedUnderWritesBlockedAndOperator()
+{
+    SessionManager *sm = SessionManager::instance();
+    sm->logout();
+    sm->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([sm]() {
+        sm->logout();
+        sm->setWritesBlocked(false);
+    });
+    ScriptSecurityPolicy &policy = ScriptSecurityPolicy::instance();
+    const bool sandboxBefore = policy.isSandboxEnabled();
+    const ScriptSecurityPolicy::SandboxMode modeBefore = policy.sandboxMode();
+    const QString interpreterBefore = policy.interpreterPath(QStringLiteral("Python"));
+    const int modeBeforeIndex = modeBefore == ScriptSecurityPolicy::SandboxMode::AppContainer ? 1 : 0;
+
+    ScriptNode node;
+    QScopedPointer<QWidget> panel(node.createParamPanel());
+    QVERIFY2(!panel.isNull(), "脚本节点未创建参数面板");
+    const auto findCheck = [](QWidget *root) -> QCheckBox * {
+        for (QCheckBox *c : root->findChildren<QCheckBox *>()) {
+            if (c->text().contains(QStringLiteral("进程隔离")))
+                return c;
+        }
+        return nullptr;
+    };
+    const auto findPrepare = [](QWidget *root) -> QPushButton * {
+        for (QPushButton *b : root->findChildren<QPushButton *>()) {
+            if (b->text().contains(QStringLiteral("准备容器沙箱")))
+                return b;
+        }
+        return nullptr;
+    };
+    QCheckBox *sandboxChk = findCheck(panel.data());
+    auto *modeCombo = panel->findChild<QComboBox *>(QStringLiteral("scriptSandboxMode"));
+    auto *interpEdit = panel->findChild<QLineEdit *>(QStringLiteral("scriptInterpreterPath"));
+    QPushButton *prepareBtn = findPrepare(panel.data());
+    QVERIFY2(sandboxChk && modeCombo && interpEdit && prepareBtn, "策略面板控件缺失");
+    QVERIFY2(sandboxChk->isEnabled() && modeCombo->isEnabled() && interpEdit->isEnabled()
+                 && prepareBtn->isEnabled(),
+             "无会话且未开写闸时策略控件应可编辑");
+
+    // 写闸开启：即使编程触发控件信号也必须回滚，策略值不得被改写
+    sm->setWritesBlocked(true);
+    sandboxChk->setChecked(!sandboxBefore);
+    QCOMPARE(sandboxChk->isChecked(), sandboxBefore);
+    QCOMPARE(policy.isSandboxEnabled(), sandboxBefore);
+    modeCombo->setCurrentIndex(modeBeforeIndex == 1 ? 0 : 1);
+    QCOMPARE(modeCombo->currentIndex(), modeBeforeIndex);
+    QCOMPARE(policy.sandboxMode(), modeBefore);
+    interpEdit->setText(QStringLiteral("C:/blocked/python.exe"));
+    QMetaObject::invokeMethod(interpEdit, "editingFinished");
+    QCOMPARE(interpEdit->text(), interpreterBefore);
+    QCOMPARE(policy.interpreterPath(QStringLiteral("Python")), interpreterBefore);
+
+    // 写闸下新建的同一面板控件直接禁用
+    {
+        QScopedPointer<QWidget> lockedPanel(node.createParamPanel());
+        QVERIFY(lockedPanel);
+        QCheckBox *lockedChk = findCheck(lockedPanel.data());
+        auto *lockedCombo = lockedPanel->findChild<QComboBox *>(QStringLiteral("scriptSandboxMode"));
+        auto *lockedEdit = lockedPanel->findChild<QLineEdit *>(QStringLiteral("scriptInterpreterPath"));
+        QPushButton *lockedPrepare = findPrepare(lockedPanel.data());
+        QVERIFY(lockedChk && lockedCombo && lockedEdit && lockedPrepare);
+        QVERIFY2(!lockedChk->isEnabled() && !lockedCombo->isEnabled() && !lockedEdit->isEnabled()
+                     && !lockedPrepare->isEnabled(),
+                 "写闸下策略控件未禁用");
+    }
+
+    // Operator 登录：会话级权限同样拒绝改写全局安全策略
+    sm->setWritesBlocked(false);
+    sm->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    sandboxChk->setChecked(!sandboxBefore);
+    QCOMPARE(sandboxChk->isChecked(), sandboxBefore);
+    QCOMPARE(policy.isSandboxEnabled(), sandboxBefore);
+    modeCombo->setCurrentIndex(modeBeforeIndex == 1 ? 0 : 1);
+    QCOMPARE(modeCombo->currentIndex(), modeBeforeIndex);
+    QCOMPARE(policy.sandboxMode(), modeBefore);
+    interpEdit->setText(QStringLiteral("C:/operator/python.exe"));
+    QMetaObject::invokeMethod(interpEdit, "editingFinished");
+    QCOMPARE(interpEdit->text(), interpreterBefore);
+    QCOMPARE(policy.interpreterPath(QStringLiteral("Python")), interpreterBefore);
+
+    {
+        QScopedPointer<QWidget> operatorPanel(node.createParamPanel());
+        QVERIFY(operatorPanel);
+        QCheckBox *operatorChk = findCheck(operatorPanel.data());
+        QVERIFY(operatorChk);
+        QVERIFY2(!operatorChk->isEnabled(), "Operator 登录下策略控件未禁用");
+    }
 }
 
 QTEST_MAIN(ScriptSecurityPolicyTest)

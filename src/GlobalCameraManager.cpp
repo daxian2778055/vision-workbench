@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include "AppLog.h"
+#include "SessionManager.h"
 #include "MvCameraControl.h"
 #include "PixelType.h"
 #include "CameraAcquisitionRestart.h"
@@ -947,6 +948,13 @@ void GlobalCameraManager::fromJson(const QJsonObject &json)
 
 bool GlobalCameraManager::saveToFile(const QString &fileName) const
 {
+    // OP-083：相机注册表落盘同样受写闸与角色闸约束。
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty()
+        || (session->isLoggedIn() && !session->canEditScheme())) {
+        VFP_DEBUG << "相机注册表保存被写操作闸或角色权限拒绝:" << fileName;
+        return false;
+    }
     QJsonDocument doc(toJson());
     // OP-081：旧相机注册表若已损坏/不可解析，覆盖前先原样另存 .corrupt；备份失败拒绝覆盖。
     if (QFile::exists(fileName)) {

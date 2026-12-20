@@ -239,6 +239,7 @@ private slots:
     // 运行界面（多页/结果表格/IO状态）
     void testRuntimeInterfaceMultiPageRoundTrip();
     void testRuntimeInterfaceSaveFailurePreservesExistingLayout();   // OP-081：布局文件占用失败不改写原文件
+    void testRuntimeInterfaceSaveRefusedByWritesBlockedAndRole();    // OP-083：布局保存过写闸与角色闸
     void testRuntimeInterfaceFromJsonFailureKeepsState();   // P6：失败加载不得破坏现有布局
     void testRuntimeInterfaceRejectsLegacyFormat();
     void testRuntimeControlTypeNames();
@@ -3769,6 +3770,56 @@ void IntegrationTest::testRuntimeInterfaceSaveFailurePreservesExistingLayout()
     RuntimeInterface loaded;
     QVERIFY(loaded.loadFromFile(path));
     QCOMPARE(loaded.page(0)->pageName, QStringLiteral("布局页-更新"));
+}
+
+void IntegrationTest::testRuntimeInterfaceSaveRefusedByWritesBlockedAndRole()
+{
+    // OP-083：运行界面布局是全局配置，saveToFile 此前不查写闸/角色，直接调用可绕过设计器菜单限制。
+    auto *session = SessionManager::instance();
+    session->logout();
+    const bool blockedBefore = session->writesBlocked();
+    const auto cleanup = qScopeGuard([session, blockedBefore]() {
+        session->logout();
+        session->setWritesBlocked(blockedBefore);
+    });
+    RuntimeInterface layout;
+    layout.page(0)->pageName = QStringLiteral("闸门布局");
+    layout.page(0)->addControl(RuntimeControlType::TextLabel, QRect(10, 10, 120, 30));
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("ri-gate.json"));
+    QVERIFY2(layout.saveToFile(path), "未登录未开闸时布局应可保存");
+    QByteArray before;
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+    layout.page(0)->pageName = QStringLiteral("闸门布局-变更");
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!layout.saveToFile(path), "写闸下仍能保存运行界面布局");
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY2(!layout.saveToFile(path), "Operator 仍能保存运行界面布局");
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+    session->logout();
+
+    QVERIFY2(layout.saveToFile(path), "解除限制后布局保存应恢复");
+    RuntimeInterface loaded;
+    QVERIFY(loaded.loadFromFile(path));
+    QCOMPARE(loaded.page(0)->pageName, QStringLiteral("闸门布局-变更"));
 }
 
 void IntegrationTest::testRuntimeInterfaceRejectsLegacyFormat()

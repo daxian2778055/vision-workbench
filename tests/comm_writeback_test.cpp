@@ -39,6 +39,7 @@
 #include <QModbusReply>
 #include <QCoreApplication>
 #include "SessionManager.h"
+#include <QScopeGuard>
 
 #include "SerialCommNode.h"
 #include "DataObject.h"
@@ -154,6 +155,7 @@ private slots:
     void testNodeTemplateLockedStoragePreservesExistingTemplates();
     void testCorruptTemplateStorageIsBackedUpBeforeOverwrite();
     void testConfigStoresBackUpCorruptFilesBeforeOverwrite();
+    void testGlobalConfigSavesRefusedByGateAndRole();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRecipeStorageWriteFailureIsReportedAndRollsBack();
@@ -1369,6 +1371,63 @@ void CommWritebackTest::testConfigStoresBackUpCorruptFilesBeforeOverwrite()
         QFile refused(refusePath);
         QVERIFY(refused.open(QIODevice::ReadOnly));
         QCOMPARE(refused.readAll(), corrupt);
+    }
+}
+
+void CommWritebackTest::testGlobalConfigSavesRefusedByGateAndRole()
+{
+    // OP-083：全局变量表/相机注册表/通信配置的 saveToFile 此前只做损坏备份，
+    // 绕过写操作闸与已登录角色判据；闸开或 Operator 时拒绝且原文件字节不变。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+    const QString varPath = tmp.filePath(QStringLiteral("variables-gate.json"));
+    const QString camPath = tmp.filePath(QStringLiteral("cameras-gate.json"));
+    const QString commPath = tmp.filePath(QStringLiteral("comm-gate.json"));
+    const auto writeSentinel = [](const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly) && f.write("{ sentinel") > 0;
+    };
+    QVERIFY(writeSentinel(varPath) && writeSentinel(camPath) && writeSentinel(commPath));
+    const auto fileBytes = [](const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    };
+    const QByteArray varBefore = fileBytes(varPath);
+    const QByteArray camBefore = fileBytes(camPath);
+    const QByteArray commBefore = fileBytes(commPath);
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!GlobalVariableManager::instance()->saveToFile(varPath), "写闸下仍能保存全局变量表");
+    QVERIFY2(!GlobalCameraManager::instance()->saveToFile(camPath), "写闸下仍能保存相机注册表");
+    QVERIFY2(!CommunicationManager::instance()->saveToFile(commPath), "写闸下仍能保存通信配置");
+    QCOMPARE(fileBytes(varPath), varBefore);
+    QCOMPARE(fileBytes(camPath), camBefore);
+    QCOMPARE(fileBytes(commPath), commBefore);
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY2(!GlobalVariableManager::instance()->saveToFile(varPath), "Operator 仍能保存全局变量表");
+    QVERIFY2(!GlobalCameraManager::instance()->saveToFile(camPath), "Operator 仍能保存相机注册表");
+    QVERIFY2(!CommunicationManager::instance()->saveToFile(commPath), "Operator 仍能保存通信配置");
+    QCOMPARE(fileBytes(varPath), varBefore);
+    QCOMPARE(fileBytes(camPath), camBefore);
+    QCOMPARE(fileBytes(commPath), commBefore);
+    session->logout();
+
+    // 解除限制后三个保存入口恢复可用（损坏哨兵按 OP-081 备份后写出合法 JSON）。
+    QVERIFY2(GlobalVariableManager::instance()->saveToFile(varPath), "解闸后全局变量表仍无法保存");
+    QVERIFY2(GlobalCameraManager::instance()->saveToFile(camPath), "解闸后相机注册表仍无法保存");
+    QVERIFY2(CommunicationManager::instance()->saveToFile(commPath), "解闸后通信配置仍无法保存");
+    for (const QString &path : { varPath, camPath, commPath }) {
+        QVERIFY2(QJsonDocument::fromJson(fileBytes(path)).isObject(), qPrintable(path));
+        QVERIFY2(QFile::exists(path + QStringLiteral(".corrupt")), qPrintable(path));
     }
 }
 

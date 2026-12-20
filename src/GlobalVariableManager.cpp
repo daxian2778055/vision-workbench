@@ -7,6 +7,7 @@
 #include <QSaveFile>
 #include <QDebug>
 #include "AppLog.h"
+#include "SessionManager.h"
 
 GlobalVariableManager::GlobalVariableManager(QObject *parent)
     : QObject(parent)
@@ -149,6 +150,13 @@ void GlobalVariableManager::fromJson(const QJsonObject &json)
 
 bool GlobalVariableManager::saveToFile(const QString &fileName) const
 {
+    // OP-083：全局配置落盘同样受写闸与角色闸约束，菜单禁用不能替代入口自守。
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty()
+        || (session->isLoggedIn() && !session->canEditScheme())) {
+        VFP_DEBUG << "全局变量表保存被写操作闸或角色权限拒绝:" << fileName;
+        return false;
+    }
     QJsonDocument doc(toJson());
     // OP-081：旧变量表若已损坏/不可解析，覆盖前先原样另存 .corrupt；备份失败拒绝覆盖。
     if (QFile::exists(fileName)) {
