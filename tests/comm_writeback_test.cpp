@@ -154,6 +154,7 @@ private slots:
     void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRecipeStorageWriteFailureIsReportedAndRollsBack();
     void testRecipeExportFailurePreservesExistingFile();
+    void testCommunicationConfigSaveFailurePreservesExistingFile();
     void testRoiParamRoundTrip();
     void testRecipeTypeMismatchSkipped();
     // 对标 VM 4.4 通讯增强
@@ -1301,6 +1302,39 @@ void CommWritebackTest::testRecipeExportFailurePreservesExistingFile()
     }
     QVERIFY(rm->deleteRecipe(QStringLiteral("ExportRecipe")));
     RecipeManager::setStoragePathOverride(QString());
+}
+
+void CommWritebackTest::testCommunicationConfigSaveFailurePreservesExistingFile()
+{
+    // OP-081/OP-042：通信配置落盘失败（既有文件被占用）不得假成功或截断原文件；
+    // 解除占用后保存恢复可用。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString path = tmp.filePath(QStringLiteral("comm-config.json"));
+    auto *cm = CommunicationManager::instance();
+    QVERIFY(cm->saveToFile(path));
+    QByteArray before;
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定既有通信配置注入保存失败");
+    QVERIFY2(!cm->saveToFile(path), "既有通信配置被占用时保存必须失败，不能假成功");
+    CloseHandle(lock);
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+#endif
+    QVERIFY(cm->saveToFile(path));
 }
 
 void CommWritebackTest::testRecipeSaveAndLoad()

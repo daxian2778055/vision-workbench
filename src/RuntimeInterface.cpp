@@ -1089,7 +1089,12 @@ bool RuntimeInterface::saveToFile(const QString &fileName) const
     // 原子写（QSaveFile）：运行界面布局是全局单文件，写坏即"界面全空"
     QSaveFile f(fileName);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) return false;
-    f.write(QJsonDocument(toJson()).toJson(QJsonDocument::Indented));
+    // OP-081：写短写/失败不能靠 commit 兜底（错误路径可能留下半份或假成功）。
+    const QByteArray payload = QJsonDocument(toJson()).toJson(QJsonDocument::Indented);
+    if (f.write(payload) != payload.size()) {
+        f.cancelWriting();
+        return false;
+    }
     return f.commit();
 }
 

@@ -5,6 +5,15 @@
 #include <QSignalSpy>
 #include <QThread>
 #include <QMetaMethod>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 #include "CalibrationManager.h"   // U-34 取证：标定表快照/还原
 #include "ProjectLoadNotes.h"   // U-34：可见面接线的唯一定义
 
@@ -229,6 +238,7 @@ private slots:
 
     // 运行界面（多页/结果表格/IO状态）
     void testRuntimeInterfaceMultiPageRoundTrip();
+    void testRuntimeInterfaceSaveFailurePreservesExistingLayout();   // OP-081：布局文件占用失败不改写原文件
     void testRuntimeInterfaceFromJsonFailureKeepsState();   // P6：失败加载不得破坏现有布局
     void testRuntimeInterfaceRejectsLegacyFormat();
     void testRuntimeControlTypeNames();
@@ -3716,6 +3726,49 @@ void IntegrationTest::testRuntimeInterfaceMultiPageRoundTrip()
     QVERIFY(fromFile.loadFromFile(path));
     QCOMPARE(fromFile.pages.size(), 2);
     QCOMPARE(fromFile.totalControlCount(), 3);
+}
+
+void IntegrationTest::testRuntimeInterfaceSaveFailurePreservesExistingLayout()
+{
+    // OP-081：既有运行界面布局文件被占用时，再次保存必须失败且原文件字节不变；
+    // 解除占用后保存恢复可用。此前 saveToFile 未检查 write 返回值，只能靠 commit 兜底。
+    RuntimeInterface layout;
+    layout.page(0)->pageName = QStringLiteral("布局页");
+    layout.page(0)->addControl(RuntimeControlType::TextLabel, QRect(10, 10, 120, 30));
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("ri-locked.json"));
+    QVERIFY(layout.saveToFile(path));
+    QByteArray before;
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定既有布局以注入保存失败");
+    const bool savedWhileLocked = layout.saveToFile(path);
+    CloseHandle(lock);
+    QVERIFY2(!savedWhileLocked, "既有布局被占用时保存必须失败，不能假成功");
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+#else
+    QSKIP("独占文件占用故障注入仅在 Windows 运行");
+#endif
+
+    layout.page(0)->pageName = QStringLiteral("布局页-更新");
+    QVERIFY(layout.saveToFile(path));
+    RuntimeInterface loaded;
+    QVERIFY(loaded.loadFromFile(path));
+    QCOMPARE(loaded.page(0)->pageName, QStringLiteral("布局页-更新"));
 }
 
 void IntegrationTest::testRuntimeInterfaceRejectsLegacyFormat()

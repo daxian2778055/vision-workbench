@@ -183,6 +183,7 @@ private slots:
     void concurrentFlowsKeepTheirOwnVariables();
     void failedRoundDoesNotReportUnexecutedNodes();
     void abortedRoundIsNotPassed();
+    void writeGateDuringRoundDoesNotAbortOrDropSink();
     void receiveFreshnessAndConsumption();
     void receiveConfigurationRoundTrip();
     void closedCameraDoesNotCommitRequestedParams();
@@ -1980,6 +1981,64 @@ void ReliabilityRegressionTest::abortedRoundIsNotPassed()
     QTRY_COMPARE(spy.size(), 1);
     const auto s = qvariant_cast<FlowRoundSnapshot>(spy[0][0]);
     QVERIFY(s.aborted && !s.passed);
+}
+
+void ReliabilityRegressionTest::writeGateDuringRoundDoesNotAbortOrDropSink()
+{
+    // OP-030/OP-022：写闸只拦“新运行/配置写入”，不得打断已经开始的轮；
+    // 运行中权限收回（writesBlocked 置真）后本轮仍须完成并经存储端口落库。
+    class CaptureSink final : public vfp::ports::IRoundInspectionSink {
+    public:
+        bool flushRoundRecords(const vfp::domain::RoundResult &round, const QString &,
+                               const QList<InspectionRecord> &records, QString *) override
+        {
+            batches.append(records);
+            rounds.append(round);
+            return true;
+        }
+        QList<QList<InspectionRecord>> batches;
+        QList<vfp::domain::RoundResult> rounds;
+    } sink;
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("write-gate-running"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+
+    auto *session = SessionManager::instance();
+    session->setWritesBlocked(false);
+    const QScopeGuard restoreGate([session] { session->setWritesBlocked(false); });
+    bool blockedDuringNode = false;
+    connect(ex, &FlowExecutor::nodeExecutionStarted, ex,
+            [session, &blockedDuringNode](NodeBase *) {
+                if (!blockedDuringNode) {
+                    session->setWritesBlocked(true);   // 模拟运行中收回权限
+                    blockedDuringNode = true;
+                }
+            }, Qt::DirectConnection);
+
+    QSignalSpy spy(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QVERIFY2(blockedDuringNode, "节点开始前未触发写闸注入，本腿未覆盖运行中收回");
+    QVERIFY2(session->writesBlocked(), "写闸未在轮中生效");
+    QTRY_COMPARE(spy.count(), 1);
+    const auto snapshot = qvariant_cast<FlowRoundSnapshot>(spy.at(0).at(0));
+    QVERIFY2(snapshot.passed && !snapshot.aborted, "写闸中途开启误中止了已开始的轮");
+    QVERIFY(snapshot.payload.contains(QStringLiteral("7.result")));
+    QCOMPARE(sink.batches.size(), 1);
+    QCOMPARE(sink.rounds.size(), 1);
+    QVERIFY(sink.rounds.first().passed);
+    QVERIFY(!sink.batches.first().isEmpty());
+    const InspectionRecord &summary = sink.batches.first().last();
+    QCOMPARE(summary.nodeName, kRoundSummaryNodeName);
+    QVERIFY(summary.passed);
+    QCOMPARE(summary.value, QStringLiteral("OK"));
 }
 
 void ReliabilityRegressionTest::receiveFreshnessAndConsumption()
