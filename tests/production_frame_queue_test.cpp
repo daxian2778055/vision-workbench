@@ -50,6 +50,7 @@ private slots:
     void concurrentCallbacksPreserveConservation();
     void closeRacingAtEnqueueIsRejectedWithoutDelivery();
     void captureRoundGuardsRejectInvalidUse();
+    void unconsumedFramesDoNotLeakAcrossRounds();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -784,6 +785,83 @@ void ProductionFrameQueueTest::captureRoundGuardsRejectInvalidUse()
     freeRun.cancelRound();
     ProductionFrame frame;
     QVERIFY(!freeRun.takeFrame(&frame));
+}
+
+void ProductionFrameQueueTest::unconsumedFramesDoNotLeakAcrossRounds()
+{
+    // OP-041：取消轮或正常结算后尚未消费的帧属于旧轮；下一轮 takeFrame 不得取到旧帧当作本轮结果。
+    ProductionFrameQueue queue(4);
+    vfp::domain::ProductionCaptureAdapter capture(queue, QStringLiteral("CAM_LEAK"));
+
+    vfp::domain::ProductionCaptureAdapter::CaptureContext first;
+    first.runId = QStringLiteral("RUN_LEAK");
+    first.roundId = 1;
+    first.triggerId = 11;
+    QVERIFY(capture.beginRound(first));
+    capture.setExpectedFrames(1);
+    ProductionFrame stale = frame(1, 11);
+    stale.runId = first.runId;
+    stale.roundId = first.roundId;
+    QVERIFY(capture.acceptFrame(stale));   // 入队但不消费
+    QCOMPARE(queue.stats().depth, 1);
+    capture.cancelRound();
+    QCOMPARE(queue.stats().depth, 0);      // 取消必须丢弃未消费帧
+
+    vfp::domain::ProductionCaptureAdapter::CaptureContext second;
+    second.runId = first.runId;
+    second.roundId = 2;
+    second.triggerId = 22;
+    QVERIFY(capture.beginRound(second));
+    capture.setExpectedFrames(1);
+    ProductionFrame out;
+    QVERIFY2(!capture.takeFrame(&out), "取消轮未消费帧泄漏进下一轮");
+    ProductionFrame current = frame(2, 22);
+    current.runId = second.runId;
+    current.roundId = second.roundId;
+    QVERIFY(capture.acceptFrame(current));
+    QVERIFY(capture.takeFrame(&out));
+    QCOMPARE(out.roundId, second.roundId);
+    QCOMPARE(out.sequence, quint64(2));
+    vfp::domain::RoundResult secondResult;
+    secondResult.runId = second.runId;
+    secondResult.roundId = second.roundId;
+    secondResult.passed = true;
+    secondResult.finalPassed = true;
+    const auto secondSettlement = capture.finishRound(secondResult);
+    QVERIFY(secondSettlement.ok);
+    QVERIFY(secondResult.finalPassed);
+
+    // 正常结算但帧未被消费：结束时同样丢弃，下一轮不得取到旧帧。
+    vfp::domain::ProductionCaptureAdapter::CaptureContext third;
+    third.runId = first.runId;
+    third.roundId = 3;
+    third.triggerId = 33;
+    QVERIFY(capture.beginRound(third));
+    capture.setExpectedFrames(1);
+    ProductionFrame unconsumed = frame(3, 33);
+    unconsumed.runId = third.runId;
+    unconsumed.roundId = third.roundId;
+    QVERIFY(capture.acceptFrame(unconsumed));
+    QCOMPARE(queue.stats().depth, 1);
+    vfp::domain::RoundResult thirdResult;
+    thirdResult.runId = third.runId;
+    thirdResult.roundId = third.roundId;
+    thirdResult.passed = true;
+    thirdResult.finalPassed = true;
+    const auto thirdSettlement = capture.finishRound(thirdResult);
+    QVERIFY(thirdSettlement.ok);
+    QVERIFY(thirdResult.finalPassed);
+    // 结算只结束本轮，不改变既有“帧留在队列供核对”的契约；但下一轮开始必须先清掉旧轮残留。
+    QCOMPARE(queue.stats().depth, 1);
+
+    vfp::domain::ProductionCaptureAdapter::CaptureContext fourth;
+    fourth.runId = first.runId;
+    fourth.roundId = 4;
+    fourth.triggerId = 44;
+    QVERIFY(capture.beginRound(fourth));
+    QCOMPARE(queue.stats().depth, 0);
+    QVERIFY2(!capture.takeFrame(&out), "上一轮结算后未消费帧泄漏进下一轮");
+    capture.cancelRound();
 }
 
 QTEST_MAIN(ProductionFrameQueueTest)

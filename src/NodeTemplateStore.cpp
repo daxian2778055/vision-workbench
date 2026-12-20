@@ -64,16 +64,19 @@ void NodeTemplateStore::setStorageFilePathOverride(const QString &path)
 void NodeTemplateStore::load()
 {
     // 每次读取都重新载入：文件很小，且这样连"用户手工编辑过 JSON"也能生效。
-    m_templates = QJsonObject();
-
     QFile file(storageFilePath());
-    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
+    if (!file.exists()) {
+        m_templates = QJsonObject();
         return;   // 首次使用、没有文件属于正常状态
     }
-    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
-    if (doc.isObject()) {
-        m_templates = doc.object().value(QLatin1String(kFieldTemplates)).toObject();
+    if (!file.open(QIODevice::ReadOnly)) {
+        return;   // OP-081：暂时打不开先保留上次已读内容，不装成空库
     }
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject()) {
+        return;   // OP-081：损坏内容不装成空库；保存覆盖前会另存 .corrupt 备份
+    }
+    m_templates = doc.object().value(QLatin1String(kFieldTemplates)).toObject();
 }
 
 bool NodeTemplateStore::save() const
@@ -82,6 +85,23 @@ bool NodeTemplateStore::save() const
     root.insert(QLatin1String(kFieldTemplates), m_templates);
 
     const QString path = storageFilePath();
+    // OP-081：旧文件若已损坏/不可解析（或读不到），覆盖前先原样另存 .corrupt；
+    // 连备份都失败则拒绝覆盖，避免一次保存销毁可人工恢复的旧数据。
+    if (QFile::exists(path)) {
+        QFile existing(path);
+        const bool readable = existing.open(QIODevice::ReadOnly);
+        const QJsonDocument old = readable ? QJsonDocument::fromJson(existing.readAll())
+                                           : QJsonDocument();
+        const bool validLibrary = old.isObject()
+            && old.object().value(QLatin1String(kFieldTemplates)).isObject();
+        if (!validLibrary) {
+            const QString backupPath = path + QStringLiteral(".corrupt");
+            if ((QFile::exists(backupPath) && !QFile::remove(backupPath))
+                || !QFile::copy(path, backupPath)) {
+                return false;
+            }
+        }
+    }
     // 原子写（QSaveFile）：模板库是全局单文件，半份写入会让模板全丢
     QSaveFile file(path);
     // 目标目录可能还不存在（首次使用）——自己建，避免"保存失败但看不出原因"

@@ -52,6 +52,8 @@ public:
             || (context.requireTriggerAssociation && context.triggerId == 0)) {
             return false;
         }
+        // OP-041：换轮前清掉任何无主残留帧，保证本轮 takeFrame 只可能拿到本轮 acceptFrame 的帧。
+        m_queue.discardPending();
         m_context = context;
         m_baseline = m_queue.beginRoundMeasurement();
         m_roundActive = true;
@@ -108,6 +110,8 @@ public:
     void cancelRound()
     {
         QMutexLocker locker(&m_mutex);
+        // 取消轮里已入队但未消费的帧属于旧轮，必须丢弃，不能留给下一轮。
+        m_queue.discardPending();
         m_roundActive = false;
         m_wrongAssociation = 0;
         m_staleLateFrames = 0;
@@ -147,6 +151,8 @@ public:
                 health.ok = false;
             }
         }
+        // 二次校验可能刚把基线判失效，结算回显必须与最终结论一致。
+        settlement.acceptedBaseline = health.baselineValid;
         if (health.baselineValid) {
             const auto current = m_queue.stats();
             const quint64 pushed = current.pushed - m_baseline.pushed;

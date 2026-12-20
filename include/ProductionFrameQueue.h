@@ -156,6 +156,17 @@ public:
         return snapshot;
     }
 
+    /// 丢弃尚未消费的待处理帧（轮取消/结束/换轮前调用）：只清空 FIFO 与当前深度，
+    /// 不改累计统计与统计纪元，避免旧轮残留帧被下一轮当成本轮结果。
+    int discardPending()
+    {
+        QMutexLocker locker(&m_mutex);
+        const int dropped = m_frames.size();
+        m_frames.clear();
+        m_stats.depth = 0;
+        return dropped;
+    }
+
     /// 开始一轮新的采集观测：原子取得累计统计快照并重置“上一已见帧号”。
     /// 累计 gaps/duplicates 不清零，旧轮差值不受影响；本轮首帧不与上一轮末帧
     /// 拼接跨轮缺口，旧轮迟到帧被适配层隔离后也不会造成虚假的本轮跳号。

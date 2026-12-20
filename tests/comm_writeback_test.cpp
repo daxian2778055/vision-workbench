@@ -150,6 +150,7 @@ private slots:
     void testNodeTemplateRoundTrip();
     void testNodeTemplateMutationsRefusedWhileWritesBlocked();
     void testNodeTemplateLockedStoragePreservesExistingTemplates();
+    void testCorruptTemplateStorageIsBackedUpBeforeOverwrite();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRecipeStorageWriteFailureIsReportedAndRollsBack();
@@ -1227,6 +1228,8 @@ void CommWritebackTest::testNodeTemplateLockedStoragePreservesExistingTemplates(
         reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(storagePath).utf16()),
         GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定模板文件注入保存失败");
+    // OP-081：暂时打不开不能把已有模板装成空库（列表不能瞬间变空）。
+    QCOMPARE(NodeTemplateStore::instance().names(), QStringList{ QStringLiteral("KeepTemplate") });
     QString saveError;
     QVERIFY2(!NodeTemplateStore::instance().saveFromNode(QStringLiteral("NewTemplate"), node,
                                                          &saveError),
@@ -1246,6 +1249,42 @@ void CommWritebackTest::testNodeTemplateLockedStoragePreservesExistingTemplates(
              qPrintable(error));
     QVERIFY(NodeTemplateStore::instance().contains(QStringLiteral("NewTemplate")));
     QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("KeepTemplate")));
+    QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("NewTemplate")));
+    NodeTemplateStore::setStorageFilePathOverride(QString());
+}
+
+void CommWritebackTest::testCorruptTemplateStorageIsBackedUpBeforeOverwrite()
+{
+    // OP-081：模板库 JSON 损坏时保存新模板，覆盖前必须把损坏原文件另存 .corrupt，
+    // 不能静默销毁可人工恢复的旧数据。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString storagePath = tmp.filePath(QStringLiteral("node_templates.json"));
+    const QByteArray corrupt = "{ this is not valid template json";
+    {
+        QFile f(storagePath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(f.write(corrupt), qint64(corrupt.size()));
+    }
+    NodeTemplateStore::setStorageFilePathOverride(storagePath);
+    SessionManager::instance()->setWritesBlocked(false);
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(10, 10),
+                                      QStringLiteral("模板损坏备份算子"));
+    QVERIFY(node != nullptr);
+    QString error;
+    QVERIFY2(NodeTemplateStore::instance().saveFromNode(QStringLiteral("NewTemplate"), node, &error),
+             qPrintable(error));
+    const QString backupPath = storagePath + QStringLiteral(".corrupt");
+    QVERIFY2(QFile::exists(backupPath), "损坏的旧模板文件覆盖前未另存 .corrupt 备份");
+    {
+        QFile backup(backupPath);
+        QVERIFY(backup.open(QIODevice::ReadOnly));
+        QCOMPARE(backup.readAll(), corrupt);
+    }
+    QVERIFY2(NodeTemplateStore::instance().contains(QStringLiteral("NewTemplate")),
+             "保存后的模板库不可读回");
     QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("NewTemplate")));
     NodeTemplateStore::setStorageFilePathOverride(QString());
 }
