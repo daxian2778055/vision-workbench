@@ -132,6 +132,7 @@ private slots:
     void testSaveLoadEquivalence();
     void testSaveFailurePreservesExistingBaselineAndPcaModel();
     void testLoadRejectsTruncatedBaselineAndPcaModel();
+    void testLoadRejectsNonFiniteBaselineAndPcaModel();
     void testSizeMismatchNeverResizes();
     void testUnseenAnomalyTypes();
     void testRoiAndMaskScope();
@@ -394,6 +395,63 @@ void AnomalyDetectTest::testLoadRejectsTruncatedBaselineAndPcaModel()
     QVERIFY2(!loadedModel.load(modelPath, &error), "截断模型文件不应加载成功");
     QVERIFY2(loadedModel.isEmpty(), "加载失败后不得留下半截模型");
     QVERIFY2(error.contains(QStringLiteral("长度不足或尺寸异常")), qPrintable(error));
+}
+
+void AnomalyDetectTest::testLoadRejectsNonFiniteBaselineAndPcaModel()
+{
+    // OP-051/OP-081：含 NaN/Inf 的基线或 PCA 模型文件不得加载成功，否则打分与阈值比较会静默失真。
+    QTemporaryDir dir;
+    QVERIFY2(dir.isValid(), "无法创建临时目录");
+    const auto writePatchedNaN = [](const QString &path, int planeOffset) {
+        QByteArray raw;
+        {
+            QFile in(path);
+            if (!in.open(QIODevice::ReadOnly))
+                return false;
+            raw = in.readAll();
+        }
+        if (raw.size() <= planeOffset + 4)
+            return false;
+        // 文件头后紧接 mean 平面首个 float；文件流按 LittleEndian 写，
+        // 在平面起始偏移写入 0x7FC00000（quiet NaN）小端字节序。
+        raw[planeOffset + 0] = char(0x00);
+        raw[planeOffset + 1] = char(0x00);
+        raw[planeOffset + 2] = char(0xC0);
+        raw[planeOffset + 3] = char(0x7F);
+        QFile out(path);
+        return out.open(QIODevice::WriteOnly | QIODevice::Truncate)
+            && out.write(raw) == raw.size();
+    };
+
+    cv::Mat img = cv::Mat(16, 16, CV_8UC1, cv::Scalar(100));
+    AnomalyBaseline baseline;
+    QVERIFY(baseline.addSample(img));
+    const QString basePath = dir.filePath(QStringLiteral("nan.baseline"));
+    QString error;
+    QVERIFY2(baseline.save(basePath, &error), qPrintable(error));
+    // 基线头：魔数/版本/w/h/n 共 5 个 qint32 = 20 字节
+    QVERIFY(writePatchedNaN(basePath, 20));
+    AnomalyBaseline loadedBaseline;
+    error.clear();
+    QVERIFY2(!loadedBaseline.load(basePath, &error), "含 NaN 的基线文件不应加载成功");
+    QVERIFY2(loadedBaseline.isEmpty(), "加载失败后不得留下半截基线");
+    QVERIFY2(error.contains(QStringLiteral("非法数值")), qPrintable(error));
+
+    std::vector<cv::Mat> samples;
+    samples.push_back(cv::Mat(16, 16, CV_8UC1, cv::Scalar(10)));
+    samples.push_back(cv::Mat(16, 16, CV_8UC1, cv::Scalar(20)));
+    samples.push_back(cv::Mat(16, 16, CV_8UC1, cv::Scalar(30)));
+    AnomalyPcaModel model;
+    QVERIFY2(model.train(samples, 2, &error), qPrintable(error));
+    const QString modelPath = dir.filePath(QStringLiteral("nan.pcamodel"));
+    QVERIFY2(model.save(modelPath, &error), qPrintable(error));
+    // PCA 模型头：魔数/版本/w/h/n/q 共 6 个 qint32 = 24 字节
+    QVERIFY(writePatchedNaN(modelPath, 24));
+    AnomalyPcaModel loadedModel;
+    error.clear();
+    QVERIFY2(!loadedModel.load(modelPath, &error), "含 NaN 的模型文件不应加载成功");
+    QVERIFY2(loadedModel.isEmpty(), "加载失败后不得留下半截模型");
+    QVERIFY2(error.contains(QStringLiteral("非法数值")), qPrintable(error));
 }
 
 void AnomalyDetectTest::testSizeMismatchNeverResizes()

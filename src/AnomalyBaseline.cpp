@@ -172,6 +172,9 @@ bool AnomalyBaseline::load(const QString &path, QString *error)
     cv::Mat mean, m2, ref;
     if (!readPlane(s, mean, w, h) || !readPlane(s, m2, w, h) || !readPlane(s, ref, w, h))
         return fail(QStringLiteral("基线文件内容不完整（读取长度不符）：%1").arg(path));
+    // OP-051/OP-081：NaN/Inf 会让后续打分与阈值比较静默失真，载入即拒绝且不污染内存基线。
+    if (!cv::checkRange(mean) || !cv::checkRange(m2) || !cv::checkRange(ref))
+        return fail(QStringLiteral("基线文件包含非法数值（NaN/Inf）：%1").arg(path));
 
     m_mean = mean;
     m_m2 = m2;
@@ -348,6 +351,8 @@ bool AnomalyPcaModel::load(const QString &path, QString *error)
     if (!readPlane(s, mean, w * h, 1) || !readPlane(s, basis, w * h, q)
         || !readPlane(s, rsigma, w * h, 1))
         return fail(QStringLiteral("模型文件内容不完整：%1").arg(path));
+    if (!cv::checkRange(mean) || !cv::checkRange(basis) || !cv::checkRange(rsigma))
+        return fail(QStringLiteral("模型文件包含非法数值（NaN/Inf）：%1").arg(path));
 
     m_size = cv::Size(w, h);
     m_n = int(n);
