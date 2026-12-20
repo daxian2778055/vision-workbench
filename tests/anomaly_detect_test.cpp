@@ -131,6 +131,7 @@ private slots:
     void testSigmaFloorGuardsFlatRegions();
     void testSaveLoadEquivalence();
     void testSaveFailurePreservesExistingBaselineAndPcaModel();
+    void testLoadRejectsTruncatedBaselineAndPcaModel();
     void testSizeMismatchNeverResizes();
     void testUnseenAnomalyTypes();
     void testRoiAndMaskScope();
@@ -349,6 +350,50 @@ void AnomalyDetectTest::testSaveFailurePreservesExistingBaselineAndPcaModel()
     AnomalyPcaModel reloadPca;
     QVERIFY2(reloadPca.load(modelPath, &error), qPrintable(error));
     QCOMPARE(reloadPca.sampleCount(), 2);
+}
+
+void AnomalyDetectTest::testLoadRejectsTruncatedBaselineAndPcaModel()
+{
+    // OP-081：截断/损坏头的基线或 PCA 模型在分配平面之前按文件剩余长度拒绝，并给出明确原因。
+    QTemporaryDir dir;
+    QVERIFY2(dir.isValid(), "无法创建临时目录");
+    cv::Mat img = cv::Mat(16, 16, CV_8UC1, cv::Scalar(100));
+    AnomalyBaseline baseline;
+    QVERIFY(baseline.addSample(img));
+    const QString basePath = dir.filePath(QStringLiteral("trunc.baseline"));
+    QString error;
+    QVERIFY2(baseline.save(basePath, &error), qPrintable(error));
+    {
+        QFile f(basePath);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.size() > 8);
+        QVERIFY(f.resize(f.size() - 8));
+    }
+    AnomalyBaseline loadedBaseline;
+    error.clear();
+    QVERIFY2(!loadedBaseline.load(basePath, &error), "截断基线文件不应加载成功");
+    QVERIFY2(loadedBaseline.isEmpty(), "加载失败后不得留下半截基线");
+    QVERIFY2(error.contains(QStringLiteral("长度不足或尺寸异常")), qPrintable(error));
+
+    std::vector<cv::Mat> samples;
+    samples.push_back(cv::Mat(16, 16, CV_8UC1, cv::Scalar(10)));
+    samples.push_back(cv::Mat(16, 16, CV_8UC1, cv::Scalar(20)));
+    samples.push_back(cv::Mat(16, 16, CV_8UC1, cv::Scalar(30)));
+    AnomalyPcaModel model;
+    QVERIFY2(model.train(samples, 2, &error), qPrintable(error));
+    const QString modelPath = dir.filePath(QStringLiteral("trunc.pcamodel"));
+    QVERIFY2(model.save(modelPath, &error), qPrintable(error));
+    {
+        QFile f(modelPath);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.size() > 8);
+        QVERIFY(f.resize(f.size() - 8));
+    }
+    AnomalyPcaModel loadedModel;
+    error.clear();
+    QVERIFY2(!loadedModel.load(modelPath, &error), "截断模型文件不应加载成功");
+    QVERIFY2(loadedModel.isEmpty(), "加载失败后不得留下半截模型");
+    QVERIFY2(error.contains(QStringLiteral("长度不足或尺寸异常")), qPrintable(error));
 }
 
 void AnomalyDetectTest::testSizeMismatchNeverResizes()

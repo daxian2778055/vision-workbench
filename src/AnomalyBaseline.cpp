@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QSaveFile>
 #include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -26,6 +27,21 @@ void writePlane(QDataStream &s, const cv::Mat &plane)
 {
     const size_t bytes = plane.total() * plane.elemSize();
     s.writeRawData(reinterpret_cast<const char *>(plane.data), int(bytes));
+}
+
+/// OP-081：读平面之前先按文件剩余长度校验尺寸，损坏/恶意文件头不能触发巨型 cv::Mat 分配。
+bool hasPlaneBytes(QFile &file, qint64 pixelCount, qint64 planeCount)
+{
+    const qint64 kElemBytes = qint64(sizeof(float));
+    if (pixelCount <= 0 || planeCount <= 0)
+        return false;
+    if (pixelCount > std::numeric_limits<qint64>::max() / kElemBytes)
+        return false;
+    const qint64 perPlane = pixelCount * kElemBytes;
+    if (perPlane > std::numeric_limits<qint64>::max() / planeCount)
+        return false;
+    const qint64 need = perPlane * planeCount;
+    return file.bytesAvailable() >= 0 && qint64(file.bytesAvailable()) >= need;
 }
 
 bool readPlane(QDataStream &s, cv::Mat &plane, int w, int h)
@@ -149,6 +165,9 @@ bool AnomalyBaseline::load(const QString &path, QString *error)
         return fail(QStringLiteral("基线版本不兼容（文件 v%1，本程序 v%2）").arg(version).arg(kVersion));
     if (w < 1 || h < 1 || n < 1)
         return fail(QStringLiteral("基线文件头非法（%1×%2，样本数 %3）").arg(w).arg(h).arg(n));
+    const qint64 baselinePixels = qint64(w) * qint64(h);
+    if (!hasPlaneBytes(file, baselinePixels, 3))
+        return fail(QStringLiteral("基线文件长度不足或尺寸异常：%1（%2×%3）").arg(path).arg(w).arg(h));
 
     cv::Mat mean, m2, ref;
     if (!readPlane(s, mean, w, h) || !readPlane(s, m2, w, h) || !readPlane(s, ref, w, h))
@@ -318,6 +337,10 @@ bool AnomalyPcaModel::load(const QString &path, QString *error)
         return fail(QStringLiteral("模型版本不兼容（文件 v%1，本程序 v%2）").arg(version).arg(kVersion));
     if (w < 1 || h < 1 || n < 2 || q < 1 || q > n - 1)
         return fail(QStringLiteral("模型文件头非法（%1×%2，样本 %3，主成分 %4）").arg(w).arg(h).arg(n).arg(q));
+    const qint64 modelPixels = qint64(w) * qint64(h);
+    if (!hasPlaneBytes(file, modelPixels, qint64(q) + 2))
+        return fail(QStringLiteral("模型文件长度不足或尺寸异常：%1（%2×%3，主成分 %4）")
+                        .arg(path).arg(w).arg(h).arg(q));
 
     cv::Mat mean, basis, rsigma;
     // 形状必须与 train() 的内存布局一致：mean/rsigma 是 1×D 行向量，basis 是 q×D。
