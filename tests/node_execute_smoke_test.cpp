@@ -85,6 +85,8 @@
 #include "ConditionalNode.h"
 #include "ScriptNode.h"
 #include "OutputImageNode.h"
+#include "LoopNode.h"
+#include "DisplaySinkNode.h"
 #include "ProjectPaths.h"
 #include "CornerNode.h"
 #include "OpencvQrNode.h"
@@ -5704,6 +5706,31 @@ void NodeExecuteSmokeTest::conditionalScriptOutputDirectRunCleanup()
                   && !node.getOutputData(0),
               QStringLiteral("输出图像：缺图失败不得残留上一轮输出端口/图像/原因（原因=%1）")
                   .arg(reason));
+    }
+
+    // 循环与显示节点：直接 run 入口同样要清掉上一轮遗留输出端口
+    {
+        RawParamAccessNode<LoopNode> node;
+        node.init();
+        node.setOutputData(0, validImage);
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getOutputImage().IsInitialized(),
+              QStringLiteral("循环：直接 run 透传应成功并就绪"));
+        check(!node.getOutputData(0),
+              QStringLiteral("循环：直接 run 入口应清掉上一轮遗留端口输出"));
+    }
+    {
+        RawParamAccessNode<DisplaySinkNode> node;
+        node.init();
+        node.setOutputData(0, validImage);
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getOutputImage().IsInitialized(),
+              QStringLiteral("显示：直接 run 透传应就绪"));
+        check(!node.getOutputData(0),
+              QStringLiteral("显示：直接 run 入口应清掉上一轮遗留端口输出"));
     }
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));

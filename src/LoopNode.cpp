@@ -20,6 +20,8 @@ void LoopNode::init()
 
 void LoopNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 图像透传；循环执行由 FlowExecutor 按 loopCount 重复执行下游循环体
     // 迭代变量：主循环第 1 次执行为 1，循环体重复执行时由 FlowExecutor 更新为 2..loopCount
     m_params[QStringLiteral("iteration")] = 1;

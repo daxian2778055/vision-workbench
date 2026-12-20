@@ -20,6 +20,8 @@ void DisplaySinkNode::init()
 
 void DisplaySinkNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_outputImage = m_inputImage;
 }
 
