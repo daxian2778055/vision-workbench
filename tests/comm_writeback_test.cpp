@@ -58,6 +58,8 @@
 #include "SendDataNode.h"
 #include "NodeTemplateStore.h"
 #include "RecipeManager.h"
+#include "GlobalVariableManager.h"
+#include "GlobalCameraManager.h"
 #include "NodeRegistry.h"
 #include "FindCircleNode.h"
 #include "FindLineNode.h"
@@ -151,6 +153,7 @@ private slots:
     void testNodeTemplateMutationsRefusedWhileWritesBlocked();
     void testNodeTemplateLockedStoragePreservesExistingTemplates();
     void testCorruptTemplateStorageIsBackedUpBeforeOverwrite();
+    void testConfigStoresBackUpCorruptFilesBeforeOverwrite();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRecipeStorageWriteFailureIsReportedAndRollsBack();
@@ -1289,6 +1292,84 @@ void CommWritebackTest::testCorruptTemplateStorageIsBackedUpBeforeOverwrite()
              "保存后的模板库不可读回");
     QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("NewTemplate")));
     NodeTemplateStore::setStorageFilePathOverride(QString());
+}
+
+void CommWritebackTest::testConfigStoresBackUpCorruptFilesBeforeOverwrite()
+{
+    // OP-081：配方库/全局变量表/相机注册表/通信配置的既有文件损坏时，覆盖前必须原样另存 .corrupt。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    SessionManager::instance()->setWritesBlocked(false);
+    const auto writeCorrupt = [](const QString &path, const QByteArray &bytes) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly | QIODevice::Truncate)
+            && f.write(bytes) == bytes.size();
+    };
+
+    {
+        const QString path = tmp.filePath(QStringLiteral("recipes-backup.json"));
+        const QByteArray corrupt = "{ broken recipe storage";
+        QVERIFY(writeCorrupt(path, corrupt));
+        RecipeManager::setStoragePathOverride(path);
+        FlowScene scene;
+        NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(10, 10),
+                                          QStringLiteral("配方备份算子"));
+        QVERIFY(node != nullptr);
+        QVERIFY2(RecipeManager::instance()->saveRecipe(QStringLiteral("BackupRecipe"),
+                                                       QString(), &scene),
+                 "损坏配方库覆盖保存失败");
+        QFile backup(path + QStringLiteral(".corrupt"));
+        QVERIFY2(backup.open(QIODevice::ReadOnly), "损坏配方库覆盖前未生成 .corrupt 备份");
+        QCOMPARE(backup.readAll(), corrupt);
+        QVERIFY(RecipeManager::instance()->deleteRecipe(QStringLiteral("BackupRecipe")));
+        RecipeManager::setStoragePathOverride(QString());
+    }
+    {
+        const QString path = tmp.filePath(QStringLiteral("variables-backup.json"));
+        const QByteArray corrupt = "{ broken variable storage";
+        QVERIFY(writeCorrupt(path, corrupt));
+        QVERIFY2(GlobalVariableManager::instance()->saveToFile(path),
+                 "损坏全局变量表覆盖保存失败");
+        QFile backup(path + QStringLiteral(".corrupt"));
+        QVERIFY2(backup.open(QIODevice::ReadOnly), "损坏全局变量表覆盖前未生成 .corrupt 备份");
+        QCOMPARE(backup.readAll(), corrupt);
+    }
+    {
+        const QString path = tmp.filePath(QStringLiteral("cameras-backup.json"));
+        const QByteArray corrupt = "{ broken camera storage";
+        QVERIFY(writeCorrupt(path, corrupt));
+        QVERIFY2(GlobalCameraManager::instance()->saveToFile(path),
+                 "损坏相机注册表覆盖保存失败");
+        QFile backup(path + QStringLiteral(".corrupt"));
+        QVERIFY2(backup.open(QIODevice::ReadOnly), "损坏相机注册表覆盖前未生成 .corrupt 备份");
+        QCOMPARE(backup.readAll(), corrupt);
+    }
+    {
+        const QString path = tmp.filePath(QStringLiteral("communication-backup.json"));
+        const QByteArray corrupt = "{ broken communication storage";
+        QVERIFY(writeCorrupt(path, corrupt));
+        QVERIFY2(CommunicationManager::instance()->saveToFile(path),
+                 "损坏通信配置覆盖保存失败");
+        QFile backup(path + QStringLiteral(".corrupt"));
+        QVERIFY2(backup.open(QIODevice::ReadOnly), "损坏通信配置覆盖前未生成 .corrupt 备份");
+        QCOMPARE(backup.readAll(), corrupt);
+
+        // 备份路径被非空目录占住导致备份失败时，必须拒绝覆盖且损坏原文件字节不变。
+        const QString refusePath = tmp.filePath(QStringLiteral("communication-refuse.json"));
+        QVERIFY(writeCorrupt(refusePath, corrupt));
+        const QString refuseBackup = refusePath + QStringLiteral(".corrupt");
+        QVERIFY(QDir().mkpath(refuseBackup));
+        {
+            QFile blocker(QDir(refuseBackup).filePath(QStringLiteral("keep.txt")));
+            QVERIFY(blocker.open(QIODevice::WriteOnly));
+            QCOMPARE(blocker.write("x"), 1);
+        }
+        QVERIFY2(!CommunicationManager::instance()->saveToFile(refusePath),
+                 "损坏通信配置备份失败时必须拒绝覆盖");
+        QFile refused(refusePath);
+        QVERIFY(refused.open(QIODevice::ReadOnly));
+        QCOMPARE(refused.readAll(), corrupt);
+    }
 }
 
 void CommWritebackTest::testRecipeExportFailurePreservesExistingFile()

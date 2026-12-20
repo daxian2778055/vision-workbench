@@ -150,6 +150,23 @@ void GlobalVariableManager::fromJson(const QJsonObject &json)
 bool GlobalVariableManager::saveToFile(const QString &fileName) const
 {
     QJsonDocument doc(toJson());
+    // OP-081：旧变量表若已损坏/不可解析，覆盖前先原样另存 .corrupt；备份失败拒绝覆盖。
+    if (QFile::exists(fileName)) {
+        QFile existing(fileName);
+        const bool readable = existing.open(QIODevice::ReadOnly);
+        const QJsonDocument old = readable ? QJsonDocument::fromJson(existing.readAll())
+                                           : QJsonDocument();
+        const bool validLibrary = old.isObject()
+            && old.object().value(QStringLiteral("variables")).isArray();
+        if (!validLibrary) {
+            const QString backupPath = fileName + QStringLiteral(".corrupt");
+            if ((QFile::exists(backupPath) && !QFile::remove(backupPath))
+                || !QFile::copy(fileName, backupPath)) {
+                VFP_DEBUG << "Failed to back up corrupt global variables before overwrite:" << fileName;
+                return false;
+            }
+        }
+    }
     // 原子写（QSaveFile）：全局变量表是跨方案共享的单文件，写坏即全部变量丢失
     QSaveFile file(fileName);
     if (!file.open(QIODevice::WriteOnly)) {

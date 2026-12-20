@@ -1154,6 +1154,23 @@ bool CommunicationManager::loadFromFile(const QString &path)
 
 bool CommunicationManager::saveToFile(const QString &path)
 {
+    // OP-081：旧通信配置若已损坏/不可解析，覆盖前先原样另存 .corrupt；备份失败拒绝覆盖。
+    if (QFile::exists(path)) {
+        QFile existing(path);
+        const bool readable = existing.open(QIODevice::ReadOnly);
+        const QJsonDocument old = readable ? QJsonDocument::fromJson(existing.readAll())
+                                           : QJsonDocument();
+        const bool validConfig = old.isObject()
+            && old.object().value(QStringLiteral("devices")).isArray();
+        if (!validConfig) {
+            const QString backupPath = path + QStringLiteral(".corrupt");
+            if ((QFile::exists(backupPath) && !QFile::remove(backupPath))
+                || !QFile::copy(path, backupPath)) {
+                VFP_DEBUG << "Failed to back up corrupt communication config before overwrite:" << path;
+                return false;
+            }
+        }
+    }
     // 原子写（QSaveFile）：避免写入中途崩溃留下半份配置（重启后设备/事件全丢）
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) return false;

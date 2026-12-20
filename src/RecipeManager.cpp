@@ -108,6 +108,24 @@ void RecipeManager::loadFromStorage()
 bool RecipeManager::saveToStorage()
 {
     QString path = storagePath();
+    // OP-081：旧配方库若已损坏/不可解析，覆盖前先原样另存 .corrupt；
+    // 备份失败则拒绝覆盖，避免一次保存销毁可人工恢复的旧数据。
+    if (QFile::exists(path)) {
+        QFile existing(path);
+        const bool readable = existing.open(QIODevice::ReadOnly);
+        const QJsonDocument old = readable ? QJsonDocument::fromJson(existing.readAll())
+                                           : QJsonDocument();
+        const bool validLibrary = old.isObject()
+            && old.object().value(QStringLiteral("recipes")).isArray();
+        if (!validLibrary) {
+            const QString backupPath = path + QStringLiteral(".corrupt");
+            if ((QFile::exists(backupPath) && !QFile::remove(backupPath))
+                || !QFile::copy(path, backupPath)) {
+                VFP_DEBUG << "Failed to back up corrupt recipe storage before overwrite:" << path;
+                return false;
+            }
+        }
+    }
     // 原子写（QSaveFile）：配方库是共享单文件，写坏即全部配方丢失
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
