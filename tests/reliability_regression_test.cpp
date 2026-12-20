@@ -155,6 +155,7 @@ private slots:
     void roundStorageAndSpillFailureIsReported();
     void corruptDatabaseFileIsRejectedAndSpilled();
     void roundSinkCommitUnknownPersistsOnceAfterSpillAndReplay();
+    void readOnlyDatabaseFileIsRejectedAndSpilled();
     void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
     void rejectedPlanDoesNotConsumeRunRoundId();
     void recordNodeDirectWriteUsesCurrentRoundIdentity();
@@ -762,6 +763,73 @@ void ReliabilityRegressionTest::corruptDatabaseFileIsRejectedAndSpilled()
         if (e.contains(QStringLiteral("已落到")))
             hasSpillError = true;
     QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::readOnlyDatabaseFileIsRejectedAndSpilled()
+{
+    // OP-022 权限故障窗口：数据库文件只读时 initialize 必须失败，轮末仍落 JSONL 兜底并报错，
+    // 不得静默算成功或把本轮数据丢掉。
+    QTemporaryDir roDir;
+    QVERIFY(roDir.isValid());
+    const QString roDb = roDir.filePath(QStringLiteral("readonly.db"));
+    {
+        QFile file(roDb);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write(QByteArray(4096, '\0')) == qint64(4096));
+    }
+    QVERIFY2(QFile::setPermissions(roDb, QFileDevice::ReadOwner),
+             "测试前置：应能把临时库文件设为只读");
+    QVERIFY2(!(QFileInfo(roDb).permissions() & QFileDevice::WriteOwner),
+             "测试前置：只读文件不应保留写权限");
+
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath, roDb] {
+        QFile::setPermissions(roDb, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        db->initialize(originalPath);
+    });
+    QVERIFY2(!db->initialize(roDb), "只读数据库文件不得被接受为可写库");
+    const QString dbError = db->lastDatabaseError();
+    QVERIFY2(!dbError.isEmpty(), "只读库初始化失败必须留下原因");
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("readonly-db-round"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCoreApplication::processEvents();
+
+    const QString spill = FlowExecutor::spillFilePath(roDb);
+    QVERIFY2(QFile::exists(spill), qPrintable(spill));
+    {
+        QFile spillFile(spill);
+        QVERIFY(spillFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        int lines = 0;
+        while (!spillFile.atEnd()) {
+            if (!spillFile.readLine().trimmed().isEmpty())
+                ++lines;
+        }
+        QVERIFY2(lines >= 2, "只读库故障轮必须把节点记录与整轮汇总兜底写到 JSONL");
+    }
+    bool hasSpillError = false;
+    for (const QString &message : errors) {
+        if (message.contains(QStringLiteral("已落到")))
+            hasSpillError = true;
+    }
+    QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+    QFile::remove(spill);
     ex->setFlowScene(nullptr);
 }
 
