@@ -119,6 +119,11 @@ bool AnomalyBaseline::save(const QString &path, QString *error) const
     writePlane(s, m_mean);
     writePlane(s, m_m2);
     writePlane(s, m_ref);
+    // OP-081：流写入失败（短写/满盘）时不能只看 commit；先校验流状态并放弃写入。
+    if (s.status() != QDataStream::Ok) {
+        file.cancelWriting();
+        return fail(QStringLiteral("基线文件写入失败：%1（%2）").arg(path, file.errorString()));
+    }
     if (!file.commit())
         return fail(QStringLiteral("基线文件提交失败：%1（%2）").arg(path, file.errorString()));
     return true;
@@ -283,6 +288,11 @@ bool AnomalyPcaModel::save(const QString &path, QString *error) const
     writePlane(s, m_mean);
     writePlane(s, m_basis);
     writePlane(s, m_rsigma);
+    // OP-081：流写入失败（短写/满盘）时不能只看 commit；先校验流状态并放弃写入。
+    if (s.status() != QDataStream::Ok) {
+        file.cancelWriting();
+        return fail(QStringLiteral("模型文件写入失败：%1（%2）").arg(path, file.errorString()));
+    }
     if (!file.commit())
         return fail(QStringLiteral("模型文件提交失败：%1（%2）").arg(path, file.errorString()));
     return true;

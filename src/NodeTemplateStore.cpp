@@ -171,9 +171,12 @@ bool NodeTemplateStore::saveFromNode(const QString &name, NodeBase *node, QStrin
     rec.insert(QLatin1String(kFieldType), static_cast<int>(node->type()));
     rec.insert(QLatin1String(kFieldNodeName), node->name());
     rec.insert(QLatin1String(kFieldNode), nodeJson);
+    const QJsonObject previous = m_templates;
     m_templates.insert(key, rec);
 
     if (!save()) {
+        // OP-081：落盘失败必须回滚内存副本，否则文件暂不可读时 names() 会露出未落盘的幽灵模板。
+        m_templates = previous;
         if (error) {
             *error = QStringLiteral("写入失败：%1（请检查目录权限）").arg(storageFilePath());
         }
@@ -192,8 +195,14 @@ bool NodeTemplateStore::remove(const QString &name)
     if (!m_templates.contains(name)) {
         return false;
     }
+    const QJsonObject previous = m_templates;
     m_templates.remove(name);
-    return save();
+    if (!save()) {
+        // OP-081：落盘失败回滚内存，避免临时读不到文件时列表把已删模板真的“消失”。
+        m_templates = previous;
+        return false;
+    }
+    return true;
 }
 
 QJsonObject NodeTemplateStore::nodeJson(const QString &name) const

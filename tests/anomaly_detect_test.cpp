@@ -9,7 +9,18 @@
 #include <QString>
 #include <QTemporaryDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QDir>
 #include <QImage>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 #include "AnomalyDetectNode.h"
 #include "AnomalyBaseline.h"
@@ -119,6 +130,7 @@ private slots:
     void testPlantedDefect();
     void testSigmaFloorGuardsFlatRegions();
     void testSaveLoadEquivalence();
+    void testSaveFailurePreservesExistingBaselineAndPcaModel();
     void testSizeMismatchNeverResizes();
     void testUnseenAnomalyTypes();
     void testRoiAndMaskScope();
@@ -257,6 +269,86 @@ void AnomalyDetectTest::testSaveLoadEquivalence()
 
     // 文件确实落盘且不是空壳
     QVERIFY(QFileInfo(path).size() > 0);
+}
+
+void AnomalyDetectTest::testSaveFailurePreservesExistingBaselineAndPcaModel()
+{
+    // OP-081：既有基线/PCA 模型文件被占用时，再次保存必须失败且原文件字节不变；
+    // 解除占用后保存恢复可用并可读回。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+#ifdef Q_OS_WIN
+    auto lockExclusive = [](const QString &path) {
+        return CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+                           GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    };
+#endif
+    AnomalyBaseline baseline;
+    QVERIFY(baseline.addSample(makePart()));
+    const QString baselinePath = dir.filePath(QStringLiteral("baseline.bin"));
+    QString error;
+    QVERIFY2(baseline.save(baselinePath, &error), qPrintable(error));
+    QByteArray baselineBefore;
+    {
+        QFile f(baselinePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        baselineBefore = f.readAll();
+        QVERIFY(!baselineBefore.isEmpty());
+    }
+#ifdef Q_OS_WIN
+    HANDLE baselineLock = lockExclusive(baselinePath);
+    QVERIFY2(baselineLock != INVALID_HANDLE_VALUE, "无法锁定既有基线注入保存失败");
+    AnomalyBaseline twoSamples;
+    QVERIFY(twoSamples.addSample(makePart()));
+    QVERIFY(twoSamples.addSample(addNoise(makePart(), 2.0)));
+    QString blockedError;
+    const bool baselineSavedWhileLocked = twoSamples.save(baselinePath, &blockedError);
+    CloseHandle(baselineLock);
+    QVERIFY2(!baselineSavedWhileLocked, "既有基线被占用时保存必须失败，不能假成功");
+    QVERIFY(!blockedError.isEmpty());
+    {
+        QFile f(baselinePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), baselineBefore);
+    }
+#else
+    QSKIP("独占文件占用故障注入仅在 Windows 运行");
+#endif
+
+    AnomalyPcaModel pca;
+    std::vector<cv::Mat> samples{ makePart(), addNoise(makePart(), 2.0) };
+    QVERIFY2(pca.train(samples, 1, &error), qPrintable(error));
+    const QString modelPath = dir.filePath(QStringLiteral("pca-model.bin"));
+    QVERIFY2(pca.save(modelPath, &error), qPrintable(error));
+    QByteArray modelBefore;
+    {
+        QFile f(modelPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        modelBefore = f.readAll();
+        QVERIFY(!modelBefore.isEmpty());
+    }
+#ifdef Q_OS_WIN
+    HANDLE modelLock = lockExclusive(modelPath);
+    QVERIFY2(modelLock != INVALID_HANDLE_VALUE, "无法锁定既有 PCA 模型注入保存失败");
+    QString modelBlockedError;
+    const bool modelSavedWhileLocked = pca.save(modelPath, &modelBlockedError);
+    CloseHandle(modelLock);
+    QVERIFY2(!modelSavedWhileLocked, "既有 PCA 模型被占用时保存必须失败，不能假成功");
+    QVERIFY(!modelBlockedError.isEmpty());
+    {
+        QFile f(modelPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), modelBefore);
+    }
+#endif
+    // 解除占用后两类文件保存/重载均恢复。
+    AnomalyBaseline reloadBaseline;
+    QVERIFY2(reloadBaseline.load(baselinePath, &error), qPrintable(error));
+    QCOMPARE(reloadBaseline.sampleCount(), 1);
+    AnomalyPcaModel reloadPca;
+    QVERIFY2(reloadPca.load(modelPath, &error), qPrintable(error));
+    QCOMPARE(reloadPca.sampleCount(), 2);
 }
 
 void AnomalyDetectTest::testSizeMismatchNeverResizes()

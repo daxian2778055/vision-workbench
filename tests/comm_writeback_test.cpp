@@ -1235,8 +1235,10 @@ void CommWritebackTest::testNodeTemplateLockedStoragePreservesExistingTemplates(
                                                          &saveError),
              "模板文件被占用时保存必须失败");
     QVERIFY(!saveError.isEmpty());
+    QCOMPARE(NodeTemplateStore::instance().names(), QStringList{ QStringLiteral("KeepTemplate") });
     QVERIFY2(!NodeTemplateStore::instance().remove(QStringLiteral("KeepTemplate")),
              "模板文件被占用时删除必须失败");
+    QCOMPARE(NodeTemplateStore::instance().names(), QStringList{ QStringLiteral("KeepTemplate") });
     CloseHandle(lock);
     {
         QFile f(storagePath);
