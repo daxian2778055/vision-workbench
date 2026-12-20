@@ -253,6 +253,8 @@ void ProtocolParseNode::run(bool /*autoSwitch*/)
     if (!errors.isEmpty()) {
         m_params[QStringLiteral("lastError")] = errors.join(QStringLiteral("；"));
         m_params[QStringLiteral("moduleStatus")] = false;
+        // 直接 run() 失败轮也不得残留上一轮解析结果
+        setOutputData(0, QSharedPointer<DataObject>());
         return;
     }
 
@@ -261,6 +263,7 @@ void ProtocolParseNode::run(bool /*autoSwitch*/)
     auto obj = QSharedPointer<DataObject>::create();
     obj->setData(QVariant(jsonStr));
     setOutputData(0, obj);
+    m_params[QStringLiteral("moduleStatus")] = true;
 }
 
 QVariant ProtocolParseNode::getParam(const QString &name) const

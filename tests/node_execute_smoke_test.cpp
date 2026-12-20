@@ -857,13 +857,27 @@ private slots:
             QVERIFY(node.getParam(QStringLiteral("lastError")).toString().contains(
                 QStringLiteral("整数字段")));
 
-            // 直接 run()（同一节点、同一配置）成功轮必须作废上一轮原因
+            // 直接 run()（同一节点、同一配置）失败→成功必须自行恢复状态并作废旧原因
             feed(node, QStringLiteral("7;OK"));
-            node.setParam(QStringLiteral("moduleStatus"), true);
             node.run();
+            QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+                     "协议解析 直接 run 失败→成功后 moduleStatus 必须恢复 true");
             QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
                      "协议解析 直接 run 成功轮不得残留上一轮原因");
             QVERIFY(node.getOutputData(0));
+            // 直接 run() 成功→失败也必须清掉上一轮输出
+            feed(node, QStringLiteral("bad;OK"));
+            node.run();
+            QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+                     "协议解析 直接 run 坏字段必须判红");
+            QVERIFY2(!node.getOutputData(0),
+                     "协议解析 直接 run 失败轮不得残留上一轮解析结果");
+            feed(node, QStringLiteral("7;OK"));
+            node.run();
+            QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                         && node.getOutputData(0)
+                         && node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+                     "协议解析 直接 run 失败→成功未恢复输出/状态或残留原因");
         }
     }
 
@@ -1379,6 +1393,7 @@ private slots:
     void positionTransformAndDistanceFiniteGuards();
     void dnnAndCountingFamilyFailureGuards();
     void directRunReasonResetForMeasureAndCalib();
+    void genericImageOpsDirectRunStatusCleanup();
     void directRunReasonResetForOpencvFamily();
     void directRunReasonResetForMatchFamily();
     void writeFileDirectRunCleanup();
@@ -1435,7 +1450,7 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
              "Formula 求值失败必须写原因");
     QVERIFY2(!formula.getOutputData(0), "Formula 求值失败不得发布输出");
     formula.setParam(QStringLiteral("expression"), QStringLiteral("p0 + 1"));
-    formula.setParam(QStringLiteral("moduleStatus"), true);
+    // 不预置 moduleStatus：直接 run() 失败→成功后必须自行恢复 true
     formula.run();
     QVERIFY2(formula.getParam(QStringLiteral("moduleStatus")).toBool(),
              "Formula 恢复合法表达式后应成功");
@@ -1459,12 +1474,27 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QVERIFY2(filter.getParam(QStringLiteral("lastError")).toString().contains(
                  QStringLiteral("数值")),
              qPrintable(filter.getParam(QStringLiteral("lastError")).toString()));
-    // 直接 run()（不经 process 清场）成功轮必须作废上一轮原因
+    // 直接 run()（不经 process 清场）失败→成功必须自行恢复状态并作废旧原因
     filter.setInputData(0, makeNumber(23.0));
-    filter.setParam(QStringLiteral("moduleStatus"), true);
     filter.run();
+    QVERIFY2(filter.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Filter 直接 run 失败→成功后 moduleStatus 必须恢复 true");
     QVERIFY2(filter.getParam(QStringLiteral("lastError")).toString().isEmpty(),
              "Filter 直接 run 成功轮不得残留上一轮原因");
+    QVERIFY(filter.getOutputData(0));
+    // 直接 run() 成功→失败也必须清掉上一轮输出
+    filter.setInputData(0, makeString(QStringLiteral("not-a-number")));
+    filter.run();
+    QVERIFY2(!filter.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Filter 直接 run 非数值必须判红");
+    QVERIFY2(!filter.getOutputData(0),
+             "Filter 直接 run 失败轮不得残留上一轮输出");
+    filter.setInputData(0, makeNumber(23.0));
+    filter.run();
+    QVERIFY2(filter.getParam(QStringLiteral("moduleStatus")).toBool()
+                 && filter.getOutputData(0)
+                 && filter.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Filter 直接 run 失败→成功未恢复输出/状态或残留原因");
 
     FilterNode filterReloaded;
     filterReloaded.init();
@@ -1490,12 +1520,28 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QVERIFY2(sort.getParam(QStringLiteral("lastError")).toString().contains(
                  QStringLiteral("非数值")),
              qPrintable(sort.getParam(QStringLiteral("lastError")).toString()));
-    // 直接 run() 成功轮必须作废上一轮原因
+    // 直接 run() 失败→成功必须自行恢复状态并作废旧原因
     sort.setInputData(0, makeArray(QVariant::fromValue(QVector<double>{3.0, 1.0})));
-    sort.setParam(QStringLiteral("moduleStatus"), true);
     sort.run();
+    QVERIFY2(sort.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Sort 直接 run 失败→成功后 moduleStatus 必须恢复 true");
     QVERIFY2(sort.getParam(QStringLiteral("lastError")).toString().isEmpty(),
              "Sort 直接 run 成功轮不得残留上一轮原因");
+    QVERIFY(sort.getOutputData(0));
+    // 直接 run() 成功→失败也必须清掉上一轮输出
+    sort.setInputData(0, makeArray(QVariant::fromValue(
+        QStringList{QStringLiteral("10"), QStringLiteral("oops")})));
+    sort.run();
+    QVERIFY2(!sort.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Sort 直接 run 非数值项必须判红");
+    QVERIFY2(!sort.getOutputData(0),
+             "Sort 直接 run 失败轮不得残留上一轮输出");
+    sort.setInputData(0, makeArray(QVariant::fromValue(QVector<double>{3.0, 1.0})));
+    sort.run();
+    QVERIFY2(sort.getParam(QStringLiteral("moduleStatus")).toBool()
+                 && sort.getOutputData(0)
+                 && sort.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Sort 直接 run 失败→成功未恢复输出/状态或残留原因");
 
     SortNode sortReloaded;
     sortReloaded.init();
@@ -1544,12 +1590,27 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QVERIFY2(!classify.execute(), "Classify 非数值输入必须失败");
     QVERIFY2(!classify.getOutputData(0), "Classify 失败轮不得残留上一轮分类");
     QVERIFY(!classify.getParam(QStringLiteral("lastError")).toString().isEmpty());
-    // 直接 run() 成功轮必须作废上一轮原因
+    // 直接 run() 失败→成功必须自行恢复状态并作废旧原因
     classify.setInputData(0, makeNumber(15.0));
-    classify.setParam(QStringLiteral("moduleStatus"), true);
     classify.run();
+    QVERIFY2(classify.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Classify 直接 run 失败→成功后 moduleStatus 必须恢复 true");
     QVERIFY2(classify.getParam(QStringLiteral("lastError")).toString().isEmpty(),
              "Classify 直接 run 成功轮不得残留上一轮原因");
+    QVERIFY(classify.getOutputData(0));
+    // 直接 run() 成功→失败也必须清掉上一轮输出
+    classify.setInputData(0, makeString(QStringLiteral("bad")));
+    classify.run();
+    QVERIFY2(!classify.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Classify 直接 run 非数值必须判红");
+    QVERIFY2(!classify.getOutputData(0),
+             "Classify 直接 run 失败轮不得残留上一轮分类");
+    classify.setInputData(0, makeNumber(15.0));
+    classify.run();
+    QVERIFY2(classify.getParam(QStringLiteral("moduleStatus")).toBool()
+                 && classify.getOutputData(0)
+                 && classify.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Classify 直接 run 失败→成功未恢复输出/状态或残留原因");
 
     // 6) Format：占位符替换 + 后缀 + 参数序列化往返
     FormatNode format;
@@ -5265,6 +5326,39 @@ void NodeExecuteSmokeTest::directRunReasonResetForMatchFamily()
                        node.getParam(QStringLiteral("matchNote")).toString()));
     }
 
+    // 特征匹配软 NG 的真实 execute() 路径：判 NG 但位姿结果有效必须保留输出并写原因，
+    // 供执行器/下游按 isResultNg 口径使用；恢复阈值后复位 NG 标志与原因。
+    {
+        OpencvFeatureMatchNode execNode;
+        execNode.init();
+        execNode.setParam(QStringLiteral("templatePath"), tplPath);
+        execNode.setParam(QStringLiteral("detector"), 0);
+        execNode.setParam(QStringLiteral("matcher"), 0);
+        execNode.setParam(QStringLiteral("minMatches"), 4);
+        execNode.setParam(QStringLiteral("minInliers"), 3);
+        execNode.setParam(QStringLiteral("minScore"), 0.1);
+        execNode.setInputData(0, validImage);
+        execNode.execute();
+        check(execNode.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && execNode.getOutputData(1) && !execNode.isResultNg(),
+              QStringLiteral("特征匹配 execute：合法输入应成功并给出结果"));
+        execNode.setParam(QStringLiteral("minInliers"), 1000);
+        execNode.execute();
+        const QString execSoftReason = execNode.getParam(QStringLiteral("lastError")).toString();
+        check(!execNode.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && execSoftReason.contains(QStringLiteral("内点"))
+                  && execNode.getParam(QStringLiteral("matchScore")).toDouble() > 0.0
+                  && execNode.getOutputData(1) && execNode.isResultNg(),
+              QStringLiteral("特征匹配 execute：软 NG 必须保留位姿结果与 NG 标志（reason=%1）")
+                  .arg(execSoftReason));
+        execNode.setParam(QStringLiteral("minInliers"), 3);
+        execNode.execute();
+        check(execNode.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && execNode.getOutputData(1) && !execNode.isResultNg()
+                  && execNode.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("特征匹配 execute：软 NG→成功未恢复状态/输出或残留原因"));
+    }
+
     // 2) OpencvTemplateMatch：成功 → 无模板路径失败写原因清场 → 成功清原因 →
     //    缺图直接 run 判红写原因清场 → 再喂图成功；结果判断 NG 仍保留匹配结果与原因
     {
@@ -5445,6 +5539,63 @@ void NodeExecuteSmokeTest::writeFileDirectRunCleanup()
               && !node.getOutputImage().IsInitialized(),
           QStringLiteral("写入文件 直接 run：缺图未判红/未写原因/未清场（原因=%1）")
               .arg(missingReason));
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 通用图像运算节点直接 run()：缺图失败清状态/输出，失败→成功恢复 true 与原因清空。
+void NodeExecuteSmokeTest::genericImageOpsDirectRunStatusCleanup()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+    const auto validImage = makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(30)));
+
+    auto verifyNode = [&](auto &node, const QString &name) {
+        node.init();
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("输入图像"))
+                  && !node.getOutputImage().IsInitialized(),
+              name + QStringLiteral("：缺图直接 run 未判红/未写原因/未清输出"));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getOutputImage().IsInitialized(),
+              name + QStringLiteral("：失败→成功未恢复状态/输出或残留原因，lastError=%1")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
+        node.clearRawInputImage();
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().contains(
+                      QStringLiteral("输入图像"))
+                  && !node.getOutputImage().IsInitialized(),
+              name + QStringLiteral("：成功→缺图失败残旧状态/输出"));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getOutputImage().IsInitialized(),
+              name + QStringLiteral("：缺图失败→成功未恢复状态/输出或残留原因"));
+    };
+
+    RawParamAccessNode<ConvertImageNode> convert;
+    verifyNode(convert, QStringLiteral("类型转换"));
+    RawParamAccessNode<ImageDivNode> div;
+    verifyNode(div, QStringLiteral("图像除法"));
+    RawParamAccessNode<ImageSubNode> sub;
+    verifyNode(sub, QStringLiteral("图像减法"));
+    RawParamAccessNode<ImageInvertNode> invert;
+    verifyNode(invert, QStringLiteral("图像求反"));
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
 }

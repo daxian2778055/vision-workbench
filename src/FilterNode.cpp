@@ -53,6 +53,8 @@ void FilterNode::run(bool /*autoSwitch*/)
     if (!ok) {
         m_params[QStringLiteral("lastError")] = QStringLiteral("数值输入无效：缺少可解析的数值");
         m_params[QStringLiteral("moduleStatus")] = false;
+        // 直接 run() 失败轮也不得残留上一轮筛选输出
+        setOutputData(0, QSharedPointer<DataObject>());
         return;
     }
 
@@ -71,11 +73,13 @@ void FilterNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("比较符配置错误：%1").arg(op);
         m_params[QStringLiteral("moduleStatus")] = false;
+        setOutputData(0, QSharedPointer<DataObject>());
         return;
     }
 
     auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::Bool, QVariant(passed));
     setOutputData(0, obj);
+    m_params[QStringLiteral("moduleStatus")] = true;
 }
 
 void FilterNode::setParam(const QString &name, const QVariant &value)

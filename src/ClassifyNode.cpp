@@ -74,12 +74,15 @@ void ClassifyNode::run(bool /*autoSwitch*/)
         // 防止下游拿到上一轮分类或把缺值误判为合格。
         m_params[QStringLiteral("lastError")] = classified.error;
         m_params[QStringLiteral("moduleStatus")] = false;
+        // 直接 run() 失败轮也不得残留上一轮分类输出
+        setOutputData(0, QSharedPointer<DataObject>());
         return;
     }
 
     auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::String,
                                                   QVariant(classified.category));
     setOutputData(0, obj);
+    m_params[QStringLiteral("moduleStatus")] = true;
 }
 
 void ClassifyNode::setParam(const QString &name, const QVariant &value)

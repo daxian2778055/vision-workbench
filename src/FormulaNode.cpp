@@ -281,6 +281,8 @@ void FormulaNode::run(bool /*autoSwitch*/)
     if (evaluate(expression, vars, result)) {
         auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::Number, QVariant(result));
         setOutputData(0, obj);
+        // 直接 run() 失败→成功后必须恢复绿灯状态（execute 路径基类会预置 true）
+        m_params[QStringLiteral("moduleStatus")] = true;
     } else {
         // 求值失败：清空输出并显式判红写原因（只有清输出时 process 靠产出守卫才发现失败，
         // 面板仍看不到为什么）。

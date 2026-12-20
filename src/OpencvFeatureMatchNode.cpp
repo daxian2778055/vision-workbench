@@ -212,6 +212,8 @@ void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
         // 原因键（2026-10-26 复核）：面板要能看到为什么红
         m_params[QStringLiteral("lastError")] = why;
         m_params["moduleStatus"] = false;
+        // 执行失败/异常不是“判 NG 但结果有效”，不得让标志残留
+        setResultNg(false);
         m_outputImage = m_inputImage;
         setOutputData(1, QSharedPointer<DataObject>());
     };
@@ -432,8 +434,10 @@ void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("matchAngle")] = angle;
         m_params[QStringLiteral("matchScale")] = scale;
         m_params["moduleStatus"] = valid;
+        // 判 NG 但位姿有效：声明“结果 NG”让 process()/执行器保留下游可用输出与读数
+        // （与模板匹配/卡尺判 NG 口径一致）；下一轮入口统一复位。
+        setResultNg(!valid);
         if (!valid) {
-            // 判 NG 但位姿已算出：读数与结果对象照旧保留（既有软 NG 语义不变），
             // 同时必须给出可读原因，不能只红不说为什么；下一轮入口统一作废。
             const QString why =
                 QStringLiteral("匹配未达标：内点 %1（下限 %2）、内点率 %3（下限 %4）")

@@ -77,6 +77,7 @@ void ImageDivNode::run(bool)
             cv::divide(a, v, dst);
         }
         m_outputImage = OpencvUtil::matToHimage(dst);
+        m_params[QStringLiteral("moduleStatus")] = true;
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("图像除法失败：%1").arg(QString::fromUtf8(e.what()));

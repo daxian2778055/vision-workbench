@@ -60,6 +60,8 @@ void SortNode::run(bool /*autoSwitch*/)
                     m_params[QStringLiteral("lastError")] =
                         QStringLiteral("数组输入包含非数值项：%1").arg(s);
                     m_params[QStringLiteral("moduleStatus")] = false;
+                    // 直接 run() 失败轮也不得残留上一轮排序输出
+                    setOutputData(0, QSharedPointer<DataObject>());
                     return;
                 }
                 values.append(v);
@@ -71,6 +73,7 @@ void SortNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("数组输入无法解析为数值数组");
         m_params[QStringLiteral("moduleStatus")] = false;
+        setOutputData(0, QSharedPointer<DataObject>());
         return;
     }
 
@@ -84,6 +87,7 @@ void SortNode::run(bool /*autoSwitch*/)
 
     auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::Array, QVariant::fromValue(values));
     setOutputData(0, obj);
+    m_params[QStringLiteral("moduleStatus")] = true;
 }
 
 void SortNode::setParam(const QString &name, const QVariant &value)

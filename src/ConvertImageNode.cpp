@@ -55,6 +55,7 @@ void ConvertImageNode::run(bool)
         cv::Mat conv;
         src.convertTo(conv, dtype);
         m_outputImage = OpencvUtil::matToHimage(conv);
+        m_params[QStringLiteral("moduleStatus")] = true;
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("类型转换失败：%1").arg(QString::fromUtf8(e.what()));

@@ -1455,12 +1455,13 @@ void DatabaseTest::testWriteFailureIsVisibleAndNotMisleading()
     QSqlDatabase::removeDatabase(QStringLiteral("p1_restore_conn"));
     node.setInputData(0, QSharedPointer<DataObject>::create(DataObject::DataType::String,
                                                            QVariant(QStringLiteral("9.9"))));
-    node.setParam(QStringLiteral("moduleStatus"), true);
+    // 不预置 moduleStatus：直接 run() 失败→成功后必须自行恢复 true
     node.run();
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
-             "表恢复后数据记录应写库成功");
+             "表恢复后数据记录应写库成功且恢复 moduleStatus=true");
     QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
              "数据记录失败→成功残留上一轮原因");
+    QVERIFY2(node.getOutputData(0), "数据记录成功轮应输出 passed");
     {
         QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
                                                        QStringLiteral("p1_drop_conn"));
@@ -1472,6 +1473,15 @@ void DatabaseTest::testWriteFailureIsVisibleAndNotMisleading()
         probe.close();
     }
     QSqlDatabase::removeDatabase(QStringLiteral("p1_drop_conn"));
+    // 直接 run() 成功→失败轮必须清掉上一轮 passed 输出并判红写原因
+    node.run();
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "表被删除后直接 run 必须判红");
+    QVERIFY2(!node.getOutputData(0),
+             "数据记录直接 run 失败轮不得残留上一轮 passed 输出");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(
+                 QStringLiteral("no such table: inspection_results")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
 
     // ④ prepare 阶段：把本线程那条连接关掉再写一次。
     // 这才是现场那句 "Parameter count mismatch" 的形状：连接没打开 ⇒ prepare() 直接失败，

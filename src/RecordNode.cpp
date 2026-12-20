@@ -90,12 +90,15 @@ void RecordNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("检测结果未写入数据库(%1/%2): %3")
                 .arg(flowName, nodeName, AppDatabase::instance()->lastDatabaseError());
+        // 直接 run() 失败轮也不得残留上一轮“通过状态”输出
+        setOutputData(0, QSharedPointer<DataObject>());
         return;
     }
     m_directWriteStatus = DirectWriteStatus::Written;
 
     auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::Bool, QVariant(passed));
     setOutputData(0, obj);
+    m_params[QStringLiteral("moduleStatus")] = true;
 }
 
 void RecordNode::setParam(const QString &name, const QVariant &value)
