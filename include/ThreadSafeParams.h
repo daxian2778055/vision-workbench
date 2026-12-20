@@ -146,6 +146,17 @@ public:
             m_owner->insert(m_key, value);
             return *this;
         }
+        /// 代理到代理赋值：把右侧键的当前值写入左侧键。
+        /// 不显式定义时编译器生成隐式拷贝赋值，`params[a] = params[b]` 会静默变成 no-op
+        /// （两个下标表达式都是 WriteProxy，重载决议选拷贝赋值而不是 operator=(const QVariant&)；
+        /// EXEC-57/58 实测两处原因键因此从未写入）。
+        WriteProxy &operator=(const WriteProxy &other)
+        {
+            m_owner->insert(m_key, other.toVariant());
+            return *this;
+        }
+        /// 当前键的值（加锁拷贝；代理到代理赋值与显式读取共用）。
+        QVariant toVariant() const { return m_owner->value(m_key); }
         /// 读取路径：`params[key].toInt()` 之类（返回加锁拷贝，不插入缺失键）
         operator QVariant() const { return m_owner->value(m_key); }
         // QVariant 常用方法的直通（C++ 不会对成员访问做用户定义转换，

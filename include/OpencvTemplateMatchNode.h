@@ -216,4 +216,8 @@ public:
     /// 默认整块保留再减。
     static cv::Mat shapesMask(const QVector<RoiShape> &shapes, const QRectF &box,
                               const QVector<RoiShape> &excludes = QVector<RoiShape>());
+
+private:
+    /// 复位上一轮匹配读数（run()/runSingle() 每轮入口共用：早退轮不得残留旧命中）。
+    void resetMatchFields();
 };

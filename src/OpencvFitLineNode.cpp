@@ -207,12 +207,22 @@ bool OpencvFitLineNode::requiresInputImage() const
 bool OpencvFitLineNode::process()
 {
     // 缺图时基类会在 run() 之前返回，读数必须先作废。
+    clearReadings();
+    return HalconNode::process();
+}
+
+void OpencvFitLineNode::clearReadings()
+{
+    // 直接 run() 路径也复位原因/输出与上一轮拟合读数；否则失败→成功会残留旧 lastError，
+    // 缺图等失败轮也会留下上一轮的拟合结果字段。
+    m_params[QStringLiteral("lastError")] = QString();
     m_params[QStringLiteral("fitAngle")] = 0.0;
     m_params[QStringLiteral("fitRow")] = 0.0;
     m_params[QStringLiteral("fitCol")] = 0.0;
     m_params[QStringLiteral("fitPointCount")] = 0;
     m_params[QStringLiteral("fitRejectedCount")] = 0;
     m_params[QStringLiteral("fitResidual")] = 0.0;
+    // VM「模块结果」逐点/状态字段（官方口径）：拟合状态 1/0、拟合点数（输入）、匹配点数、逐点结果
     m_params[QStringLiteral("fitStatus")] = 0;
     m_params[QStringLiteral("fitInputCount")] = 0;
     m_params[QStringLiteral("fitMatchedCount")] = 0;
@@ -220,15 +230,14 @@ bool OpencvFitLineNode::process()
     m_params[QStringLiteral("fitPointDistances")] = QString();
     m_params[QStringLiteral("fitPointMask")] = QString();
     m_params[QStringLiteral("fitPointHint")] = QString();
-    return HalconNode::process();
+    setOutputData(1, QSharedPointer<DataObject>());
+    m_outputImage.Clear();
 }
 
 void OpencvFitLineNode::run(bool /*autoSwitch*/)
 {
-    // 直接 run() 路径也复位原因；否则失败→成功会残留上一轮 lastError
-    m_params[QStringLiteral("lastError")] = QString();
-    m_outputImage.Clear();
-    setOutputData(1, QSharedPointer<DataObject>());
+    // 直接 run()（参数坞/测试探针）同样先作废上一轮读数与输出。
+    clearReadings();
     try {
         const int minPoints =
             std::max(2, m_params.value(QStringLiteral("minPoints"), 20).toInt());

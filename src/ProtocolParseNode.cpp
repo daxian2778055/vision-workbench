@@ -189,6 +189,8 @@ void ProtocolParseNode::showConfigError(const QString &error)
 
 void ProtocolParseNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     // 参数唯一来源：本轮各取一次（局部快照）。列表读到的是 QVariant 值拷贝，
     // 界面线程重建字段表只会替换参数值、不会就地改这个快照 —— 不存在"迭代中被 clear"的崩溃面。
     const QString delimiter = getParam(QStringLiteral("delimiter")).toString();

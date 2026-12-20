@@ -209,8 +209,12 @@ void FeatureSearchNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("topMatches")] =
         hits.isEmpty() ? 0 : hits.first().goodMatches;
     m_params[QStringLiteral("topInliers")] = hits.isEmpty() ? 0 : hits.first().inliers;
-    if (hits.isEmpty())
-        m_params[QStringLiteral("lastError")] = m_params[QStringLiteral("searchNote")];
+    if (hits.isEmpty()) {
+        // 右侧必须取 QVariant：两个下标表达式都是 WriteProxy，直接赋值会命中
+        // 写代理的隐式拷贝赋值而不是 operator=(const QVariant&)，静默不写 lastError。
+        m_params[QStringLiteral("lastError")] =
+            m_params.value(QStringLiteral("searchNote")).toString();
+    }
 
     // 有命中就把可视化图（Top1 内点 + 得分）作为输出图，便于现场调 ratio/topK；
     // 没命中或画不出来则透传输入图

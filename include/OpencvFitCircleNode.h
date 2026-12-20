@@ -31,4 +31,8 @@ public:
     RoiType geometryRoiType() const override { return RoiType::Rect; }
     RoiShape geometryRoi() const override;
     void applyGeometryRoi(const RoiShape &shape) override;
+
+private:
+    /// 每轮执行前作废上一轮拟合读数、原因与输出（process/直接 run 共用）。
+    void clearReadings();
 };

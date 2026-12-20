@@ -1082,8 +1082,40 @@ bool OpencvTemplateMatchNode::resultJudgmentOk(QString *reason) const
     return true;
 }
 
+void OpencvTemplateMatchNode::resetMatchFields()
+{
+    // 逐目标结果在每个模板开始前必须清空：runSingle 的早退路径（模板缺失/尺寸无效）
+    // 不会写这些键，不清就会把上一个模板的命中误算到本模板名下。
+    static const char *keys[] = {
+        "matchList", "matchBoxCenters", "matchBoxCenterXs", "matchBoxCenterYs",
+        "matchBoxWidths", "matchBoxHeights", "matchBoxAngles", "matchPoints",
+        "matchPointXs", "matchPointYs", "matchScales", "matchScaleXs", "matchScaleYs",
+        "matchCrossAngles", "matchScores", "matchContourPointXs", "matchContourPointYs",
+        "matchTemplateName"};
+    for (const char *key : keys)
+        m_params[QString::fromLatin1(key)] = QString();
+    m_params[QStringLiteral("matchCount")] = 0;
+    m_params[QStringLiteral("matchCountBeforeOverlap")] = 0;
+    m_params[QStringLiteral("matchStatus")] = 0;
+    m_params[QStringLiteral("matchRow")] = 0.0;
+    m_params[QStringLiteral("matchCol")] = 0.0;
+    m_params[QStringLiteral("matchScore")] = 0.0;
+    m_params[QStringLiteral("matchAngle")] = 0.0;
+    m_params[QStringLiteral("matchScale")] = 1.0;
+    m_params[QStringLiteral("matchScaleX")] = 1.0;
+    m_params[QStringLiteral("matchScaleY")] = 1.0;
+    m_params[QStringLiteral("matchCrossAngle")] = 0.0;
+    m_params[QStringLiteral("matchPointRow")] = 0.0;
+    m_params[QStringLiteral("matchPointCol")] = 0.0;
+    m_params[QStringLiteral("matchContourCount")] = 0;
+    m_params[QStringLiteral("matchTemplateIndex")] = -1;
+}
+
 void OpencvTemplateMatchNode::run(bool autoSwitch)
 {
+    // 直接 run()（测试/嵌入调用）不经过 HalconNode::process() 的每轮清场：先作废上一轮
+    // 原因字段；runSingle() 入口再复位匹配读数与输出端口。
+    invalidateRoundReasonFields();
     // 多模板同时匹配（VM 的「特征模板」页语义）：逐个模板跑完整流程，取分数最高者。
     // 为什么要重跑一次：单模板流程末尾会把结果写成"本次命中"，直接汇总中间态很容易
     // 漏掉叠加/Measurement 的字段；用最优模板再跑一遍，所有产出与单模板路径完全一致。
@@ -1100,31 +1132,7 @@ void OpencvTemplateMatchNode::run(bool autoSwitch)
     }
     // 逐目标结果每个模板开始前必须清空：runSingle 的早退路径（模板缺失/尺寸无效）
     // 不会写这些键，不清就会把上一个模板的命中误算到本模板名下。
-    auto resetMatchFields = [&]() {
-        static const char *keys[] = {
-            "matchList", "matchBoxCenters", "matchBoxCenterXs", "matchBoxCenterYs",
-            "matchBoxWidths", "matchBoxHeights", "matchBoxAngles", "matchPoints",
-            "matchPointXs", "matchPointYs", "matchScales", "matchScaleXs", "matchScaleYs",
-            "matchCrossAngles", "matchScores", "matchContourPointXs", "matchContourPointYs",
-            "matchTemplateName"};
-        for (const char *key : keys)
-            m_params[QString::fromLatin1(key)] = QString();
-        m_params[QStringLiteral("matchCount")] = 0;
-        m_params[QStringLiteral("matchCountBeforeOverlap")] = 0;
-        m_params[QStringLiteral("matchStatus")] = 0;
-        m_params[QStringLiteral("matchRow")] = 0.0;
-        m_params[QStringLiteral("matchCol")] = 0.0;
-        m_params[QStringLiteral("matchScore")] = 0.0;
-        m_params[QStringLiteral("matchAngle")] = 0.0;
-        m_params[QStringLiteral("matchScale")] = 1.0;
-        m_params[QStringLiteral("matchScaleX")] = 1.0;
-        m_params[QStringLiteral("matchScaleY")] = 1.0;
-        m_params[QStringLiteral("matchCrossAngle")] = 0.0;
-        m_params[QStringLiteral("matchPointRow")] = 0.0;
-        m_params[QStringLiteral("matchPointCol")] = 0.0;
-        m_params[QStringLiteral("matchContourCount")] = 0;
-        m_params[QStringLiteral("matchTemplateIndex")] = -1;
-    };
+    // 清场口径集中在 resetMatchFields()，runSingle() 入口也复用同一份。
     if (!entries.isEmpty() && enabledIndices.isEmpty()) {
         resetMatchFields();
         m_params[QStringLiteral("lastError")] =
@@ -1417,15 +1425,30 @@ void OpencvTemplateMatchNode::run(bool autoSwitch)
     m_params[QStringLiteral("matchTemplateIndex")] = -1;
     m_params[QStringLiteral("matchTemplateName")] = QString();
     m_params[QStringLiteral("moduleStatus")] = false;   // 失败原因保留最后一次模板的 lastError
+    // 兜底原因：最后一次模板若只判红没写原因（例如命中被多模板阈值过滤光），
+    // 面板不能只显示红灯。
+    if (m_params.value(QStringLiteral("lastError")).toString().isEmpty())
+        m_params[QStringLiteral("lastError")] = QStringLiteral("全部模板均未命中");
 }
 
 void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
 {
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
+    // 直接 run()/runSingle() 不经过 HalconNode::process() 的每轮清场：先作废上一轮原因，
+    // 再复位匹配读数与输出端口。缺图、无模板、加载失败、尺寸无效、掩膜缺失等早退路径
+    // 都不得把上一轮的命中/原因当成本轮结果。
+    invalidateRoundReasonFields();
+    resetMatchFields();
+    m_params[QStringLiteral("elapsedMs")] = 0.0;
+    setOutputData(1, QSharedPointer<DataObject>());
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            // 缺图必须判红并写原因：原来只清输出就返回，直接 run() 时是静默绿灯。
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("模板匹配：缺少输入图像");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
@@ -1665,7 +1688,11 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             }
         }
         if (gray.empty()) {
+            // 图像桥接失败/搜索区域被裁空：必须写原因并清场，不能只置红后返回。
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("模板匹配：图像桥接失败或搜索区域为空");
             m_params["moduleStatus"] = false;
+            m_outputImage.Clear();
             return;
         }
         if (gray.channels() == 3) {
@@ -1734,6 +1761,9 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             if (templatePath.isEmpty()) {
                 m_params[QStringLiteral("trainStatus")] =
                     QStringLiteral("匹配模式需要设置模板文件路径");
+                // 原因键与状态键同步：面板按 lastError 显示判红原因，trainStatus 保留兼容文本。
+                m_params[QStringLiteral("lastError")] =
+                    m_params.value(QStringLiteral("trainStatus")).toString();
                 m_params["moduleStatus"] = false;
                 m_outputImage = m_inputImage;
                 setOutputData(1, QSharedPointer<DataObject>());
@@ -1744,6 +1774,8 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             if (loaded.empty()) {
                 m_params[QStringLiteral("trainStatus")] =
                     QStringLiteral("模板加载失败: %1").arg(templatePath);
+                m_params[QStringLiteral("lastError")] =
+                    m_params.value(QStringLiteral("trainStatus")).toString();
                 m_params["moduleStatus"] = false;
                 m_outputImage = m_inputImage;
                 setOutputData(1, QSharedPointer<DataObject>());
@@ -1756,6 +1788,8 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
 
         if (tmpl.empty() || tmpl.cols >= gray.cols || tmpl.rows >= gray.rows) {
             m_params[QStringLiteral("trainStatus")] = QStringLiteral("模板尺寸无效");
+            m_params[QStringLiteral("lastError")] =
+                m_params.value(QStringLiteral("trainStatus")).toString();
             m_params["moduleStatus"] = false;
             m_outputImage = m_inputImage;
             setOutputData(1, QSharedPointer<DataObject>());
@@ -3000,10 +3034,12 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             QString::fromUtf8(e.what());   // 与 catch(...) 对齐（2026-10-26 复核）
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     } catch (...) {
         m_params[QStringLiteral("lastError")] = unknownExceptionReason();
         m_params["moduleStatus"] = false;
         m_outputImage.Clear();
+        setOutputData(1, QSharedPointer<DataObject>());
     }
 }
 

@@ -96,7 +96,10 @@ private slots:
     void testRotatedRectAnalyticGroundTruth(); // OP-051：非零角度的解析真值
     void testThresholdIsWidgetSpaceAndTruncation(); // OP-051：阈值坐标空间与截断语义
     void testImagePosFromWidgetTruth();  // OP-051：控件→图像反向映射真值（与正向成对）
+    void testFractionalScaleExtentTruncation(); // OP-051：小数缩放按绘制侧截断宽度判界
     void testDragClampsAndNormalizes();  // OP-051：拖拽退化/反向输入归一化与最小尺寸
+    void testWidgetPosFromImageGuards();// OP-051：正向控件映射非有限/超范围守卫
+    void testAxisAlignedBoundsAllTypes(); // OP-051：线段/点的包围盒契约
 };
 
 void RoiGeometryTest::testWidgetImageRoundTripBound()
@@ -469,6 +472,23 @@ void RoiGeometryTest::testImagePosFromWidgetTruth()
         QPoint(0, 0), std::numeric_limits<double>::max(), 0, 0, 4, 3, p));
 }
 
+// OP-051：绘制侧用 int 截断后的控件宽高铺图（10×10、scale=0.55 ⇒ 5×5 像素，x/y=0..4）。
+// 反向映射必须按同一截断尺寸判界，不能把 x=5 认成第 9 列；截断为 0 时整图不可点。
+void RoiGeometryTest::testFractionalScaleExtentTruncation()
+{
+    QPointF p;
+    QVERIFY(RoiGeometry::imagePosFromWidget(QPoint(4, 0), 0.55, 0, 0, 10, 10, p));
+    QCOMPARE(p, QPointF(7, 0));   // 4/0.55=7.27 → 7（向零截断）
+    QVERIFY2(!RoiGeometry::imagePosFromWidget(QPoint(5, 0), 0.55, 0, 0, 10, 10, p),
+             "10×0.55 截断为 5 像素，x=5 已是右边界外");
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(0, 5), 0.55, 0, 0, 10, 10, p));
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(0, 0), 0.1, 0, 0, 4, 3, p));
+    // 带偏移同样按相对控件坐标判界；1.5 倍下 5px 图截断为 7，x=6 仍是最后一列
+    QVERIFY(RoiGeometry::imagePosFromWidget(QPoint(16, 20), 1.5, 10, 20, 5, 5, p));
+    QCOMPARE(p, QPointF(4, 0));   // 6/1.5=4
+    QVERIFY(!RoiGeometry::imagePosFromWidget(QPoint(17, 20), 1.5, 10, 20, 5, 5, p));
+}
+
 // OP-051：拖拽退化/反向输入必须归一化并保持最小 2 像素，不得产生反序或零面积 ROI。
 void RoiGeometryTest::testDragClampsAndNormalizes()
 {
@@ -500,6 +520,60 @@ void RoiGeometryTest::testDragClampsAndNormalizes()
     const RoiShape tiny = RoiGeometry::dragShape(rot, RoiHandle::C0, opposite, corner);
     QCOMPARE(tiny.width, 2.0);
     QCOMPARE(tiny.height, 2.0);
+}
+
+// OP-051：正向控件映射的非有限/超范围守卫。旧实现直接 double→int：
+// NaN/±Inf/超出 int 范围都是 C++ 未定义行为（MSVC 实测统一落 INT_MIN）。
+void RoiGeometryTest::testWidgetPosFromImageGuards()
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const int imax = std::numeric_limits<int>::max();
+    const int imin = std::numeric_limits<int>::min();
+
+    // 正常路径语义不变：缩放后加偏移，向零截断。
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(10.4, 20.6), 1.0, 0, 0), QPoint(10, 20));
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(-10.7, 20.9), 1.5, 3.2, -4.1),
+             QPoint(-12, 27));
+    // NaN → 该轴原点，另一轴不受污染。
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(nan, 5.0), 1.0, 0, 0), QPoint(0, 5));
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(5.0, nan), 1.0, 0, 0), QPoint(5, 0));
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(1.0, 2.0), nan, 0, 0), QPoint(0, 0));
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(1.0, 2.0), 1.0, nan, 0), QPoint(0, 2));
+    // ±Inf 与超范围有限值饱和到 int 边界（含乘积溢出成 Inf 的情形）。
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(inf, -inf), 1.0, 0, 0),
+             QPoint(imax, imin));
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(1e300, -1e300), 1e300, 0, 0),
+             QPoint(imax, imin));
+    QCOMPARE(RoiGeometry::widgetPosFromImage(QPointF(3e9, -3e9), 1.0, 0, 0),
+             QPoint(imax, imin));
+}
+
+// OP-051：roiAxisAlignedBounds 覆盖全部形状类型；线段归一化端点、点保持零面积。
+void RoiGeometryTest::testAxisAlignedBoundsAllTypes()
+{
+    RoiShape line;
+    line.type = RoiType::Line;
+    line.p1 = QPointF(10, 30);
+    line.p2 = QPointF(50, 5);
+    QCOMPARE(roiAxisAlignedBounds(line), QRectF(10, 5, 40, 25));
+    // 端点反序同样归一化
+    line.p1 = QPointF(50, 5);
+    line.p2 = QPointF(10, 30);
+    QCOMPARE(roiAxisAlignedBounds(line), QRectF(10, 5, 40, 25));
+    // 水平线高度 0：下游按 >1 判退化，这里不得伪造面积
+    line.p1 = QPointF(0, 7);
+    line.p2 = QPointF(9, 7);
+    QCOMPARE(roiAxisAlignedBounds(line), QRectF(0, 7, 9, 0));
+
+    RoiShape point;
+    point.type = RoiType::Point;
+    point.p1 = QPointF(7, 9);
+    const QRectF pointBox = roiAxisAlignedBounds(point);
+    QCOMPARE(pointBox.topLeft(), QPointF(7, 9));
+    QVERIFY(pointBox.isEmpty());   // 零面积：调用方不得当成可裁剪区域
+
+    QVERIFY(roiAxisAlignedBounds(RoiShape()).isEmpty());
 }
 
 QTEST_MAIN(RoiGeometryTest)

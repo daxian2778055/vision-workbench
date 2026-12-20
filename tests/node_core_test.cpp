@@ -3325,6 +3325,14 @@ void NodeCoreTest::testCaliperJudgment()
                      .contains(QStringLiteral("数量判断失败")),
                  qPrintable(c.getParam(QStringLiteral("judgeNote")).toString()));
 
+        // 同一节点把上限放回范围内：OK 轮必须清掉上一轮 judgeNote（*Note 同属本轮结果）
+        c.setParam(QStringLiteral("numLimitHigh"), 1000);
+        c.run(false);
+        QVERIFY2(c.getParam(QStringLiteral("moduleStatus")).toBool(), "数量回到范围内应判 OK");
+        QVERIFY2(c.getParam(QStringLiteral("judgeNote")).toString().isEmpty(),
+                 qPrintable(QStringLiteral("判 NG→OK 后 judgeNote 不得残留：")
+                            + c.getParam(QStringLiteral("judgeNote")).toString()));
+
         OpencvCaliperNode ok;
         setup(ok);
         ok.setParam(QStringLiteral("numLimitEnable"), true);

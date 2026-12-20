@@ -12,4 +12,8 @@ public:
     explicit OpencvUndistortNode(QObject *parent = nullptr);
     void init() override;
     void run(bool autoSwitch = true) override;
+
+private:
+    /// 直接 run() 入口作废上一轮校正原因与输出（execute 路径的基类 process() 也会先清场）。
+    void clearReadings();
 };

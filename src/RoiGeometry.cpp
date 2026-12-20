@@ -1,6 +1,24 @@
 #include "RoiGeometry.h"
 
 #include <cmath>
+#include <limits>
+
+namespace {
+
+/// 控件坐标分量：非有限/超范围值不得直接 static_cast<int>（C++ 未定义行为）。
+/// NaN 落到原点；±Inf 与超范围有限值饱和到 int 边界，保持与截断一致的方向性。
+int widgetComponent(double v)
+{
+    if (std::isnan(v))
+        return 0;
+    if (v >= double(std::numeric_limits<int>::max()))
+        return std::numeric_limits<int>::max();
+    if (v <= double(std::numeric_limits<int>::min()))
+        return std::numeric_limits<int>::min();
+    return static_cast<int>(v);
+}
+
+}   // namespace
 
 // ROI 交互判定面（词条切片 B 图元族首抽，从 HalconWindow 抽出）：
 // 手柄命中与手柄拖拽两段几何判定，逐式复刻原体（含八像素平方阈值、整体移动逐形状
@@ -198,8 +216,9 @@ QPointF RoiGeometry::handleImagePos(const RoiShape &shape, RoiHandle handle)
 QPoint RoiGeometry::widgetPosFromImage(const QPointF &imgPos, double scaleFactor,
                                         qreal imageOffsetX, qreal imageOffsetY)
 {
-    return QPoint(static_cast<int>(imageOffsetX + imgPos.x() * scaleFactor),
-                  static_cast<int>(imageOffsetY + imgPos.y() * scaleFactor));
+    // 与反向映射同口径的守卫：非有限/超范围不能进 int 转换（未定义行为）。
+    return QPoint(widgetComponent(imageOffsetX + imgPos.x() * scaleFactor),
+                  widgetComponent(imageOffsetY + imgPos.y() * scaleFactor));
 }
 
 bool RoiGeometry::imagePosFromWidget(const QPoint &widgetPos, double scaleFactor,
@@ -211,15 +230,19 @@ bool RoiGeometry::imagePosFromWidget(const QPoint &widgetPos, double scaleFactor
     // 非正/非有限缩放会除零或产出 Inf；极大有限缩放的乘积也不能转 int（未定义行为）。
     if (imageWidth <= 0 || imageHeight <= 0 || !std::isfinite(scaleFactor) || scaleFactor <= 0.0)
         return false;
-    const double scaledWidth = static_cast<double>(imageWidth) * scaleFactor;
-    const double scaledHeight = static_cast<double>(imageHeight) * scaleFactor;
-    if (!std::isfinite(scaledWidth) || !std::isfinite(scaledHeight))
+    const double scaledWidthRaw = static_cast<double>(imageWidth) * scaleFactor;
+    const double scaledHeightRaw = static_cast<double>(imageHeight) * scaleFactor;
+    if (!std::isfinite(scaledWidthRaw) || !std::isfinite(scaledHeightRaw))
         return false;
+    // 绘制侧按 int 截断后的宽高铺图，反向边界必须同一截断语义：
+    // 例如 10px × 0.55 = 5.5，实际绘制宽 5（控件 x=0..4），x=5 必须拒绝。
+    const double scaledWidth = std::floor(scaledWidthRaw);
+    const double scaledHeight = std::floor(scaledHeightRaw);
     const double relX = static_cast<double>(widgetPos.x()) - static_cast<double>(imageOffsetX);
     const double relY = static_cast<double>(widgetPos.y()) - static_cast<double>(imageOffsetY);
     if (relX < 0.0 || relX >= scaledWidth || relY < 0.0 || relY >= scaledHeight)
         return false;
-    // relX/scaledWidth < 1 ⇒ relX/scaleFactor < imageWidth ≤ INT_MAX，转换安全
+    // relX/scaledWidthRaw < 1 ⇒ relX/scaleFactor < imageWidth ≤ INT_MAX，转换安全
     int imgX = static_cast<int>(relX / scaleFactor);
     int imgY = static_cast<int>(relY / scaleFactor);
     imgPos = QPointF(qBound(0, imgX, imageWidth - 1), qBound(0, imgY, imageHeight - 1));

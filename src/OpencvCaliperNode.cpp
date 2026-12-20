@@ -427,6 +427,8 @@ void OpencvCaliperNode::clearReadings()
 {
     // 直接 run() 路径也复位原因；否则失败→成功会残留上一轮 lastError
     m_params[QStringLiteral("lastError")] = QString();
+    // judgeNote 是结果判断 NG 的原因键（*Note 口径），与 lastError 同属本轮结果，必须一起作废。
+    m_params[QStringLiteral("judgeNote")] = QString();
     m_params[QStringLiteral("edgeCount")] = 0;
     m_params[QStringLiteral("rawEdgeCount")] = 0;
     m_params[QStringLiteral("pairCount")] = 0;

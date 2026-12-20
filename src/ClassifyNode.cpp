@@ -45,6 +45,8 @@ bool ClassifyNode::process()
 
 void ClassifyNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     // 参数唯一来源：本轮取一次（局部快照）——避免逐次加锁，并保证同一轮内阈值/名称一致
     const double thresholdLow = getParam(QStringLiteral("thresholdLow")).toDouble();
     const double thresholdHigh = getParam(QStringLiteral("thresholdHigh")).toDouble();

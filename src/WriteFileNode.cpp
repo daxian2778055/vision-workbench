@@ -1,5 +1,6 @@
 #include "WriteFileNode.h"
 #include "DataObject.h"
+#include "NodeResultFields.h"
 #include "OpencvUtil.h"
 #include "ProjectPaths.h"   // 179 行：拾取与执行两侧的方案目录锚定
 #include "LargeFileImageStore.h"
@@ -32,10 +33,23 @@ void WriteFileNode::init()
 
 void WriteFileNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run()（测试/嵌入调用）不经过 HalconNode::process() 的每轮清场：
+    // 原因与上一轮保存路径先作废，失败轮不得把旧结果说成本轮结果。
+    invalidateRoundReasonFields();
+    m_params[QStringLiteral("lastSavedPath")] = QString();
     try {
-        if (!m_inputImage.IsInitialized()) return;
-        cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
+        HImage input(m_inputImage);
+        if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral("写入文件：缺少输入图像");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            return;
+        }
+        cv::Mat src = OpencvUtil::himageToMat(input);
         if (src.empty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("写入文件：输入图像无法转换为 OpenCV 矩阵");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
@@ -49,12 +63,14 @@ void WriteFileNode::run(bool /*autoSwitch*/)
             if (!store->append(src, fullName(), &batchFile, &why)) {
                 m_params[QStringLiteral("lastError")] =
                     LargeFileImageStore::failureMessage(why);
+                m_params[QStringLiteral("moduleStatus")] = false;
                 m_outputImage.Clear();
                 return;
             }
             m_outputImage = m_inputImage;
             m_params[QStringLiteral("lastSavedPath")] =
                 batchFile.isEmpty() ? QStringLiteral("（待写入批次）") : batchFile;
+            m_params[QStringLiteral("moduleStatus")] = true;
             return;
         }
 
@@ -69,12 +85,23 @@ void WriteFileNode::run(bool /*autoSwitch*/)
             return;
         }
         if (!cv::imwrite(path.toLocal8Bit().constData(), src)) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("写入文件失败（路径不可写？）：%1").arg(path);
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
         m_outputImage = m_inputImage;
         m_params[QStringLiteral("lastSavedPath")] = path;
-    } catch (const std::exception &) {
+        m_params[QStringLiteral("moduleStatus")] = true;
+    } catch (const std::exception &e) {
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("写入文件异常：%1").arg(QString::fromUtf8(e.what()));
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_outputImage.Clear();
+    } catch (...) {
+        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
+        m_params[QStringLiteral("moduleStatus")] = false;
         m_outputImage.Clear();
     }
 }

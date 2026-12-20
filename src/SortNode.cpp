@@ -36,6 +36,8 @@ bool SortNode::process()
 
 void SortNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     QVector<double> values;
     auto data = getInputData(0);
     bool parsed = false;

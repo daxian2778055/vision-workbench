@@ -89,5 +89,15 @@ inline QRectF roiAxisAlignedBounds(const RoiShape &s)
         if (r > 1.0)
             return QRectF(s.p1.x() - r, s.p1.y() - r, 2.0 * r, 2.0 * r);
     }
+    if (s.type == RoiType::Line) {
+        // 线段的轴对齐包围盒（端点反序同样归一化）；水平/垂直线会得到 0 高/宽，
+        // 下游若需要面积必须自己判退化，这里不伪造尺寸。
+        return QRectF(QPointF(qMin(s.p1.x(), s.p2.x()), qMin(s.p1.y(), s.p2.y())),
+                      QPointF(qMax(s.p1.x(), s.p2.x()), qMax(s.p1.y(), s.p2.y())));
+    }
+    if (s.type == RoiType::Point) {
+        // 点没有面积：返回零尺寸矩形，调用方不得把它当成可裁剪区域。
+        return QRectF(s.p1, s.p1);
+    }
     return QRectF();
 }

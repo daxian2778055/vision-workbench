@@ -31,6 +31,8 @@ void OpencvAdaptiveThresholdNode::init()
 void OpencvAdaptiveThresholdNode::run(bool /*autoSwitch*/)
 {
     try {
+        // 直接 run 入口先作废上一轮原因字段：失败→成功后不得残留旧 lastError。
+        invalidateRoundReasonFields();
         // 每轮先清空上一轮结果字段/端口，失败时不得残留旧像素数。
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
@@ -38,6 +40,8 @@ void OpencvAdaptiveThresholdNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("foregroundPixels")] = 0;
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral("自适应阈值：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);

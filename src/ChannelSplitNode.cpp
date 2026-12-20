@@ -53,6 +53,8 @@ bool ChannelSplitNode::process()
     // 避免本轮失败时下游仍读到上一轮通道数据。
     m_outputImage.Clear();
     clearAllOutputData();
+    // 自定义 process() 绕过了基类清场：原因字段也必须每轮作废。
+    invalidateRoundReasonFields();
     try {
         HImage inputImage;
         bool valid = false;

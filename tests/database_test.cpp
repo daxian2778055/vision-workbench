@@ -1435,6 +1435,44 @@ void DatabaseTest::testWriteFailureIsVisibleAndNotMisleading()
     // 原因里必须带着"为什么"（而不是只有节点名）：这是现场能否自查的分界
     QVERIFY2(reason.contains(QStringLiteral("no such table: inspection_results")), qPrintable(reason));
 
+    // ③b 恢复表后同一节点成功轮必须作废上一轮原因（直接 run 不经 process 清场）
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                       QStringLiteral("p1_restore_conn"));
+        probe.setDatabaseName(path);
+        QVERIFY2(probe.open(), qPrintable(probe.lastError().text()));
+        QSqlQuery q(probe);
+        QVERIFY2(q.exec(QStringLiteral(
+                       "CREATE TABLE IF NOT EXISTS inspection_results ("
+                       " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                       " flow_name TEXT NOT NULL, node_name TEXT NOT NULL,"
+                       " passed INTEGER NOT NULL, value TEXT,"
+                       " timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
+                       " run_id TEXT, round_id INTEGER, record_id TEXT)")),
+                 qPrintable(q.lastError().text()));
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("p1_restore_conn"));
+    node.setInputData(0, QSharedPointer<DataObject>::create(DataObject::DataType::String,
+                                                           QVariant(QStringLiteral("9.9"))));
+    node.setParam(QStringLiteral("moduleStatus"), true);
+    node.run();
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "表恢复后数据记录应写库成功");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "数据记录失败→成功残留上一轮原因");
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                       QStringLiteral("p1_drop_conn"));
+        probe.setDatabaseName(path);
+        QVERIFY2(probe.open(), qPrintable(probe.lastError().text()));
+        QSqlQuery q(probe);
+        QVERIFY2(q.exec(QStringLiteral("DROP TABLE IF EXISTS inspection_results")),
+                 qPrintable(q.lastError().text()));
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("p1_drop_conn"));
+
     // ④ prepare 阶段：把本线程那条连接关掉再写一次。
     // 这才是现场那句 "Parameter count mismatch" 的形状：连接没打开 ⇒ prepare() 直接失败，
     // 而旧实现不查它的返回值 ⇒ exec() 拿 0 个占位符去配 4 个绑定值 ⇒ 报出一句与真因无关的话。

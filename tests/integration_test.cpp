@@ -3801,6 +3801,11 @@ void IntegrationTest::testThreadSafeParamsConcurrentAccess()
     QCOMPARE(badReads.load(), 0);
     QCOMPARE(params.size(), 66);   // 64 个 k* + 2 个 counter*
     QCOMPARE(params.value(QStringLiteral("counter1")).toInt(), 7999);
+
+    // 写代理到写代理的赋值必须复制右侧键的当前值，不能退化成隐式拷贝赋值：
+    // 旧形态 `params[a] = params[b]` 曾静默不写任何东西（EXEC-57/58 两处原因键实测）。
+    params[QStringLiteral("proxyCopy")] = params[QStringLiteral("counter0")];
+    QCOMPARE(params.value(QStringLiteral("proxyCopy")).toInt(), 7999);
 }
 
 void IntegrationTest::testDataObjectConcurrentAccess()

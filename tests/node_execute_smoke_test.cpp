@@ -78,6 +78,10 @@
 #include "OpencvEdgeNode.h"
 #include "OpencvBlobNode.h"
 #include "OpencvRotateNode.h"
+#include "OpencvFeatureMatchNode.h"
+#include "OpencvTemplateMatchNode.h"
+#include "WriteFileNode.h"
+#include "ProjectPaths.h"
 #include "CornerNode.h"
 #include "OpencvQrNode.h"
 #include "ZxingBarcodeNode.h"
@@ -101,6 +105,7 @@
 #include "OpencvCalibNode.h"
 #include "OpencvCaliperNode.h"
 #include "OpencvAngleNode.h"
+#include "OpencvUndistortNode.h"
 #include "CalibrationManager.h"
 #include "ClassifierTrainer.h"
 #include <QDir>
@@ -114,6 +119,7 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <HalconCpp.h>
 
 #include <algorithm>
@@ -850,6 +856,14 @@ private slots:
             QVERIFY(!node.getOutputData(0));
             QVERIFY(node.getParam(QStringLiteral("lastError")).toString().contains(
                 QStringLiteral("整数字段")));
+
+            // 直接 run()（同一节点、同一配置）成功轮必须作废上一轮原因
+            feed(node, QStringLiteral("7;OK"));
+            node.setParam(QStringLiteral("moduleStatus"), true);
+            node.run();
+            QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+                     "协议解析 直接 run 成功轮不得残留上一轮原因");
+            QVERIFY(node.getOutputData(0));
         }
     }
 
@@ -1365,6 +1379,9 @@ private slots:
     void positionTransformAndDistanceFiniteGuards();
     void dnnAndCountingFamilyFailureGuards();
     void directRunReasonResetForMeasureAndCalib();
+    void directRunReasonResetForOpencvFamily();
+    void directRunReasonResetForMatchFamily();
+    void writeFileDirectRunCleanup();
     void editMaskScopesFilterFamily();
     void calibrationAndMeasurementFailureCleanup();
 
@@ -1407,6 +1424,24 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QVERIFY(formulaReloaded.execute());
     QCOMPARE(formulaReloaded.getOutputData(0)->getData().toDouble(), 23.0);
 
+    // 求值失败必须判红写原因（不能只清输出）；下一轮成功作废旧原因
+    formula.setParam(QStringLiteral("expression"), QStringLiteral("p0 +"));
+    formula.setInputData(0, makeNumber(2.0));
+    formula.setParam(QStringLiteral("moduleStatus"), true);
+    formula.run();
+    QVERIFY2(!formula.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Formula 求值失败必须判红");
+    QVERIFY2(!formula.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Formula 求值失败必须写原因");
+    QVERIFY2(!formula.getOutputData(0), "Formula 求值失败不得发布输出");
+    formula.setParam(QStringLiteral("expression"), QStringLiteral("p0 + 1"));
+    formula.setParam(QStringLiteral("moduleStatus"), true);
+    formula.run();
+    QVERIFY2(formula.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "Formula 恢复合法表达式后应成功");
+    QVERIFY2(formula.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Formula 失败→成功不得残留原因");
+
     // 2) Filter：23>=20 true；19>=20 false；非数值输入必须显式失败且不残留上一轮
     FilterNode filter;
     filter.init();
@@ -1424,6 +1459,12 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QVERIFY2(filter.getParam(QStringLiteral("lastError")).toString().contains(
                  QStringLiteral("数值")),
              qPrintable(filter.getParam(QStringLiteral("lastError")).toString()));
+    // 直接 run()（不经 process 清场）成功轮必须作废上一轮原因
+    filter.setInputData(0, makeNumber(23.0));
+    filter.setParam(QStringLiteral("moduleStatus"), true);
+    filter.run();
+    QVERIFY2(filter.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Filter 直接 run 成功轮不得残留上一轮原因");
 
     FilterNode filterReloaded;
     filterReloaded.init();
@@ -1449,6 +1490,12 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QVERIFY2(sort.getParam(QStringLiteral("lastError")).toString().contains(
                  QStringLiteral("非数值")),
              qPrintable(sort.getParam(QStringLiteral("lastError")).toString()));
+    // 直接 run() 成功轮必须作废上一轮原因
+    sort.setInputData(0, makeArray(QVariant::fromValue(QVector<double>{3.0, 1.0})));
+    sort.setParam(QStringLiteral("moduleStatus"), true);
+    sort.run();
+    QVERIFY2(sort.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Sort 直接 run 成功轮不得残留上一轮原因");
 
     SortNode sortReloaded;
     sortReloaded.init();
@@ -1497,6 +1544,12 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QVERIFY2(!classify.execute(), "Classify 非数值输入必须失败");
     QVERIFY2(!classify.getOutputData(0), "Classify 失败轮不得残留上一轮分类");
     QVERIFY(!classify.getParam(QStringLiteral("lastError")).toString().isEmpty());
+    // 直接 run() 成功轮必须作废上一轮原因
+    classify.setInputData(0, makeNumber(15.0));
+    classify.setParam(QStringLiteral("moduleStatus"), true);
+    classify.run();
+    QVERIFY2(classify.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "Classify 直接 run 成功轮不得残留上一轮原因");
 
     // 6) Format：占位符替换 + 后缀 + 参数序列化往返
     FormatNode format;
@@ -1606,6 +1659,78 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
               item.first + QStringLiteral("：失败轮不得残留/发布输出"));
         check(!node->getParam(QStringLiteral("moduleStatus")).toBool(),
               item.first + QStringLiteral("：失败轮 moduleStatus 必须为 false"));
+    }
+
+    // 1c) 直接 run()（不经 process 的每轮清场）：合法成功 → 4 通道失败写原因 →
+    //     成功必须清原因 → 缺图必须判红写原因。逐个钉住预处理族的入口原因复位。
+    {
+        struct DirectCase
+        {
+            QString label;
+            NodeFactory make;
+            bool twoInputs = false;
+        };
+        const QVector<DirectCase> directCases = {
+            {QStringLiteral("图像缩放"), [] { return new ResizeNode; }, false},
+            {QStringLiteral("图像镜像"), [] { return new MirrorNode; }, false},
+            {QStringLiteral("图像平移"), [] { return new TranslateImageNode; }, false},
+            {QStringLiteral("模糊"), [] { return new BlurNode; }, false},
+            {QStringLiteral("中值滤波"), [] { return new MedianFilterNode; }, false},
+            {QStringLiteral("灰度拉伸"), [] { return new GrayStretchNode; }, false},
+            {QStringLiteral("对比度拉伸"), [] { return new ContrastStretchNode; }, false},
+            {QStringLiteral("锐化"), [] { return new SharpenNode; }, false},
+            {QStringLiteral("直方图均衡"), [] { return new HistogramEqualizeNode; }, false},
+            {QStringLiteral("图像求反"), [] { return new ImageInvertNode; }, false},
+            {QStringLiteral("类型转换"), [] { return new ConvertImageNode; }, false},
+            {QStringLiteral("图像减法"), [] { return new ImageSubNode; }, true},
+            {QStringLiteral("图像除法"), [] { return new ImageDivNode; }, true},
+        };
+        const auto part = makeImage(makePart());
+        const HObject noImage;
+        for (const DirectCase &item : directCases) {
+            std::unique_ptr<HalconNode> node(item.make());
+            node->init();
+            if (item.twoInputs)
+                node->setInputData(1, part);
+            auto runWith = [&](const HObject &img) {
+                node->setInputImage(img);
+                // 与 process() 的“成功默认值”契约对齐：失败必须由 run() 显式写 false。
+                node->setParam(QStringLiteral("moduleStatus"), true);
+                node->run();
+            };
+            runWith(part->getHImage());
+            check(node->getParam(QStringLiteral("moduleStatus")).toBool()
+                      && node->getParam(QStringLiteral("lastError")).toString().isEmpty(),
+                  item.label + QStringLiteral("：直接 run 合法输入应成功且无原因"));
+            runWith(fourChannel->getHImage());
+            check(!node->getParam(QStringLiteral("moduleStatus")).toBool()
+                      && !node->getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+                  item.label + QStringLiteral("：直接 run 4 通道必须判红并写原因"));
+            runWith(part->getHImage());
+            const QString stale = node->getParam(QStringLiteral("lastError")).toString();
+            check(node->getParam(QStringLiteral("moduleStatus")).toBool() && stale.isEmpty(),
+                  item.label + QStringLiteral("：直接 run 失败→成功残留原因=") + stale);
+            runWith(noImage);
+            const QString missing = node->getParam(QStringLiteral("lastError")).toString();
+            check(!node->getParam(QStringLiteral("moduleStatus")).toBool()
+                      && missing.contains(QStringLiteral("输入图像")),
+                  item.label + QStringLiteral("：直接 run 缺图必须判红并写原因，实际=") + missing);
+        }
+
+        // 通道拆分是自定义 process()：失败→成功同样不得残留原因。
+        ChannelSplitNode split;
+        split.init();
+        split.setParam(QStringLiteral("colorSpace"), 1);   // HSV 需要恰好 3 通道
+        split.setInputData(0, fourChannel);
+        check(!split.execute(), QStringLiteral("通道拆分：HSV + 4 通道必须失败"));
+        check(!split.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("通道拆分：失败必须写原因"));
+        split.setParam(QStringLiteral("colorSpace"), 0);
+        split.setInputData(0, part);
+        check(split.execute(), QStringLiteral("通道拆分：合法输入必须成功"));
+        check(split.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("通道拆分：失败→成功残留原因=")
+                  + split.getParam(QStringLiteral("lastError")).toString());
     }
 
     // 1b) 图像减法/除法：第二图尺寸不一致必须写原因（旧实现只 Clear 输出）
@@ -1972,6 +2097,10 @@ struct RawParamAccessNode : NodeT
     void setRawInputImage(const QSharedPointer<DataObject> &image)
     {
         this->m_inputImage = image->getHImage();
+    }
+    void clearRawInputImage()
+    {
+        this->m_inputImage.Clear();
     }
 };
 } // namespace
@@ -3596,6 +3725,15 @@ void NodeExecuteSmokeTest::cropArithTrainingAndFeatureSearchFamilyFailuresAndCha
                   && raw.getOutputData(2).isNull(),
               QStringLiteral("特征检索：4 通道必须失败并清命中明细/输出，原因=%1")
                   .arg(raw.getParam(QStringLiteral("lastError")).toString()));
+        // 有图但无命中：lastError 必须与 searchNote 同步（写代理赋值曾静默 no-op）
+        raw.setRawInputImage(makeImage(cv::Mat(64, 64, CV_8UC1, cv::Scalar(128))));
+        raw.run(false);
+        const QString searchNote = raw.getParam(QStringLiteral("searchNote")).toString();
+        check(!raw.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && searchNote.startsWith(QStringLiteral("未命中"))
+                  && raw.getParam(QStringLiteral("lastError")).toString() == searchNote,
+              QStringLiteral("特征检索：无命中时 lastError 必须与 searchNote 同步，note=%1 err=%2")
+                  .arg(searchNote, raw.getParam(QStringLiteral("lastError")).toString()));
     }
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
@@ -4467,32 +4605,49 @@ void NodeExecuteSmokeTest::directRunReasonResetForMeasureAndCalib()
                   .arg(node.getParam(QStringLiteral("lastError")).toString()));
     }
 
-    // 3) 相机标定：直接 run 前预置旧 lastError，缺图失败轮必须清空旧原因
+    // 3) 相机标定：直接 run 前预置旧 lastError，缺图失败轮必须给出本轮原因；
+    //    允许更 fail-closed 的实现把原因同时写入 lastError，只要求旧值不残留。
     {
         RawParamAccessNode<OpencvCalibNode> raw;
         raw.init();
         raw.setRawParam(QStringLiteral("lastError"), QStringLiteral("stale error"));
         raw.run(false);
+        const QString calibNote = raw.getParam(QStringLiteral("calibNote")).toString();
+        const QString lastError = raw.getParam(QStringLiteral("lastError")).toString();
         check(!raw.getParam(QStringLiteral("moduleStatus")).toBool()
-                  && raw.getParam(QStringLiteral("lastError")).toString().isEmpty()
-                  && raw.getParam(QStringLiteral("calibNote")).toString().contains(
-                      QStringLiteral("缺少输入图像")),
-              QStringLiteral("相机标定：直接 run 缺图未清旧 lastError/未写 calibNote"));
+                  && calibNote.contains(QStringLiteral("缺少输入图像"))
+                  && (lastError.isEmpty()
+                      || lastError.contains(QStringLiteral("缺少输入图像"))),
+              QStringLiteral("相机标定：直接 run 缺图未清旧 lastError/未写 calibNote（note=%1, lastError=%2）")
+                  .arg(calibNote, lastError));
     }
 
-    // 4) 直线拟合：缺图失败 → 订阅点集直接 run 成功，lastError 必须清空
+    // 4) 直线拟合：预置上一轮拟合读数，缺图直接 run 必须清读数并给原因；
+    //    再订阅点集直接 run 成功，lastError 必须清空
     {
         QVector<double> xs, ys;
         for (int i = 0; i < 40; ++i) {
             xs.append(i * 2.0);
             ys.append(100.0);
         }
-        OpencvFitLineNode fit;
+        RawParamAccessNode<OpencvFitLineNode> fit;
         fit.init();
+        fit.setRawParam(QStringLiteral("fitAngle"), 45.0);
+        fit.setRawParam(QStringLiteral("fitRow"), 100.0);
+        fit.setRawParam(QStringLiteral("fitCol"), 200.0);
+        fit.setRawParam(QStringLiteral("fitResidual"), 3.5);
+        fit.setRawParam(QStringLiteral("fitStatus"), 1);
+        fit.setRawParam(QStringLiteral("fitInputPoints"), QStringLiteral("200,100"));
         fit.run(false);
         check(!fit.getParam(QStringLiteral("moduleStatus")).toBool()
-                  && !fit.getParam(QStringLiteral("lastError")).toString().isEmpty(),
-              QStringLiteral("直线拟合：缺图直接 run 未失败或没有原因"));
+                  && !fit.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && fit.getParam(QStringLiteral("fitAngle")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitRow")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitCol")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitResidual")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitStatus")).toInt() == 0
+                  && fit.getParam(QStringLiteral("fitInputPoints")).toString().isEmpty(),
+              QStringLiteral("直线拟合：缺图直接 run 未失败/残留上一轮拟合读数/没有原因"));
         fit.setParam(QStringLiteral("minPoints"), 5);
         fit.setParam(QStringLiteral("inputMode"), 1);
         fit.setInputData(OpencvFitLineNode::kPointXSlot, numberArray(xs));
@@ -4506,7 +4661,8 @@ void NodeExecuteSmokeTest::directRunReasonResetForMeasureAndCalib()
                   .arg(fit.getParam(QStringLiteral("lastError")).toString()));
     }
 
-    // 5) 圆拟合：缺图失败 → 订阅圆点集直接 run 成功，lastError 必须清空
+    // 5) 圆拟合：预置上一轮拟合读数，缺图直接 run 必须清读数并给原因；
+    //    再订阅圆点集直接 run 成功，lastError 必须清空
     {
         QVector<double> xs, ys;
         for (int i = 0; i < 40; ++i) {
@@ -4514,12 +4670,24 @@ void NodeExecuteSmokeTest::directRunReasonResetForMeasureAndCalib()
             xs.append(50.0 + 20.0 * std::cos(a));
             ys.append(50.0 + 20.0 * std::sin(a));
         }
-        OpencvFitCircleNode fit;
+        RawParamAccessNode<OpencvFitCircleNode> fit;
         fit.init();
+        fit.setRawParam(QStringLiteral("fitRow"), 50.0);
+        fit.setRawParam(QStringLiteral("fitCol"), 50.0);
+        fit.setRawParam(QStringLiteral("fitRadius"), 20.0);
+        fit.setRawParam(QStringLiteral("fitResidual"), 1.5);
+        fit.setRawParam(QStringLiteral("fitStatus"), 1);
+        fit.setRawParam(QStringLiteral("fitInputPoints"), QStringLiteral("50,50"));
         fit.run(false);
         check(!fit.getParam(QStringLiteral("moduleStatus")).toBool()
-                  && !fit.getParam(QStringLiteral("lastError")).toString().isEmpty(),
-              QStringLiteral("圆拟合：缺图直接 run 未失败或没有原因"));
+                  && !fit.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && fit.getParam(QStringLiteral("fitRow")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitCol")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitRadius")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitResidual")).toDouble() == 0.0
+                  && fit.getParam(QStringLiteral("fitStatus")).toInt() == 0
+                  && fit.getParam(QStringLiteral("fitInputPoints")).toString().isEmpty(),
+              QStringLiteral("圆拟合：缺图直接 run 未失败/残留上一轮拟合读数/没有原因"));
         fit.setParam(QStringLiteral("minPoints"), 10);
         fit.setParam(QStringLiteral("inputMode"), 1);
         fit.setInputData(OpencvFitCircleNode::kPointXSlot, numberArray(xs));
@@ -4532,6 +4700,751 @@ void NodeExecuteSmokeTest::directRunReasonResetForMeasureAndCalib()
               QStringLiteral("圆拟合：失败后直接 run 成功仍残留 lastError=%1")
                   .arg(fit.getParam(QStringLiteral("lastError")).toString()));
     }
+
+    // 6) 畸变校正：直接 run 成功产出后，失败轮必须清旧图/输出端口/旧原因；
+    //    再修复参数直接 run 成功，lastError 不得残留且重新产出
+    {
+        RawParamAccessNode<OpencvUndistortNode> node;
+        node.init();
+        node.setRawParam(QStringLiteral("intrinsicSource"), 1);
+        node.setRawParam(QStringLiteral("fx"), 100.0);
+        node.setRawParam(QStringLiteral("fy"), 100.0);
+        node.setRawParam(QStringLiteral("cx"), 2.0);
+        node.setRawParam(QStringLiteral("cy"), 2.0);
+        cv::Mat src(5, 5, CV_8UC1, cv::Scalar(120));
+        src.at<uchar>(2, 2) = 240;
+        node.setRawInputImage(makeImage(src));
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getOutputImage().IsInitialized()
+                  && node.getOutputData(1) != nullptr
+                  && node.getParam(QStringLiteral("calibNote")).toString().isEmpty(),
+              QStringLiteral("畸变校正：合法手填内参直接 run 未成功产出"));
+        node.setRawParam(QStringLiteral("fx"), 0.0);
+        node.run(false);
+        const QString failNote = node.getParam(QStringLiteral("calibNote")).toString();
+        const QString failLastError = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1)
+                  && failNote.contains(QStringLiteral("fx"))
+                  && (failLastError.isEmpty() || failLastError.contains(QStringLiteral("fx"))),
+              QStringLiteral("畸变校正：直接 run 失败轮残留旧图/输出端口或未写 calibNote（note=%1, lastError=%2）")
+                  .arg(failNote, failLastError));
+        node.setRawParam(QStringLiteral("lastError"), QStringLiteral("stale error"));
+        node.setRawParam(QStringLiteral("fx"), 100.0);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getOutputImage().IsInitialized()
+                  && node.getOutputData(1) != nullptr
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("calibNote")).toString().isEmpty(),
+              QStringLiteral("畸变校正：失败后直接 run 成功残留 lastError=%1 / calibNote=%2")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString(),
+                       node.getParam(QStringLiteral("calibNote")).toString()));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 直接 run() 失败/缺图清场：OpenCV 日常算法族（灰度统计/自适应阈值/边缘/形态学/
+// Blob/旋转）失败→成功不得残留 lastError；成功→缺图必须判红、写原因并清读数/输出。
+void NodeExecuteSmokeTest::directRunReasonResetForOpencvFamily()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 1) OpencvPixelStats：合法成功 → 4 通道失败清读数/端口 → 合法成功清 lastError →
+    //    缺图直接 run 判红写原因并清读数/端口 → 再喂图成功清 lastError
+    {
+        cv::Mat grid(4, 4, CV_8UC1);
+        for (int r = 0; r < grid.rows; ++r)
+            for (int c = 0; c < grid.cols; ++c)
+                grid.at<uchar>(r, c) = static_cast<uchar>(r * 4 + c);
+        const auto validImage = makeImage(grid);
+        RawParamAccessNode<OpencvPixelStatsNode> node;
+        node.init();
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && qAbs(node.getParam(QStringLiteral("meanGray")).toDouble() - 7.5) < 1e-9
+                  && node.getOutputData(1) && node.getOutputData(2) && node.getOutputData(3),
+              QStringLiteral("灰度统计(OpenCV) 直接 run：合法输入应成功且无原因"));
+        node.setRawInputImage(makeFourChannel(4, 4));
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !badReason.isEmpty()
+                  && qAbs(node.getParam(QStringLiteral("minGray")).toDouble()) < 1e-9
+                  && qAbs(node.getParam(QStringLiteral("maxGray")).toDouble()) < 1e-9
+                  && qAbs(node.getParam(QStringLiteral("meanGray")).toDouble()) < 1e-9
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2) && !node.getOutputData(3),
+              QStringLiteral("灰度统计(OpenCV) 直接 run：4 通道失败未清读数/输出或未写原因（原因=%1）")
+                  .arg(badReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getOutputData(1) && node.getOutputData(2) && node.getOutputData(3),
+              QStringLiteral("灰度统计(OpenCV) 直接 run：失败→成功残留 lastError=%1 或未恢复输出")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && qAbs(node.getParam(QStringLiteral("minGray")).toDouble()) < 1e-9
+                  && qAbs(node.getParam(QStringLiteral("maxGray")).toDouble()) < 1e-9
+                  && qAbs(node.getParam(QStringLiteral("meanGray")).toDouble()) < 1e-9
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2) && !node.getOutputData(3),
+              QStringLiteral("灰度统计(OpenCV) 直接 run：缺图未判红/未写原因/未清读数与输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString afterMissingReason =
+            node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterMissingReason.isEmpty()
+                  && node.getOutputData(1) && node.getOutputData(2) && node.getOutputData(3),
+              QStringLiteral("灰度统计(OpenCV) 直接 run：缺图→成功残留 lastError=%1 或未恢复输出")
+                  .arg(afterMissingReason));
+    }
+
+    // 2) OpencvAdaptiveThreshold：合法成功（前景 9）→ 4 通道失败清读数/端口 → 成功清原因 →
+    //    缺图直接 run 判红写原因并清前景计数/端口 → 再喂图成功清原因
+    {
+        cv::Mat src(15, 15, CV_8UC1, cv::Scalar(200));
+        cv::rectangle(src, cv::Rect(6, 6, 3, 3), cv::Scalar(0), cv::FILLED);
+        const auto validImage = makeImage(src);
+        RawParamAccessNode<OpencvAdaptiveThresholdNode> node;
+        node.init();
+        node.setParam(QStringLiteral("direction"), 0);
+        node.setParam(QStringLiteral("blockSize"), 9);
+        node.setParam(QStringLiteral("offset"), 5);
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("foregroundPixels")).toInt() == 9
+                  && node.getOutputData(1) && node.getOutputData(2),
+              QStringLiteral("自适应阈值 直接 run：合法输入应成功且前景 9、无原因"));
+        node.setRawInputImage(makeFourChannel(15, 15));
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !badReason.isEmpty()
+                  && node.getParam(QStringLiteral("foregroundPixels")).toInt() == 0
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("自适应阈值 直接 run：4 通道失败未清前景计数/输出或未写原因（原因=%1）")
+                  .arg(badReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getParam(QStringLiteral("foregroundPixels")).toInt() == 9
+                  && node.getOutputData(1) && node.getOutputData(2),
+              QStringLiteral("自适应阈值 直接 run：失败→成功残留 lastError=%1 或未恢复前景/输出")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && node.getParam(QStringLiteral("foregroundPixels")).toInt() == 0
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("自适应阈值 直接 run：缺图未判红/未写原因/未清前景或输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString afterMissingReason =
+            node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterMissingReason.isEmpty()
+                  && node.getParam(QStringLiteral("foregroundPixels")).toInt() == 9
+                  && node.getOutputData(1) && node.getOutputData(2),
+              QStringLiteral("自适应阈值 直接 run：缺图→成功残留 lastError=%1 或未恢复前景/输出")
+                  .arg(afterMissingReason));
+    }
+
+    // 3) OpencvEdge：合法成功（边缘像素 > 0）→ 4 通道失败清读数/端口 → 成功清原因 →
+    //    缺图直接 run 判红写原因并清边缘计数/端口 → 再喂图成功清原因
+    {
+        cv::Mat src(15, 15, CV_8UC1, cv::Scalar(0));
+        cv::rectangle(src, cv::Rect(4, 4, 7, 7), cv::Scalar(255), cv::FILLED);
+        const auto validImage = makeImage(src);
+        RawParamAccessNode<OpencvEdgeNode> node;
+        node.init();
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("edgePixels")).toInt() > 0
+                  && node.getOutputData(1) && node.getOutputData(2),
+              QStringLiteral("边缘检测(OpenCV) 直接 run：合法输入应成功且边缘像素>0、无原因"));
+        node.setRawInputImage(makeFourChannel(15, 15));
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !badReason.isEmpty()
+                  && node.getParam(QStringLiteral("edgePixels")).toInt() == 0
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("边缘检测(OpenCV) 直接 run：4 通道失败未清边缘计数/输出或未写原因（原因=%1）")
+                  .arg(badReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getParam(QStringLiteral("edgePixels")).toInt() > 0
+                  && node.getOutputData(1) && node.getOutputData(2),
+              QStringLiteral("边缘检测(OpenCV) 直接 run：失败→成功残留 lastError=%1 或未恢复计数/输出")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && node.getParam(QStringLiteral("edgePixels")).toInt() == 0
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("边缘检测(OpenCV) 直接 run：缺图未判红/未写原因/未清计数或输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString afterMissingReason =
+            node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterMissingReason.isEmpty()
+                  && node.getParam(QStringLiteral("edgePixels")).toInt() > 0
+                  && node.getOutputData(1) && node.getOutputData(2),
+              QStringLiteral("边缘检测(OpenCV) 直接 run：缺图→成功残留 lastError=%1 或未恢复计数/输出")
+                  .arg(afterMissingReason));
+    }
+
+    // 4) OpencvMorph：合法成功 → 4 通道失败清耗时/检测区域/输出 → 成功清原因 →
+    //    缺图直接 run 判红写原因并清耗时/检测区域/输出 → 再喂图成功清原因
+    {
+        cv::Mat single(5, 5, CV_8UC1, cv::Scalar(0));
+        single.at<uchar>(2, 2) = 255;
+        const auto validImage = makeImage(single);
+        RawParamAccessNode<OpencvMorphNode> node;
+        node.init();
+        node.setParam(QStringLiteral("morphType"), 0);
+        node.setParam(QStringLiteral("morphShape"), 0);
+        node.setParam(QStringLiteral("kernelWidth"), 3);
+        node.setParam(QStringLiteral("kernelHeight"), 3);
+        node.setParam(QStringLiteral("iterations"), 1);
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getOutputData(1) && node.getOutputImage().IsInitialized(),
+              QStringLiteral("形态学 直接 run：合法输入应成功且产出图、无原因"));
+        node.setRawInputImage(makeFourChannel(5, 5));
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !badReason.isEmpty()
+                  && node.getParam(QStringLiteral("elapsedMs")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiCenterX")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiCenterY")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiWidth")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiHeight")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiAngle")).toDouble() == 0.0
+                  && !node.getOutputImage().IsInitialized() && !node.getOutputData(1),
+              QStringLiteral("形态学 直接 run：4 通道失败未清耗时/检测区域/输出或未写原因（原因=%1）")
+                  .arg(badReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getOutputData(1) && node.getOutputImage().IsInitialized(),
+              QStringLiteral("形态学 直接 run：失败→成功残留 lastError=%1 或未恢复输出")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && node.getParam(QStringLiteral("elapsedMs")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiCenterX")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiCenterY")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiWidth")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiHeight")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("roiAngle")).toDouble() == 0.0
+                  && !node.getOutputImage().IsInitialized() && !node.getOutputData(1),
+              QStringLiteral("形态学 直接 run：缺图未判红/未写原因/未清耗时与检测区域/输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString afterMissingReason =
+            node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterMissingReason.isEmpty()
+                  && node.getOutputData(1) && node.getOutputImage().IsInitialized(),
+              QStringLiteral("形态学 直接 run：缺图→成功残留 lastError=%1 或未恢复输出")
+                  .arg(afterMissingReason));
+    }
+
+    // 5) OpencvBlob：合法成功（2 个 Blob/面积 125）→ 4 通道失败清计数/面积数组/端口 →
+    //    成功清原因 → 缺图直接 run 判红写原因并清计数/数组/端口 → 再喂图成功清原因
+    {
+        cv::Mat src(40, 40, CV_8UC1, cv::Scalar(0));
+        cv::rectangle(src, cv::Rect(5, 5, 10, 10), cv::Scalar(255), cv::FILLED);
+        cv::rectangle(src, cv::Rect(25, 25, 5, 5), cv::Scalar(255), cv::FILLED);
+        const auto validImage = makeImage(src);
+        RawParamAccessNode<OpencvBlobNode> node;
+        node.init();
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("blobCount")).toInt() == 2
+                  && qAbs(node.getParam(QStringLiteral("totalBlobArea")).toDouble() - 125.0) < 1e-9
+                  && node.getParam(QStringLiteral("blobAreas")).toString() == QStringLiteral("100,25")
+                  && node.getOutputData(1) && node.getOutputData(2) && node.getOutputData(3)
+                  && node.getOutputData(4),
+              QStringLiteral("Blob分析(OpenCV) 直接 run：合法输入应成功且计数/面积真值、无原因"));
+        node.setRawInputImage(makeFourChannel(40, 40));
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !badReason.isEmpty()
+                  && node.getParam(QStringLiteral("blobCount")).toInt() == 0
+                  && qAbs(node.getParam(QStringLiteral("totalBlobArea")).toDouble()) < 1e-9
+                  && node.getParam(QStringLiteral("blobAreas")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("judgeReason")).toString().isEmpty()
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2) && !node.getOutputData(3)
+                  && !node.getOutputData(4),
+              QStringLiteral("Blob分析(OpenCV) 直接 run：4 通道失败未清计数/数组/输出或未写原因（原因=%1）")
+                  .arg(badReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getParam(QStringLiteral("blobCount")).toInt() == 2
+                  && node.getOutputData(1) && node.getOutputData(2) && node.getOutputData(3)
+                  && node.getOutputData(4),
+              QStringLiteral("Blob分析(OpenCV) 直接 run：失败→成功残留 lastError=%1 或未恢复计数/输出")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && node.getParam(QStringLiteral("blobCount")).toInt() == 0
+                  && qAbs(node.getParam(QStringLiteral("totalBlobArea")).toDouble()) < 1e-9
+                  && node.getParam(QStringLiteral("blobAreas")).toString().isEmpty()
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1) && !node.getOutputData(2) && !node.getOutputData(3)
+                  && !node.getOutputData(4),
+              QStringLiteral("Blob分析(OpenCV) 直接 run：缺图未判红/未写原因/未清计数或输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString afterMissingReason =
+            node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterMissingReason.isEmpty()
+                  && node.getParam(QStringLiteral("blobCount")).toInt() == 2
+                  && node.getOutputData(1) && node.getOutputData(2) && node.getOutputData(3)
+                  && node.getOutputData(4),
+              QStringLiteral("Blob分析(OpenCV) 直接 run：缺图→成功残留 lastError=%1 或未恢复计数/输出")
+                  .arg(afterMissingReason));
+    }
+
+    // 6) OpencvRotate：合法成功 → 4 通道失败清输出/端口 → 成功清原因 →
+    //    缺图直接 run 判红写原因并清输出/端口 → 再喂图成功清原因
+    {
+        cv::Mat src(5, 5, CV_8UC1, cv::Scalar(0));
+        src.at<uchar>(1, 2) = 255;
+        const auto validImage = makeImage(src);
+        RawParamAccessNode<OpencvRotateNode> node;
+        node.init();
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getOutputData(1) && node.getOutputImage().IsInitialized(),
+              QStringLiteral("图像旋转(OpenCV) 直接 run：合法输入应成功且产出图、无原因"));
+        node.setRawInputImage(makeFourChannel(5, 5));
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !badReason.isEmpty()
+                  && !node.getOutputImage().IsInitialized() && !node.getOutputData(1),
+              QStringLiteral("图像旋转(OpenCV) 直接 run：4 通道失败未清输出或未写原因（原因=%1）")
+                  .arg(badReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getOutputData(1) && node.getOutputImage().IsInitialized(),
+              QStringLiteral("图像旋转(OpenCV) 直接 run：失败→成功残留 lastError=%1 或未恢复输出")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && !node.getOutputImage().IsInitialized() && !node.getOutputData(1),
+              QStringLiteral("图像旋转(OpenCV) 直接 run：缺图未判红/未写原因/未清输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString afterMissingReason =
+            node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterMissingReason.isEmpty()
+                  && node.getOutputData(1) && node.getOutputImage().IsInitialized(),
+              QStringLiteral("图像旋转(OpenCV) 直接 run：缺图→成功残留 lastError=%1 或未恢复输出")
+                  .arg(afterMissingReason));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-051/OP-054 匹配族纵切：特征匹配/模板匹配直接 run() 的原因复位、缺图判红、早退清场，
+// 以及「判 NG 但结果有效」语义不被清场破坏。
+void NodeExecuteSmokeTest::directRunReasonResetForMatchFamily()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 合成一张有足够角点的模板，并把同一块贴进场景（两条腿共用同一份真值）。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString tplPath = dir.filePath(QStringLiteral("match_tpl.png"));
+    cv::Mat tpl(128, 128, CV_8UC1, cv::Scalar(20));
+    {
+        cv::RNG rng(20261219);
+        for (int i = 0; i < 18; ++i) {
+            const int x = rng.uniform(3, tpl.cols - 14);
+            const int y = rng.uniform(3, tpl.rows - 14);
+            const int w = rng.uniform(6, 13);
+            const int h = rng.uniform(6, 13);
+            const int g = rng.uniform(90, 250);
+            if (i % 3 == 0)
+                cv::circle(tpl, cv::Point(x, y), qMin(w, h) / 2, cv::Scalar(g), cv::FILLED);
+            else if (i % 3 == 1)
+                cv::rectangle(tpl, cv::Rect(x, y, w, h), cv::Scalar(g), cv::FILLED);
+            else
+                cv::line(tpl, cv::Point(x, y), cv::Point(x + w, y + h), cv::Scalar(g), 2);
+        }
+        cv::rectangle(tpl, cv::Rect(1, 1, tpl.cols - 2, tpl.rows - 2), cv::Scalar(240), 1);
+    }
+    cv::Mat scene(320, 320, CV_8UC1, cv::Scalar(10));
+    tpl.copyTo(scene(cv::Rect(96, 96, tpl.cols, tpl.rows)));
+    QVERIFY2(cv::imwrite(tplPath.toStdString(), tpl), "模板写盘失败");
+    const auto validImage = makeImage(scene);
+
+    // 1) OpencvFeatureMatch：成功 → 4 通道失败清读数/端口并写原因 → 成功清原因 →
+    //    缺图直接 run 判红写原因并清读数/输出 → 再喂图成功清原因
+    {
+        RawParamAccessNode<OpencvFeatureMatchNode> node;
+        node.init();
+        node.setParam(QStringLiteral("templatePath"), tplPath);
+        node.setParam(QStringLiteral("detector"), 0);
+        node.setParam(QStringLiteral("matcher"), 0);
+        node.setParam(QStringLiteral("minMatches"), 4);
+        node.setParam(QStringLiteral("minInliers"), 3);
+        node.setParam(QStringLiteral("minScore"), 0.1);
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("matchScore")).toDouble() > 0.0
+                  && node.getOutputData(1),
+              QStringLiteral("特征匹配 直接 run：合法输入应成功且给出匹配结果、无原因（note=%1）")
+                  .arg(node.getParam(QStringLiteral("matchNote")).toString()));
+        node.setRawInputImage(makeFourChannel(320, 320));
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !badReason.isEmpty()
+                  && node.getParam(QStringLiteral("matchRow")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("matchCol")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("matchScore")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("matchScale")).toDouble() == 1.0
+                  && node.getParam(QStringLiteral("inlierCount")).toInt() == 0
+                  && !node.getOutputData(1),
+              QStringLiteral("特征匹配 直接 run：4 通道失败未清读数/端口或未写原因（原因=%1）")
+                  .arg(badReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getParam(QStringLiteral("matchScore")).toDouble() > 0.0
+                  && node.getOutputData(1),
+              QStringLiteral("特征匹配 直接 run：失败→成功残留 lastError=%1 或未恢复结果")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && node.getParam(QStringLiteral("matchRow")).toDouble() == 0.0
+                  && node.getParam(QStringLiteral("matchScore")).toDouble() == 0.0
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1),
+              QStringLiteral("特征匹配 直接 run：缺图未判红/未写原因/未清读数与输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        const QString afterMissingReason =
+            node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterMissingReason.isEmpty()
+                  && node.getParam(QStringLiteral("matchScore")).toDouble() > 0.0
+                  && node.getOutputData(1),
+              QStringLiteral("特征匹配 直接 run：缺图→成功残留 lastError=%1 或未恢复结果")
+                  .arg(afterMissingReason));
+        // 软 NG：内点下限调到不可能满足 ⇒ 判红但位姿读数仍有效，必须给出可读原因；
+        // 条件恢复后成功轮原因清空。
+        node.setParam(QStringLiteral("minInliers"), 1000);
+        node.run(false);
+        const QString softReason = node.getParam(QStringLiteral("lastError")).toString();
+        const QString softNote = node.getParam(QStringLiteral("matchNote")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && softReason.contains(QStringLiteral("内点"))
+                  && softNote.contains(QStringLiteral("内点"))
+                  && node.getParam(QStringLiteral("matchScore")).toDouble() > 0.0
+                  && node.getOutputData(1),
+              QStringLiteral("特征匹配 直接 run：软 NG 未写原因或未保留位姿读数（reason=%1 note=%2）")
+                  .arg(softReason, softNote));
+        node.setParam(QStringLiteral("minInliers"), 3);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("matchNote")).toString().isEmpty(),
+              QStringLiteral("特征匹配 直接 run：软 NG→成功残留原因 lastError=%1 note=%2")
+                  .arg(node.getParam(QStringLiteral("lastError")).toString(),
+                       node.getParam(QStringLiteral("matchNote")).toString()));
+    }
+
+    // 2) OpencvTemplateMatch：成功 → 无模板路径失败写原因清场 → 成功清原因 →
+    //    缺图直接 run 判红写原因清场 → 再喂图成功；结果判断 NG 仍保留匹配结果与原因
+    {
+        RawParamAccessNode<OpencvTemplateMatchNode> node;
+        node.init();
+        node.setParam(QStringLiteral("templatePath"), tplPath);
+        node.setParam(QStringLiteral("angleMin"), 0.0);
+        node.setParam(QStringLiteral("angleMax"), 0.0);
+        node.setParam(QStringLiteral("angleStep"), 1.0);
+        node.setParam(QStringLiteral("scaleMin"), 1.0);
+        node.setParam(QStringLiteral("scaleMax"), 1.0);
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("matchStatus")).toInt() == 1
+                  && node.getParam(QStringLiteral("matchCount")).toInt() >= 1
+                  && node.getOutputData(1),
+              QStringLiteral("模板匹配 直接 run：合法输入应成功且匹配状态有效、无原因（score=%1）")
+                  .arg(node.getParam(QStringLiteral("matchScore")).toDouble()));
+        node.setParam(QStringLiteral("templatePath"), QString());
+        node.run(false);
+        const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+        const QString badTrain = node.getParam(QStringLiteral("trainStatus")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && badReason.contains(QStringLiteral("匹配模式需要设置模板文件路径"))
+                  && badTrain.contains(QStringLiteral("匹配模式需要设置模板文件路径"))
+                  && node.getParam(QStringLiteral("matchCount")).toInt() == 0
+                  && node.getParam(QStringLiteral("matchList")).toString().isEmpty()
+                  && !node.getOutputData(1),
+              QStringLiteral("模板匹配 直接 run：无模板失败未写原因/未清匹配读数与端口"
+                             "（lastError=%1 trainStatus=%2 count=%3）")
+                  .arg(badReason)
+                  .arg(badTrain)
+                  .arg(node.getParam(QStringLiteral("matchCount")).toInt()));
+        node.setParam(QStringLiteral("templatePath"), tplPath);
+        node.run(false);
+        const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && staleReason.isEmpty()
+                  && node.getParam(QStringLiteral("matchCount")).toInt() >= 1
+                  && node.getOutputData(1),
+              QStringLiteral("模板匹配 直接 run：失败→成功残留 lastError=%1 或未恢复结果")
+                  .arg(staleReason));
+        node.clearRawInputImage();
+        node.run(false);
+        const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && missingReason.contains(QStringLiteral("输入图像"))
+                  && node.getParam(QStringLiteral("matchCount")).toInt() == 0
+                  && node.getParam(QStringLiteral("matchList")).toString().isEmpty()
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(1),
+              QStringLiteral("模板匹配 直接 run：缺图未判红/未写原因/未清读数与输出（原因=%1）")
+                  .arg(missingReason));
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && node.getParam(QStringLiteral("matchCount")).toInt() >= 1
+                  && node.getOutputData(1),
+              QStringLiteral("模板匹配 直接 run：缺图→成功未清原因或未恢复结果"));
+        // 判 NG 但结果有效：结果判断条件不满足时保留匹配结果与端口，只把模块状态判红。
+        node.setParam(QStringLiteral("resJudgeAngleEnable"), true);
+        node.setParam(QStringLiteral("resJudgeAngleLow"), 10.0);
+        node.setParam(QStringLiteral("resJudgeAngleHigh"), 20.0);
+        node.run(false);
+        const QString judgeReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && judgeReason.contains(QStringLiteral("角度"))
+                  && node.getParam(QStringLiteral("matchStatus")).toInt() == 1
+                  && node.getParam(QStringLiteral("matchCount")).toInt() >= 1
+                  && node.getOutputData(1),
+              QStringLiteral("模板匹配 直接 run：结果判断 NG 未保留匹配结果/未写角度原因"
+                             "（status=%1 matchStatus=%2 reason=%3）")
+                  .arg(node.getParam(QStringLiteral("moduleStatus")).toBool())
+                  .arg(node.getParam(QStringLiteral("matchStatus")).toInt())
+                  .arg(judgeReason));
+        node.setParam(QStringLiteral("resJudgeAngleEnable"), false);
+        node.run(false);
+        const QString afterJudgeReason = node.getParam(QStringLiteral("lastError")).toString();
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && afterJudgeReason.isEmpty()
+                  && node.getParam(QStringLiteral("matchCount")).toInt() >= 1
+                  && node.getOutputData(1),
+              QStringLiteral("模板匹配 直接 run：判断恢复后残留 lastError=%1 或未恢复状态")
+                  .arg(afterJudgeReason));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// OP-054 文件写入节点直接 run()：原因复位、缺图/4 通道/写盘失败判红写原因、
+// 上一轮保存路径不得残留。写盘成功腿把方案锚点指到临时目录，避免触碰工作区。
+void NodeExecuteSmokeTest::writeFileDirectRunCleanup()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    auto makeFourChannel = [&makeImage](int w, int h) {
+        ChannelMergeNode merge;
+        merge.init();
+        for (int i = 0; i < 4; ++i)
+            merge.setInputData(i, makeImage(cv::Mat(h, w, CV_8UC1, cv::Scalar(30 + i * 20))));
+        return merge.execute() ? merge.getOutputData(0) : QSharedPointer<DataObject>();
+    };
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString schemePath = dir.filePath(QStringLiteral("demo.vfp"));
+    const QString outPath = dir.filePath(QStringLiteral("out.png"));
+    // 已存在的目录作为写入目标：规范化后在方案内，但 imwrite 必然失败。
+    const QString badPath = dir.filePath(QStringLiteral("as_dir"));
+    QVERIFY(QDir().mkpath(badPath));
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    ProjectPaths::setCurrentSchemeFilePath(schemePath);
+    struct AnchorRestore
+    {
+        QString prev;
+        ~AnchorRestore() { ProjectPaths::setCurrentSchemeFilePath(prev); }
+    } anchorRestore{previousAnchor};
+
+    const auto validImage = makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(80)));
+    RawParamAccessNode<WriteFileNode> node;
+    node.init();
+    node.setParam(QStringLiteral("filePath"), outPath);
+    node.setRawInputImage(validImage);
+    node.run(false);
+    check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+              && node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+              && node.getParam(QStringLiteral("lastSavedPath")).toString() == outPath
+              && QFileInfo::exists(outPath)
+              && node.getOutputImage().IsInitialized(),
+          QStringLiteral("写入文件 直接 run：合法输入应成功落盘且无原因（saved=%1）")
+              .arg(node.getParam(QStringLiteral("lastSavedPath")).toString()));
+    node.setRawInputImage(makeFourChannel(8, 8));
+    node.run(false);
+    const QString badReason = node.getParam(QStringLiteral("lastError")).toString();
+    check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+              && !badReason.isEmpty()
+              && node.getParam(QStringLiteral("lastSavedPath")).toString().isEmpty()
+              && !node.getOutputImage().IsInitialized(),
+          QStringLiteral("写入文件 直接 run：4 通道失败未判红/未写原因/未清场（原因=%1）")
+              .arg(badReason));
+    // 目录不存在的写盘失败：必须判红并写原因，不能只清输出
+    node.setParam(QStringLiteral("filePath"), badPath);
+    node.setRawInputImage(validImage);
+    node.run(false);
+    const QString ioReason = node.getParam(QStringLiteral("lastError")).toString();
+    check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+              && ioReason.contains(QStringLiteral("写入文件"))
+              && node.getParam(QStringLiteral("lastSavedPath")).toString().isEmpty()
+              && !node.getOutputImage().IsInitialized(),
+          QStringLiteral("写入文件 直接 run：写盘失败未判红/未写原因/未清场（原因=%1）")
+              .arg(ioReason));
+    node.setParam(QStringLiteral("filePath"), outPath);
+    node.run(false);
+    const QString staleReason = node.getParam(QStringLiteral("lastError")).toString();
+    check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+              && staleReason.isEmpty()
+              && node.getParam(QStringLiteral("lastSavedPath")).toString() == outPath
+              && node.getOutputImage().IsInitialized(),
+          QStringLiteral("写入文件 直接 run：失败→成功残留 lastError=%1 或未恢复输出")
+              .arg(staleReason));
+    node.clearRawInputImage();
+    node.run(false);
+    const QString missingReason = node.getParam(QStringLiteral("lastError")).toString();
+    check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+              && missingReason.contains(QStringLiteral("输入图像"))
+              && node.getParam(QStringLiteral("lastSavedPath")).toString().isEmpty()
+              && !node.getOutputImage().IsInitialized(),
+          QStringLiteral("写入文件 直接 run：缺图未判红/未写原因/未清场（原因=%1）")
+              .arg(missingReason));
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
 }

@@ -63,6 +63,8 @@ void OpencvMorphNode::run(bool /*autoSwitch*/)
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
     try {
+        // 直接 run 入口先作废上一轮原因字段：失败→成功后不得残留旧 lastError。
+        invalidateRoundReasonFields();
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
         m_params[QStringLiteral("elapsedMs")] = 0.0;
@@ -73,6 +75,8 @@ void OpencvMorphNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("roiAngle")] = 0.0;
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral("形态学：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);

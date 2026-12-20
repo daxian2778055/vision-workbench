@@ -29,9 +29,13 @@ void BlurNode::init()
 
 void BlurNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run()（测试/嵌入调用）不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral("模糊：缺少输入图像");
+            m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }

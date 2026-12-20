@@ -262,6 +262,8 @@ bool FormulaNode::evaluate(const QString &expression,
 
 void FormulaNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     // 收集输入端口数值 → 变量表
     QMap<QString, double> vars;
     for (int i = 0; i < 4; ++i) {
@@ -275,11 +277,16 @@ void FormulaNode::run(bool /*autoSwitch*/)
     }
 
     double result = 0.0;
-    if (evaluate(getParam(QStringLiteral("expression")).toString(), vars, result)) {
+    const QString expression = getParam(QStringLiteral("expression")).toString();
+    if (evaluate(expression, vars, result)) {
         auto obj = QSharedPointer<DataObject>::create(DataObject::DataType::Number, QVariant(result));
         setOutputData(0, obj);
     } else {
-        // 求值失败：清空输出，避免下游误用上一轮结果（P2）
+        // 求值失败：清空输出并显式判红写原因（只有清输出时 process 靠产出守卫才发现失败，
+        // 面板仍看不到为什么）。
+        m_params[QStringLiteral("lastError")] =
+            QStringLiteral("公式求值失败：%1").arg(expression);
+        m_params[QStringLiteral("moduleStatus")] = false;
         setOutputData(0, QSharedPointer<DataObject>());
     }
 }

@@ -44,6 +44,8 @@ bool RecordNode::process()
 
 void RecordNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     m_directWriteStatus = DirectWriteStatus::NotAttempted;
     m_failedDirectWriteRecords.clear();
     // 参数唯一来源：本轮各取一次（局部快照）——避免逐次加锁，并保证"写入数据库的值"与"输出端口的值"一致

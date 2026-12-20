@@ -93,8 +93,19 @@ void OpencvUndistortNode::init()
     m_params[QStringLiteral("calibNote")] = QString();
 }
 
+void OpencvUndistortNode::clearReadings()
+{
+    // 直接 run()（参数坞/测试探针）同样先作废上一轮原因与输出；否则成功→失败会残留旧图/
+    // 旧结果端口，异常→成功会残留 lastError。
+    m_params[QStringLiteral("lastError")] = QString();
+    m_params[QStringLiteral("calibNote")] = QString();
+    m_outputImage.Clear();
+    setOutputData(1, QSharedPointer<DataObject>());
+}
+
 void OpencvUndistortNode::run(bool)
 {
+    clearReadings();
     // 失败原因只能留在 m_params：process() 判红时会清空 m_outputImage 与全部输出端口
     // （P0-1 / S-1 契约），现场只能从这一栏分辨"为什么没校正"。
     const auto fail = [this](const QString &why) {

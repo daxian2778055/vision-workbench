@@ -39,6 +39,8 @@ bool FilterNode::process()
 
 void FilterNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     bool ok = false;
     double v = 0.0;
     auto data = getInputData(0);

@@ -516,8 +516,13 @@ void OpencvBlobNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("blobRectangularities")] = QString();
     m_params[QStringLiteral("judgeReason")] = QString();
     try {
+        // 直接 run 入口先作废上一轮原因字段：失败→成功后不得残留旧 lastError。
+        invalidateRoundReasonFields();
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("Blob分析(OpenCV)：缺少输入图像");
+            m_params["moduleStatus"] = false;
             return;
         }
         cv::Mat mat = OpencvUtil::himageToMat(input);

@@ -25,8 +25,15 @@ void ConvertImageNode::init()
 
 void ConvertImageNode::run(bool)
 {
+    // 直接 run()（测试/嵌入调用）不经过 process() 的每轮清场：先作废上一轮原因。
+    invalidateRoundReasonFields();
     try {
-        if (!m_inputImage.IsInitialized()) return;
+        if (!m_inputImage.IsInitialized()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral("类型转换：缺少输入图像");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            return;
+        }
         cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =

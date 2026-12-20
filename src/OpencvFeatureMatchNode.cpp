@@ -194,6 +194,19 @@ void OpencvFeatureMatchNode::applyGeometryRoi(const RoiShape &shape)
 
 void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run()（测试/嵌入调用）不经过 HalconNode::process() 的每轮清场：先作废上一轮
+    // 原因字段并复位匹配读数，失败/早退轮不得把上一轮的命中留在结果里。
+    invalidateRoundReasonFields();
+    m_params[QStringLiteral("matchRow")] = 0.0;
+    m_params[QStringLiteral("matchCol")] = 0.0;
+    m_params[QStringLiteral("matchScore")] = 0.0;
+    m_params[QStringLiteral("matchAngle")] = 0.0;
+    m_params[QStringLiteral("matchScale")] = 1.0;
+    m_params[QStringLiteral("templateKeypoints")] = 0;
+    m_params[QStringLiteral("sceneKeypoints")] = 0;
+    m_params[QStringLiteral("candidateMatches")] = 0;
+    m_params[QStringLiteral("inlierCount")] = 0;
+
     const auto fail = [this](const QString &why) {
         m_params[QStringLiteral("matchNote")] = why;
         // 原因键（2026-10-26 复核）：面板要能看到为什么红
@@ -206,6 +219,8 @@ void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
     try {
         HImage input(m_inputImage);
         if (!input.IsInitialized()) {
+            // 缺图必须判红并写原因：原来只清输出就返回，直接 run() 时是静默绿灯。
+            fail(QStringLiteral("特征匹配：缺少输入图像"));
             m_outputImage.Clear();
             return;
         }
@@ -417,6 +432,18 @@ void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("matchAngle")] = angle;
         m_params[QStringLiteral("matchScale")] = scale;
         m_params["moduleStatus"] = valid;
+        if (!valid) {
+            // 判 NG 但位姿已算出：读数与结果对象照旧保留（既有软 NG 语义不变），
+            // 同时必须给出可读原因，不能只红不说为什么；下一轮入口统一作废。
+            const QString why =
+                QStringLiteral("匹配未达标：内点 %1（下限 %2）、内点率 %3（下限 %4）")
+                    .arg(inliers)
+                    .arg(m_params.value(QStringLiteral("minInliers"), 5).toInt())
+                    .arg(score, 0, 'f', 3)
+                    .arg(m_params.value(QStringLiteral("minScore"), 0.3).toDouble(), 0, 'f', 3);
+            m_params[QStringLiteral("matchNote")] = why;
+            m_params[QStringLiteral("lastError")] = why;
+        }
 
         const QString fixtureName =
             m_params.value(QStringLiteral("writeFixtureName")).toString().trimmed();
