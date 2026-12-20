@@ -18,6 +18,31 @@ int widgetComponent(double v)
     return static_cast<int>(v);
 }
 
+bool finitePoint(const QPointF &p)
+{
+    return std::isfinite(p.x()) && std::isfinite(p.y());
+}
+
+/// 非有限几何（NaN/Inf 端点、宽高、角度）不是可交互/可拖拽的合法 ROI：
+/// 必须先拒绝，避免 widgetPosFromImage 的确定化饱和值在原点/边界制造假手柄，
+/// 也避免拖拽把 NaN 写进已有有效 ROI。
+bool finiteShapeGeometry(const RoiShape &s)
+{
+    switch (s.type) {
+    case RoiType::Rect:
+    case RoiType::Line:
+    case RoiType::Circle:
+        return finitePoint(s.p1) && finitePoint(s.p2);
+    case RoiType::Point:
+        return finitePoint(s.p1);
+    case RoiType::RotatedRect:
+        return finitePoint(s.p1) && std::isfinite(s.width) && std::isfinite(s.height)
+               && std::isfinite(s.angleDeg);
+    default:
+        return false;
+    }
+}
+
 }   // namespace
 
 // ROI 交互判定面（词条切片 B 图元族首抽，从 HalconWindow 抽出）：
@@ -30,9 +55,9 @@ RoiHandle RoiGeometry::hitTest(const RoiShape &shape, const QPoint &widgetPos,
 {
     if (shape.type == RoiType::None)
         return RoiHandle::None;
-    // 缩放退化（0/负/非有限）时所有手柄都塌到同一点，任何命中都是假手柄；
-    // 必须在手柄判定之前拒绝，否则后续拖拽会拿到除以 0 的图像坐标。
-    if (!std::isfinite(scaleFactor) || scaleFactor <= 1e-9)
+    // 非有限 ROI 几何或缩放退化（0/负/非有限）都不得产生假手柄：
+    // 前者会让饱和映射落在原点/边界，后者所有手柄塌到同一点且拖拽会除零。
+    if (!finiteShapeGeometry(shape) || !std::isfinite(scaleFactor) || scaleFactor <= 1e-9)
         return RoiHandle::None;
 
     QVector<RoiHandle> hs;
@@ -60,16 +85,17 @@ RoiHandle RoiGeometry::hitTest(const RoiShape &shape, const QPoint &widgetPos,
     for (RoiHandle h : hs) {
         const QPoint w = widgetPosFromImage(handleImagePos(shape, h), scaleFactor,
                                              imageOffsetX, imageOffsetY);
-        const double dx = double(w.x() - widgetPos.x());
-        const double dy = double(w.y() - widgetPos.y());
+        // 先转 double 再相减：w 经饱和守卫可能是 INT_MIN/INT_MAX，int 相减会溢出
+        const double dx = double(w.x()) - double(widgetPos.x());
+        const double dy = double(w.y()) - double(widgetPos.y());
         if (dx * dx + dy * dy <= thresh2)
             return h;
     }
 
     if (!hasImage)
         return RoiHandle::None;
-    const QPointF img((widgetPos.x() - imageOffsetX) / scaleFactor,
-                      (widgetPos.y() - imageOffsetY) / scaleFactor);
+    const QPointF img((double(widgetPos.x()) - imageOffsetX) / scaleFactor,
+                      (double(widgetPos.y()) - imageOffsetY) / scaleFactor);
 
     if (shape.type == RoiType::Rect) {
         if (roiAxisAlignedBounds(shape).contains(img))
@@ -87,12 +113,15 @@ RoiHandle RoiGeometry::hitTest(const RoiShape &shape, const QPoint &widgetPos,
     } else if (shape.type == RoiType::Line) {
         const QPoint a = widgetPosFromImage(shape.p1, scaleFactor, imageOffsetX, imageOffsetY);
         const QPoint b = widgetPosFromImage(shape.p2, scaleFactor, imageOffsetX, imageOffsetY);
-        const QPointF ab(b.x() - a.x(), b.y() - a.y());
+        // 与手柄判定同理：饱和后的控件端点先转 double，再做向量差避免 int 溢出
+        const double ax = double(a.x());
+        const double ay = double(a.y());
+        const QPointF ab(double(b.x()) - ax, double(b.y()) - ay);
         const double len2 = ab.x() * ab.x() + ab.y() * ab.y();
         if (len2 > 1.0) {
-            const QPointF ap(widgetPos.x() - a.x(), widgetPos.y() - a.y());
+            const QPointF ap(double(widgetPos.x()) - ax, double(widgetPos.y()) - ay);
             const double t = qBound(0.0, (ap.x() * ab.x() + ap.y() * ab.y()) / len2, 1.0);
-            const QPointF proj(a.x() + ab.x() * t, a.y() + ab.y() * t);
+            const QPointF proj(ax + ab.x() * t, ay + ab.y() * t);
             if (QLineF(QPointF(widgetPos), proj).length() <= 8.0)
                 return RoiHandle::Move;
         }
@@ -107,6 +136,11 @@ RoiHandle RoiGeometry::hitTest(const RoiShape &shape, const QPoint &widgetPos,
 RoiShape RoiGeometry::dragShape(const RoiShape &startShape, RoiHandle handle,
                                  const QPointF &imgPos, const QPointF &startImgPos)
 {
+    // 非有限输入或非有限起始 ROI 不得把 NaN/Inf 写进几何体：原样返回，保持起态
+    // 非有限输入或非有限起始 ROI 不得把 NaN/Inf 写进几何体：原样返回，保持起态
+    if (!finitePoint(imgPos) || !finitePoint(startImgPos)
+        || startShape.type == RoiType::None || !finiteShapeGeometry(startShape))
+        return startShape;
     const QPointF delta = imgPos - startImgPos;
     RoiShape s = startShape;
 

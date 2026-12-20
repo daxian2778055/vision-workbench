@@ -81,6 +81,10 @@
 #include "OpencvFeatureMatchNode.h"
 #include "OpencvTemplateMatchNode.h"
 #include "WriteFileNode.h"
+#include "CameraIoNode.h"
+#include "ConditionalNode.h"
+#include "ScriptNode.h"
+#include "OutputImageNode.h"
 #include "ProjectPaths.h"
 #include "CornerNode.h"
 #include "OpencvQrNode.h"
@@ -1397,6 +1401,8 @@ private slots:
     void directRunReasonResetForOpencvFamily();
     void directRunReasonResetForMatchFamily();
     void writeFileDirectRunCleanup();
+    void cameraIoDirectRunFailureClearsStaleOutputs();
+    void conditionalScriptOutputDirectRunCleanup();
     void editMaskScopesFilterFamily();
     void calibrationAndMeasurementFailureCleanup();
 
@@ -5596,6 +5602,109 @@ void NodeExecuteSmokeTest::genericImageOpsDirectRunStatusCleanup()
     verifyNode(sub, QStringLiteral("图像减法"));
     RawParamAccessNode<ImageInvertNode> invert;
     verifyNode(invert, QStringLiteral("图像求反"));
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+void NodeExecuteSmokeTest::cameraIoDirectRunFailureClearsStaleOutputs()
+{
+    // 相机IO控制自定义 run() 绕过基类失败清场：直接 run 失败轮不得残留上一轮三路输出。
+    CameraIoNode node;
+    node.init();
+    auto staleBool = QSharedPointer<DataObject>::create(DataObject::DataType::Bool, QVariant(true));
+    auto staleText = QSharedPointer<DataObject>::create(DataObject::DataType::String,
+                                                        QVariant(QStringLiteral("旧值")));
+    node.setOutputData(0, staleBool);
+    node.setOutputData(1, staleBool);
+    node.setOutputData(2, staleText);
+
+    node.run(false);
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "未配置相机名必须判红");
+    const QString reason = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(reason.contains(QStringLiteral("相机名")), qPrintable(reason));
+    QVERIFY2(!node.getOutputData(0), "失败轮不得残留上一轮「值」输出");
+    QVERIFY2(!node.getOutputData(1), "失败轮不得残留上一轮「成功」输出");
+    QVERIFY2(!node.getOutputData(2), "失败轮不得残留上一轮「错误」输出");
+
+    // execute() 路径同样清场/判红
+    node.setOutputData(0, staleBool);
+    node.setOutputData(1, staleBool);
+    node.setOutputData(2, staleText);
+    QVERIFY2(!node.execute(), "未配置相机名 execute 必须失败");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "execute 失败必须判红");
+    QVERIFY2(!node.getOutputData(0) && !node.getOutputData(1) && !node.getOutputData(2),
+             "execute 失败轮三路输出必须清空");
+}
+
+void NodeExecuteSmokeTest::conditionalScriptOutputDirectRunCleanup()
+{
+    auto makeImage = [](const cv::Mat &mat) {
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setHImage(OpencvUtil::matToHimage(mat));
+        return obj;
+    };
+    const auto validImage = makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(30)));
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 条件判断：上一轮有图成功输出三路后，去掉输入图直接 run，三路分支端口不得残留旧图
+    {
+        RawParamAccessNode<ConditionalNode> node;
+        node.init();
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getOutputData(0) && node.getOutputData(1) && node.getOutputData(2),
+              QStringLiteral("条件判断：有输入图直接 run 应输出三路图像"));
+        node.clearRawInputImage();
+        node.run(false);
+        check(!node.getOutputData(0) && !node.getOutputData(1) && !node.getOutputData(2),
+              QStringLiteral("条件判断：无输入图直接 run 不得残留上一轮分支输出"));
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("条件判断：无输入图时条件求值本身仍成功应为 true"));
+    }
+
+    // 脚本执行：上一轮有输出后，脚本内容为空直接 run 失败必须清掉旧输出端口
+    {
+        RawParamAccessNode<ScriptNode> node;
+        node.init();
+        node.setOutputData(0, validImage);
+        node.setRawParam(QStringLiteral("scriptContent"), QString());
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("脚本执行：空脚本必须判红"));
+        check(!node.getOutputData(0),
+              QStringLiteral("脚本执行：失败轮不得残留上一轮输出图像"));
+        check(!node.getParam(QStringLiteral("lastOutput")).toString().isEmpty(),
+              QStringLiteral("脚本执行：空脚本必须留下可见原因"));
+    }
+
+    // 输出图像：上一轮成功后，去掉输入图直接 run 失败必须清掉旧输出端口与旧图状态
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        RawParamAccessNode<OutputImageNode> node;
+        node.init();
+        node.setParam(QStringLiteral("saveDir"), dir.path());
+        node.setRawInputImage(validImage);
+        node.run(false);
+        check(node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && node.getOutputImage().IsInitialized(),
+              QStringLiteral("输出图像：有输入图直接 run 应成功并保留透传图"));
+
+        node.setOutputData(0, validImage);   // 模拟上一轮遗留的输出端口
+        node.clearRawInputImage();
+        node.run(false);
+        const QString reason = node.getParam(QStringLiteral("lastError")).toString();
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !reason.isEmpty()
+                  && !node.getOutputImage().IsInitialized()
+                  && !node.getOutputData(0),
+              QStringLiteral("输出图像：缺图失败不得残留上一轮输出端口/图像/原因（原因=%1）")
+                  .arg(reason));
+    }
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
 }

@@ -36,6 +36,8 @@ bool SendDataNode::process()
 {
     // 发送数据算子：不处理图像。回写是它唯一的工作，因此 process 的返回值必须反映
     // 「是否真的发出去了」——以前无条件返回 true，PLC 没收到也显示成功。
+    // 自定义 process() 不经过基类轮首清场：先作废上一轮原因，再由 doSend() 写本轮状态。
+    invalidateRoundReasonFields();
     run();
     return m_lastSendOk;
 }
@@ -52,9 +54,17 @@ bool SendDataNode::doSend()
     const QString deviceName = getParam(QStringLiteral("deviceName")).toString();
     const QString suffix = getParam(QStringLiteral("suffix")).toString();
 
+    const auto fail = [this](const QString &why) {
+        // 失败必须同时写 moduleStatus 与 lastError：直接 run()/process() 不经过基类轮首收口，
+        // 只写日志会让结果表红灯无原因，或残留上一轮的成功状态。
+        m_params[QStringLiteral("moduleStatus")] = false;
+        m_params[QStringLiteral("lastError")] = why;
+        return false;
+    };
+
     if (deviceName.isEmpty()) {
         qWarning() << QStringLiteral("SendDataNode: 未绑定通信设备，数据未发送");
-        return false;
+        return fail(QStringLiteral("发送数据失败：未绑定通信设备"));
     }
 
     // 从输入端口获取数据
@@ -74,7 +84,7 @@ bool SendDataNode::doSend()
 
     if (dataStr.isEmpty()) {
         qWarning() << QStringLiteral("SendDataNode: 无待发送数据（输入端口为空且未设置 sendText），数据未发送");
-        return false;
+        return fail(QStringLiteral("发送数据失败：无待发送数据（输入端口为空且未设置发送文本）"));
     }
 
     // 追加后缀
@@ -85,13 +95,17 @@ bool SendDataNode::doSend()
     if (!cm->hasDevice(deviceName)) {
         // 设备名写错 / 设备被删除：以前静默返回，现场表现为"流程全过、PLC 什么都没收到"
         qWarning() << QStringLiteral("SendDataNode: 设备不存在，数据未发送：") << deviceName;
-        return false;
+        return fail(QStringLiteral("发送数据失败：设备不存在（%1）").arg(deviceName));
     }
     if (!cm->sendData(deviceName, dataStr.toUtf8(), ownerContext())) {
         // 设备存在但未连接或投递失败：以前返回值被丢弃，同样没有任何痕迹
         qWarning() << QStringLiteral("SendDataNode: 发送失败（未连接或投递失败）：") << deviceName;
-        return false;
+        return fail(QStringLiteral("发送数据失败：设备未连接或投递失败（%1）").arg(deviceName));
     }
+
+    // 成功轮恢复绿灯并清掉上一轮失败原因（失败→成功不得残留 red/lastError）。
+    m_params[QStringLiteral("moduleStatus")] = true;
+    m_params.remove(QStringLiteral("lastError"));
     return true;
 }
 

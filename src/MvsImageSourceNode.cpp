@@ -422,6 +422,31 @@ void MvsImageSourceNode::fromJson(const QJsonObject &json)
     }
 }
 
+void MvsImageSourceNode::markSuccessLocked()
+{
+    m_executionSuccess = true;
+    m_params[QStringLiteral("moduleStatus")] = true;
+    m_params.remove(QStringLiteral("lastError"));
+}
+
+bool MvsImageSourceNode::failLocked(const QString &why)
+{
+    m_executionSuccess = false;
+    m_params[QStringLiteral("moduleStatus")] = false;
+    m_params[QStringLiteral("lastError")] = why;
+    // AH6c：一次性"本轮不前进"标志必须在失败轮也复位，
+    // 否则本地图区点选失败后，后续连续轮会永远少前进一张。
+    m_allowAutoAdvance = true;
+    // 失败轮不得把上一轮图像、尺寸、像素格式或文件名留在输出端口/结果字段里。
+    m_outputImage.Clear();
+    m_outputImageWidth = 0;
+    m_outputImageHeight = 0;
+    m_outputPixelFormat.clear();
+    m_imageName.clear();
+    clearAllOutputData();
+    return false;
+}
+
 void MvsImageSourceNode::drawResult()
 {
     // 在图像显示控件上绘制结果
@@ -452,7 +477,11 @@ void MvsImageSourceNode::run(bool autoSwitch)
 
         if (sourceType == CAMERA) {
             if (!hasCamera) {
+                // 直接 run() 不经过 execute() 的失败收口：未选相机同样是失败轮，
+                // 必须显式判红写原因并清掉上一轮输出，不能静默保留旧图。
                 VFP_DEBUG << "未选择相机源，跳过执行";
+                QMutexLocker locker(&m_mutex);
+                failLocked(QStringLiteral("未选择相机源（本地相机与全局相机均未设置）"));
                 return;
             }
             
@@ -469,47 +498,66 @@ void MvsImageSourceNode::run(bool autoSwitch)
             process();
         } else if (sourceType == LOCAL_FILE) {
             process();
+        } else {
+            QMutexLocker locker(&m_mutex);
+            failLocked(QStringLiteral("未知图像源类型：%1").arg(static_cast<int>(sourceType)));
         }
     } catch (const std::exception &e) {
         VFP_DEBUG << "MvsImageSourceNode::run exception:" << e.what();
+        QMutexLocker locker(&m_mutex);
+        failLocked(QStringLiteral("图像源执行异常：%1").arg(QString::fromUtf8(e.what())));
     } catch (...) {
         VFP_DEBUG << "MvsImageSourceNode::run unknown exception";
+        QMutexLocker locker(&m_mutex);
+        failLocked(QStringLiteral("图像源执行异常（未知类型）"));
     }
 }
 
 bool MvsImageSourceNode::process()
 {
-    QMutexLocker locker(&m_mutex);
-    VFP_DEBUG << "MvsImageSourceNode::process - 开始执行";
-    
-    if (m_sourceType == LOCAL_FILE) {
-        return loadImageFromFile();
-    } else if (m_sourceType == CAMERA) {
-        // 如果设置了全局相机，直接使用全局相机的句柄
-        if (!m_globalCameraName.isEmpty()) {
-            void* handle = GlobalCameraManager::instance()->getCameraHandle(m_globalCameraName);
-            if (handle) {
-                m_hCamera = handle;
-                m_cameraOpened = true;
-            } else {
-                VFP_DEBUG << "全局相机句柄无效:" << m_globalCameraName;
-                locker.unlock();
-                openCamera();
-                locker.relock();
-            }
-        }
-        
-        if (!m_cameraOpened || !m_hCamera) {
-            VFP_DEBUG << "相机未打开，无法采集图像";
-            return false;
-        }
-        
-        locker.unlock();
-        bool ret = grabImage();
-        return ret;
+    SourceType sourceType;
+    {
+        QMutexLocker locker(&m_mutex);
+        VFP_DEBUG << "MvsImageSourceNode::process - 开始执行";
+        sourceType = m_sourceType;
     }
     
-    return false;
+    if (sourceType == LOCAL_FILE) {
+        return loadImageFromFile();
+    } else if (sourceType == CAMERA) {
+        {
+            QMutexLocker locker(&m_mutex);
+            // 如果设置了全局相机，直接使用全局相机的句柄
+            if (!m_globalCameraName.isEmpty()) {
+                void* handle = GlobalCameraManager::instance()->getCameraHandle(m_globalCameraName);
+                if (handle) {
+                    m_hCamera = handle;
+                    m_cameraOpened = true;
+                } else {
+                    VFP_DEBUG << "全局相机句柄无效:" << m_globalCameraName;
+                    locker.unlock();
+                    openCamera();
+                    locker.relock();
+                }
+            }
+
+            if (!m_cameraOpened || !m_hCamera) {
+                VFP_DEBUG << "相机未打开，无法采集图像";
+                return failLocked(QStringLiteral("相机未打开或未选择可用相机，无法采集图像"));
+            }
+        }
+
+        const bool ret = grabImage();
+        QMutexLocker locker(&m_mutex);
+        if (!ret)
+            return failLocked(QStringLiteral("相机取图失败（设备未连接、取流超时或缓冲不可用）"));
+        // 取图成功：grabImage 已回写图像与尺寸/像素格式，这里统一恢复绿灯并清掉旧原因。
+        markSuccessLocked();
+        return true;
+    }
+    
+    QMutexLocker locker(&m_mutex);
+    return failLocked(QStringLiteral("未知图像源类型：%1").arg(static_cast<int>(sourceType)));
 }
 
 void MvsImageSourceNode::updateOutputInfo()
@@ -684,6 +732,8 @@ bool MvsImageSourceNode::grabImage()
 
             QString pfName = GlobalCameraManager::pixelFormatEnumToName(frameInfo.enPixelType);
             m_outputPixelFormat = pfName.isEmpty() ? QStringLiteral("Mono8") : pfName;
+            // 相机帧没有本地文件名，切源后不得继续显示上一张本地图的 imageName。
+            m_imageName.clear();
         }
 
         QSharedPointer<DataObject> output(new DataObject(DataObject::DataType::Image, QVariant()));
@@ -708,14 +758,8 @@ bool MvsImageSourceNode::loadImageFromFile()
     // P10 补齐：结果与状态回读、索引保护、mono8、自动切换——对齐 ImageReadNode 以替代之
     QMutexLocker locker(&m_mutex);
     const auto fail = [this](const QString &why) {
-        m_executionSuccess = false;
-        m_params[QStringLiteral("moduleStatus")] = false;
-        m_params[QStringLiteral("lastError")] = why;
-        // AH6c：一次性"本轮不前进"标志必须在失败轮也复位，
-        // 否则本地图区点选失败后，后续连续轮会永远少前进一张。
-        m_allowAutoAdvance = true;
         VFP_DEBUG << "MVS 本地读图失败:" << why;
-        return false;
+        return failLocked(why);
     };
 
     if (m_imageFiles.isEmpty())
@@ -746,9 +790,7 @@ bool MvsImageSourceNode::loadImageFromFile()
         output->setHImage(m_outputImage);
         setOutputData(0, output);
 
-        m_executionSuccess = true;
-        m_params[QStringLiteral("moduleStatus")] = true;
-        m_params.remove(QStringLiteral("lastError"));
+        markSuccessLocked();
 
         // 自动切换：本轮换下一张，取模循环（与 ImageReadNode 同口径）
         if (m_autoSwitch && m_allowAutoAdvance && !m_imageFiles.isEmpty())

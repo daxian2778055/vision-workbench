@@ -101,7 +101,10 @@ void ScriptNode::init()
 void ScriptNode::run(bool /*autoSwitch*/)
 {
     m_params[QStringLiteral("lastOutput")] = QString();
+    m_params.remove(QStringLiteral("lastError"));
     setParamDirect(QStringLiteral("moduleStatus"), false);
+    // 直接 run() 不走基类清场：先清掉上一轮输出端口，失败轮不得残留旧图。
+    clearAllOutputData();
     m_lastRunFailed = false;
 
     QString script = m_params.value(QStringLiteral("scriptContent")).toString();

@@ -171,6 +171,7 @@ private slots:
     void testFormulaEvaluation();
     void testImageReadAddSingleLocalFile();
     void testMvsLocalReadBehavior();
+    void testMvsImageSourceStateCleanupContract();
     void testMvsLocalImageJsonRelPath();
     void testMvsSetFilePathSwitchesToLocalMode();
     void testDataCode2DDecodedContentGuard();   // P2：空串/全空白/有效串三组判据
@@ -2107,6 +2108,83 @@ void NodeCoreTest::testMvsLocalReadBehavior()
     const QString why = bad.getParam(QStringLiteral("lastError")).toString();
     QVERIFY2(!why.trimmed().isEmpty(), "失败原因必须经 getParam 可读（结果表判红）");
     QCOMPARE(bad.getParam(QStringLiteral("moduleStatus")).toBool(), false);
+}
+
+void NodeCoreTest::testMvsImageSourceStateCleanupContract()
+{
+    // MVS 图像源自定义 process()/run() 不经过基类清场：失败轮必须显式判红、写原因、
+    // 清掉上一轮输出端口与派生结果字段；失败后成功必须恢复绿灯并清原因。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QImage img(16, 12, QImage::Format_Grayscale8);
+    img.fill(128);
+    const QString good = dir.filePath(QStringLiteral("good.png"));
+    QVERIFY2(img.save(good), "测试图应能写入临时目录");
+
+    MvsImageSourceNode node;
+    node.init();
+    node.setParam(QStringLiteral("filePath"), good);
+    QVERIFY2(node.execute(), "本地读图应成功");
+    QVERIFY2(node.getOutputData(0), "成功轮必须有图像输出");
+    QCOMPARE(node.getParam(QStringLiteral("outputImageWidth")).toInt(), 16);
+    QCOMPARE(node.getParam(QStringLiteral("outputImageHeight")).toInt(), 12);
+    QCOMPARE(node.getParam(QStringLiteral("imageName")).toString(), QStringLiteral("good.png"));
+
+    // ① 本地文件失败（execute 路径）：旧输出与派生字段必须清空，并判红写原因
+    const QString missing = dir.filePath(QStringLiteral("missing.png"));
+    node.setParam(QStringLiteral("filePath"), missing);
+    QVERIFY2(!node.execute(), "不存在的本地路径应失败");
+    QVERIFY2(!node.getOutputData(0), "失败轮不得残留上一轮输出图像");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "失败轮必须判红");
+    QVERIFY2(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+             "失败轮必须写 lastError");
+    QCOMPARE(node.getParam(QStringLiteral("outputImageWidth")).toInt(), 0);
+    QCOMPARE(node.getParam(QStringLiteral("outputImageHeight")).toInt(), 0);
+    QVERIFY2(node.getParam(QStringLiteral("imageName")).toString().isEmpty(),
+             "失败轮不得残留上一轮文件名");
+
+    // ② 失败后成功：状态/原因恢复，输出重新发布
+    node.setParam(QStringLiteral("filePath"), good);
+    QVERIFY2(node.execute(), "恢复有效路径后应成功");
+    QVERIFY2(node.getOutputData(0), "恢复成功轮必须有输出");
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(), "成功轮必须恢复绿灯");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             "成功轮不得残留上一轮失败原因");
+
+    // ③ 直接 run(false) 失败轮：空目录没有可读图像，必须清场/判红/写原因
+    const QString emptyDir = dir.filePath(QStringLiteral("empty"));
+    QVERIFY(QDir().mkpath(emptyDir));
+    node.run(false);
+    QVERIFY2(node.getOutputData(0), "直接 run 成功轮应有输出");
+    node.setParam(QStringLiteral("filePath"), emptyDir);
+    node.run(false);
+    QVERIFY2(!node.getOutputData(0), "直接 run 失败轮不得残留上一轮输出");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "直接 run 失败轮必须判红");
+    QVERIFY2(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+             "直接 run 失败轮必须写原因");
+    QVERIFY2(node.getParam(QStringLiteral("imageName")).toString().isEmpty(),
+             "直接 run 失败轮不得残留上一轮文件名");
+
+    // ④ 相机源未选相机：先本地成功再切相机，旧图与结果字段必须清空
+    node.setParam(QStringLiteral("filePath"), good);
+    QVERIFY2(node.execute(), "切回本地单文件应成功");
+    node.setParam(QStringLiteral("sourceType"), MvsImageSourceNode::CAMERA);
+    node.setParam(QStringLiteral("cameraName"), QString());
+    node.setParam(QStringLiteral("globalCameraName"), QString());
+    QVERIFY2(!node.execute(), "未选择相机时相机源必须显式失败");
+    QVERIFY2(!node.getOutputData(0), "相机源失败轮不得残留上一轮本地图输出");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "未选相机必须红灯");
+    QVERIFY2(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+             "未选相机必须写原因");
+    QVERIFY2(node.getParam(QStringLiteral("imageName")).toString().isEmpty(),
+             "切相机失败后不得残留上一轮本地文件名");
+
+    // 直接 run(false) 走未选相机分支时同样必须清场/判红/写原因
+    node.run(false);
+    QVERIFY2(!node.getOutputData(0), "直接 run 未选相机不得输出旧图");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "直接 run 未选相机必须红灯");
+    QVERIFY2(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+             "直接 run 未选相机必须写原因");
 }
 
 void NodeCoreTest::testMvsLocalImageJsonRelPath()

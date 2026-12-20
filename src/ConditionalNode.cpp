@@ -29,6 +29,8 @@ void ConditionalNode::init()
 void ConditionalNode::run(bool /*autoSwitch*/)
 {
     m_hasEvaluatedFlag = true;
+    // 直接 run() 不走基类清场：每轮先清三路分支输出，无输入图时不得残留上一轮旧图。
+    clearAllOutputData();
 
     // 条件判定：优先使用输入端口 1（Number/Bool 数据），否则使用参数
     bool cond = m_params.value(QStringLiteral("condition"), true).toBool();

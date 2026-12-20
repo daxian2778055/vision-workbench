@@ -100,6 +100,7 @@ private slots:
     void testDragClampsAndNormalizes();  // OP-051：拖拽退化/反向输入归一化与最小尺寸
     void testWidgetPosFromImageGuards();// OP-051：正向控件映射非有限/超范围守卫
     void testAxisAlignedBoundsAllTypes(); // OP-051：线段/点的包围盒契约
+    void testHitAndDragRejectNonFiniteAndExtreme(); // OP-051：非有限 ROI/拖拽拒绝与极端坐标算术
 };
 
 void RoiGeometryTest::testWidgetImageRoundTripBound()
@@ -574,6 +575,67 @@ void RoiGeometryTest::testAxisAlignedBoundsAllTypes()
     QVERIFY(pointBox.isEmpty());   // 零面积：调用方不得当成可裁剪区域
 
     QVERIFY(roiAxisAlignedBounds(RoiShape()).isEmpty());
+}
+
+// OP-051：非有限 ROI 几何不得制造假手柄或被拖成 NaN；极端有限坐标的控件差值不得走 int 溢出。
+void RoiGeometryTest::testHitAndDragRejectNonFiniteAndExtreme()
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // NaN 点端点经 widgetPosFromImage 会确定性落到原点；hitTest 必须按非法几何拒绝，
+    // 否则在 (0,0) 附近点击会命中假 C0 手柄。
+    RoiShape point;
+    point.type = RoiType::Point;
+    point.p1 = QPointF(nan, 5.0);
+    QCOMPARE(RoiGeometry::hitTest(point, QPoint(0, 5), 1.0, 0, 0, true), RoiHandle::None);
+
+    RoiShape line;
+    line.type = RoiType::Line;
+    line.p1 = QPointF(0, 0);
+    line.p2 = QPointF(inf, 10);
+    QCOMPARE(RoiGeometry::hitTest(line, QPoint(0, 0), 1.0, 0, 0, true), RoiHandle::None);
+
+    RoiShape rect = makeRect();
+    rect.p2 = QPointF(nan, 40);
+    QCOMPARE(RoiGeometry::hitTest(rect, QPoint(10, 10), 1.0, 0, 0, true), RoiHandle::None);
+
+    RoiShape rot = makeRotated();
+    rot.angleDeg = inf;
+    QCOMPARE(RoiGeometry::hitTest(rot, QPoint(100, 62), 1.0, 0, 0, true), RoiHandle::None);
+
+    // 拖拽输入非有限：必须原样返回起态，不能污染有效 ROI
+    RoiShape valid = makeRect();
+    const RoiShape draggedNan = RoiGeometry::dragShape(valid, RoiHandle::Move,
+                                                      QPointF(nan, 20), QPointF(30, 25));
+    QCOMPARE(draggedNan.p1, valid.p1);
+    QCOMPARE(draggedNan.p2, valid.p2);
+    const RoiShape draggedInfStart = RoiGeometry::dragShape(valid, RoiHandle::Move,
+                                                            QPointF(30, 25), QPointF(-inf, 25));
+    QCOMPARE(draggedInfStart.p1, valid.p1);
+    QCOMPARE(draggedInfStart.p2, valid.p2);
+
+    // 非有限起始形状不得被拖成有限结果
+    RoiShape bad = makeRect();
+    bad.p1 = QPointF(nan, 10);
+    const RoiShape draggedBad = RoiGeometry::dragShape(bad, RoiHandle::Move,
+                                                       QPointF(60, 50), QPointF(50, 40));
+    // NaN 不能用 == 比较：断言非法起态原样保留而非被替换成有限/另一组 NaN
+    QVERIFY(std::isnan(draggedBad.p1.x()));
+    QCOMPARE(draggedBad.p1.y(), 10.0);
+    QCOMPARE(draggedBad.p2, bad.p2);
+
+    // 极端但有限的负坐标：widgetPosFromImage 饱和到 INT_MIN，手柄距离比较仍应为 None 且无溢出
+    RoiShape hugePoint;
+    hugePoint.type = RoiType::Point;
+    hugePoint.p1 = QPointF(-1e300, 0.0);
+    QCOMPARE(RoiGeometry::hitTest(hugePoint, QPoint(100, 0), 1.0, 0, 0, true), RoiHandle::None);
+
+    RoiShape hugeLine;
+    hugeLine.type = RoiType::Line;
+    hugeLine.p1 = QPointF(-1e300, 0.0);
+    hugeLine.p2 = QPointF(1e300, 0.0);
+    QCOMPARE(RoiGeometry::hitTest(hugeLine, QPoint(100, 0), 1.0, 0, 0, false), RoiHandle::None);
 }
 
 QTEST_MAIN(RoiGeometryTest)

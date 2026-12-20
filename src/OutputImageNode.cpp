@@ -117,6 +117,8 @@ void OutputImageNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("moduleStatus")] = false;
     m_params[QStringLiteral("lastError")] = QString();
     m_params[QStringLiteral("lastSavedPath")] = QString();
+    // 直接 run() 不走基类清场：先清上一轮输出端口，失败轮不得残留上一张图。
+    clearAllOutputData();
     try {
         if (!m_inputImage.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("没有输入图像");

@@ -3622,7 +3622,10 @@ void FlowExecutor::collectSubFlowBodies(const QList<SubFlowDef> &defs, const QLi
 
 bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
 {
-    auto failWith = [this](const QString &msg) {
+    auto failWith = [this, caller](const QString &msg) {
+        // 调用点同时写 lastError：结果表/面板需要可读原因，不能只在执行日志里留一句。
+        if (caller)
+            caller->setParam(QStringLiteral("lastError"), msg);
         UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(msg, controlSignalSession());
         return false;

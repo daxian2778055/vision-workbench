@@ -67,6 +67,8 @@ void CameraIoNode::run(bool /*autoSwitch*/)
 {
     m_params[QStringLiteral("lastError")] = QString();
     setParamDirect(QStringLiteral("moduleStatus"), false);
+    // 直接 run() 不走基类失败清场：先清空三路输出，失败轮不得残留上一轮「值/成功/错误」。
+    clearAllOutputData();
     bool value = false;
     try {
         const QString cameraName =

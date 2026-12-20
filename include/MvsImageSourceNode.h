@@ -197,6 +197,11 @@ private:
     bool openCamera();
     bool grabImage();
     bool loadImageFromFile();
+    /// 失败轮统一清场（调用方须持 m_mutex）：写原因/状态并清输出与派生结果字段，
+    /// 防止上一轮图像/尺寸/文件名在失败轮残留。
+    bool failLocked(const QString &why);
+    /// 成功轮统一复位状态（调用方须持 m_mutex）：恢复绿灯并清掉上一轮原因。
+    void markSuccessLocked();
     void updateOutputInfo();
     void updateImageFiles();
     void readCameraParams();

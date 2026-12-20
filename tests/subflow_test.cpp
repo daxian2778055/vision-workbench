@@ -37,6 +37,7 @@ private slots:
     void testLoopDrivenReferencesInsideConditionalSubFlow();
     void testLoopPassesThroughWithoutImage();
     void testFailedControlNodeDoesNotDriveDownstream();
+    void testCallerStateTracksFailureAndSuccess();
     void testFailedControlNodeLocalExecutionStopsDownstream();
     void testLocalExecutionCollectsSubFlowDefinitions();
     void testIncrementalExecutionInsideSubFlowUsesInternalTopology();
@@ -599,6 +600,45 @@ void SubFlowTest::testLoopPassesThroughWithoutImage()
         QCOMPARE(r.runCounts.value(body->fullName()), 2);
         QVERIFY(r.lastByNode.value(loop->fullName()));
     }
+}
+
+void SubFlowTest::testCallerStateTracksFailureAndSuccess()
+{
+    // 子流程调用点自定义 process() 不经过基类数据清场：
+    // 失败轮必须写 moduleStatus=false + 具体 lastError 并清输出；
+    // 同名子流程随后定义成功后必须恢复绿灯并清掉旧原因，结果正常传播。
+    FlowScene scene;
+    NodeBase *gen = addFormula(&scene, QStringLiteral("9"), QPointF(0, 0));
+    NodeBase *caller = addCaller(&scene, QStringLiteral("稍后定义"), QPointF(220, 0));
+    QVERIFY(gen && caller);
+    connectNodes(&scene, gen, caller);
+
+    // ① 未定义子流程：调用点判红、写原因、无输出（此时场景里只有主图两节点）
+    const RoundResult failRound = runOneRound(&scene, false);
+    QVERIFY2(!failRound.errors.isEmpty(), "未定义子流程必须报错");
+    QVERIFY2(!failRound.lastByNode.value(caller->fullName(), true), "调用点必须判失败");
+    QVERIFY2(!caller->getParam(QStringLiteral("moduleStatus")).toBool(),
+             "失败调用点必须 moduleStatus=false");
+    const QString failReason = caller->getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(failReason.contains(QStringLiteral("未定义")), qPrintable(failReason));
+    QVERIFY2(!caller->getOutputData(0), "失败调用点不得残留输出");
+
+    // ② 定义同名子流程后再次执行：恢复绿灯并清原因，结果 (9+1)*2=20 传播到输出
+    NodeBase *m1 = addFormula(&scene, QStringLiteral("p0 + 1"), QPointF(0, 220));
+    NodeBase *m2 = addFormula(&scene, QStringLiteral("p0 * 2"), QPointF(220, 220));
+    QVERIFY(m1 && m2);
+    QVERIFY(scene.createConnection(m1->outputPorts().first(), m2->inputPorts().first(), true));
+    selectOnly(&scene, { m1, m2 });
+    QString err;
+    QVERIFY2(scene.defineSubFlowFromSelection(QStringLiteral("稍后定义"), &err), qPrintable(err));
+    const RoundResult okRound = runOneRound(&scene, false);
+    QVERIFY2(okRound.errors.isEmpty(), qPrintable(okRound.errors.join(QStringLiteral("\n"))));
+    QVERIFY2(okRound.lastByNode.value(caller->fullName(), false), "有效子流程调用应成功");
+    QVERIFY2(caller->getParam(QStringLiteral("moduleStatus")).toBool(),
+             "失败后成功必须恢复 moduleStatus=true");
+    QVERIFY2(caller->getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             qPrintable(caller->getParam(QStringLiteral("lastError")).toString()));
+    QVERIFY2(qAbs(readOutNumber(caller) - 20.0) < 1e-9, "子流程结果应传播为 (9+1)*2=20");
 }
 
 void SubFlowTest::testFailedControlNodeDoesNotDriveDownstream()

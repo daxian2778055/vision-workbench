@@ -43,14 +43,29 @@ bool SubFlowNode::invoke()
 
 bool SubFlowNode::process()
 {
-    return invoke();
+    // 自定义 process() 不经过基类数据/图像清场：轮首作废上一轮原因，按本轮调用结果写状态。
+    invalidateRoundReasonFields();
+    const bool ok = invoke();
+    if (ok) {
+        m_params[QStringLiteral("moduleStatus")] = true;
+        m_params.remove(QStringLiteral("lastError"));
+    } else {
+        m_params[QStringLiteral("moduleStatus")] = false;
+        if (m_params.value(QStringLiteral("lastError")).toString().trimmed().isEmpty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("子流程执行失败（详见执行错误日志）");
+        }
+        // 失败轮不得残留上一轮/半成品输出。
+        setOutputData(0, QSharedPointer<DataObject>());
+    }
+    return ok;
 }
 
 void SubFlowNode::run(bool /*autoSwitch*/)
 {
     // 生产执行走 execute() → process()（有布尔返回值）；
-    // run() 仅服务节点自检（无执行器空转），不重复触发真实调用。
-    invoke();
+    // run() 仅服务节点自检/调试，复用 process() 保证状态与原因口径一致。
+    process();
 }
 
 QWidget *SubFlowNode::createParamPanel()

@@ -154,6 +154,7 @@ private slots:
     void roundStorageFailureSpillsToDisk();
     void roundStorageAndSpillFailureIsReported();
     void corruptDatabaseFileIsRejectedAndSpilled();
+    void roundSinkCommitUnknownPersistsOnceAfterSpillAndReplay();
     void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
     void rejectedPlanDoesNotConsumeRunRoundId();
     void recordNodeDirectWriteUsesCurrentRoundIdentity();
@@ -761,6 +762,129 @@ void ReliabilityRegressionTest::corruptDatabaseFileIsRejectedAndSpilled()
         if (e.contains(QStringLiteral("已落到")))
             hasSpillError = true;
     QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::roundSinkCommitUnknownPersistsOnceAfterSpillAndReplay()
+{
+    // OP-022 故障窗口：存储端口实际已把本轮批次提交进库，但调用方收到失败（回执/提交结果未知）。
+    // 执行器必须仍落 JSONL 兜底并向用户报错；数据库里该轮只能有一份；重放同一 JSONL 必须幂等（新增 0 行）。
+    class CommitThenReportFailureSink final : public vfp::ports::IRoundInspectionSink {
+    public:
+        bool flushRoundRecords(const vfp::domain::RoundResult &round, const QString &,
+                               const QList<InspectionRecord> &records, QString *detail) override
+        {
+            ++calls;
+            wroteOk = AppDatabase::instance()->saveInspectionResults(records);
+            lastRound = round;
+            lastRecords = records;
+            if (detail) {
+                *detail = wroteOk ? QStringLiteral("提交回执丢失（结果未知）")
+                                  : AppDatabase::instance()->lastDatabaseError();
+            }
+            return false;   // 无论真实写入是否成功，调用方只收到失败
+        }
+        int calls = 0;
+        bool wroteOk = false;
+        vfp::domain::RoundResult lastRound;
+        QList<InspectionRecord> lastRecords;
+    } sink;
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("commit-unknown-round"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+
+    const QString dbPath = AppDatabase::instance()->databasePath();
+    QVERIFY(!dbPath.isEmpty());
+    const QString spill = FlowExecutor::spillFilePath(dbPath);
+    QFile::remove(spill);
+    QFile::remove(spill + QStringLiteral(".1"));
+
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(sink.calls, 1);
+    QVERIFY2(sink.wroteOk, qPrintable(AppDatabase::instance()->lastDatabaseError()));
+    const QString runId = sink.lastRound.runId;
+    const quint64 roundId = sink.lastRound.roundId;
+    QVERIFY(!runId.isEmpty());
+    QVERIFY(roundId > 0);
+    const int batchSize = sink.lastRecords.size();
+    QVERIFY2(batchSize >= 2, "轮末批次至少包含节点记录与整轮汇总");
+    QSet<QString> expectedIds;
+    for (const InspectionRecord &record : sink.lastRecords) {
+        QVERIFY2(!record.recordId.isEmpty(), "轮末批次记录必须携带 recordId");
+        QCOMPARE(record.runId, runId);
+        QCOMPARE(record.roundId, roundId);
+        expectedIds.insert(record.recordId);
+    }
+    QCOMPARE(expectedIds.size(), batchSize);
+
+    // ① 首次写入实际已提交：库里恰好一份且 recordId 完整
+    auto *db = AppDatabase::instance();
+    const QList<InspectionRecord> rowsBefore = db->queryRoundResults(runId, roundId);
+    QCOMPARE(rowsBefore.size(), batchSize);
+    QSet<QString> storedIds;
+    bool hasSummaryRow = false;
+    for (const InspectionRecord &row : rowsBefore) {
+        storedIds.insert(row.recordId);
+        if (row.nodeName == kRoundSummaryNodeName)
+            hasSummaryRow = true;
+    }
+    QCOMPARE(storedIds, expectedIds);
+    QVERIFY(hasSummaryRow);
+
+    // ② 调用方收到失败：执行器仍必须落 JSONL 兜底并给出包含 detail 的错误
+    QVERIFY2(QFile::exists(spill), qPrintable(spill));
+    {
+        QFile spillFile(spill);
+        QVERIFY(spillFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        int lines = 0;
+        while (!spillFile.atEnd()) {
+            if (!spillFile.readLine().trimmed().isEmpty())
+                ++lines;
+        }
+        QCOMPARE(lines, batchSize);
+    }
+    bool hasSpillError = false;
+    for (const QString &message : errors) {
+        if (message.contains(QStringLiteral("已落到"))
+            && message.contains(QStringLiteral("提交回执丢失"))) {
+            hasSpillError = true;
+        }
+    }
+    QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+
+    // ③ 重放同一 JSONL：按 recordId 全部识别为重复，导入 0、拒绝 0、总行数不变
+    int imported = -1;
+    int rejected = -1;
+    QString replayError;
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, 0);
+    QCOMPARE(rejected, 0);
+    const QList<InspectionRecord> rowsAfter = db->queryRoundResults(runId, roundId);
+    QCOMPARE(rowsAfter.size(), batchSize);
+    QSet<QString> afterIds;
+    for (const InspectionRecord &row : rowsAfter)
+        afterIds.insert(row.recordId);
+    QCOMPARE(afterIds, expectedIds);
+
+    QFile::remove(spill);
+    ex->setInspectionSink(nullptr);
     ex->setFlowScene(nullptr);
 }
 

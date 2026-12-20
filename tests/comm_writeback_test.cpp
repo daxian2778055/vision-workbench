@@ -51,6 +51,7 @@
 #include "PlcCommNode.h"
 #include "NodeBase.h"
 #include "ReceiveDataNode.h"
+#include "SendDataNode.h"
 #include "NodeTemplateStore.h"
 #include "RecipeManager.h"
 #include "NodeRegistry.h"
@@ -130,6 +131,7 @@ private slots:
     void testSendDataReachesSimulatedPlc();
     void testPipelineWritebackWithSuffix();
     void testWritebackFailureIsReported();
+    void sendDataStateContractTracksOutcome();
     void testModbusRegisterWritebackAndRawSendGuard();
     void testModbusCoilWriteback();   // P0-4 切片①：线圈（数字 IO 协议基础）端到端回环
     void testPlcDataTriggersFlowAndWritesBack();
@@ -395,6 +397,10 @@ void CommWritebackTest::testWritebackFailureIsReported()
     QVERIFY2(finished, "流程未在 10 秒内结束");
 
     QVERIFY2(!send->executionSuccess(), "设备不存在时回写必须报告失败，不能静默算成功");
+    QVERIFY2(!send->getParam(QStringLiteral("moduleStatus")).toBool(),
+             "设备不存在时回写必须判红 moduleStatus=false");
+    QVERIFY2(!send->getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
+             "设备不存在时回写必须留下可展示原因");
 }
 
 namespace {
@@ -414,6 +420,83 @@ struct DeviceCleanup {
     }
 };
 }   // namespace
+
+void CommWritebackTest::sendDataStateContractTracksOutcome()
+{
+    // 发送数据自定义 process()/run() 不经过基类轮首/失败清场：
+    // 每类失败必须写 moduleStatus=false + 具体 lastError；失败后成功必须恢复绿灯并清原因。
+    SendDataNode node;
+    node.init();
+    node.setParam(QStringLiteral("sendText"), QStringLiteral("STATUS_CHECK"));
+
+    // ① 未绑定通信设备
+    QVERIFY2(!node.execute(), "未绑定设备应失败");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "未绑定设备必须 moduleStatus=false");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("未绑定")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+    // ② 无待发送数据（输入为空且 sendText 为空）
+    node.setParam(QStringLiteral("deviceName"), QStringLiteral("NO_SUCH_DEVICE_STATE"));
+    node.setParam(QStringLiteral("sendText"), QString());
+    QVERIFY2(!node.execute(), "无待发送数据应失败");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "无数据必须 moduleStatus=false");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("无待发送数据")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+    // ③ 设备存在但未连接/设备不存在；再用本机回环 TCP 验证失败→成功恢复
+    QTcpServer server;
+    QByteArray received;
+    startSimulatedPlc(server, received);
+    QVERIFY2(server.isListening(), qPrintable(server.errorString()));
+
+    auto *cm = CommunicationManager::instance();
+    DeviceCleanup cleanup{ { QStringLiteral("SIM_SEND_STATE") } };
+    QVERIFY2(cm->addDevice(QStringLiteral("SIM_SEND_STATE"), QStringLiteral("TCP"),
+                           tcpClientConfig(server.serverPort())),
+             "addDevice(SIM_SEND_STATE) 失败");
+    QVERIFY2(cm->openDevice(QStringLiteral("SIM_SEND_STATE")), "连接本机回环服务失败");
+    QTRY_VERIFY_WITH_TIMEOUT(cm->deviceNode(QStringLiteral("SIM_SEND_STATE")) != nullptr
+                                 && cm->deviceNode(QStringLiteral("SIM_SEND_STATE"))->isConnected(),
+                             3000);
+
+    node.setParam(QStringLiteral("deviceName"), QStringLiteral("NO_SUCH_DEVICE_STATE"));
+    node.setParam(QStringLiteral("sendText"), QStringLiteral("OK,STATE1"));
+    QVERIFY2(!node.execute(), "设备不存在应失败");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "设备不存在必须判红");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("设备不存在")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+    // execute 路径失败→成功：恢复绿灯并清原因
+    node.setParam(QStringLiteral("deviceName"), QStringLiteral("SIM_SEND_STATE"));
+    QVERIFY2(node.execute(), "绑定已连接设备后 execute 应成功");
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "失败后 execute 成功必须恢复 moduleStatus=true");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QTRY_VERIFY_WITH_TIMEOUT(received.contains("OK,STATE1"), 3000);
+    QVERIFY2(received.endsWith("\r\n"), "发送内容应追加默认行尾后缀");
+
+    // 直接 run(false) 失败：同样判红写原因
+    node.setParam(QStringLiteral("deviceName"), QStringLiteral("NO_SUCH_DEVICE_STATE"));
+    node.run(false);
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "直接 run 失败必须判红");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("设备不存在")),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+
+    // 直接 run(false) 失败→成功：恢复绿灯并清原因、真实发出第二笔
+    node.setParam(QStringLiteral("deviceName"), QStringLiteral("SIM_SEND_STATE"));
+    node.setParam(QStringLiteral("sendText"), QStringLiteral("OK,STATE2"));
+    node.run(false);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "直接 run 失败后成功必须恢复 moduleStatus=true");
+    QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QTRY_VERIFY_WITH_TIMEOUT(received.contains("OK,STATE2"), 3000);
+
+    QVERIFY(cm->closeDevice(QStringLiteral("SIM_SEND_STATE")));
+    QVERIFY(cm->removeDevice(QStringLiteral("SIM_SEND_STATE")));
+}
 
 void CommWritebackTest::testModbusRegisterWritebackAndRawSendGuard()
 {
