@@ -67,6 +67,7 @@ private slots:
     // U-218 写侧同族腿
     void testFailedSaveRestoresAnchorAndReadonly();        // r12 P2-10：保存失败不带走锚与只读守卫；导出全链不动锚
     void testLockedSavePreservesOriginalProject();         // OP-081：目标被占用时保存失败不得截断既有方案
+    void testLockedExportPreservesExistingEnvelope();      // OP-081：目标被占用时导出失败不得损坏既有信封
     // U-219 钉位缺口②（U-216 拍板维持：内存入口不闸）
     void testApplyProjectJsonStaysUngated();               // 边界钉形：内存应用入口不叫确认器、也无锚
     void testGlobalSnapshotRollback();                     // P9：失败事务后全局配置整组复原
@@ -718,6 +719,62 @@ void ProjectPathsTest::testLockedSavePreservesOriginalProject()
     QVERIFY(updatedBytes.contains("LOCKED-NEW-VALUE"));
     QJsonDocument updatedDoc = QJsonDocument::fromJson(updatedBytes);
     QVERIFY2(updatedDoc.isObject(), "重存后的方案不是合法 JSON");
+    ProjectPaths::setCurrentSchemeFilePath(QString());
+#else
+    QSKIP("独占文件占用故障注入仅在 Windows 运行");
+#endif
+}
+
+void ProjectPathsTest::testLockedExportPreservesExistingEnvelope()
+{
+    // OP-081：既有加密/只读方案包被占用时，再次导出必须失败且原信封字节不变、
+    // 导出动作不改锚；解除占用后同路径导出恢复可用。
+#ifdef Q_OS_WIN
+    ProjectPaths::setCurrentSchemeFilePath(QString());
+    ProjectManager writer;
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(100, 100),
+                                      QStringLiteral("锁定导出载荷"));
+    QVERIFY2(node != nullptr, "工厂没给输出节点，本腿失去前提");
+    const QList<FlowScene *> scenes{ &scene };
+    const QString path = m_tmp.filePath(QStringLiteral("locked-export.vfp"));
+    QVERIFY2(writer.exportEncryptedProject(path, scenes, QStringLiteral("pw"), true),
+             "首次导出必须成功");
+    QVERIFY2(ProjectManager::fileNeedsPassphrase(path), "导出件应为加密信封");
+    const QByteArray originalBytes = [&path]() {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }();
+    QVERIFY(!originalBytes.isEmpty());
+
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("EXPORT-NEW-VALUE"));
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法独占打开既有信封以注入导出失败");
+    const bool exportedWhileLocked =
+        writer.exportEncryptedProject(path, scenes, QStringLiteral("pw2"), true);
+    CloseHandle(lock);
+
+    QVERIFY2(!exportedWhileLocked, "既有信封被占用时导出必须失败，不能假成功");
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), originalBytes);   // 失败导出不得截断/改写既有信封
+    }
+    QCOMPARE(ProjectPaths::currentSchemeFilePath(), QString());
+
+    QVERIFY2(writer.exportEncryptedProject(path, scenes, QStringLiteral("pw2"), true),
+             "解除占用后导出仍失败");
+    QFile after(path);
+    QVERIFY(after.open(QIODevice::ReadOnly));
+    const QByteArray updatedBytes = after.readAll();
+    QVERIFY(updatedBytes != originalBytes);
+    QCOMPARE(ProjectPaths::currentSchemeFilePath(), QString());
+    ProjectManager loader;
+    QList<FlowScene *> opened;
+    QVERIFY2(loader.loadProject(path, opened, QStringLiteral("pw2")), "重导出的信封应可用新口令载入");
+    qDeleteAll(opened);
     ProjectPaths::setCurrentSchemeFilePath(QString());
 #else
     QSKIP("独占文件占用故障注入仅在 Windows 运行");

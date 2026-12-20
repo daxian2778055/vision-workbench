@@ -1,6 +1,7 @@
 #include "NodeTemplateStore.h"
 
 #include "NodeBase.h"
+#include "SessionManager.h"
 
 #include <QDir>
 #include <QFile>
@@ -18,6 +19,13 @@ QString &storageOverride()
 {
     static QString path;
     return path;
+}
+
+/// OP-083：模板库是 AppData 下的独立配置文件（不经方案保存闸），
+/// 必须与配方库一样直接过写操作闸，堵住只读/出厂口令态下的替代写入入口。
+bool templateWriteAllowed()
+{
+    return SessionManager::instance()->writeGateRefusal().isEmpty();
 }
 
 /// 模板记录里的字段名（集中定义，读写两侧不会写错）
@@ -109,6 +117,10 @@ QJsonObject NodeTemplateStore::record(const QString &name) const
 
 bool NodeTemplateStore::saveFromNode(const QString &name, NodeBase *node, QString *error)
 {
+    if (!templateWriteAllowed()) {
+        if (error) *error = QStringLiteral("当前为只读/写保护状态，禁止保存算子模板");
+        return false;
+    }
     const QString key = name.trimmed();
     if (key.isEmpty()) {
         if (error) *error = QStringLiteral("模板名不能为空");
@@ -147,6 +159,8 @@ bool NodeTemplateStore::saveFromNode(const QString &name, NodeBase *node, QStrin
 
 bool NodeTemplateStore::remove(const QString &name)
 {
+    if (!templateWriteAllowed())
+        return false;
     load();
     // 注意：QJsonObject::remove 返回 void（不像 QHash 返回删除个数），
     // 所以"是否存在"必须自己先判断。

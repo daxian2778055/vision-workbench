@@ -63,7 +63,7 @@ private:
     RecipeManager &operator=(const RecipeManager &) = delete;
 
     void loadFromStorage();
-    void saveToStorage();
+    bool saveToStorage();
     QString storagePath() const;
 
     QMap<QString, Recipe> m_recipes;

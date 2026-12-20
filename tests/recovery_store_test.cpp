@@ -50,6 +50,7 @@ private slots:
     void testClearIsIdempotent();
     void testWriteFailureReported();
     void testLockedRecoveryIsKeptNotCorrupt();
+    void testClearAndExportFailurePreserveExistingFiles();
     void testSerializationIsDeterministic();
 };
 
@@ -466,6 +467,82 @@ void RecoveryStoreTest::testLockedRecoveryIsKeptNotCorrupt()
     QVERIFY(!corrupt.readable);
     QVERIFY2(!corrupt.openFailed, "内容损坏不是打开失败，不得被误分类");
     qDeleteAll(scenes);
+}
+
+void RecoveryStoreTest::testClearAndExportFailurePreserveExistingFiles()
+{
+    // OP-081：恢复文件的清理与导出同样要守住失败语义：
+    // 恢复文件被占用时 clearRecovery 必须报 false 且文件原样保留；
+    // restore-tmp 被占用时 exportForLoad 必须失败且既有临时件不被改写。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    RecoveryStore store(tmp.path());
+    ProjectManager pm;
+    QList<FlowScene *> scenes = makeScenes();
+    const QJsonObject json = pm.buildProjectJson(scenes);
+    qDeleteAll(scenes);
+
+    const QString recoveryPath = QDir(tmp.path()).filePath(RecoveryStore::recoveryFileName());
+    const QString restorePath = QDir(tmp.path()).filePath(RecoveryStore::restoreFileName());
+    const QDateTime when = QDateTime::fromString(QStringLiteral("2026-12-20T09:00:00"),
+                                                Qt::ISODate);
+    QVERIFY(store.saveRecovery(json, QStringLiteral("D:/recovery-src.vfp"), when));
+    QString exported;
+    QVERIFY(store.exportForLoad(&exported));
+    QCOMPARE(exported, restorePath);
+    QByteArray restoreBefore;
+    {
+        QFile f(restorePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        restoreBefore = f.readAll();
+        QVERIFY(!restoreBefore.isEmpty());
+    }
+    QByteArray recoveryBefore;
+    {
+        QFile f(recoveryPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        recoveryBefore = f.readAll();
+        QVERIFY(!recoveryBefore.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    auto lockExclusive = [](const QString &path) {
+        return CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+                           GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    };
+    // 锁住 restore-tmp：导出必须失败且既有临时件字节不变。
+    HANDLE restoreLock = lockExclusive(restorePath);
+    QVERIFY2(restoreLock != INVALID_HANDLE_VALUE, "无法锁定 restore-tmp 注入导出失败");
+    QString failedExport;
+    QVERIFY2(!store.exportForLoad(&failedExport), "restore-tmp 被占用时导出必须失败");
+    QVERIFY(failedExport.isEmpty());
+    CloseHandle(restoreLock);
+    {
+        QFile f(restorePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), restoreBefore);
+    }
+
+    // 锁住恢复文件：clearRecovery 必须返回 false 且恢复文件原样保留。
+    HANDLE recoveryLock = lockExclusive(recoveryPath);
+    QVERIFY2(recoveryLock != INVALID_HANDLE_VALUE, "无法锁定恢复文件注入清理失败");
+    QVERIFY2(!store.clearRecovery(), "恢复文件被占用时清除必须返回 false，不能假报已清除");
+    QVERIFY(QFile::exists(recoveryPath));
+    CloseHandle(recoveryLock);
+    {
+        QFile f(recoveryPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), recoveryBefore);
+    }
+#else
+    Q_UNUSED(restoreBefore);
+    Q_UNUSED(recoveryBefore);
+#endif
+
+    // 解除占用后清理恢复成功。
+    QVERIFY(store.clearRecovery());
+    QVERIFY(!QFile::exists(recoveryPath));
 }
 
 void RecoveryStoreTest::testSerializationIsDeterministic()

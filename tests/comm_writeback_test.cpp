@@ -35,6 +35,7 @@
 #include <QGroupBox>
 #include <QFileInfo>
 #include <QFile>
+#include <QDir>
 #include <QModbusReply>
 #include <QCoreApplication>
 #include "SessionManager.h"
@@ -147,8 +148,12 @@ private slots:
     void testStringTriggerStartsFlow();
     void testEnabledSendEventsFireOnRoundEnd();
     void testNodeTemplateRoundTrip();
+    void testNodeTemplateMutationsRefusedWhileWritesBlocked();
+    void testNodeTemplateLockedStoragePreservesExistingTemplates();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
+    void testRecipeStorageWriteFailureIsReportedAndRollsBack();
+    void testRecipeExportFailurePreservesExistingFile();
     void testRoiParamRoundTrip();
     void testRecipeTypeMismatchSkipped();
     // 对标 VM 4.4 通讯增强
@@ -1073,6 +1078,218 @@ void CommWritebackTest::testNodeTemplateRoundTrip()
     QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("T1")));
     QVERIFY(!NodeTemplateStore::instance().contains(QStringLiteral("T1")));
     NodeTemplateStore::instance().setStorageFilePathOverride(QString());
+}
+
+void CommWritebackTest::testNodeTemplateMutationsRefusedWhileWritesBlocked()
+{
+    // OP-083：算子模板库落在 AppData 独立文件，保存/删除此前绕过写操作闸。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    NodeTemplateStore::setStorageFilePathOverride(tmp.filePath(QStringLiteral("node_templates.json")));
+    auto *session = SessionManager::instance();
+    session->setWritesBlocked(false);
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(10, 10),
+                                      QStringLiteral("模板闸门算子"));
+    QVERIFY2(node != nullptr, "无法创建算子");
+    QString error;
+    QVERIFY2(NodeTemplateStore::instance().saveFromNode(QStringLiteral("GateTemplate"), node, &error),
+             qPrintable(error));
+    QByteArray fileBefore;
+    {
+        QFile f(NodeTemplateStore::storageFilePath());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        fileBefore = f.readAll();
+        QVERIFY(!fileBefore.isEmpty());
+    }
+
+    session->setWritesBlocked(true);
+    QString blockedError;
+    QVERIFY2(!NodeTemplateStore::instance().saveFromNode(QStringLiteral("BlockedTemplate"), node,
+                                                         &blockedError),
+             "写闸下仍能保存算子模板");
+    QVERIFY(!blockedError.isEmpty());
+    QVERIFY2(!NodeTemplateStore::instance().remove(QStringLiteral("GateTemplate")),
+             "写闸下仍能删除算子模板");
+    QCOMPARE(NodeTemplateStore::instance().names(), QStringList{ QStringLiteral("GateTemplate") });
+    {
+        QFile f(NodeTemplateStore::storageFilePath());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), fileBefore);
+    }
+
+    // 解除写闸后同一入口恢复可用，证明拒绝来自写操作闸。
+    session->setWritesBlocked(false);
+    QVERIFY2(NodeTemplateStore::instance().remove(QStringLiteral("GateTemplate")),
+             "解闸后删除模板仍失败");
+    QVERIFY(!NodeTemplateStore::instance().contains(QStringLiteral("GateTemplate")));
+    NodeTemplateStore::setStorageFilePathOverride(QString());
+}
+
+void CommWritebackTest::testRecipeStorageWriteFailureIsReportedAndRollsBack()
+{
+    // OP-081/OP-072：配方落盘失败（存储路径被目录占住等）不得假报成功，
+    // 也不能留下“内存已改、磁盘没改”的分叉；改名不得静默覆盖同名配方。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString storagePath = tmp.filePath(QStringLiteral("recipes.json"));
+    RecipeManager::setStoragePathOverride(storagePath);
+    auto *rm = RecipeManager::instance();
+    auto *session = SessionManager::instance();
+    session->setWritesBlocked(false);
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(10, 10),
+                                      QStringLiteral("配方落盘算子"));
+    QVERIFY(node != nullptr);
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("PERSIST-A"));
+    QVERIFY(rm->saveRecipe(QStringLiteral("PersistA"), QString(), &scene));
+    QVERIFY(rm->saveRecipe(QStringLiteral("PersistB"), QString(), &scene));
+
+    // 用同名目录占住存储路径，令后续 QSaveFile 打开真实失败。
+    QVERIFY(QFile::remove(storagePath));
+    QVERIFY(QDir().mkdir(storagePath));
+
+    QVERIFY2(!rm->saveRecipe(QStringLiteral("BlockedSave"), QString(), &scene),
+             "存储路径不可写时保存配方却报成功");
+    QVERIFY2(!rm->recipeNames().contains(QStringLiteral("BlockedSave")),
+             "保存落盘失败后内存残留新配方（内存与磁盘分叉）");
+    QVERIFY2(!rm->renameRecipe(QStringLiteral("PersistA"), QStringLiteral("BlockedRename")),
+             "存储路径不可写时改名却报成功");
+    QVERIFY2(rm->recipeNames().contains(QStringLiteral("PersistA"))
+                 && !rm->recipeNames().contains(QStringLiteral("BlockedRename")),
+             "改名落盘失败后内存名字未回滚");
+    QVERIFY2(!rm->deleteRecipe(QStringLiteral("PersistA")),
+             "存储路径不可写时删除却报成功");
+    QVERIFY2(rm->recipeNames().contains(QStringLiteral("PersistA")),
+             "删除落盘失败后内存配方未回滚");
+
+    // 解除占位：同名改名仍须拒绝覆盖，正常改名/删除恢复可用且真实落盘。
+    QVERIFY(QDir().rmdir(storagePath));
+    QVERIFY2(!rm->renameRecipe(QStringLiteral("PersistA"), QStringLiteral("PersistB")),
+             "改名到已存在配方名必须拒绝，不能静默覆盖");
+    QCOMPARE(rm->recipeNames().size(), 2);
+    QVERIFY2(rm->renameRecipe(QStringLiteral("PersistA"), QStringLiteral("PersistOk")),
+             "解除占位后改名仍失败");
+    {
+        QFile f(storagePath);
+        QVERIFY(f.exists());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray payload = f.readAll();
+        QVERIFY(payload.contains("PersistOk"));
+        QVERIFY(!payload.contains("PersistA"));
+    }
+    QVERIFY(rm->deleteRecipe(QStringLiteral("PersistOk")));
+    QVERIFY(rm->deleteRecipe(QStringLiteral("PersistB")));
+    RecipeManager::setStoragePathOverride(QString());
+}
+
+void CommWritebackTest::testNodeTemplateLockedStoragePreservesExistingTemplates()
+{
+    // OP-081：既有模板文件被外部进程占用时，模板保存/删除必须失败并报原因，
+    // 且既有模板文件字节不变；解除占用后恢复可用。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString storagePath = tmp.filePath(QStringLiteral("node_templates.json"));
+    NodeTemplateStore::setStorageFilePathOverride(storagePath);
+    SessionManager::instance()->setWritesBlocked(false);
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(10, 10),
+                                      QStringLiteral("模板落盘算子"));
+    QVERIFY(node != nullptr);
+    QString error;
+    QVERIFY2(NodeTemplateStore::instance().saveFromNode(QStringLiteral("KeepTemplate"), node, &error),
+             qPrintable(error));
+    QByteArray before;
+    {
+        QFile f(storagePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(storagePath).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定模板文件注入保存失败");
+    QString saveError;
+    QVERIFY2(!NodeTemplateStore::instance().saveFromNode(QStringLiteral("NewTemplate"), node,
+                                                         &saveError),
+             "模板文件被占用时保存必须失败");
+    QVERIFY(!saveError.isEmpty());
+    QVERIFY2(!NodeTemplateStore::instance().remove(QStringLiteral("KeepTemplate")),
+             "模板文件被占用时删除必须失败");
+    CloseHandle(lock);
+    {
+        QFile f(storagePath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+#endif
+    QCOMPARE(NodeTemplateStore::instance().names(), QStringList{ QStringLiteral("KeepTemplate") });
+    QVERIFY2(NodeTemplateStore::instance().saveFromNode(QStringLiteral("NewTemplate"), node, &error),
+             qPrintable(error));
+    QVERIFY(NodeTemplateStore::instance().contains(QStringLiteral("NewTemplate")));
+    QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("KeepTemplate")));
+    QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("NewTemplate")));
+    NodeTemplateStore::setStorageFilePathOverride(QString());
+}
+
+void CommWritebackTest::testRecipeExportFailurePreservesExistingFile()
+{
+    // OP-081：既有配方导出件被外部进程占用时，再次导出必须失败且原文件字节不变；
+    // 解除占用后导出恢复可用并能带出新内容。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    RecipeManager::setStoragePathOverride(tmp.filePath(QStringLiteral("recipes.json")));
+    auto *rm = RecipeManager::instance();
+    SessionManager::instance()->setWritesBlocked(false);
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(10, 10),
+                                      QStringLiteral("配方导出算子"));
+    QVERIFY(node != nullptr);
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("EXPORT-V1"));
+    QVERIFY(rm->saveRecipe(QStringLiteral("ExportRecipe"), QString(), &scene));
+    const QString exportPath = tmp.filePath(QStringLiteral("recipe-export.json"));
+    QVERIFY(rm->exportRecipe(QStringLiteral("ExportRecipe"), exportPath));
+    QByteArray before;
+    {
+        QFile f(exportPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(exportPath).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定既有导出件注入导出失败");
+    QVERIFY2(!rm->exportRecipe(QStringLiteral("ExportRecipe"), exportPath),
+             "既有导出件被占用时导出必须失败，不能假成功");
+    CloseHandle(lock);
+    {
+        QFile f(exportPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+#endif
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("EXPORT-V2"));
+    QVERIFY(rm->saveRecipe(QStringLiteral("ExportRecipe"), QString(), &scene));
+    QVERIFY(rm->exportRecipe(QStringLiteral("ExportRecipe"), exportPath));
+    {
+        QFile f(exportPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray after = f.readAll();
+        QVERIFY(after != before);
+        QVERIFY(after.contains("EXPORT-V2"));
+    }
+    QVERIFY(rm->deleteRecipe(QStringLiteral("ExportRecipe")));
+    RecipeManager::setStoragePathOverride(QString());
 }
 
 void CommWritebackTest::testRecipeSaveAndLoad()

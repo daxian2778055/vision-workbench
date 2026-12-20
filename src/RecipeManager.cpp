@@ -105,14 +105,14 @@ void RecipeManager::loadFromStorage()
     VFP_DEBUG << "Loaded" << m_recipes.size() << "recipes from storage";
 }
 
-void RecipeManager::saveToStorage()
+bool RecipeManager::saveToStorage()
 {
     QString path = storagePath();
     // 原子写（QSaveFile）：配方库是共享单文件，写坏即全部配方丢失
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
         VFP_DEBUG << "Failed to write recipe storage:" << path;
-        return;
+        return false;
     }
 
     QJsonObject root;
@@ -137,10 +137,16 @@ void RecipeManager::saveToStorage()
 
     root[QStringLiteral("recipes")] = recipes;
     const QByteArray payload = QJsonDocument(root).toJson();
-    if (file.write(payload) != payload.size() || !file.commit()) {
+    if (file.write(payload) != payload.size()) {
         file.cancelWriting();
         VFP_DEBUG << "Failed to write recipe storage (incomplete):" << path;
+        return false;
     }
+    if (!file.commit()) {
+        VFP_DEBUG << "Failed to commit recipe storage:" << path;
+        return false;
+    }
+    return true;
 }
 
 QStringList RecipeManager::recipeNames() const
@@ -223,8 +229,16 @@ bool RecipeManager::saveRecipe(const QString &name, const QString &description, 
         r.parameters[legacy + QStringLiteral("_type")] = node->fullName();
     }
 
+    // OP-081/OP-072：落盘失败不得假报成功，也不能留下“内存已改、磁盘没改”的分叉。
+    const bool hadOld = m_recipes.contains(name);
+    const Recipe old = hadOld ? m_recipes.value(name) : Recipe();
     m_recipes[name] = r;
-    saveToStorage();
+    if (!saveToStorage()) {
+        if (hadOld) m_recipes[name] = old;
+        else m_recipes.remove(name);
+        VFP_DEBUG << "保存配方落盘失败，已回滚内存变更:" << name;
+        return false;
+    }
     emit recipeListChanged();
     return true;
 }
@@ -305,8 +319,12 @@ bool RecipeManager::deleteRecipe(const QString &name)
 {
     if (!recipeWriteAllowed()) return false;
     if (!m_recipes.contains(name)) return false;
-    m_recipes.remove(name);
-    saveToStorage();
+    const Recipe removed = m_recipes.take(name);
+    if (!saveToStorage()) {
+        m_recipes[name] = removed;
+        VFP_DEBUG << "删除配方落盘失败，已回滚内存变更:" << name;
+        return false;
+    }
     emit recipeListChanged();
     return true;
 }
@@ -317,11 +335,18 @@ bool RecipeManager::renameRecipe(const QString &oldName, const QString &newName)
     if (!recipeWriteAllowed()) return false;
     if (!m_recipes.contains(oldName) || newName.isEmpty()) return false;
     if (oldName == newName) return true;
+    if (m_recipes.contains(newName)) return false;   // 不静默覆盖已有同名配方
 
     Recipe r = m_recipes.take(oldName);
     r.name = newName;
     m_recipes[newName] = r;
-    saveToStorage();
+    if (!saveToStorage()) {
+        m_recipes.remove(newName);
+        r.name = oldName;
+        m_recipes[oldName] = r;
+        VFP_DEBUG << "改名配方落盘失败，已回滚内存变更:" << oldName << "->" << newName;
+        return false;
+    }
     emit recipeListChanged();
     return true;
 }
@@ -381,8 +406,15 @@ bool RecipeManager::importRecipe(const QString &filePath)
         r.parameters[it.key()] = it.value().toVariant();
     }
 
+    const bool hadOld = m_recipes.contains(name);
+    const Recipe old = hadOld ? m_recipes.value(name) : Recipe();
     m_recipes[name] = r;
-    saveToStorage();
+    if (!saveToStorage()) {
+        if (hadOld) m_recipes[name] = old;
+        else m_recipes.remove(name);
+        VFP_DEBUG << "导入配方落盘失败，已回滚内存变更:" << name;
+        return false;
+    }
     emit recipeListChanged();
     return true;
 }
