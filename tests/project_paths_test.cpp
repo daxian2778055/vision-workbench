@@ -16,6 +16,7 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QCoreApplication>
+#include "SessionManager.h"
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -68,6 +69,7 @@ private slots:
     void testFailedSaveRestoresAnchorAndReadonly();        // r12 P2-10：保存失败不带走锚与只读守卫；导出全链不动锚
     void testLockedSavePreservesOriginalProject();         // OP-081：目标被占用时保存失败不得截断既有方案
     void testLockedExportPreservesExistingEnvelope();      // OP-081：目标被占用时导出失败不得损坏既有信封
+    void testOperatorRoleRefusesSaveAndExport();           // OP-083：已登录 Operator 无方案编辑权
     // U-219 钉位缺口②（U-216 拍板维持：内存入口不闸）
     void testApplyProjectJsonStaysUngated();               // 边界钉形：内存应用入口不叫确认器、也无锚
     void testGlobalSnapshotRollback();                     // P9：失败事务后全局配置整组复原
@@ -779,6 +781,42 @@ void ProjectPathsTest::testLockedExportPreservesExistingEnvelope()
 #else
     QSKIP("独占文件占用故障注入仅在 Windows 运行");
 #endif
+}
+
+void ProjectPathsTest::testOperatorRoleRefusesSaveAndExport()
+{
+    // OP-083：已登录 Operator 无方案编辑权，直接调用保存/导出入口也须拒绝且不落盘；
+    // 此前只查写闸，Operator 登录且闸未开时仍可保存/导出方案。
+    ProjectPaths::setCurrentSchemeFilePath(QString());
+    ProjectManager writer;
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(100, 100),
+                                      QStringLiteral("角色闸门算子"));
+    QVERIFY2(node != nullptr, "工厂没给输出节点，本腿失去前提");
+    const QList<FlowScene *> scenes{ &scene };
+    const QString savePath = m_tmp.filePath(QStringLiteral("operator-save.vfp"));
+    const QString exportPath = m_tmp.filePath(QStringLiteral("operator-export.vfp"));
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+
+    QVERIFY2(!writer.saveProject(savePath, scenes), "Operator 角色仍能保存方案");
+    QVERIFY2(!writer.exportEncryptedProject(exportPath, scenes, QStringLiteral("pw"), true),
+             "Operator 角色仍能导出方案");
+    session->logout();
+
+    QVERIFY(!QFile::exists(savePath));
+    QVERIFY(!QFile::exists(exportPath));
+    QCOMPARE(ProjectPaths::currentSchemeFilePath(), QString());
+
+    // 解除角色限制（登出回到未登录夹具态）后同一入口恢复可用。
+    QVERIFY2(writer.saveProject(savePath, scenes), "登出后保存仍失败");
+    QVERIFY2(writer.exportEncryptedProject(exportPath, scenes, QStringLiteral("pw"), true),
+             "登出后导出仍失败");
+    QVERIFY(QFile::exists(savePath));
+    QVERIFY(QFile::exists(exportPath));
+    ProjectPaths::setCurrentSchemeFilePath(QString());
 }
 
 void ProjectPathsTest::testApplyProjectJsonStaysUngated()

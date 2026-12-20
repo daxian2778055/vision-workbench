@@ -25,7 +25,8 @@ QString &storageOverride()
 /// 必须与配方库一样直接过写操作闸，堵住只读/出厂口令态下的替代写入入口。
 bool templateWriteAllowed()
 {
-    return SessionManager::instance()->writeGateRefusal().isEmpty();
+    SessionManager *sm = SessionManager::instance();
+    return sm->writeGateRefusal().isEmpty() && (!sm->isLoggedIn() || sm->canEditScheme());
 }
 
 /// 模板记录里的字段名（集中定义，读写两侧不会写错）
@@ -91,7 +92,11 @@ bool NodeTemplateStore::save() const
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         return false;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(payload) != payload.size()) {
+        file.cancelWriting();
+        return false;
+    }
     return file.commit();
 }
 

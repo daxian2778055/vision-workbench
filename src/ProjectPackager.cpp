@@ -5,6 +5,7 @@
 #include "HalconNode.h"
 #include "ProjectPaths.h"
 #include "PathSafety.h"
+#include "SessionManager.h"
 #include "MvsImageSourceNode.h"   // AH6i：打包 MVS 多选图清单
 
 #include <QDir>
@@ -25,6 +26,17 @@ ProjectPackager::Result ProjectPackager::pack(const QList<FlowScene *> &scenes,
     QHash<QString, QString> copiedBySource;   // 源绝对路径 -> assets 相对路径（同源只复制一次）
     if (scenes.isEmpty() || !scenes.first()) {
         r.error = QStringLiteral("没有可用流程页");
+        return r;
+    }
+    // OP-083：打包会写 assets/ 并改写节点参数（配置变更），必须与方案保存同过写闸/角色判据；
+    // 在创建 assets 目录之前拒绝，避免只读态留下空目录或半套改动。
+    SessionManager *session = SessionManager::instance();
+    if (const QString refusal = session->writeGateRefusal(); !refusal.isEmpty()) {
+        r.error = refusal;
+        return r;
+    }
+    if (session->isLoggedIn() && !session->canEditScheme()) {
+        r.error = QStringLiteral("当前角色无方案编辑权限，禁止打包方案");
         return r;
     }
     const QFileInfo schemeInfo(schemeFilePath);

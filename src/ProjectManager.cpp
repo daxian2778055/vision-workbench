@@ -50,7 +50,14 @@ const QString kTypeIdKey = QStringLiteral("typeId");
 /// 所以唯一出处是 SessionManager::writeGateRefusal()，这里只留一层薄封装。
 QString writeGateRefusal()
 {
-    return SessionManager::instance()->writeGateRefusal();
+    SessionManager *sm = SessionManager::instance();
+    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty())
+        return refusal;
+    // OP-083：已登录 Operator/Viewer 无方案编辑权，方案保存/导出也必须 fail-closed；
+    // 菜单禁用只是提示，直接调用保存/导出入口不能绕过角色判据。
+    if (sm->isLoggedIn() && !sm->canEditScheme())
+        return QStringLiteral("当前角色无方案编辑权限，禁止保存/导出方案");
+    return QString();
 }
 }
 

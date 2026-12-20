@@ -7,6 +7,7 @@
 #include "ProjectPaths.h"
 #include "FlowScene.h"
 #include "ObjectCountingNode.h"
+#include "SessionManager.h"
 
 #include <QDir>
 #include <QFile>
@@ -33,6 +34,7 @@ private slots:
     void sameSourceIsCopiedOnce();
     void usesGivenSchemePathAsAnchor();
     void copyFailureRollsBackAssetsAndKeepsParams();
+    void writesBlockedAndOperatorRefusePack();
 
 private:
     static void writeFile(const QString &path, const QByteArray &body);
@@ -253,6 +255,49 @@ void ProjectPackagerTest::copyFailureRollsBackAssetsAndKeepsParams()
     Q_UNUSED(firstModel);
     Q_UNUSED(secondModel);
 #endif
+}
+
+void ProjectPackagerTest::writesBlockedAndOperatorRefusePack()
+{
+    // OP-083：打包会写 assets/ 并改写节点参数，必须在创建目录之前过写闸与角色判据；
+    // 拒绝时不留空 assets、不改参数，解除后恢复可用。
+    QTemporaryDir schemeDir;
+    QTemporaryDir extDir;
+    QVERIFY(schemeDir.isValid() && extDir.isValid());
+    const QString model = extDir.path() + QStringLiteral("/best.onnx");
+    writeFile(model, QByteArray("dummy-onnx"));
+
+    FlowScene scene;
+    auto *counting = new ObjectCountingNode;
+    counting->init();
+    scene.adoptNode(counting, QPointF(10, 10));
+    counting->setParam(QStringLiteral("modelPath"), model);
+    const QString schemePath = schemeDir.path() + QStringLiteral("/scheme.vfp");
+    const QString assetsDir = schemeDir.path() + QStringLiteral("/assets");
+
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+
+    session->setWritesBlocked(true);
+    const ProjectPackager::Result refused = ProjectPackager::pack(&scene, schemePath);
+    session->setWritesBlocked(false);
+    QVERIFY2(!refused.ok, "写闸下仍能打包方案");
+    QVERIFY(!refused.error.isEmpty());
+    QVERIFY2(!QDir(assetsDir).exists(), "写闸拒绝前不应创建 assets 目录");
+    QCOMPARE(counting->getParam(QStringLiteral("modelPath")).toString(), model);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const ProjectPackager::Result refusedRole = ProjectPackager::pack(&scene, schemePath);
+    session->logout();
+    QVERIFY2(!refusedRole.ok, "Operator 角色仍能打包方案（漏过角色判据）");
+    QVERIFY(!refusedRole.error.isEmpty());
+    QVERIFY2(!QDir(assetsDir).exists(), "角色拒绝前不应创建 assets 目录");
+    QCOMPARE(counting->getParam(QStringLiteral("modelPath")).toString(), model);
+
+    const ProjectPackager::Result allowed = ProjectPackager::pack(&scene, schemePath);
+    QVERIFY2(allowed.ok, qPrintable(allowed.error));
+    QVERIFY(QDir(assetsDir).exists());
 }
 
 QTEST_MAIN(ProjectPackagerTest)

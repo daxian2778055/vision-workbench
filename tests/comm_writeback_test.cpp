@@ -1121,6 +1121,17 @@ void CommWritebackTest::testNodeTemplateMutationsRefusedWhileWritesBlocked()
 
     // 解除写闸后同一入口恢复可用，证明拒绝来自写操作闸。
     session->setWritesBlocked(false);
+    // OP-083：已登录 Operator 无方案编辑权，模板保存/删除也必须拒绝（与配方库同口径）；
+    // 此前只查写闸，登录 Operator 仍可改全局模板。
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QString roleError;
+    QVERIFY2(!NodeTemplateStore::instance().saveFromNode(QStringLiteral("OperatorTemplate"),
+                                                         node, &roleError),
+             "Operator 角色仍能保存算子模板（漏过角色判据）");
+    QVERIFY(!roleError.isEmpty());
+    QVERIFY2(!NodeTemplateStore::instance().remove(QStringLiteral("GateTemplate")),
+             "Operator 角色仍能删除算子模板（漏过角色判据）");
+    session->logout();
     QVERIFY2(NodeTemplateStore::instance().remove(QStringLiteral("GateTemplate")),
              "解闸后删除模板仍失败");
     QVERIFY(!NodeTemplateStore::instance().contains(QStringLiteral("GateTemplate")));
