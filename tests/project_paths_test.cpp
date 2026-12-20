@@ -16,6 +16,15 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QCoreApplication>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 #include "FlowScene.h"
 #include "HalconNode.h"
@@ -57,6 +66,7 @@ private slots:
     void testEscapedRelativeClassifiedAndGated();          // r11 P1-1②：相对 `..` 解析后分类并入确认闸
     // U-218 写侧同族腿
     void testFailedSaveRestoresAnchorAndReadonly();        // r12 P2-10：保存失败不带走锚与只读守卫；导出全链不动锚
+    void testLockedSavePreservesOriginalProject();         // OP-081：目标被占用时保存失败不得截断既有方案
     // U-219 钉位缺口②（U-216 拍板维持：内存入口不闸）
     void testApplyProjectJsonStaysUngated();               // 边界钉形：内存应用入口不叫确认器、也无锚
     void testGlobalSnapshotRollback();                     // P9：失败事务后全局配置整组复原
@@ -659,6 +669,59 @@ void ProjectPathsTest::testFailedSaveRestoresAnchorAndReadonly()
     QVERIFY2(!loader.isReadonlyLoaded(), "另存新路径后旗解除");
 
     ProjectPaths::setCurrentSchemeFilePath(QString());   // 腿尾净态（cleanupTestCase 兜底再清一次）
+}
+
+void ProjectPathsTest::testLockedSavePreservesOriginalProject()
+{
+    // OP-081：既有方案被其它进程占用（备份/同步/只读查毒）时，再次保存必须失败且
+    // 原方案字节原封不动、锚与只读旗不变；解除占用后同一路径保存恢复可用。
+#ifdef Q_OS_WIN
+    ProjectPaths::setCurrentSchemeFilePath(QString());
+    ProjectManager writer;
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(100, 100),
+                                      QStringLiteral("锁定保存载荷"));
+    QVERIFY2(node != nullptr, "工厂没给输出节点，本腿失去前提");
+    const QList<FlowScene *> scenes{ &scene };
+    const QString path = m_tmp.filePath(QStringLiteral("locked-save.vfp"));
+    QVERIFY2(writer.saveProject(path, scenes), "首存必须成功");
+    const QByteArray originalBytes = [&path]() {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }();
+    QVERIFY(!originalBytes.isEmpty());
+
+    // 改参数让下一次载荷与首存不同，便于验证失败保存没有把新内容写进旧文件。
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("LOCKED-NEW-VALUE"));
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法独占打开既有方案以注入保存失败");
+    const bool savedWhileLocked = writer.saveProject(path, scenes);
+    CloseHandle(lock);
+
+    QVERIFY2(!savedWhileLocked, "既有方案被占用时保存必须失败，不能假成功");
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), originalBytes);   // 失败保存不得截断/改写既有方案
+    }
+    QCOMPARE(ProjectPaths::currentSchemeFilePath(), path);
+    QVERIFY2(!writer.isReadonlyLoaded(), "失败保存不得改动只读旗");
+
+    // 解除占用后重试：保存成功且内容已更新为包含新参数值的合法方案。
+    QVERIFY2(writer.saveProject(path, scenes), "解除占用后保存仍失败");
+    QFile after(path);
+    QVERIFY(after.open(QIODevice::ReadOnly));
+    const QByteArray updatedBytes = after.readAll();
+    QVERIFY(updatedBytes != originalBytes);
+    QVERIFY(updatedBytes.contains("LOCKED-NEW-VALUE"));
+    QJsonDocument updatedDoc = QJsonDocument::fromJson(updatedBytes);
+    QVERIFY2(updatedDoc.isObject(), "重存后的方案不是合法 JSON");
+    ProjectPaths::setCurrentSchemeFilePath(QString());
+#else
+    QSKIP("独占文件占用故障注入仅在 Windows 运行");
+#endif
 }
 
 void ProjectPathsTest::testApplyProjectJsonStaysUngated()

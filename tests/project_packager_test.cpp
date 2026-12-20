@@ -10,7 +10,17 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 #include <QtTest/QtTest>
 
 class ProjectPackagerTest : public QObject
@@ -22,6 +32,7 @@ private slots:
     void sameNameFromDifferentSourceGetsSuffix();
     void sameSourceIsCopiedOnce();
     void usesGivenSchemePathAsAnchor();
+    void copyFailureRollsBackAssetsAndKeepsParams();
 
 private:
     static void writeFile(const QString &path, const QByteArray &body);
@@ -183,6 +194,65 @@ void ProjectPackagerTest::usesGivenSchemePathAsAnchor()
                  .startsWith(QStringLiteral("assets/")), "参数须相对 pack 入参目录");
 
     ProjectPaths::setCurrentSchemeFilePath(prevAnchor);
+}
+
+void ProjectPackagerTest::copyFailureRollsBackAssetsAndKeepsParams()
+{
+    // OP-081：打包中途复制失败时不得留下“一半资产已复制、一半参数已改写”的半套状态；
+    // 已复制的文件必须回滚删除，节点参数保持原值，失败原因可见。
+    QTemporaryDir schemeDir;
+    QTemporaryDir extA;
+    QTemporaryDir extB;
+    QVERIFY(schemeDir.isValid() && extA.isValid() && extB.isValid());
+    const QString firstModel = extA.path() + QStringLiteral("/first.onnx");
+    const QString secondModel = extB.path() + QStringLiteral("/second.onnx");
+    writeFile(firstModel, QByteArray("FIRST"));
+    writeFile(secondModel, QByteArray("SECOND"));
+
+    FlowScene scene;
+    auto *first = new ObjectCountingNode;
+    first->init();
+    first->setModuleId(1);
+    scene.adoptNode(first, QPointF(10, 10));
+    first->setParam(QStringLiteral("modelPath"), firstModel);
+    auto *second = new ObjectCountingNode;
+    second->init();
+    second->setModuleId(2);
+    scene.adoptNode(second, QPointF(20, 10));
+    second->setParam(QStringLiteral("modelPath"), secondModel);
+
+#ifdef Q_OS_WIN
+    // 独占锁住第二个源文件，让复制阶段真实失败（不依赖只读目录等环境差异）。
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(secondModel).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定第二个模型以注入复制失败");
+    const ProjectPackager::Result failed =
+        ProjectPackager::pack(&scene, schemeDir.path() + QStringLiteral("/scheme.vfp"));
+    CloseHandle(lock);
+
+    QVERIFY2(!failed.ok, "复制失败时打包必须返回失败，不能假成功");
+    QVERIFY2(failed.error.contains(QStringLiteral("复制失败")), qPrintable(failed.error));
+    const QString assetsDir = schemeDir.path() + QStringLiteral("/assets");
+    const QStringList leftovers = QDir(assetsDir).entryList(QDir::Files);
+    QVERIFY2(leftovers.isEmpty(),
+             qPrintable(QStringLiteral("失败打包残留文件：%1").arg(leftovers.join(QStringLiteral(", ")))));
+    // 参数不得半套改写：两个节点都保持原路径。
+    QCOMPARE(first->getParam(QStringLiteral("modelPath")).toString(), firstModel);
+    QCOMPARE(second->getParam(QStringLiteral("modelPath")).toString(), secondModel);
+
+    // 解除占用后重试：应成功复制两份并改写参数，且不带 _2 后缀残留。
+    const ProjectPackager::Result retried =
+        ProjectPackager::pack(&scene, schemeDir.path() + QStringLiteral("/scheme.vfp"));
+    QVERIFY2(retried.ok, qPrintable(retried.error));
+    QCOMPARE(retried.copied.size(), 2);
+    QVERIFY(first->getParam(QStringLiteral("modelPath")).toString().startsWith(QStringLiteral("assets/")));
+    QVERIFY(second->getParam(QStringLiteral("modelPath")).toString().startsWith(QStringLiteral("assets/")));
+    QCOMPARE(QDir(assetsDir).entryList(QDir::Files).size(), 2);
+#else
+    Q_UNUSED(firstModel);
+    Q_UNUSED(secondModel);
+#endif
 }
 
 QTEST_MAIN(ProjectPackagerTest)

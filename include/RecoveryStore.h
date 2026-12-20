@@ -32,7 +32,10 @@ public:
     /// 恢复文件的存在性与元信息（供启动时向用户展示）
     struct Info {
         bool exists = false;      ///< 文件存在
-        bool readable = false;    ///< 且是合法 JSON 对象（false = 损坏，不可恢复）
+        bool readable = false;    ///< 且是合法 JSON 对象（false = 不可恢复）
+        /// 文件存在但本次打开失败（被其它进程占用、权限不足等）。与"内容损坏"必须区分：
+        /// 暂时打不开不代表文件坏了，调用方不得据此自动清除恢复文件。
+        bool openFailed = false;
         bool metaPresent = false; ///< 含 recoveryMeta（缺失时后两个字段为默认值）
         QString originalPath;     ///< 自动保存时对应的方案路径（从未保存过的新方案为空）
         QDateTime savedAt;        ///< 自动保存时刻（缺失/格式非法时为无效时间）

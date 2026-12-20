@@ -12,6 +12,15 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <atomic>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 /// ScriptSecurityPolicy 行为验证
 ///
@@ -34,6 +43,8 @@ private slots:
     void interpreterFlags_isolation();
     void buildEnvironment_stripsDangerousVars();
     void audit_writesStructuredLog();
+    void auditLogRotatesAtSizeLimit();
+    void auditLogRotationFailureKeepsOriginalAndAppends();
     void toggleOff_blocksEverything();
     void sandbox_disabled_isNoOp();
     void sandboxMode_persistsAcrossLoad();
@@ -172,6 +183,104 @@ void ScriptSecurityPolicyTest::audit_writesStructuredLog()
     QVERIFY(content.contains("\"allowed\":true"));
     QVERIFY(content.contains("\"language\":\"Bash\""));
     QVERIFY(content.contains("\"allowed\":false"));
+}
+
+void ScriptSecurityPolicyTest::auditLogRotatesAtSizeLimit()
+{
+    // OP-072：审计日志必须有单文件上限；超限后轮转一代 .1，再继续追加新记录。
+    ScriptSecurityPolicy &p = ScriptSecurityPolicy::instance();
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString logPath = dir.path() + QStringLiteral("/script-audit.log");
+    const QString backupPath = logPath + QStringLiteral(".1");
+    const QString prevPath = p.auditLogPath();
+    const bool prevEnabled = p.auditLogEnabled();
+    p.setAuditLogPath(logPath);
+    p.setAuditLogEnabled(true);
+
+    constexpr qint64 kLimit = 4 * 1024 * 1024;
+    {
+        QFile seed(logPath);
+        QVERIFY(seed.open(QIODevice::WriteOnly));
+        QVERIFY(seed.resize(kLimit));   // 已达上限的旧日志
+        seed.close();
+    }
+    {
+        QFile oldBackup(backupPath);
+        QVERIFY(oldBackup.open(QIODevice::WriteOnly));
+        oldBackup.write("stale-backup");
+        oldBackup.close();
+    }
+    p.audit(QStringLiteral("Python"), QStringLiteral("print('rotate')"), true, QString());
+    QVERIFY2(QFile::exists(backupPath), "超限审计日志未轮转到 .1");
+    QCOMPARE(QFileInfo(backupPath).size(), kLimit);   // 旧备份被覆盖，当前日志成为新备份
+
+    QFile current(logPath);
+    QVERIFY(current.exists());
+    QVERIFY(current.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QByteArray content = current.readAll();
+    current.close();
+    QCOMPARE(content.count('\n'), 1);   // 新文件只包含本次新增的一行
+    QVERIFY(content.contains("\"language\":\"Python\""));
+    QVERIFY(content.contains("\"allowed\":true"));
+    QVERIFY(content.size() < kLimit);
+
+    // 未达上限：继续追加，不再轮转，也不覆盖已有备份。
+    p.audit(QStringLiteral("Lua"), QStringLiteral("print(1)"), true, QString());
+    QVERIFY(QFileInfo(logPath).size() > content.size());
+    QCOMPARE(QFileInfo(backupPath).size(), kLimit);
+
+    p.setAuditLogPath(prevPath);
+    p.setAuditLogEnabled(prevEnabled);
+}
+
+void ScriptSecurityPolicyTest::auditLogRotationFailureKeepsOriginalAndAppends()
+{
+    // OP-072：轮转失败（旧 .1 备份被占用）时不得删除/截断当前审计日志，
+    // 必须保留原文件并继续追加，避免为控大小反而丢掉审计记录。
+    ScriptSecurityPolicy &p = ScriptSecurityPolicy::instance();
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString logPath = dir.path() + QStringLiteral("/script-audit.log");
+    const QString backupPath = logPath + QStringLiteral(".1");
+    const QString prevPath = p.auditLogPath();
+    const bool prevEnabled = p.auditLogEnabled();
+    p.setAuditLogPath(logPath);
+    p.setAuditLogEnabled(true);
+
+    constexpr qint64 kLimit = 4 * 1024 * 1024;
+    {
+        QFile seed(logPath);
+        QVERIFY(seed.open(QIODevice::WriteOnly));
+        QVERIFY(seed.resize(kLimit));
+        seed.close();
+    }
+#ifdef Q_OS_WIN
+    {
+        QFile oldBackup(backupPath);
+        QVERIFY(oldBackup.open(QIODevice::WriteOnly));
+        oldBackup.write("locked-backup");
+        oldBackup.close();
+    }
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(backupPath).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁住 .1 备份以注入轮转失败");
+#endif
+    p.audit(QStringLiteral("Python"), QStringLiteral("print('still-audited')"), true, QString());
+#ifdef Q_OS_WIN
+    CloseHandle(lock);
+    QCOMPARE(QFileInfo(backupPath).size(), qint64(13));   // 旧备份原样保留（locked-backup）
+    QVERIFY2(QFileInfo(logPath).size() > kLimit, "轮转失败时当前审计日志被截断/重建");
+    QFile cur(logPath);
+    QVERIFY(cur.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QByteArray tail = cur.readAll().right(256);
+    QVERIFY2(tail.contains("\"language\":\"Python\""), "轮转失败时本次审计记录未追加");
+#else
+    Q_UNUSED(backupPath);
+#endif
+    p.setAuditLogPath(prevPath);
+    p.setAuditLogEnabled(prevEnabled);
 }
 
 void ScriptSecurityPolicyTest::toggleOff_blocksEverything()

@@ -12,13 +12,26 @@
 #include <QTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QDialogButtonBox>
 #include <QPushButton>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
 #include <QUuid>
 #include <QScopeGuard>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 #include <memory>
 #include <QUdpSocket>
 #include <thread>
@@ -156,6 +169,12 @@ private slots:
     void corruptDatabaseFileIsRejectedAndSpilled();
     void roundSinkCommitUnknownPersistsOnceAfterSpillAndReplay();
     void readOnlyDatabaseFileIsRejectedAndSpilled();
+    void multipleFailedRoundsAccumulateSpillAndReplayAll();
+    void spillFileExceedingSizeLimitRotatesOnce();
+    void concurrentSpillWritersPreserveEveryJsonlLine();
+    void sqliteWriteLockExhaustsRetriesSpillsAndReplays();
+    void sqliteDeferredConstraintCommitFailureSpillsAndReplays();
+    void lockedSpillFileReportsSpillFailureAndKeepsPriorContent();
     void runIdentityIsUniqueAcrossRestartsAndKeepsLegacySequence();
     void rejectedPlanDoesNotConsumeRunRoundId();
     void recordNodeDirectWriteUsesCurrentRoundIdentity();
@@ -775,8 +794,7 @@ void ReliabilityRegressionTest::readOnlyDatabaseFileIsRejectedAndSpilled()
     const QString roDb = roDir.filePath(QStringLiteral("readonly.db"));
     {
         QFile file(roDb);
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        QVERIFY(file.write(QByteArray(4096, '\0')) == qint64(4096));
+        QVERIFY(file.open(QIODevice::WriteOnly));   // 创建空库文件，稍后恢复权限再初始化
     }
     QVERIFY2(QFile::setPermissions(roDb, QFileDevice::ReadOwner),
              "测试前置：应能把临时库文件设为只读");
@@ -813,22 +831,600 @@ void ReliabilityRegressionTest::readOnlyDatabaseFileIsRejectedAndSpilled()
 
     const QString spill = FlowExecutor::spillFilePath(roDb);
     QVERIFY2(QFile::exists(spill), qPrintable(spill));
+    int spillLines = 0;
     {
         QFile spillFile(spill);
         QVERIFY(spillFile.open(QIODevice::ReadOnly | QIODevice::Text));
-        int lines = 0;
         while (!spillFile.atEnd()) {
             if (!spillFile.readLine().trimmed().isEmpty())
-                ++lines;
+                ++spillLines;
         }
-        QVERIFY2(lines >= 2, "只读库故障轮必须把节点记录与整轮汇总兜底写到 JSONL");
     }
+    QVERIFY2(spillLines >= 2, "只读库故障轮必须把节点记录与整轮汇总兜底写到 JSONL");
     bool hasSpillError = false;
     for (const QString &message : errors) {
         if (message.contains(QStringLiteral("已落到")))
             hasSpillError = true;
     }
     QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+
+    // 权限恢复后的恢复路径：同一路径初始化为可写库后重放兜底 JSONL，应全部导入且二次重放幂等。
+    QVERIFY2(QFile::setPermissions(roDb, QFileDevice::ReadOwner | QFileDevice::WriteOwner),
+             "测试后置：应能恢复临时库文件写权限");
+    QVERIFY2(db->initialize(roDb), qPrintable(db->lastDatabaseError()));
+    int imported = -1;
+    int rejected = -1;
+    QString replayError;
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, spillLines);
+    QCOMPARE(rejected, 0);
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, 0);
+    QCOMPARE(rejected, 0);
+
+    QFile::remove(spill);
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::multipleFailedRoundsAccumulateSpillAndReplayAll()
+{
+    // OP-022 连续故障轮：同一执行器两轮写库失败时，兜底 JSONL 必须追加而非覆盖，
+    // 保留两轮（不同 roundId）的记录；权限恢复后一次重放应全部导入且二次重放幂等。
+    QTemporaryDir roDir;
+    QVERIFY(roDir.isValid());
+    const QString roDb = roDir.filePath(QStringLiteral("readonly-multi.db"));
+    {
+        QFile file(roDb);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+    QVERIFY2(QFile::setPermissions(roDb, QFileDevice::ReadOwner),
+             "测试前置：应能把临时库文件设为只读");
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath, roDb] {
+        QFile::setPermissions(roDb, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        db->initialize(originalPath);
+    });
+    QVERIFY2(!db->initialize(roDb), "只读数据库文件不得被接受为可写库");
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("multi-spill-round"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+
+    const QString spill = FlowExecutor::spillFilePath(roDb);
+    QFile::remove(spill);
+    auto readSpillLines = [&spill]() {
+        QStringList out;
+        QFile file(spill);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            return out;
+        while (!file.atEnd()) {
+            const QString line = QString::fromUtf8(file.readLine()).trimmed();
+            if (!line.isEmpty())
+                out << line;
+        }
+        return out;
+    };
+    auto runOneRound = [&ex]() {
+        QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+        QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(ex->wait(10000));
+        QTRY_COMPARE(rounds.count(), 1);
+        QCoreApplication::processEvents();
+    };
+
+    runOneRound();
+    const QStringList firstLines = readSpillLines();
+    QVERIFY2(firstLines.size() >= 2, "第一轮失败必须写入节点记录与整轮汇总兜底行");
+    runOneRound();
+    const QStringList bothLines = readSpillLines();
+    QCOMPARE(bothLines.size(), firstLines.size() * 2);
+
+    QSet<QString> roundKeys;
+    for (const QString &line : bothLines) {
+        const QJsonObject obj = QJsonDocument::fromJson(line.toUtf8()).object();
+        QVERIFY2(!obj.isEmpty(), qPrintable(QStringLiteral("兜底行不是合法 JSON：%1").arg(line)));
+        if (obj.contains(QStringLiteral("roundId"))) {
+            roundKeys.insert(obj.value(QStringLiteral("runId")).toString()
+                             + QLatin1Char('#')
+                             + QString::number(obj.value(QStringLiteral("roundId")).toInt()));
+        }
+    }
+    QVERIFY2(roundKeys.size() == 2,
+             qPrintable(QStringLiteral("两轮记录身份应恰好两组，实际=%1")
+                            .arg(roundKeys.size())));
+
+    // 权限恢复后回灌：两轮记录全部导入，二次重放幂等
+    QVERIFY2(QFile::setPermissions(roDb, QFileDevice::ReadOwner | QFileDevice::WriteOwner),
+             "测试后置：应能恢复临时库文件写权限");
+    QVERIFY2(db->initialize(roDb), qPrintable(db->lastDatabaseError()));
+    int imported = -1;
+    int rejected = -1;
+    QString replayError;
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, bothLines.size());
+    QCOMPARE(rejected, 0);
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, 0);
+    QCOMPARE(rejected, 0);
+
+    QFile::remove(spill);
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::spillFileExceedingSizeLimitRotatesOnce()
+{
+    // OP-022 兜底文件上限：超过 64MB 时先轮转为 .1（只留一份旧文件），再追加本轮新记录；
+    // 旧 .1 必须被新备份替换，当前文件只含新批次。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("db/visionflow.db"));
+    const QString spill = FlowExecutor::spillFilePath(dbPath);
+    QVERIFY(QDir().mkpath(QFileInfo(spill).absolutePath()));
+
+    const QString backup = spill + QStringLiteral(".1");
+    {
+        QFile oldBackup(backup);
+        QVERIFY(oldBackup.open(QIODevice::WriteOnly));
+        oldBackup.write("old-backup");
+    }
+    constexpr qint64 kOverLimit = 64LL * 1024 * 1024 + 1;
+    {
+        QFile huge(spill);
+        QVERIFY(huge.open(QIODevice::WriteOnly));
+        const QByteArray chunk(1024 * 1024, '\0');
+        for (int i = 0; i < 64; ++i)
+            QVERIFY(huge.write(chunk) == chunk.size());
+        QVERIFY(huge.write(QByteArray(1, '\0')) == 1);
+        QVERIFY(huge.flush());
+    }
+    QCOMPARE(QFileInfo(spill).size(), kOverLimit);
+
+    InspectionRecord record;
+    record.flowName = QStringLiteral("rotate-flow");
+    record.nodeName = QStringLiteral("rotate-node");
+    record.passed = true;
+    record.value = QStringLiteral("OK");
+    QString written;
+    QVERIFY2(FlowExecutor::spillBatchToDisk(dbPath, {record}, &written),
+             "超限轮转后写入新批次失败");
+    QCOMPARE(written, spill);
+
+    QVERIFY2(QFileInfo::exists(backup), "旧兜底文件应轮转为 .1");
+    QCOMPARE(QFileInfo(backup).size(), kOverLimit);
+    QVERIFY2(QFileInfo(spill).size() < 1024 * 1024,
+             "轮转后的当前兜底文件只应包含本轮新批次");
+    QFile fresh(spill);
+    QVERIFY(fresh.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QStringList lines =
+        QString::fromUtf8(fresh.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    QCOMPARE(lines.size(), 1);
+    const QJsonObject obj = QJsonDocument::fromJson(lines.first().toUtf8()).object();
+    QCOMPARE(obj.value(QStringLiteral("node")).toString(), record.nodeName);
+    QCOMPARE(obj.value(QStringLiteral("flow")).toString(), record.flowName);
+
+    QFile::remove(spill);
+    QFile::remove(backup);
+}
+
+void ReliabilityRegressionTest::concurrentSpillWritersPreserveEveryJsonlLine()
+{
+    // OP-022 并发兜底：多线程同时向同一数据库路径写失败批次，JSONL 行不得交叉损坏或丢失。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("db/visionflow.db"));
+    const QString spill = FlowExecutor::spillFilePath(dbPath);
+    QFile::remove(spill);
+
+    constexpr int kThreads = 4;
+    constexpr int kBatchesPerThread = 6;
+    constexpr int kRecordsPerBatch = 3;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int b = 0; b < kBatchesPerThread; ++b) {
+                QList<InspectionRecord> batch;
+                for (int r = 0; r < kRecordsPerBatch; ++r) {
+                    InspectionRecord rec;
+                    rec.flowName = QStringLiteral("并发流程%1").arg(t);
+                    rec.nodeName = QStringLiteral("节点%1-%2-%3").arg(t).arg(b).arg(r);
+                    rec.passed = (r % 2 == 0);
+                    rec.value = QStringLiteral("V-%1").arg(r);
+                    rec.runId = QStringLiteral("run-%1").arg(t);
+                    rec.roundId = static_cast<quint64>(b + 1);
+                    rec.recordId = QStringLiteral("rec-%1-%2-%3").arg(t).arg(b).arg(r);
+                    rec.timestamp = QDateTime::currentDateTimeUtc();
+                    batch << rec;
+                }
+                QString written;
+                if (!FlowExecutor::spillBatchToDisk(dbPath, batch, &written))
+                    ++failures;
+            }
+        });
+    }
+    for (auto &worker : workers)
+        worker.join();
+    QCOMPARE(failures.load(), 0);
+
+    QFile file(spill);
+    QVERIFY2(file.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(spill));
+    QSet<QString> recordIds;
+    int lineCount = 0;
+    while (!file.atEnd()) {
+        const QByteArray raw = file.readLine();
+        if (raw.trimmed().isEmpty())
+            continue;
+        ++lineCount;
+        QJsonParseError parseError;
+        const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseError);
+        QVERIFY2(parseError.error == QJsonParseError::NoError,
+                 qPrintable(QStringLiteral("并发写入产生损坏 JSONL：%1").arg(QString::fromUtf8(raw))));
+        const QJsonObject obj = doc.object();
+        QVERIFY(!obj.isEmpty());
+        recordIds.insert(obj.value(QStringLiteral("recordId")).toString());
+    }
+    const int expectedLines = kThreads * kBatchesPerThread * kRecordsPerBatch;
+    QCOMPARE(lineCount, expectedLines);
+    QCOMPARE(recordIds.size(), expectedLines);
+    QFile::remove(spill);
+}
+
+void ReliabilityRegressionTest::sqliteWriteLockExhaustsRetriesSpillsAndReplays()
+{
+    // OP-022 真实 SQLite 写锁冲突：独立连接持有 BEGIN IMMEDIATE 写锁时，默认 AppDatabase
+    // 适配器经三次有界重试仍收到 SQLite 的真实 locked/busy 错误（非注入 sink 伪造），
+    // 轮末必须落 JSONL 并向用户报错；释放锁后重放全部导入且二次重放幂等。
+    QTemporaryDir busyDir;
+    QVERIFY(busyDir.isValid());
+    const QString busyDb = busyDir.filePath(QStringLiteral("busy.db"));
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+
+    const QString lockConnName = QStringLiteral("op88_sqlite_write_lock");
+    QSqlDatabase lockDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), lockConnName);
+    lockDb.setDatabaseName(busyDb);
+    const auto releaseLock = [&lockDb]() {
+        if (!lockDb.isValid())
+            return;
+        if (lockDb.isOpen()) {
+            QSqlQuery unlock(lockDb);
+            unlock.exec(QStringLiteral("ROLLBACK"));
+            lockDb.close();
+        }
+        const QString name = lockDb.connectionName();
+        lockDb = QSqlDatabase();
+        QSqlDatabase::removeDatabase(name);
+    };
+    const auto restoreDb = qScopeGuard([db, originalPath, &releaseLock] {
+        releaseLock();
+        db->initialize(originalPath);
+    });
+
+    QVERIFY2(db->initialize(busyDb), qPrintable(db->lastDatabaseError()));
+    QVERIFY2(lockDb.open(), qPrintable(lockDb.lastError().text()));
+    {
+        QSqlQuery setup(lockDb);
+        QVERIFY2(setup.exec(QStringLiteral("PRAGMA busy_timeout=0")),
+                 qPrintable(setup.lastError().text()));
+        QVERIFY2(setup.exec(QStringLiteral("BEGIN IMMEDIATE")),
+                 qPrintable(setup.lastError().text()));
+    }
+    // 前置探针：确认外部写锁确实生效（另一条连接立即写应被拒绝），避免锁未拿住却测了空气。
+    {
+        const QString probeConn = QStringLiteral("op88_sqlite_write_lock_probe");
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), probeConn);
+        probe.setDatabaseName(busyDb);
+        QVERIFY2(probe.open(), qPrintable(probe.lastError().text()));
+        bool probeBlocked = false;
+        {
+            QSqlQuery pq(probe);
+            pq.exec(QStringLiteral("PRAGMA busy_timeout=0"));
+            probeBlocked = !pq.exec(QStringLiteral(
+                "INSERT INTO inspection_results (flow_name, node_name, passed) VALUES ('probe', 'probe', 1)"));
+        }
+        probe.close();
+        probe = QSqlDatabase();
+        QSqlDatabase::removeDatabase(probeConn);
+        QVERIFY2(probeBlocked, "测试前置：外部写锁应先阻止其它连接写入");
+    }
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("sqlite-locked-round"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    // 默认适配器对 SQLITE_BUSY 有 3 次有界重试（每次 busy_timeout=5000ms），等待须覆盖重试窗口。
+    QVERIFY2(ex->wait(40000), "写锁冲突下等待轮次结束超时");
+    QTRY_COMPARE_WITH_TIMEOUT(rounds.count(), 1, 40000);
+    QCoreApplication::processEvents();
+
+    const QString dbError = db->lastDatabaseError();
+    QVERIFY2(dbError.contains(QStringLiteral("locked"), Qt::CaseInsensitive)
+                 || dbError.contains(QStringLiteral("busy"), Qt::CaseInsensitive),
+             qPrintable(dbError));
+
+    const QString spill = FlowExecutor::spillFilePath(busyDb);
+    QVERIFY2(QFile::exists(spill), qPrintable(spill));
+    int spillLines = 0;
+    {
+        QFile spillFile(spill);
+        QVERIFY(spillFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        while (!spillFile.atEnd()) {
+            if (!spillFile.readLine().trimmed().isEmpty())
+                ++spillLines;
+        }
+    }
+    QVERIFY2(spillLines >= 2, "写锁冲突轮必须把节点记录与整轮汇总兜底写到 JSONL");
+    bool hasSpillError = false;
+    for (const QString &message : errors) {
+        if (message.contains(QStringLiteral("已落到")))
+            hasSpillError = true;
+    }
+    QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+
+    // 释放外部写锁后回灌兜底文件：全部导入且二次重放幂等。
+    releaseLock();
+    int imported = -1;
+    int rejected = -1;
+    QString replayError;
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, spillLines);
+    QCOMPARE(rejected, 0);
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, 0);
+    QCOMPARE(rejected, 0);
+
+    QFile::remove(spill);
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::sqliteDeferredConstraintCommitFailureSpillsAndReplays()
+{
+    // OP-022 真实 COMMIT 阶段失败：预置带 DEFERRABLE INITIALLY DEFERRED 外键的
+    // inspection_results 表，使整批 INSERT 成功但 COMMIT 由 SQLite 返回外键约束错误。
+    // 默认适配器必须识别 commit 失败并重试耗尽后落 JSONL 兜底，不得谎报成功或静默丢数；
+    // 修复后的正常库重放兜底文件必须全部导入且二次重放幂等。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString commitDb = tmp.filePath(QStringLiteral("commit-fail.db"));
+    const QString replayDb = tmp.filePath(QStringLiteral("commit-replay.db"));
+    const QString seedConnName = QStringLiteral("op90_seed_commit_fail");
+    {
+        QSqlDatabase seed = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), seedConnName);
+        seed.setDatabaseName(commitDb);
+        QVERIFY2(seed.open(), qPrintable(seed.lastError().text()));
+        {
+            QSqlQuery q(seed);
+            QVERIFY2(q.exec(QStringLiteral("PRAGMA foreign_keys=ON")),
+                     qPrintable(q.lastError().text()));
+            QVERIFY2(q.exec(QStringLiteral("CREATE TABLE parent (id INTEGER PRIMARY KEY)")),
+                     qPrintable(q.lastError().text()));
+            QVERIFY2(q.exec(QStringLiteral("INSERT INTO parent (id) VALUES (1)")),
+                     qPrintable(q.lastError().text()));
+            QVERIFY2(q.exec(QStringLiteral(
+                         "CREATE TABLE inspection_results ("
+                         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                         " flow_name TEXT NOT NULL,"
+                         " node_name TEXT NOT NULL,"
+                         " passed INTEGER NOT NULL,"
+                         " value TEXT,"
+                         " timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
+                         " run_id TEXT,"
+                         " round_id INTEGER,"
+                         " record_id TEXT,"
+                         " bad_parent INTEGER DEFAULT 2 REFERENCES parent(id)"
+                         "   DEFERRABLE INITIALLY DEFERRED"
+                         ")")),
+                     qPrintable(q.lastError().text()));
+        }
+        seed.close();
+        seed = QSqlDatabase();
+        QSqlDatabase::removeDatabase(seedConnName);
+    }
+
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath] {
+        db->initialize(originalPath);
+    });
+    QVERIFY2(db->initialize(commitDb), qPrintable(db->lastDatabaseError()));
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("sqlite-commit-fail-round"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(15000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCoreApplication::processEvents();
+
+    const QString dbError = db->lastDatabaseError();
+    QVERIFY2(dbError.contains(QStringLiteral("stage=commit")),
+             qPrintable(QStringLiteral("应记录在 commit 阶段失败：%1").arg(dbError)));
+    QVERIFY2(dbError.contains(QStringLiteral("FOREIGN KEY"), Qt::CaseInsensitive),
+             qPrintable(dbError));
+
+    const QString spill = FlowExecutor::spillFilePath(commitDb);
+    QVERIFY2(QFile::exists(spill), qPrintable(spill));
+    int spillLines = 0;
+    {
+        QFile spillFile(spill);
+        QVERIFY(spillFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        while (!spillFile.atEnd()) {
+            if (!spillFile.readLine().trimmed().isEmpty())
+                ++spillLines;
+        }
+    }
+    QVERIFY2(spillLines >= 2, "提交失败轮必须把节点记录与整轮汇总兜底写到 JSONL");
+    bool hasSpillError = false;
+    for (const QString &message : errors) {
+        if (message.contains(QStringLiteral("已落到")))
+            hasSpillError = true;
+    }
+    QVERIFY2(hasSpillError, qPrintable(errors.join(QStringLiteral("\n"))));
+
+    // 修复后的正常库重放兜底文件：全部导入且二次重放幂等。
+    QVERIFY2(db->initialize(replayDb), qPrintable(db->lastDatabaseError()));
+    int imported = -1;
+    int rejected = -1;
+    QString replayError;
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, spillLines);
+    QCOMPARE(rejected, 0);
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, 0);
+    QCOMPARE(rejected, 0);
+
+    QFile::remove(spill);
+    ex->setFlowScene(nullptr);
+}
+
+void ReliabilityRegressionTest::lockedSpillFileReportsSpillFailureAndKeepsPriorContent()
+{
+    // OP-022 兜底文件被外部程序独占打开：本轮写库失败后的 JSONL 追加必须失败，并明确报
+    // “落盘兜底也失败”（不得谎称已落到），且既有兜底文件中的历史记录不得被截断或改写。
+    QTemporaryDir roDir;
+    QVERIFY(roDir.isValid());
+    const QString roDb = roDir.filePath(QStringLiteral("readonly-locked-spill.db"));
+    {
+        QFile file(roDb);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+    QVERIFY2(QFile::setPermissions(roDb, QFileDevice::ReadOwner),
+             "测试前置：应能把临时库文件设为只读");
+    AppDatabase *db = AppDatabase::instance();
+    const QString originalPath = db->databasePath();
+    const auto restoreDb = qScopeGuard([db, originalPath, roDb] {
+        QFile::setPermissions(roDb, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        db->initialize(originalPath);
+    });
+    QVERIFY2(!db->initialize(roDb), "只读数据库文件不得被接受为可写库");
+
+    const QString spill = FlowExecutor::spillFilePath(roDb);
+    QVERIFY(QDir().mkpath(QFileInfo(spill).absolutePath()));
+    const QByteArray priorLine = QByteArrayLiteral(
+        "{\"ts\":\"2026-12-20T01:02:03.000Z\",\"flow\":\"prior-flow\",\"node\":\"prior-node\","
+        "\"passed\":true,\"value\":\"ok\",\"runId\":\"prior-run\",\"roundId\":1,"
+        "\"recordId\":\"prior-rec\"}");
+    {
+        QFile file(spill);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(file.write(priorLine + '\n'), qint64(priorLine.size() + 1));
+    }
+
+#ifdef Q_OS_WIN
+    // Windows 独占共享模式 0：其它句柄无法打开/追加同一兜底文件。
+    const QString nativeSpill = QDir::toNativeSeparators(spill);
+    HANDLE exclusive = CreateFileW(reinterpret_cast<LPCWSTR>(nativeSpill.utf16()),
+                                   GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(exclusive != INVALID_HANDLE_VALUE,
+             qPrintable(QStringLiteral("测试前置：无法独占打开兜底文件 %1").arg(spill)));
+    const auto closeExclusive = qScopeGuard([&exclusive] {
+        if (exclusive != INVALID_HANDLE_VALUE) {
+            CloseHandle(exclusive);
+            exclusive = INVALID_HANDLE_VALUE;
+        }
+    });
+#else
+    QSKIP("兜底文件独占锁故障注入当前依赖 Windows 文件共享语义");
+#endif
+
+    FlowScene scene;
+    addCounter(scene, 7);
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    auto *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("locked-spill-round"));
+    ex->setFlowMode(FlowMode::SoftwareTrigger);
+    ex->setStatsLogIntervalMs(0);
+    QStringList errors;
+    QObject receiver;
+    QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                     [&errors](const QString &message) { errors << message; });
+    QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(rounds.count(), 1);
+    QCoreApplication::processEvents();
+
+    bool spillFailureReported = false;
+    bool spillClaimed = false;
+    for (const QString &message : errors) {
+        if (message.contains(QStringLiteral("落盘兜底也失败")))
+            spillFailureReported = true;
+        if (message.contains(QStringLiteral("已落到")))
+            spillClaimed = true;
+    }
+    QVERIFY2(spillFailureReported, qPrintable(errors.join(QStringLiteral("\n"))));
+    QVERIFY2(!spillClaimed, "兜底追加失败时不得声称已落到 JSONL");
+
+#ifdef Q_OS_WIN
+    // 先解除独占再读取：共享模式 0 期间连读句柄也会被拒绝。
+    if (exclusive != INVALID_HANDLE_VALUE) {
+        CloseHandle(exclusive);
+        exclusive = INVALID_HANDLE_VALUE;
+    }
+    {
+        QFile file(spill);
+        QVERIFY2(file.open(QIODevice::ReadOnly), "独占解除后应能读取兜底文件");
+        QCOMPARE(file.readAll(), priorLine + '\n');
+    }
+#endif
+
+    // 恢复后重放既有兜底：原一行必须完好且可导入，二次重放幂等。
+    QVERIFY2(QFile::setPermissions(roDb, QFileDevice::ReadOwner | QFileDevice::WriteOwner),
+             "测试后置：应能恢复临时库文件写权限");
+    QVERIFY2(db->initialize(roDb), qPrintable(db->lastDatabaseError()));
+    int imported = -1;
+    int rejected = -1;
+    QString replayError;
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, 1);
+    QCOMPARE(rejected, 0);
+    QVERIFY2(db->replayInspectionJsonl(spill, &imported, &rejected, &replayError),
+             qPrintable(replayError));
+    QCOMPARE(imported, 0);
+    QCOMPARE(rejected, 0);
+
     QFile::remove(spill);
     ex->setFlowScene(nullptr);
 }

@@ -5,6 +5,15 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 #include "RecoveryStore.h"
 #include "ProjectManager.h"
@@ -40,6 +49,7 @@ private slots:
     void testUpToDateSkipsRewrite();
     void testClearIsIdempotent();
     void testWriteFailureReported();
+    void testLockedRecoveryIsKeptNotCorrupt();
     void testSerializationIsDeterministic();
 };
 
@@ -382,6 +392,79 @@ void RecoveryStoreTest::testWriteFailureReported()
     QVERIFY(!store.saveRecovery(pm.buildProjectJson(scenes), QString(),
                                 QDateTime::currentDateTime()));
     QVERIFY(!store.info().exists);
+    qDeleteAll(scenes);
+}
+
+void RecoveryStoreTest::testLockedRecoveryIsKeptNotCorrupt()
+{
+    // OP-081/OP-012：恢复文件被备份/查毒等外部进程占用时只是“打不开”，不是“内容损坏”；
+    // 启动路径不得把有效备份当损坏自动清除。锁定期内的自动保存失败也不得改动既有文件。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    RecoveryStore store(tmp.path());
+
+    ProjectManager pm;
+    QList<FlowScene *> scenes = makeScenes();
+    const QJsonObject json = pm.buildProjectJson(scenes);
+    const QDateTime when = QDateTime::fromString(QStringLiteral("2026-12-20T08:00:00"),
+                                                Qt::ISODate);
+    QVERIFY(store.saveRecovery(json, QStringLiteral("D:/projects/locked.vfp"), when));
+
+    const QString path = QDir(tmp.path()).filePath(RecoveryStore::recoveryFileName());
+    QByteArray beforeBytes;
+    {
+        QFile raw(path);
+        QVERIFY(raw.open(QIODevice::ReadOnly));
+        beforeBytes = raw.readAll();
+        QVERIFY(!beforeBytes.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    // 共享模式 0 独占打开（需带读访问才会真正拒绝其它打开），模拟其它进程占用：
+    // 读取必须区分“打不开”与“损坏”。
+    HANDLE lock = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+                              GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法独占打开恢复文件进行故障注入");
+    {
+        const RecoveryStore::Info info = store.info();
+        QVERIFY(info.exists);
+        QVERIFY(!info.readable);
+        QVERIFY2(info.openFailed, "被占用导致的打开失败必须标记 openFailed，不能当成损坏");
+        QJsonObject ignored;
+        QVERIFY(!store.loadRecovery(&ignored));
+        // 锁定期间自动保存失败：必须报 false，且不得改动/截断既有恢复文件。
+        QVERIFY(!store.saveRecovery(json, QStringLiteral("D:/projects/new.vfp"),
+                                    when.addSecs(60)));
+    }
+    CloseHandle(lock);
+
+    // 解锁后仍是原内容、原元信息：忙碌期间的失败保存没有污染恢复文件。
+    const RecoveryStore::Info after = store.info();
+    QVERIFY(after.exists);
+    QVERIFY(after.readable);
+    QVERIFY(!after.openFailed);
+    QCOMPARE(after.originalPath, QStringLiteral("D:/projects/locked.vfp"));
+    QCOMPARE(after.savedAt, when);
+    {
+        QFile check(path);
+        QVERIFY(check.open(QIODevice::ReadOnly));
+        QCOMPARE(check.readAll(), beforeBytes);
+    }
+#else
+    Q_UNUSED(beforeBytes);
+#endif
+
+    // 真正的内容损坏仍按损坏处理（openFailed=false），启动路径才会清除并提示。
+    {
+        QFile bad(path);
+        QVERIFY(bad.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        bad.write("{\"scenes\":[");
+        bad.close();
+    }
+    const RecoveryStore::Info corrupt = store.info();
+    QVERIFY(corrupt.exists);
+    QVERIFY(!corrupt.readable);
+    QVERIFY2(!corrupt.openFailed, "内容损坏不是打开失败，不得被误分类");
     qDeleteAll(scenes);
 }
 

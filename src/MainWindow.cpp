@@ -4905,6 +4905,13 @@ void MainWindow::checkRecoveryOnStartup()
         QDir(m_recovery.dirPath()).filePath(RecoveryStore::recoveryFileName());
 
     if (!info.readable) {
+        if (info.openFailed) {
+            // 暂时打不开（备份/查毒占用、权限等）不等于损坏：保留文件，避免误删有效备份。
+            VFP_DEBUG << "恢复文件暂时无法读取，已保留：" << filePath;
+            logMessage(tr("上次异常退出留下的恢复文件暂时无法读取，已保留：%1（请检查文件占用/权限后重启或手动加载）")
+                           .arg(filePath));
+            return;
+        }
         // 损坏的恢复文件：明说并清掉，否则每次启动都弹同一个无法处理的框
         VFP_DEBUG << "恢复文件损坏，已清除：" << filePath;
         m_recovery.clearRecovery();

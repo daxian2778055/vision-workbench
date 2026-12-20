@@ -36,6 +36,22 @@
 #  include <aclapi.h>   // SetNamedSecurityInfoW（给沙箱临时目录打 Low 完整性标签）
 #endif
 
+namespace {
+/// 审计日志单文件上限（OP-072 日志写入资源上限）：到限后轮转一代 `.1`，
+/// 避免长期运行把 script-audit.log 无限写大；轮转失败时继续追加原文件，不截断。
+constexpr qint64 kMaxAuditLogBytes = 4 * 1024 * 1024;
+
+void rotateAuditLogIfNeeded(const QString &path)
+{
+    QFile current(path);
+    if (!current.exists() || current.size() < kMaxAuditLogBytes)
+        return;
+    const QString backup = path + QStringLiteral(".1");
+    QFile::remove(backup);
+    QFile::rename(path, backup);
+}
+}   // namespace
+
 ScriptSecurityPolicy &ScriptSecurityPolicy::instance()
 {
     static ScriptSecurityPolicy s_instance;
@@ -349,6 +365,8 @@ void ScriptSecurityPolicy::audit(const QString &language, const QString &script,
         QDir().mkpath(dir);
         path = dir + QStringLiteral("/script-audit.log");
     }
+
+    rotateAuditLogIfNeeded(path);
 
     QFile file(path);
     if (!file.open(QIODevice::Append | QIODevice::Text)) {

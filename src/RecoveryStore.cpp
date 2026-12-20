@@ -130,6 +130,8 @@ RecoveryStore::Info RecoveryStore::info() const
     out.exists = true;
     out.size = file.size();
     if (!file.open(QIODevice::ReadOnly)) {
+        // 打开失败（占用/权限）不等于内容损坏：单独标记，避免调用方误删有效恢复文件。
+        out.openFailed = true;
         VFP_DEBUG << "恢复文件存在但无法读取" << path << file.errorString();
         return out;
     }

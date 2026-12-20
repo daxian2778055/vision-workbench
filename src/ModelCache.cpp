@@ -1,5 +1,6 @@
 #include <QStringList>
 #include "ModelCache.h"
+#include "PathSafety.h"
 
 #include <QHash>
 #include <QMutexLocker>
@@ -52,12 +53,6 @@ QHash<QString, KpEntry> &kpTable()
     return t;
 }
 
-qint64 mtimeOf(const QString &path)
-{
-    const QFileInfo fi(path);
-    return fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : 0;
-}
-
 }   // namespace
 
 cv::Mat ModelCache::imageFor(const QString &absPath, int flags)
@@ -65,9 +60,18 @@ cv::Mat ModelCache::imageFor(const QString &absPath, int flags)
     const QString path = absPath.trimmed();
     if (path.isEmpty())
         return {};
-    const qint64 mt = mtimeOf(path);
-    const QString key = QDir::cleanPath(path) + QLatin1Char('|') + QString::number(flags)
-                        + QLatin1Char('|') + QString::number(mt);
+    // 键：真实落点（junction/symlink 归一）+ 读取参数 + mtime + 文件大小。
+    // 只含 mtime 时，保留时间戳的换文件（Copy-Item/解压/现场拷贝）会命中旧解码结果，
+    // 表现为换型不生效、拿旧模板继续判；与 DnnNetCache 的键口径保持一致。
+    const QFileInfo fi(path);
+    const QString resolved = resolveFinalPath(path);
+    QString norm = resolved.isEmpty() ? fi.canonicalFilePath() : resolved;
+    if (norm.isEmpty())
+        norm = QDir::cleanPath(path);
+    const qint64 mt = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : 0;
+    const qint64 sizeBytes = fi.exists() ? fi.size() : 0;
+    const QString prefix = norm + QLatin1Char('|') + QString::number(flags) + QLatin1Char('|');
+    const QString key = prefix + QString::number(mt) + QLatin1Char('|') + QString::number(sizeBytes);
 
     QMutexLocker<QMutex> locker(&mapMutex());
     QHash<QString, ImgEntry>::const_iterator it = imgTable().constFind(key);
@@ -86,10 +90,8 @@ cv::Mat ModelCache::imageFor(const QString &absPath, int flags)
             e.mat = cv::Mat();
         }
     }
-    // 同路径换文件：把旧 mtime 的条目摘掉（否则换型后内存随次数增长）
+    // 同路径换文件：把旧 mtime/大小的条目摘掉（否则换型后内存随次数增长）
     for (QHash<QString, ImgEntry>::iterator i = imgTable().begin(); i != imgTable().end();) {
-        const QString prefix = QDir::cleanPath(path) + QLatin1Char('|') + QString::number(flags)
-                               + QLatin1Char('|');
         if (i.key().startsWith(prefix) && i.key() != key) {
             imgOrder().removeAll(i.key());   // 顺序表同步（r19 复核 P3）：否则积累失效键
             i = imgTable().erase(i);

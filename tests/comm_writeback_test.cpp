@@ -34,8 +34,10 @@
 #include <QSpinBox>
 #include <QGroupBox>
 #include <QFileInfo>
+#include <QFile>
 #include <QModbusReply>
 #include <QCoreApplication>
+#include "SessionManager.h"
 
 #include "SerialCommNode.h"
 #include "DataObject.h"
@@ -146,6 +148,7 @@ private slots:
     void testEnabledSendEventsFireOnRoundEnd();
     void testNodeTemplateRoundTrip();
     void testRecipeSaveAndLoad();
+    void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRoiParamRoundTrip();
     void testRecipeTypeMismatchSkipped();
     // 对标 VM 4.4 通讯增强
@@ -1141,6 +1144,77 @@ void CommWritebackTest::testRecipeSaveAndLoad()
 
     QVERIFY(rm->deleteRecipe(QStringLiteral("VFP_TEST_RECIPE")));
     QVERIFY(!rm->recipeNames().contains(QStringLiteral("VFP_TEST_RECIPE")));
+    RecipeManager::setStoragePathOverride(QString());
+}
+
+void CommWritebackTest::testRecipeMutationsRefusedWhileWritesBlocked()
+{
+    // OP-083：配方改名/加载写回/导出此前漏过 recipeWriteAllowed()，写操作闸下仍能
+    // 改配方库、改节点参数或写导出文件；这里锁住全部变更入口一致拒绝且不落盘。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    RecipeManager::setStoragePathOverride(tmp.filePath(QStringLiteral("recipes.json")));
+    auto *rm = RecipeManager::instance();
+    auto *session = SessionManager::instance();
+    session->setWritesBlocked(false);
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(20, 20),
+                                      QStringLiteral("闸门配方算子"));
+    QVERIFY2(node != nullptr, "无法创建算子");
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("RECIPE-ORIGINAL"));
+    QVERIFY(rm->saveRecipe(QStringLiteral("GateRecipe"), QStringLiteral("原描述"), &scene));
+    const QString exportPath = tmp.filePath(QStringLiteral("export.json"));
+    QVERIFY(rm->exportRecipe(QStringLiteral("GateRecipe"), exportPath));
+
+    // 第二份配方用于解闸后的加载写回对照。
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("RECIPE-CHANGED"));
+    QVERIFY(rm->saveRecipe(QStringLiteral("GateRecipe2"), QString(), &scene));
+    node->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP-ME"));
+
+    QByteArray storageBefore;
+    {
+        QFile f(tmp.filePath(QStringLiteral("recipes.json")));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        storageBefore = f.readAll();
+        QVERIFY(!storageBefore.isEmpty());
+    }
+
+    session->setWritesBlocked(true);
+    const QString blockedExport = tmp.filePath(QStringLiteral("blocked.json"));
+    QVERIFY2(!rm->saveRecipe(QStringLiteral("Blocked"), QString(), &scene), "写闸下仍能保存配方");
+    QVERIFY2(!rm->renameRecipe(QStringLiteral("GateRecipe"), QStringLiteral("Renamed")),
+             "写闸下仍能改名配方（漏过权限闸）");
+    QVERIFY2(!rm->loadRecipe(QStringLiteral("GateRecipe"), &scene),
+             "写闸下仍能加载配方改写节点参数（漏过权限闸）");
+    QVERIFY2(!rm->exportRecipe(QStringLiteral("GateRecipe"), blockedExport),
+             "写闸下仍能导出配方写文件（漏过权限闸）");
+    QVERIFY2(!rm->importRecipe(exportPath), "写闸下仍能导入配方");
+    QVERIFY2(!rm->deleteRecipe(QStringLiteral("GateRecipe")), "写闸下仍能删除配方");
+    QVERIFY(!QFile::exists(blockedExport));
+    QVERIFY2(!rm->recipeNames().contains(QStringLiteral("Renamed")), "被拒的改名仍改了内存配方表");
+    QVERIFY(rm->recipeNames().contains(QStringLiteral("GateRecipe")));
+    QCOMPARE(node->toJson().value(QStringLiteral("params")).toObject()
+                 .value(QStringLiteral("sendText")).toString(),
+             QStringLiteral("KEEP-ME"));
+    {
+        QFile f(tmp.filePath(QStringLiteral("recipes.json")));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), storageBefore);
+    }
+
+    // 解除写闸后同一批入口恢复可用，证明拒绝来自权限闸而不是接口损坏。
+    session->setWritesBlocked(false);
+    QVERIFY2(rm->renameRecipe(QStringLiteral("GateRecipe"), QStringLiteral("Renamed")),
+             "解闸后改名仍失败");
+    QVERIFY(rm->recipeNames().contains(QStringLiteral("Renamed")));
+    QVERIFY(rm->loadRecipe(QStringLiteral("GateRecipe2"), &scene));
+    QCOMPARE(node->toJson().value(QStringLiteral("params")).toObject()
+                 .value(QStringLiteral("sendText")).toString(),
+             QStringLiteral("RECIPE-CHANGED"));
+    QVERIFY(rm->exportRecipe(QStringLiteral("Renamed"), exportPath));
+    QVERIFY(rm->deleteRecipe(QStringLiteral("Renamed")));
+    QVERIFY(rm->deleteRecipe(QStringLiteral("GateRecipe2")));
     RecipeManager::setStoragePathOverride(QString());
 }
 

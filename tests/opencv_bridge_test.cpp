@@ -38,6 +38,8 @@ private slots:
     void colorConversion5mpCopyAccounting(); // OP-070：5MP 三通道分配/复制基准
     // r19 P1-7：每轮 imread/imdecode/重算关键点太贵，按 (键, mtime, 参数) 缓存
     void modelCacheCachesByMtime();
+    void modelCacheReloadsOnSameMtimeReplacement();
+    void modelCacheCapacityAndLruEviction();
     void maskAndRoiHelpersTruth();           // OP-051：掩膜/ROI 共用口径真值
     void warpAffineVmTruth();                // OP-051：几何仿射共用核真值
 
@@ -271,6 +273,119 @@ void OpencvBridgeTest::modelCacheCachesByMtime()
 
     ModelCache::clear();
     QCOMPARE(ModelCache::size(), 0);
+}
+
+void OpencvBridgeTest::modelCacheReloadsOnSameMtimeReplacement()
+{
+    // OP-072：换型时现场常用保留时间戳的拷贝（Copy-Item/解压保留 mtime）替换模板文件。
+    // 缓存键若只看路径+mtime，会继续返回旧解码图（拿旧模板继续判，换型静默失效）。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString path = tmp.filePath(QStringLiteral("template.png"));
+
+    QImage oldImg(8, 8, QImage::Format_Grayscale8);
+    oldImg.fill(20);
+    QVERIFY(oldImg.save(path));
+    const QDateTime originalTime = QFileInfo(path).lastModified();
+    QVERIFY(originalTime.isValid());
+
+    ModelCache::clear();
+    const cv::Mat first = ModelCache::imageFor(path, cv::IMREAD_GRAYSCALE);
+    QVERIFY(!first.empty());
+    QCOMPARE(int(first.at<uchar>(0, 0)), 20);
+
+    // 换成不同尺寸/内容的新模板，并把 mtime 精确恢复为旧值（模拟保留时间戳替换）。
+    QImage newImg(16, 16, QImage::Format_Grayscale8);
+    newImg.fill(230);
+    QVERIFY(newImg.save(path));
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(originalTime, QFileDevice::FileModificationTime));
+    }
+    QCOMPARE(QFileInfo(path).lastModified().toMSecsSinceEpoch(),
+             originalTime.toMSecsSinceEpoch());
+
+    const cv::Mat second = ModelCache::imageFor(path, cv::IMREAD_GRAYSCALE);
+    QVERIFY2(!second.empty(), "同 mtime 换文件后缓存返回空");
+    QVERIFY2(second.data != first.data, "同 mtime 换文件仍命中旧缓存（换型不生效）");
+    QCOMPARE(second.cols, 16);
+    QCOMPARE(second.rows, 16);
+    QVERIFY2(int(second.at<uchar>(0, 0)) != int(first.at<uchar>(0, 0)),
+             "同 mtime 换文件后像素仍是旧模板");
+    ModelCache::clear();
+    QCOMPARE(ModelCache::size(), 0);
+}
+
+void OpencvBridgeTest::modelCacheCapacityAndLruEviction()
+{
+    // OP-072：ModelCache 资源上限与 LRU 淘汰。图像与关键点缓存各自最多 32 条；
+    // 命中刷新最近使用顺序，换文件（mtime 变化）后旧条目必须摘除，容量不得随换型累积。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    constexpr int kCapacity = 32;
+    constexpr int kCount = kCapacity + 1;
+    QVector<QString> paths;
+    paths.reserve(kCount);
+    for (int i = 0; i < kCount; ++i) {
+        const QString path = tmp.filePath(
+            QStringLiteral("img_%1.png").arg(i, 3, 10, QLatin1Char('0')));
+        QImage img(8, 8, QImage::Format_Grayscale8);
+        img.fill(i + 1);
+        QVERIFY2(img.save(path), qPrintable(path));
+        paths.append(path);
+    }
+
+    ModelCache::clear();
+    const cv::Mat first = ModelCache::imageFor(paths.at(0), cv::IMREAD_GRAYSCALE);
+    const cv::Mat second = ModelCache::imageFor(paths.at(1), cv::IMREAD_GRAYSCALE);
+    QVERIFY(!first.empty() && !second.empty());
+    for (int i = 2; i < kCapacity; ++i)
+        QVERIFY(!ModelCache::imageFor(paths.at(i), cv::IMREAD_GRAYSCALE).empty());
+    QCOMPARE(ModelCache::size(), kCapacity);
+
+    // 命中第 0 张刷新为最近使用；再插入第 33 张应淘汰最久未使用的第 1 张，而非第 0 张。
+    QCOMPARE(ModelCache::imageFor(paths.at(0), cv::IMREAD_GRAYSCALE).data, first.data);
+    QVERIFY(!ModelCache::imageFor(paths.at(kCapacity), cv::IMREAD_GRAYSCALE).empty());
+    QCOMPARE(ModelCache::size(), kCapacity);
+    QCOMPARE(ModelCache::imageFor(paths.at(0), cv::IMREAD_GRAYSCALE).data, first.data);
+    const cv::Mat reloaded = ModelCache::imageFor(paths.at(1), cv::IMREAD_GRAYSCALE);
+    QVERIFY(!reloaded.empty());
+    QVERIFY2(reloaded.data != second.data, "最久未使用的第 1 张应已被淘汰并重新解码");
+    QCOMPARE(ModelCache::size(), kCapacity);
+
+    // 同路径换文件（mtime 变）：旧 mtime 条目必须摘除，容量不增长。
+    {
+        QImage img(8, 8, QImage::Format_Grayscale8);
+        img.fill(222);
+        QVERIFY(img.save(paths.at(0)));
+        QFile f(paths.at(0));
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        f.setFileTime(QDateTime::currentDateTime().addSecs(5), QFileDevice::FileModificationTime);
+    }
+    QVERIFY(!ModelCache::imageFor(paths.at(0), cv::IMREAD_GRAYSCALE).empty());
+    QCOMPARE(ModelCache::size(), kCapacity);
+
+    // 关键点缓存同样受 32 条上限约束：溢出淘汰最旧键，重取时必须重新计算。
+    ModelCache::clear();
+    cv::Mat tpl(256, 256, CV_8UC1);
+    cv::RNG rng(20261220);
+    rng.fill(tpl, cv::RNG::UNIFORM, 0, 256);
+    std::vector<cv::KeyPoint> kp;
+    cv::Mat desc;
+    cv::Mat firstDesc;
+    for (int i = 0; i < kCount; ++i) {
+        ModelCache::keypointsFor(QStringLiteral("kp-key-%1").arg(i), 0, 200, tpl, &kp, &desc);
+        QVERIFY2(!desc.empty(), "模板关键点描述子不应为空");
+        if (i == 0)
+            firstDesc = desc;
+    }
+    QCOMPARE(ModelCache::size(), kCapacity);
+    ModelCache::keypointsFor(QStringLiteral("kp-key-0"), 0, 200, tpl, &kp, &desc);
+    QCOMPARE(ModelCache::size(), kCapacity);
+    QVERIFY2(desc.data != firstDesc.data,
+             "超过上限后最旧的关键点条目应被淘汰并重新计算");
+    ModelCache::clear();
 }
 
 void OpencvBridgeTest::conversionProfileOnlyRecordsWhenEnabled()

@@ -231,6 +231,8 @@ bool RecipeManager::saveRecipe(const QString &name, const QString &description, 
 
 bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene)
 {
+    // OP-083：加载配方会写回节点参数（配置变更），必须与保存/删除/导入同过写权限闸。
+    if (!recipeWriteAllowed()) return false;
     if (!m_recipes.contains(name) || !scene) return false;
 
     const Recipe &r = m_recipes[name];
@@ -311,6 +313,8 @@ bool RecipeManager::deleteRecipe(const QString &name)
 
 bool RecipeManager::renameRecipe(const QString &oldName, const QString &newName)
 {
+    // OP-083：改名会改写配方库并落盘；此前漏过写权限闸，可在只读/操作员态绕过。
+    if (!recipeWriteAllowed()) return false;
     if (!m_recipes.contains(oldName) || newName.isEmpty()) return false;
     if (oldName == newName) return true;
 
@@ -324,6 +328,8 @@ bool RecipeManager::renameRecipe(const QString &oldName, const QString &newName)
 
 bool RecipeManager::exportRecipe(const QString &name, const QString &filePath)
 {
+    // 导出会写外部文件（与方案导出同口径），写操作闸下必须拒绝。
+    if (!recipeWriteAllowed()) return false;
     if (!m_recipes.contains(name)) return false;
 
     const Recipe &r = m_recipes[name];
