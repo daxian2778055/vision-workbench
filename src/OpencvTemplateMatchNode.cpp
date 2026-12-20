@@ -1113,6 +1113,8 @@ void OpencvTemplateMatchNode::resetMatchFields()
 
 void OpencvTemplateMatchNode::run(bool autoSwitch)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 直接 run()（测试/嵌入调用）不经过 HalconNode::process() 的每轮清场：先作废上一轮
     // 原因字段；runSingle() 入口再复位匹配读数与输出端口。
     invalidateRoundReasonFields();

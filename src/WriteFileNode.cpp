@@ -33,6 +33,8 @@ void WriteFileNode::init()
 
 void WriteFileNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 直接 run()（测试/嵌入调用）不经过 HalconNode::process() 的每轮清场：
     // 原因与上一轮保存路径先作废，失败轮不得把旧结果说成本轮结果。
     invalidateRoundReasonFields();

@@ -49,6 +49,8 @@ void OpencvRotateNode::init()
 
 void OpencvRotateNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     try {
         // 直接 run 入口先作废上一轮原因字段：失败→成功后不得残留旧 lastError。
         invalidateRoundReasonFields();

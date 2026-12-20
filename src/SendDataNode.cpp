@@ -44,6 +44,8 @@ bool SendDataNode::process()
 
 void SendDataNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_lastSendOk = doSend();
     m_executionSuccess = m_lastSendOk;
 }

@@ -43,6 +43,8 @@ void OpencvTrackNode::init()
 
 void OpencvTrackNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_params[QStringLiteral("trackRow")] = 0.0;
     m_params[QStringLiteral("trackCol")] = 0.0;
     m_params[QStringLiteral("trackScore")] = 0.0;

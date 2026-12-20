@@ -236,6 +236,8 @@ void OpencvFitLineNode::clearReadings()
 
 void OpencvFitLineNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 直接 run()（参数坞/测试探针）同样先作废上一轮读数与输出。
     clearReadings();
     try {

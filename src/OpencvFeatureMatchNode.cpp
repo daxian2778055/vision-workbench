@@ -194,6 +194,8 @@ void OpencvFeatureMatchNode::applyGeometryRoi(const RoiShape &shape)
 
 void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 直接 run()（测试/嵌入调用）不经过 HalconNode::process() 的每轮清场：先作废上一轮
     // 原因字段并复位匹配读数，失败/早退轮不得把上一轮的命中留在结果里。
     invalidateRoundReasonFields();

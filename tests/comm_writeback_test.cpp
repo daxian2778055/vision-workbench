@@ -134,6 +134,7 @@ private slots:
     void testWritebackFailureIsReported();
     void sendDataStateContractTracksOutcome();
     void commNodeDirectRunClearsStaleOutput();
+    void commNodeConnectedDirectRunClearsOldReason();
     void testModbusRegisterWritebackAndRawSendGuard();
     void testModbusCoilWriteback();   // P0-4 切片①：线圈（数字 IO 协议基础）端到端回环
     void testPlcDataTriggersFlowAndWritesBack();
@@ -527,6 +528,29 @@ void CommWritebackTest::commNodeDirectRunClearsStaleOutput()
     // execute 路径先触发基类“缺少输入图像”守卫（早于 run()），同样必须给出可读原因
     const QString execReason = node.getParam(QStringLiteral("lastError")).toString();
     QVERIFY2(!execReason.isEmpty(), qPrintable(execReason));
+}
+
+void CommWritebackTest::commNodeConnectedDirectRunClearsOldReason()
+{
+    // 已连接成功分支也必须清掉旧原因并恢复绿灯；不能把上一轮失败原因带到成功轮。
+    struct ConnectedSerialNode : public SerialCommNode {
+        void setConnectedForTest(bool connected) { m_connected.store(connected); }
+    };
+    ConnectedSerialNode node;
+    node.init();
+    node.setConnectedForTest(true);
+    node.setParam(QStringLiteral("lastError"), QStringLiteral("上一轮旧原因"));
+    node.setParam(QStringLiteral("moduleStatus"), false);
+    auto stale = QSharedPointer<DataObject>::create();
+    stale->setData(QStringLiteral("stale-output"));
+    node.setOutputData(0, stale);
+
+    node.run(false);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "已连接直接 run 必须判绿");
+    const QString reason = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(reason.isEmpty(), qPrintable(reason));
+    QVERIFY2(!node.getOutputData(0), "已连接无输入图直接 run 也必须清掉上一轮遗留输出");
 }
 
 void CommWritebackTest::testModbusRegisterWritebackAndRawSendGuard()

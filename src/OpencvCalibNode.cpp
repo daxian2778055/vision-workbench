@@ -99,6 +99,8 @@ void OpencvCalibNode::clearReadings()
 
 void OpencvCalibNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     try {
         clearReadings();
         HImage input(m_inputImage);

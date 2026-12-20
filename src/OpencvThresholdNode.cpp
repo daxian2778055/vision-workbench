@@ -134,6 +134,8 @@ void OpencvThresholdNode::init()
 
 void OpencvThresholdNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
     m_outputImage.Clear();

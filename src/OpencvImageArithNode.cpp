@@ -33,6 +33,8 @@ void OpencvImageArithNode::init()
 
 void OpencvImageArithNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_params[QStringLiteral("lastError")] = QString();
     m_outputImage.Clear();
     setOutputData(1, QSharedPointer<DataObject>());

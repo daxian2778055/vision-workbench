@@ -77,6 +77,8 @@ void DeepOcrNode::init()
 
 void DeepOcrNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_params[QStringLiteral("ocrText")] = QString();
     m_params[QStringLiteral("ocrCount")] = 0;
     m_params[QStringLiteral("ocrConfidence")] = 0.0;

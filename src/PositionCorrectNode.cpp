@@ -33,6 +33,8 @@ void PositionCorrectNode::init()
 
 void PositionCorrectNode::run(bool)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 每轮清原因/输出；失败轮不得保留上一轮坐标结果
     m_params[QStringLiteral("correctNote")] = QString();
     m_outputImage.Clear();

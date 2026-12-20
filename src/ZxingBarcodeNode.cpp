@@ -27,6 +27,8 @@ void ZxingBarcodeNode::init()
 
 void ZxingBarcodeNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 每轮先清结果与子输出，失败轮不得残留上一轮条码内容或格式
     m_params[QStringLiteral("barcodeText")] = QString();
     m_params[QStringLiteral("barcodeFormat")] = QString();

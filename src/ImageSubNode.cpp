@@ -25,6 +25,8 @@ void ImageSubNode::init()
 
 void ImageSubNode::run(bool)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 直接 run()（测试/嵌入调用）不经过 process() 的每轮清场：先作废上一轮原因。
     invalidateRoundReasonFields();
     try {

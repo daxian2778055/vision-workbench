@@ -95,6 +95,8 @@ void OpencvDefectNode::init()
 
 void OpencvDefectNode::run(bool)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 每轮先复位结果与判 NG 标志，失败轮不得沿用上一轮缺陷读数/对齐回显/输出
     m_params[QStringLiteral("lastError")] = QString();
     m_params[QStringLiteral("trainStatus")] = QString();

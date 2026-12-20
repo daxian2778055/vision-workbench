@@ -105,6 +105,8 @@ void OpencvUndistortNode::clearReadings()
 
 void OpencvUndistortNode::run(bool)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     clearReadings();
     // 失败原因只能留在 m_params：process() 判红时会清空 m_outputImage 与全部输出端口
     // （P0-1 / S-1 契约），现场只能从这一栏分辨"为什么没校正"。

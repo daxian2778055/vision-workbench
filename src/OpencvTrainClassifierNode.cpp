@@ -44,6 +44,8 @@ void OpencvTrainClassifierNode::init()
 
 void OpencvTrainClassifierNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_params[QStringLiteral("trainStatus")] = QString();
     m_params[QStringLiteral("lastError")] = QString();
     // AA2：失败轮不得沿用上一轮的样本/类别/维度读数（与空 trainStatus 并列会自相矛盾）

@@ -37,6 +37,8 @@ void CoordinateTransformNode::init()
 
 void CoordinateTransformNode::run(bool)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 每轮清原因/输出；失败轮不得保留上一轮变换坐标结果
     m_params[QStringLiteral("transformNote")] = QString();
     m_outputImage.Clear();

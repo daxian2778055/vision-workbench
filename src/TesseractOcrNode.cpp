@@ -54,6 +54,8 @@ void TesseractOcrNode::init()
 
 void TesseractOcrNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 每轮先清读数与子输出，失败轮不得残留上一轮文本/置信度/长度
     m_params[QStringLiteral("ocrText")] = QString();
     m_params[QStringLiteral("confidence")] = 0.0;

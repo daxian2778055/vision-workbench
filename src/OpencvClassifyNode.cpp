@@ -55,6 +55,8 @@ void OpencvClassifyNode::init()
 
 void OpencvClassifyNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_params[QStringLiteral("classId")] = -1;
     m_params[QStringLiteral("className")] = QString();
     m_params[QStringLiteral("confidence")] = 0.0;

@@ -476,6 +476,8 @@ void OpencvBlobNode::init()
 
 void OpencvBlobNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
     // 每轮先清上一轮结果字段与端口，异常/失败轮不得残留旧计数或逐斑点数组。

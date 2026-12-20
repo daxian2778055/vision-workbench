@@ -27,6 +27,8 @@ void OpencvQrNode::init()
 
 void OpencvQrNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     // 每轮先清结果与子输出，失败轮不得残留上一轮二维码内容或计数
     m_params[QStringLiteral("qrText")] = QString();
     m_params[QStringLiteral("decodeCount")] = 0;

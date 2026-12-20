@@ -62,6 +62,8 @@ void DnnInferNode::init()
 
 void DnnInferNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     m_params[QStringLiteral("topClass")] = -1;
     m_params[QStringLiteral("topConfidence")] = 0.0;
     m_params[QStringLiteral("topClassName")] = QString();

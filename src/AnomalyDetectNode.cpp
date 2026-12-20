@@ -104,6 +104,8 @@ void AnomalyDetectNode::init()
 
 void AnomalyDetectNode::run(bool)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     try {
         // 先复位本轮结果：下面多条错误分支会提前 return，不复位就会把"上一轮的检出"
         // 当成"本轮的检出"读出去（界面显示残留数字，测试更是会假绿）。

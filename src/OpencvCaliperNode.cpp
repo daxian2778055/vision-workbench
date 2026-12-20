@@ -457,6 +457,8 @@ void OpencvCaliperNode::clearReadings()
 
 void OpencvCaliperNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：入口先清掉上一轮遗留输出端口。
+    clearAllOutputData();
     try {
         // 直接 run()（参数坞/测试探针）也要先作废上一轮测量读数；
         // execute() 路径由 process() 再清一次。失败/早退轮保持零值。

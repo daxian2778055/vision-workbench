@@ -87,6 +87,9 @@
 #include "OutputImageNode.h"
 #include "LoopNode.h"
 #include "DisplaySinkNode.h"
+#include "CoordinateTransformNode.h"
+#include "OpencvTrackNode.h"
+#include "DnnDetectNode.h"
 #include "ProjectPaths.h"
 #include "CornerNode.h"
 #include "OpencvQrNode.h"
@@ -1405,6 +1408,8 @@ private slots:
     void writeFileDirectRunCleanup();
     void cameraIoDirectRunFailureClearsStaleOutputs();
     void conditionalScriptOutputDirectRunCleanup();
+    void remainingAlgorithmDirectRunClearsStaleImagePort();
+    void opencvDataDirectRunClearsStalePorts();
     void editMaskScopesFilterFamily();
     void calibrationAndMeasurementFailureCleanup();
 
@@ -5731,6 +5736,122 @@ void NodeExecuteSmokeTest::conditionalScriptOutputDirectRunCleanup()
               QStringLiteral("显示：直接 run 透传应就绪"));
         check(!node.getOutputData(0),
               QStringLiteral("显示：直接 run 入口应清掉上一轮遗留端口输出"));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+void NodeExecuteSmokeTest::remainingAlgorithmDirectRunClearsStaleImagePort()
+{
+    auto stale = QSharedPointer<DataObject>::create();
+    stale->setType(DataObject::DataType::String);
+    stale->setData(QStringLiteral("stale-output"));
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 坐标系变换：无输入图直接 run 失败时，端口 0 不得残留上一轮旧图/旧对象
+    {
+        RawParamAccessNode<CoordinateTransformNode> node;
+        node.init();
+        node.setOutputData(0, stale);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("坐标系变换：无输入图必须判红"));
+        check(!node.getParam(QStringLiteral("transformNote")).toString().isEmpty(),
+              QStringLiteral("坐标系变换：失败轮必须留下可读原因"));
+        check(!node.getOutputData(0),
+              QStringLiteral("坐标系变换：失败轮不得残留上一轮端口 0 输出"));
+    }
+
+    // 目标跟踪：无输入图直接 run 失败时，端口 0 与子输出都必须清干净
+    {
+        RawParamAccessNode<OpencvTrackNode> node;
+        node.init();
+        node.setOutputData(0, stale);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("目标跟踪：无输入图必须判红"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("目标跟踪：失败轮必须留下可读原因"));
+        check(!node.getOutputData(0) && !node.getOutputData(1),
+              QStringLiteral("目标跟踪：失败轮不得残留上一轮输出端口"));
+    }
+
+    // DNN 目标检测：无输入图直接 run 失败时，端口 0 与检测子输出都必须清干净
+    {
+        RawParamAccessNode<DnnDetectNode> node;
+        node.init();
+        node.setOutputData(0, stale);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+              QStringLiteral("DNN 目标检测：无输入图必须判红"));
+        check(!node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
+              QStringLiteral("DNN 目标检测：失败轮必须留下可读原因"));
+        check(!node.getOutputData(0) && !node.getOutputData(1) && !node.getOutputData(2)
+                  && !node.getOutputData(3),
+              QStringLiteral("DNN 目标检测：失败轮不得残留上一轮输出端口"));
+    }
+
+    QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+void NodeExecuteSmokeTest::opencvDataDirectRunClearsStalePorts()
+{
+    auto stale = QSharedPointer<DataObject>::create();
+    stale->setType(DataObject::DataType::String);
+    stale->setData(QStringLiteral("stale-output"));
+    QStringList failures;
+    auto check = [&failures](bool cond, const QString &message) {
+        if (!cond)
+            failures << message;
+    };
+
+    // 二值化：缺输入图直接 run 判红，必须清掉上一轮遗留端口 0
+    {
+        RawParamAccessNode<OpencvThresholdNode> node;
+        node.init();
+        node.setOutputData(0, stale);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && !node.getOutputData(0),
+              QStringLiteral("二值化：失败轮必须判红、写原因并清端口 0"));
+    }
+    // ROI 裁剪：缺输入图直接 run 判红，端口 0 与子输出都必须清干净
+    {
+        RawParamAccessNode<OpencvCropNode> node;
+        node.init();
+        node.setOutputData(0, stale);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && !node.getOutputData(0),
+              QStringLiteral("ROI裁剪：失败轮必须判红、写原因并清端口 0"));
+    }
+    // 类型转换：缺输入图直接 run 判红并清端口 0
+    {
+        RawParamAccessNode<ConvertImageNode> node;
+        node.init();
+        node.setOutputData(0, stale);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && !node.getOutputData(0),
+              QStringLiteral("类型转换：失败轮必须判红、写原因并清端口 0"));
+    }
+    // 写入文件：缺输入图直接 run 判红并清端口 0
+    {
+        RawParamAccessNode<WriteFileNode> node;
+        node.init();
+        node.setOutputData(0, stale);
+        node.run(false);
+        check(!node.getParam(QStringLiteral("moduleStatus")).toBool()
+                  && !node.getParam(QStringLiteral("lastError")).toString().isEmpty()
+                  && !node.getOutputData(0),
+              QStringLiteral("写入文件：失败轮必须判红、写原因并清端口 0"));
     }
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
