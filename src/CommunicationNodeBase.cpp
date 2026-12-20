@@ -377,6 +377,8 @@ void CommunicationNodeBase::noteSendConfigurationError(const QString &why)
 
 void CommunicationNodeBase::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不走基类清场：先清掉上一轮遗留输出端口，避免无输入图时残留旧图/旧结果。
+    clearAllOutputData();
     // Communication nodes don't process images - pass through
     m_outputImage = m_inputImage;
 
@@ -386,5 +388,11 @@ void CommunicationNodeBase::run(bool /*autoSwitch*/)
         outObj->setHImage(output);
         setOutputData(0, outObj);
     }
-    m_params["moduleStatus"] = m_connected.load();
+    // 直接 run() 不走基类轮首清场：先作废旧原因，再按本轮连接态写状态；
+    // 未连接轮必须留下可读原因，不能只把 moduleStatus 置 false（红灯无原因）。
+    m_params.remove(QStringLiteral("lastError"));
+    const bool connected = m_connected.load();
+    m_params[QStringLiteral("moduleStatus")] = connected;
+    if (!connected)
+        setParamDirect(QStringLiteral("lastError"), QStringLiteral("通信设备未连接"));
 }

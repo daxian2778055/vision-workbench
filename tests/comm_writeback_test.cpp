@@ -38,6 +38,7 @@
 #include <QCoreApplication>
 
 #include "SerialCommNode.h"
+#include "DataObject.h"
 #include <QSerialPort>
 #include "CommunicationNodeBase.h"
 #include "FlowRunContext.h"
@@ -132,6 +133,7 @@ private slots:
     void testPipelineWritebackWithSuffix();
     void testWritebackFailureIsReported();
     void sendDataStateContractTracksOutcome();
+    void commNodeDirectRunClearsStaleOutput();
     void testModbusRegisterWritebackAndRawSendGuard();
     void testModbusCoilWriteback();   // P0-4 切片①：线圈（数字 IO 协议基础）端到端回环
     void testPlcDataTriggersFlowAndWritesBack();
@@ -496,6 +498,35 @@ void CommWritebackTest::sendDataStateContractTracksOutcome()
 
     QVERIFY(cm->closeDevice(QStringLiteral("SIM_SEND_STATE")));
     QVERIFY(cm->removeDevice(QStringLiteral("SIM_SEND_STATE")));
+}
+
+void CommWritebackTest::commNodeDirectRunClearsStaleOutput()
+{
+    // 通信节点直接 run() 绕过基类清场：无输入图时不得把上一轮遗留输出端口继续留着。
+    SerialCommNode node;
+    node.init();
+    auto stale = QSharedPointer<DataObject>::create();
+    stale->setData(QVariant(QStringLiteral("stale-output")));
+    node.setOutputData(0, stale);
+    node.setParam(QStringLiteral("lastError"), QStringLiteral("上一轮旧原因"));
+
+    node.run(false);
+    QVERIFY2(!node.getOutputData(0), "通信节点直接 run 入口必须清掉上一轮遗留输出");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "未连接设备时通信节点必须判红");
+    const QString runReason = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(runReason.contains(QStringLiteral("未连接")),
+             qPrintable(runReason));
+
+    // execute() 路径同样清场、判红并写未连接原因
+    node.setOutputData(0, stale);
+    node.setParam(QStringLiteral("lastError"), QStringLiteral("上一轮旧原因"));
+    QVERIFY2(!node.execute(), "未连接设备 execute 必须失败");
+    QVERIFY2(!node.getOutputData(0), "execute 失败轮必须清掉输出端口");
+    QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "execute 失败必须判红");
+    // execute 路径先触发基类“缺少输入图像”守卫（早于 run()），同样必须给出可读原因
+    const QString execReason = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(!execReason.isEmpty(), qPrintable(execReason));
 }
 
 void CommWritebackTest::testModbusRegisterWritebackAndRawSendGuard()
