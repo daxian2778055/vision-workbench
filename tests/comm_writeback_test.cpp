@@ -156,6 +156,7 @@ private slots:
     void testCorruptTemplateStorageIsBackedUpBeforeOverwrite();
     void testConfigStoresBackUpCorruptFilesBeforeOverwrite();
     void testGlobalConfigSavesRefusedByGateAndRole();
+    void testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRecipeStorageWriteFailureIsReportedAndRollsBack();
@@ -1294,6 +1295,78 @@ void CommWritebackTest::testCorruptTemplateStorageIsBackedUpBeforeOverwrite()
              "保存后的模板库不可读回");
     QVERIFY(NodeTemplateStore::instance().remove(QStringLiteral("NewTemplate")));
     NodeTemplateStore::setStorageFilePathOverride(QString());
+}
+
+void CommWritebackTest::testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss()
+{
+    // OP-081：变量表/相机注册表/通信配置三个 loadFromFile 此前只判 doc.isObject()，
+    // 结构不符对象会清空既有内存数据（变量表/通信设备）或假报加载成功。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto sessionCleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+    auto *vars = GlobalVariableManager::instance();
+    auto *cams = GlobalCameraManager::instance();
+    auto *comm = CommunicationManager::instance();
+    const QString keepVar = QStringLiteral("OP081_KEEP_VAR");
+    const QString keepDev = QStringLiteral("OP081_KEEP_DEV");
+    vars->removeVariable(keepVar);
+    comm->removeDevice(keepDev, true);
+    const auto cleanup = qScopeGuard([vars, comm, keepVar, keepDev]() {
+        vars->removeVariable(keepVar);
+        comm->removeDevice(keepDev, true);
+    });
+    QVERIFY2(vars->addVariable(keepVar, GlobalVariableManager::IntType, 7), "无法准备既有全局变量");
+    QJsonObject devCfg;
+    devCfg[QStringLiteral("host")] = QStringLiteral("127.0.0.1");
+    devCfg[QStringLiteral("port")] = 0;
+    QVERIFY2(comm->addDevice(keepDev, QStringLiteral("TCP"), devCfg), "无法准备既有通信设备");
+    const double exposureBefore = cams->getCamera(QStringLiteral("Camera1")).params.exposureTime;
+
+    const auto writeJson = [&tmp](const QString &name, const QByteArray &payload) {
+        const QString path = tmp.filePath(name);
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly) || f.write(payload) != payload.size())
+            return QString();
+        f.close();
+        return path;
+    };
+    const QString wrongVars = writeJson(QStringLiteral("wrong-vars.json"),
+                                        QByteArrayLiteral("{\"notVariables\":[]}"));
+    const QString wrongCams = writeJson(QStringLiteral("wrong-cams.json"),
+                                        QByteArrayLiteral("{\"cameras\":{}}"));
+    const QString wrongComm = writeJson(QStringLiteral("wrong-comm.json"),
+                                        QByteArrayLiteral("{\"devices\":\"bad\"}"));
+    QVERIFY(!wrongVars.isEmpty() && !wrongCams.isEmpty() && !wrongComm.isEmpty());
+
+    QVERIFY2(!vars->loadFromFile(wrongVars), "结构不符的变量表文件被当成功加载");
+    QVERIFY2(vars->variableExists(keepVar), "错误结构加载清空了既有全局变量");
+    QCOMPARE(vars->getVariable(keepVar).toInt(), 7);
+    QVERIFY2(!cams->loadFromFile(wrongCams), "结构不符的相机注册表被当成功加载");
+    QCOMPARE(cams->getCamera(QStringLiteral("Camera1")).params.exposureTime, exposureBefore);
+    QVERIFY2(!comm->loadFromFile(wrongComm), "结构不符的通信配置被当成功加载");
+    QVERIFY2(comm->hasDevice(keepDev), "错误结构加载清空了既有通信设备");
+    QCOMPARE(comm->deviceInfo(keepDev).config.value(QStringLiteral("host")).toString(),
+             QStringLiteral("127.0.0.1"));
+
+    // 合法文件保存→加载往返仍工作
+    const QString validVars = tmp.filePath(QStringLiteral("vars-valid.json"));
+    const QString validCams = tmp.filePath(QStringLiteral("cams-valid.json"));
+    const QString validComm = tmp.filePath(QStringLiteral("comm-valid.json"));
+    QVERIFY2(vars->saveToFile(validVars), "合法变量表保存失败");
+    QVERIFY2(vars->loadFromFile(validVars), "合法变量表加载失败");
+    QVERIFY(vars->variableExists(keepVar));
+    QVERIFY2(cams->saveToFile(validCams), "合法相机注册表保存失败");
+    QVERIFY2(cams->loadFromFile(validCams), "合法相机注册表加载失败");
+    QCOMPARE(cams->getCamera(QStringLiteral("Camera1")).params.exposureTime, exposureBefore);
+    QVERIFY2(comm->saveToFile(validComm), "合法通信配置保存失败");
+    QVERIFY2(comm->loadFromFile(validComm), "合法通信配置加载失败");
+    QVERIFY(comm->hasDevice(keepDev));
 }
 
 void CommWritebackTest::testConfigStoresBackUpCorruptFilesBeforeOverwrite()

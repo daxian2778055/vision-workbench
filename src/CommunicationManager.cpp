@@ -1149,6 +1149,11 @@ bool CommunicationManager::loadFromFile(const QString &path)
     QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
     file.close();
     if (!doc.isObject()) return false;
+    // OP-081：缺少 devices 数组的对象文件此前会进 fromJson 清空全部设备/事件并返回成功。
+    if (!doc.object().value(QStringLiteral("devices")).isArray()) {
+        VFP_DEBUG << "Wrong schema in communication config file" << path;
+        return false;
+    }
     fromJson(doc.object());
     return true;
 }

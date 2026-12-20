@@ -992,6 +992,11 @@ bool GlobalCameraManager::loadFromFile(const QString &fileName)
     QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
     file.close();
     if (!doc.isObject()) return false;
+    // OP-081/OP-083：拒载缺少 cameras 数组的对象文件，不能把空对象当“加载成功”。
+    if (!doc.object().value(QStringLiteral("cameras")).isArray()) {
+        VFP_DEBUG << "Wrong schema in camera registry file" << fileName;
+        return false;
+    }
 
     fromJson(doc.object());
     return true;

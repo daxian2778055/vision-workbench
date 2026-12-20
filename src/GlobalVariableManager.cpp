@@ -212,6 +212,12 @@ bool GlobalVariableManager::loadFromFile(const QString &fileName)
         VFP_DEBUG << "Invalid JSON format in file" << fileName;
         return false;
     }
+    // OP-081：结构不符的对象（如 {} 或缺少 variables 数组）此前会进 fromJson 清空
+    // 全部全局变量还返回成功；先校验顶层数组键，拒载且不动现有内存状态。
+    if (!doc.object().value(QStringLiteral("variables")).isArray()) {
+        VFP_DEBUG << "Wrong schema in global variables file" << fileName;
+        return false;
+    }
 
     fromJson(doc.object());
 
