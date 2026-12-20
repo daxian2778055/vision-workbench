@@ -578,6 +578,19 @@ bool ProjectManager::buildScenesFromJson(const QJsonObject &root, QList<FlowScen
 
 bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
 {
+    // OP-081：缺失字段按旧项目跳过，但显式存在却不是对象的配置段属损坏载荷。
+    // 若直接 toObject() 得空对象，变量表/通信/触发/心跳/标定会被静默清空后仍报成功。
+    const QStringList objectSections = {
+        QStringLiteral("globalVariables"), QStringLiteral("communication"),
+        QStringLiteral("globalTriggers"), QStringLiteral("heartbeat"),
+        QStringLiteral("calibrations"), QStringLiteral("cameras")};
+    for (const QString &key : objectSections) {
+        if (root.contains(key) && !root.value(key).isObject()) {
+            reportLoadNote(QStringLiteral("方案载入失败：全局配置段 %1 不是对象，已拒绝应用并回滚")
+                               .arg(key));
+            return false;
+        }
+    }
     // 恢复全局配置（兼容旧项目文件：缺失字段时跳过）
     if (root.contains(QStringLiteral("globalVariables")))
         GlobalVariableManager::instance()->fromJson(root[QStringLiteral("globalVariables")].toObject());

@@ -75,7 +75,8 @@ private slots:
     void testApplyProjectJsonStaysUngated();               // 边界钉形：内存应用入口不叫确认器、也无锚
     void testGlobalSnapshotRollback();                     // P9：失败事务后全局配置整组复原
     void testApplyProjectJsonRejectsUnknownCommDevice();   // 通信设备建不出来 ⇒ 整份方案拒收 + 旧配置回滚
-    void testCommitGlobalsFailureRollsBack();               // 全局提交失败时真实入口整组回滚
+    void testCommitGlobalsFailureRollsBack();
+    void loadProjectRejectsNonObjectGlobalSections();               // 全局提交失败时真实入口整组回滚
     void testRuntimeLayoutFailuresAbortCommit();            // 布局快照/写入失败不得半提交
     void testGlobalsAppliedOnlyAfterExplicitCommit();       // P1-3：全局配置须在 commit 后才生效
     void testApplyWithoutCalibrationsClearsStale();          // X1：旧方案标定不得带入新方案
@@ -1050,6 +1051,46 @@ void ProjectPathsTest::testCommitGlobalsFailureRollsBack()
 
     qDeleteAll(loaded);
     gvm->removeVariable(probeName);
+}
+
+void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
+{
+    // OP-081：方案文件里显式存在但类型不是对象的全局段（如 "globalVariables":"bad"）
+    // 此前经 toObject() 变空对象后清空变量表/通信/标定等还报成功；现在必须拒绝提交并保留现场配置。
+    auto *gvm = GlobalVariableManager::instance();
+    const QString probeName = QStringLiteral("OP124_KEEP_VAR");
+    gvm->removeVariable(probeName);
+    const auto cleanup = qScopeGuard([gvm, probeName] {
+        gvm->removeVariable(probeName);
+    });
+    QVERIFY(gvm->addVariable(probeName, GlobalVariableManager::IntType, 7));
+
+    const QStringList badSections = {
+        QStringLiteral("globalVariables"), QStringLiteral("communication"),
+        QStringLiteral("globalTriggers"), QStringLiteral("heartbeat"),
+        QStringLiteral("calibrations"), QStringLiteral("cameras")};
+    const QString path = m_tmp.filePath(QStringLiteral("non_object_globals.vfp"));
+    for (const QString &section : badSections) {
+        const QJsonObject root{
+            {QStringLiteral("schemaVersion"), 2},
+            {QStringLiteral("scenes"), QJsonArray{QJsonObject{}}},
+            {section, QStringLiteral("not-an-object")}
+        };
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray payload = QJsonDocument(root).toJson();
+        QCOMPARE(file.write(payload), qint64(payload.size()));
+        file.close();
+
+        ProjectManager loader;
+        QList<FlowScene *> loaded;
+        QVERIFY2(loader.loadProject(path, loaded), qPrintable(section));
+        QVERIFY2(!loader.commitLoadedGlobals(), qPrintable(section));
+        QVERIFY2(gvm->variableExists(probeName), qPrintable(section));
+        QCOMPARE(gvm->getVariable(probeName).toInt(), 7);
+        qDeleteAll(loaded);
+    }
+    ProjectPaths::setCurrentSchemeFilePath(QString());
 }
 
 void ProjectPathsTest::testRuntimeLayoutFailuresAbortCommit()
