@@ -415,6 +415,45 @@ bool ProjectManager::exportEncryptedProject(const QString &filePath,
     return true;
 }
 
+bool ProjectManager::exportFlowToFile(const QString &filePath, FlowScene *scene, QString *error)
+{
+    const auto fail = [error](const QString &reason) {
+        if (error)
+            *error = reason;
+        return false;
+    };
+    if (error)
+        error->clear();
+    if (const QString refusal = writeGateRefusal(); !refusal.isEmpty()) {
+        VFP_DEBUG << "流程导出被写操作闸拒绝:" << filePath << refusal;
+        return fail(refusal);
+    }
+    if (filePath.trimmed().isEmpty())
+        return fail(QStringLiteral("导出路径为空"));
+    if (!scene)
+        return fail(QStringLiteral("没有可导出的流程"));
+
+    const QByteArray payload = QJsonDocument(sceneToJson(scene)).toJson(QJsonDocument::Indented);
+    // QSaveFile 原子写：成功后替换目标文件；失败保留既有流程文件，不写半份 JSON。
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        VFP_DEBUG << "流程导出失败：无法写入" << filePath << file.errorString();
+        return fail(QStringLiteral("流程导出无法写入 %1：%2").arg(filePath, file.errorString()));
+    }
+    if (file.write(payload) != payload.size()) {
+        const QString why = file.errorString();
+        file.cancelWriting();
+        VFP_DEBUG << "流程导出不完整" << filePath;
+        return fail(QStringLiteral("写入不完整 %1：%2").arg(filePath, why));
+    }
+    if (!file.commit()) {
+        const QString why = file.errorString();
+        VFP_DEBUG << "流程导出失败（commit）" << filePath << why;
+        return fail(QStringLiteral("提交失败 %1：%2").arg(filePath, why));
+    }
+    return true;
+}
+
 bool ProjectManager::fileNeedsPassphrase(const QString &filePath)
 {
     QFile file(filePath);

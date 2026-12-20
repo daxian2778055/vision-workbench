@@ -6091,20 +6091,26 @@ void MainWindow::exportFlowToFile(int index)
     ProjectManager *pm = projectManager();
     if (!scene || !pm)
         return;
+    // 导出流程属写操作：与方案保存/导出同口径，先过写闸与角色权限再弹保存框。
+    SessionManager *sm = SessionManager::instance();
+    const QString refusal = sm->writeGateRefusal();
+    if (!refusal.isEmpty() || (sm->isLoggedIn() && !sm->canEditScheme())) {
+        QMessageBox::warning(this, QStringLiteral("导出流程"),
+                             refusal.isEmpty() ? QStringLiteral("当前角色无方案导出权限") : refusal);
+        return;
+    }
     const QString suggest = scene->flowName().isEmpty() ? QStringLiteral("流程") : scene->flowName();
     const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出流程"),
                                                       suggest + QStringLiteral(".prc"),
                                                       QStringLiteral("流程文件 (*.prc);;所有文件 (*.*)"));
     if (path.isEmpty())
         return;
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    QString error;
+    if (!pm->exportFlowToFile(path, scene, &error)) {
         QMessageBox::warning(this, QStringLiteral("导出流程"),
-                             QStringLiteral("无法写入文件：%1").arg(file.errorString()));
+                             QStringLiteral("无法导出流程：%1").arg(error));
         return;
     }
-    file.write(QJsonDocument(pm->sceneToJson(scene)).toJson(QJsonDocument::Indented));
-    file.close();
     logMessage(QStringLiteral("流程已导出：%1").arg(path));
 }
 

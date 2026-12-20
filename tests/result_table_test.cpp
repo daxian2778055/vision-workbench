@@ -3,12 +3,20 @@
 #include <QtTest>
 #include <limits>
 #include <QTemporaryDir>
+#include <QDir>
 #include <QFile>
 #include <QTreeWidget>
 #include <QTabWidget>
 #include <QTabBar>
 #include <QTableWidget>
 #include <QCheckBox>
+
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 #include "ResultTablePanel.h"
 
@@ -29,6 +37,7 @@ private slots:
     void testSpecialFloatValues();      // 平铺分支的 NaN / ±Inf 必须与声明字段路径同口径
     void testHistoryFilterFollowsText(); // 文本筛选必须同时作用于历史结果页
     void testClearSchemeResultsKeepsRoundHistory(); // 每轮只清当前树、切方案才清历史
+    void testExportCsvFailurePreservesExistingFile(); // 既有 CSV 被占用时导出失败不损坏原文件
 };
 
 void ResultTableTest::testInPlaceUpdateAndCsv()
@@ -70,6 +79,54 @@ void ResultTableTest::testInPlaceUpdateAndCsv()
 
     panel.clearResults();
     QCOMPARE(panel.moduleCount(), 0);
+}
+
+void ResultTableTest::testExportCsvFailurePreservesExistingFile()
+{
+    // OP-081：既有结果 CSV 被外部进程占用时，导出必须失败并带原因，原文件字节不变；
+    // 解除占用后导出恢复可用，且成功时不留临时文件。
+    ResultTablePanel panel;
+    QVariantMap v;
+    v.insert(QStringLiteral("value"), 42.0);
+    panel.setModuleResult(3, QStringLiteral("OpenCV二值化"), true, 8, v);
+
+    QTemporaryDir dir;
+    QVERIFY2(dir.isValid(), "无法创建临时目录");
+    const QString csv = dir.filePath(QStringLiteral("results.csv"));
+    QString err;
+    QVERIFY2(panel.exportCsv(csv, &err), qPrintable(err));
+
+    QByteArray before;
+    {
+        QFile f(csv);
+        QVERIFY(f.open(QIODevice::ReadOnly | QIODevice::Text));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(csv).utf16()),
+                              GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定结果 CSV 注入导出失败");
+    err.clear();
+    QVERIFY2(!panel.exportCsv(csv, &err), "既有结果 CSV 被占用时导出必须失败");
+    QVERIFY(!err.isEmpty());
+    CloseHandle(lock);
+
+    {
+        QFile f(csv);
+        QVERIFY(f.open(QIODevice::ReadOnly | QIODevice::Text));
+        QCOMPARE(f.readAll(), before);
+    }
+    QCOMPARE(QDir(dir.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size(), 1);
+#endif
+
+    err.clear();
+    QVERIFY2(panel.exportCsv(csv, &err), qPrintable(err));
+    QFile after(csv);
+    QVERIFY(after.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(QString::fromUtf8(after.readAll()).contains(QStringLiteral("OpenCV二值化")));
 }
 
 void ResultTableTest::testSortingAndFilter()

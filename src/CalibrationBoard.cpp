@@ -3,8 +3,10 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QImageWriter>
 #include <QPainter>
 #include <QRect>
+#include <QSaveFile>
 #include <QtMath>
 
 namespace {
@@ -221,10 +223,27 @@ bool CalibrationBoard::save(const QString &filePath, const CalibrationBoardSpec 
     if (image.isNull())
         return false;   // render() 已写入具体原因
 
-    // 有损格式按最高质量写入；PNG/BMP 忽略质量参数
-    if (!image.save(path, nullptr, 100)) {
-        setError(error, QStringLiteral("写入图片失败：%1（请确认目录可写且扩展名受支持）")
-                             .arg(QDir::toNativeSeparators(path)));
+    // OP-081：改为 QSaveFile 原子写。直接 QImage::save 会先截断目标文件，
+    // 写入失败/磁盘满会毁掉既有标定板图；QSaveFile 成功提交后才替换原文件。
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        setError(error, QStringLiteral("写入图片失败：%1（%2）")
+                             .arg(QDir::toNativeSeparators(path), file.errorString()));
+        return false;
+    }
+    QImageWriter writer(&file, info.suffix().toLower().toLatin1());
+    writer.setQuality(100);   // 有损格式按最高质量写入；PNG/BMP 忽略质量参数
+    if (!writer.write(image)) {
+        const QString why = writer.errorString();
+        file.cancelWriting();
+        setError(error, QStringLiteral("写入图片失败：%1（%2）")
+                             .arg(QDir::toNativeSeparators(path), why));
+        return false;
+    }
+    if (!file.commit()) {
+        const QString why = file.errorString();
+        setError(error, QStringLiteral("写入图片失败：%1（%2）")
+                             .arg(QDir::toNativeSeparators(path), why));
         return false;
     }
     return true;

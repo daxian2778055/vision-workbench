@@ -44,6 +44,10 @@ public:
     bool exportEncryptedProject(const QString &filePath, const QList<FlowScene *> &scenes,
                                 const QString &passphrase, bool readonly);
 
+    /// 导出单个流程为明文 JSON（.prc）。过写闸/角色闸（与方案保存导出口径一致），
+    /// QSaveFile 原子写并校验短写，不改动方案锚与只读旗；失败时 error 给出原因。
+    bool exportFlowToFile(const QString &filePath, FlowScene *scene, QString *error = nullptr);
+
     /// 最近一次 loadProject 是否以只读形态加载（加密只读包 / 非加密只读包）。
     bool isReadonlyLoaded() const { return m_loadedReadonly; }
     void resetReadonlyFlag() { m_loadedReadonly = false; }

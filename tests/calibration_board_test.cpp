@@ -1,10 +1,18 @@
 // CalibrationBoardTest（P2 工具菜单「标定板生成」数据面）：
 // 像素尺寸换算、棋盘格黑白交替、圆点阵列几何、非法参数拒绝、保存往返与错误上下文。
 // 只走 QImage/QPainter 像素采样，不进 MainWindow；QTEST_MAIN 链接 Widgets 后自动建 QApplication。
+#include <QDir>
 #include <QFile>
 #include <QImage>
 #include <QTemporaryDir>
 #include <QtTest>
+
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 #include "CalibrationBoard.h"
 
@@ -19,6 +27,7 @@ private slots:
     void testInvalidParamsRejected();   // 越界、NaN、过小、过大
     void testSaveRoundTrip();           // 无扩展名补 .png、尺寸回读一致
     void testSaveErrors();              // 空路径 / 目录不存在 / 扩展名不支持
+    void testSaveFailurePreservesExistingFile();   // 既有图片被占用时保存失败不损坏原文件
 };
 
 namespace {
@@ -287,6 +296,50 @@ void CalibrationBoardTest::testSaveErrors()
     error.clear();
     QVERIFY(!CalibrationBoard::save(dir.filePath(QStringLiteral("board.xyz")), spec, &error));
     QVERIFY2(error.contains(QStringLiteral("写入图片失败")), qPrintable(error));
+}
+
+void CalibrationBoardTest::testSaveFailurePreservesExistingFile()
+{
+    // OP-081：既有标定板图被外部进程占用时，原子写提交失败必须返回 false 并带原因，
+    // 原文件字节不变、不遗留临时文件；解除占用后保存恢复可用。
+    QTemporaryDir dir;
+    QVERIFY2(dir.isValid(), "无法创建临时目录");
+    const QString path = dir.filePath(QStringLiteral("board.png"));
+    const CalibrationBoardSpec spec = chessboardSpec();
+
+    QString error;
+    QVERIFY2(CalibrationBoard::save(path, spec, &error), qPrintable(error));
+    QByteArray before;
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+                              GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定标定板图注入保存失败");
+    error.clear();
+    QVERIFY2(!CalibrationBoard::save(path, spec, &error), "既有标定板图被占用时保存必须失败");
+    QVERIFY2(error.contains(QStringLiteral("写入图片失败")), qPrintable(error));
+    CloseHandle(lock);
+
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+    QCOMPARE(QDir(dir.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size(), 1);
+#endif
+
+    error.clear();
+    QVERIFY2(CalibrationBoard::save(path, spec, &error), qPrintable(error));
+    QFile after(path);
+    QVERIFY(after.open(QIODevice::ReadOnly));
+    QVERIFY(!after.readAll().isEmpty());
 }
 
 QTEST_MAIN(CalibrationBoardTest)

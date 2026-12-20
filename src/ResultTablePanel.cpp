@@ -12,6 +12,7 @@
 #include <QHeaderView>
 #include <QFileDialog>
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QStringConverter>
@@ -799,7 +800,8 @@ void ResultTablePanel::updateSummary()
 
 bool ResultTablePanel::exportCsv(const QString &path, QString *errorOut) const
 {
-    QFile file(path);
+    // OP-081：QSaveFile 原子写，成功提交才替换目标文件；失败时保留既有 CSV 不被半写截断。
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         if (errorOut)
             *errorOut = QStringLiteral("无法写入 %1：%2").arg(path, file.errorString());
@@ -858,14 +860,20 @@ bool ResultTablePanel::exportCsv(const QString &path, QString *errorOut) const
     }
 
     // 写失败要能报回调用方（2026-10-26 复核）：原先 close 后直接 return true，
-    // 磁盘满/网络盘断开会当成功。
+    // 磁盘满/网络盘断开会当成功。OP-081：流状态或提交任一失败都撤销临时文件并保留原目标。
     out.flush();
     const bool streamOk = out.status() == QTextStream::Ok;
-    const bool flushOk = file.flush();
-    file.close();
-    if (!streamOk || !flushOk) {
+    if (!streamOk) {
+        const QString why = file.errorString();
+        file.cancelWriting();
         if (errorOut)
-            *errorOut = file.errorString();
+            *errorOut = why.isEmpty() ? QStringLiteral("写入结果 CSV 不完整：%1").arg(path) : why;
+        return false;
+    }
+    if (!file.commit()) {
+        const QString why = file.errorString();
+        if (errorOut)
+            *errorOut = why.isEmpty() ? QStringLiteral("提交结果 CSV 失败：%1").arg(path) : why;
         return false;
     }
     return true;

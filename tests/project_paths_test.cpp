@@ -70,6 +70,7 @@ private slots:
     void testLockedSavePreservesOriginalProject();         // OP-081：目标被占用时保存失败不得截断既有方案
     void testLockedExportPreservesExistingEnvelope();      // OP-081：目标被占用时导出失败不得损坏既有信封
     void testOperatorRoleRefusesSaveAndExport();           // OP-083：已登录 Operator 无方案编辑权
+    void testFlowExportGateAndLockedTarget();              // OP-081/OP-083：流程导出写闸/角色/占用保护
     // U-219 钉位缺口②（U-216 拍板维持：内存入口不闸）
     void testApplyProjectJsonStaysUngated();               // 边界钉形：内存应用入口不叫确认器、也无锚
     void testGlobalSnapshotRollback();                     // P9：失败事务后全局配置整组复原
@@ -817,6 +818,83 @@ void ProjectPathsTest::testOperatorRoleRefusesSaveAndExport()
     QVERIFY(QFile::exists(savePath));
     QVERIFY(QFile::exists(exportPath));
     ProjectPaths::setCurrentSchemeFilePath(QString());
+}
+
+void ProjectPathsTest::testFlowExportGateAndLockedTarget()
+{
+    // OP-081/OP-083：流程导出必须过写闸与角色闸；既有 .prc 被占用时原子写失败且原文件不变；
+    // 导出不改方案锚。此前 MainWindow 直接 QFile 写入并忽略 write 返回值，失败仍记“已导出”。
+    ProjectPaths::setCurrentSchemeFilePath(QString());
+    ProjectManager writer;
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::OUTPUT, QPointF(100, 100),
+                                      QStringLiteral("流程导出算子"));
+    QVERIFY2(node != nullptr, "工厂没给输出节点，本腿失去前提");
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    QScopeGuard sessionReset([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    const QString path = m_tmp.filePath(QStringLiteral("flow-export.prc"));
+    QString error;
+    QVERIFY2(writer.exportFlowToFile(path, &scene, &error), qPrintable(error));
+    QByteArray originalBytes;
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        originalBytes = f.readAll();
+    }
+    QVERIFY(!originalBytes.isEmpty());
+    QVERIFY2(QJsonDocument::fromJson(originalBytes).isObject(), "导出的流程文件不是合法 JSON");
+
+    // 写闸开启：拒绝且不新建目标文件
+    const QString blockedPath = m_tmp.filePath(QStringLiteral("flow-export-blocked.prc"));
+    session->setWritesBlocked(true);
+    error.clear();
+    QVERIFY2(!writer.exportFlowToFile(blockedPath, &scene, &error), "写闸下仍能导出流程");
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!QFile::exists(blockedPath));
+    session->setWritesBlocked(false);
+
+    // Operator 登录：拒绝覆盖既有流程文件
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    error.clear();
+    QVERIFY2(!writer.exportFlowToFile(path, &scene, &error), "Operator 角色仍能导出流程");
+    QVERIFY(!error.isEmpty());
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), originalBytes);
+    }
+    session->logout();
+
+    // 空场景拒绝并给出原因
+    error.clear();
+    QVERIFY2(!writer.exportFlowToFile(path, nullptr, &error), "空场景仍能导出流程");
+    QVERIFY(!error.isEmpty());
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(
+        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法独占打开既有流程文件注入导出失败");
+    error.clear();
+    const bool exportedWhileLocked = writer.exportFlowToFile(path, &scene, &error);
+    CloseHandle(lock);
+    QVERIFY2(!exportedWhileLocked, "既有流程文件被占用时导出必须失败，不能假成功");
+    QVERIFY(!error.isEmpty());
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), originalBytes);
+    }
+#endif
+
+    QVERIFY2(writer.exportFlowToFile(path, &scene, &error), qPrintable(error));
+    QCOMPARE(ProjectPaths::currentSchemeFilePath(), QString());
 }
 
 void ProjectPathsTest::testApplyProjectJsonStaysUngated()
