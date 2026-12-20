@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QStringConverter>
 #include <QStringList>
 #include <QTextStream>
@@ -105,21 +106,32 @@ bool DiagnosticsCollector::writeReport(const QString &filePath, const QString &r
         return false;
     }
 
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+    // OP-081：QSaveFile 原子写，流失败或提交失败保留既有诊断报告，不写半份文本。
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         setError(error, QStringLiteral("无法写入文件：%1（%2）")
                              .arg(QDir::toNativeSeparators(path), file.errorString()));
         return false;
     }
-    QTextStream stream(&file);
-    stream.setEncoding(QStringConverter::Utf8);
-    stream << report;
-    stream.flush();
-    const bool ok = (stream.status() == QTextStream::Ok);
-    file.close();
-    if (!ok) {
-        setError(error, QStringLiteral("写入文件失败：%1")
-                             .arg(QDir::toNativeSeparators(path)));
+    bool streamOk = false;
+    QString streamError;
+    {
+        QTextStream stream(&file);
+        stream.setEncoding(QStringConverter::Utf8);
+        stream << report;
+        stream.flush();
+        streamOk = (stream.status() == QTextStream::Ok);
+        streamError = file.errorString();
+    }
+    if (!streamOk) {
+        file.cancelWriting();
+        setError(error, QStringLiteral("写入文件失败：%1（%2）")
+                             .arg(QDir::toNativeSeparators(path), streamError));
+        return false;
+    }
+    if (!file.commit()) {
+        setError(error, QStringLiteral("写入文件失败：%1（%2）")
+                             .arg(QDir::toNativeSeparators(path), file.errorString()));
         return false;
     }
     return true;

@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QSettings>
 #include <QMutexLocker>
 #include <cstring>
@@ -58,7 +59,10 @@ bool LargeFileImageStore::setSettings(const Settings &settings, QString *error)
     // 或批量缩小后已攒够的图要继续等下一批。
     if (!m_pending.isEmpty()) {
         const bool dirChanged = next.directory != m_settings.directory;
-        const bool needFlush = dirChanged || m_pending.size() >= next.batchSize;
+        // 开关由启用切到关闭也必须先落盘：此前漏判 enabled，关闭开关后待写图滞留在内存，
+        // 进程退出即丢失（与头文件“路径/批量/开关变化前先把未满批次落盘”的契约不符）。
+        const bool disabling = m_settings.enabled && !next.enabled;
+        const bool needFlush = dirChanged || disabling || m_pending.size() >= next.batchSize;
         if (needFlush) {
             QString why;
             if (!writePendingBatchLocked(nullptr, &why)) {
@@ -294,13 +298,26 @@ int LargeFileImageStore::extractBatch(const QString &path, const QString &outDir
             base = QStringLiteral("image");
         const QString outPath = QDir(outDir).filePath(
             QStringLiteral("%1_%2.png").arg(i + 1, 4, 10, QLatin1Char('0')).arg(base));
-        QFile out(outPath);
-        if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)
-            || out.write(entries[i].pngData) != entries[i].pngData.size()) {
-            if (error) *error = QStringLiteral("写出失败：%1").arg(outPath);
+        // OP-081：QSaveFile 原子写，写入/提交失败保留既有 PNG 不留下半张。
+        QSaveFile out(outPath);
+        if (!out.open(QIODevice::WriteOnly)) {
+            if (error)
+                *error = QStringLiteral("解包写出失败：%1（%2）").arg(outPath, out.errorString());
             return written;
         }
-        out.close();
+        if (out.write(entries[i].pngData) != entries[i].pngData.size()) {
+            const QString why = out.errorString();
+            out.cancelWriting();
+            if (error)
+                *error = QStringLiteral("解包写出失败：%1（%2）").arg(outPath, why);
+            return written;
+        }
+        if (!out.commit()) {
+            const QString why = out.errorString();
+            if (error)
+                *error = QStringLiteral("解包写出失败：%1（%2）").arg(outPath, why);
+            return written;
+        }
         ++written;
     }
     return written;

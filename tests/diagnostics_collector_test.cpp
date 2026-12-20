@@ -1,11 +1,19 @@
 // DiagnosticsCollectorTest（P2 工具菜单「异常信息收集」数据面）：
 // 日志尾部裁剪（行数/字符数/CRLF 归一）、报告字段与未知项标注、UTF-8 导出往返、错误上下文。
 // 纯文本处理，不进 MainWindow；QTEST_MAIN 链接 Widgets 后自动建 QApplication。
+#include <QDir>
 #include <QFile>
 #include <QStringConverter>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QtTest>
+
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 #include "DiagnosticsCollector.h"
 
@@ -19,6 +27,7 @@ private slots:
     void testReportUnknownMarkers();
     void testWriteReportRoundTrip();
     void testWriteReportErrors();
+    void testWriteReportFailurePreservesExistingFile();
 };
 
 namespace {
@@ -141,6 +150,48 @@ void DiagnosticsCollectorTest::testWriteReportErrors()
     QVERIFY(!DiagnosticsCollector::writeReport(dir.filePath(QStringLiteral("missing/report.txt")),
                                                report, &error));
     QVERIFY2(error.contains(QStringLiteral("目录不存在")), qPrintable(error));
+}
+
+void DiagnosticsCollectorTest::testWriteReportFailurePreservesExistingFile()
+{
+    // OP-081：既有诊断报告被占用时原子写提交失败，不得假成功或截断原报告。
+    QTemporaryDir dir;
+    QVERIFY2(dir.isValid(), "无法创建临时目录");
+    const QString path = dir.filePath(QStringLiteral("diagnostics.txt"));
+    const QString report = DiagnosticsCollector::buildReport(fullInput());
+    QString error;
+    QVERIFY2(DiagnosticsCollector::writeReport(path, report, &error), qPrintable(error));
+    QByteArray before;
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+                              GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定既有报告注入写入失败");
+    error.clear();
+    const bool wroteWhileLocked = DiagnosticsCollector::writeReport(path, QStringLiteral("新报告"),
+                                                                     &error);
+    CloseHandle(lock);
+    QVERIFY2(!wroteWhileLocked, "既有报告被占用时写入必须失败，不能假成功");
+    QVERIFY(!error.isEmpty());
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+    QCOMPARE(QDir(dir.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size(), 1);
+#endif
+
+    error.clear();
+    QVERIFY2(DiagnosticsCollector::writeReport(path, QStringLiteral("新报告"), &error),
+             qPrintable(error));
+    QCOMPARE(readTextFile(path), QStringLiteral("新报告"));
 }
 
 QTEST_MAIN(DiagnosticsCollectorTest)

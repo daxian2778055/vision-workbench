@@ -4,6 +4,13 @@
 #include <QDir>
 #include <QFile>
 
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #include "LargeFileImageStore.h"
 
 #include <opencv2/imgcodecs.hpp>
@@ -23,6 +30,8 @@ private slots:
     void flushReportsThreeStates();          // P10：无数据/写成功/写失败必须可区分
     void readBatchRejectsOversizedEntry();   // P10：坏文件声明超大长度不得触发巨量分配
     void appendRejectsOversizedEntry();      // P10：写侧单张超上限必须拒写，与读侧同限
+    void settingsDisableFlushesPending();    // OP-081：关闭开关前先落盘未满批次
+    void extractFailurePreservesExistingFile(); // OP-081：解包写出占用失败不改写原有 PNG
 
 private:
     LargeFileImageStore::Settings m_original;
@@ -255,6 +264,90 @@ void LargeFileStoreTest::appendRejectsOversizedEntry()
     QVERIFY2(why.contains(QStringLiteral("上限")), qPrintable(why));
     QCOMPARE(store->pendingCount(), 0);
 
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
+void LargeFileStoreTest::settingsDisableFlushesPending()
+{
+    // OP-081：关闭大文件存图开关前必须把未满批次落盘；此前只判目录变化与批量上限，
+    // 关闭开关后待写图滞留在内存，退出即丢。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    store->flush();
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.path();
+    s.batchSize = 10;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+    cv::Mat img(16, 16, CV_8UC1, cv::Scalar(42));
+    QVERIFY2(store->append(img, QStringLiteral("pending"), nullptr, &error), qPrintable(error));
+    QCOMPARE(store->pendingCount(), 1);
+
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+    QCOMPARE(store->pendingCount(), 0);
+    const QStringList dats = QDir(dir.path()).entryList({ QStringLiteral("*.dat") }, QDir::Files);
+    QCOMPARE(dats.size(), 1);
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(QDir(dir.path()).filePath(dats.first()), &entries, &error),
+             qPrintable(error));
+    QCOMPARE(entries.size(), 1);
+    QCOMPARE(entries[0].name, QStringLiteral("pending"));
+
+    cv::Mat blocked(8, 8, CV_8UC1, cv::Scalar(1));
+    QVERIFY2(!store->append(blocked, QStringLiteral("x"), nullptr, &error),
+             "关闭开关后仍能继续追加");
+}
+
+void LargeFileStoreTest::extractFailurePreservesExistingFile()
+{
+    // OP-081：解包写出改 QSaveFile 原子写；既有 PNG 被占用时写入失败不得假报成功或截断原图。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.path();
+    s.batchSize = 1;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+    cv::Mat img(12, 12, CV_8UC1, cv::Scalar(77));
+    QString batch;
+    QVERIFY2(store->append(img, QStringLiteral("out1"), &batch, &error), qPrintable(error));
+    const QString outDir = dir.filePath(QStringLiteral("extract"));
+    QCOMPARE(LargeFileImageStore::extractBatch(batch, outDir, &error), 1);
+    const QString png = QDir(outDir).filePath(QStringLiteral("0001_out1.png"));
+    QByteArray before;
+    {
+        QFile f(png);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        before = f.readAll();
+        QVERIFY(!before.isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    HANDLE lock = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(png).utf16()),
+                              GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+    QVERIFY2(lock != INVALID_HANDLE_VALUE, "无法锁定已解包 PNG 注入写出失败");
+    error.clear();
+    const int whileLocked = LargeFileImageStore::extractBatch(batch, outDir, &error);
+    CloseHandle(lock);
+    QVERIFY2(whileLocked == 0, "既有 PNG 被占用时解包仍报成功");
+    QVERIFY(!error.isEmpty());
+    {
+        QFile f(png);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+    }
+#endif
+
+    error.clear();
+    QCOMPARE(LargeFileImageStore::extractBatch(batch, outDir, &error), 1);
+    QVERIFY(error.isEmpty());
     s.enabled = false;
     QVERIFY2(store->setSettings(s, &error), qPrintable(error));
 }
