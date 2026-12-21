@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QHash>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QLabel>
@@ -33,6 +34,7 @@ private slots:
     void testPredicateCoversAllThreeNames();
     void testPredicateKeepsTypeIdAndModuleNumberOut();
     void testEveryRegistrationMatchesItsOwnEnglishNameAndAliases();
+    void testRegistrationNamesAreUnique();
     void testCtrlFFindsRenamedNodeByEnglishToken();
     void testCtrlFFindsRenamedNodeByAlias();
     void testCtrlFStillFindsByNodeNameAndModuleNumber();
@@ -309,6 +311,30 @@ void NodeSearchTest::testSearchResultClickEmitsNodeSelected()
     QCOMPARE(got, node);
 
     delete search;
+}
+
+// id/中文名/英文名都是 createByName 与拖放文本的查找键：重名会让旧工程或拖放
+// 静默实例化到另一个节点（Classify 曾同时属于数据分类与 OpenCV 分类推理）。
+void NodeSearchTest::testRegistrationNamesAreUnique()
+{
+    QHash<QString, QString> idOwner, cnOwner, enOwner;
+    QStringList problems;
+    auto claim = [&problems](QHash<QString, QString> &owner, const QString &key,
+                             const QString &kind, const QString &id) {
+        if (key.isEmpty())
+            return;
+        if (owner.contains(key) && owner.value(key) != id) {
+            problems << QStringLiteral("%1:%2(%3/%4)").arg(kind, key, owner.value(key), id);
+            return;
+        }
+        owner.insert(key, id);
+    };
+    for (const NodeRegistration &reg : NodeRegistry::instance().all()) {
+        claim(idOwner, reg.id, QStringLiteral("id"), reg.id);
+        claim(cnOwner, reg.displayName, QStringLiteral("cn"), reg.id);
+        claim(enOwner, reg.englishName, QStringLiteral("en"), reg.id);
+    }
+    QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QStringLiteral("; "))));
 }
 
 QTEST_MAIN(NodeSearchTest)

@@ -138,6 +138,8 @@ void GlobalVariableManager::fromJson(const QJsonObject &json)
                 QJsonObject varObj = value.toObject();
                 Variable var;
                 var.name = varObj["name"].toString();
+                if (var.name.isEmpty())
+                    continue;   // 防御：空名条目不得进表（载入入口已拒载）
                 var.type = static_cast<VariableType>(varObj["type"].toInt());
                 var.value = varObj["value"].toVariant();
                 var.description = varObj["description"].toString();
@@ -217,6 +219,14 @@ bool GlobalVariableManager::loadFromFile(const QString &fileName)
     if (!doc.object().value(QStringLiteral("variables")).isArray()) {
         VFP_DEBUG << "Wrong schema in global variables file" << fileName;
         return false;
+    }
+    // 条目级：非对象或缺 name 的条目会被 fromJson 跳过/插成空名变量，属于损坏载荷。
+    for (const QJsonValue &value : doc.object().value(QStringLiteral("variables")).toArray()) {
+        if (!value.isObject()
+            || value.toObject().value(QStringLiteral("name")).toString().isEmpty()) {
+            VFP_DEBUG << "Invalid variable entry in file" << fileName;
+            return false;
+        }
     }
 
     fromJson(doc.object());

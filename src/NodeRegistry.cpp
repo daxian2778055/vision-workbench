@@ -250,7 +250,7 @@ void registerAllNodes()
             NodeBase::MEASUREMENT, "\u51E0\u4F55\u6D4B\u91CF");
     VFP_REG(OpencvTrainClassifierNode, "OpencvTrainClassifierNode", "分类器训练", "Classifier Train",
             NodeBase::IMAGE_PROCESSING, "\u6DF1\u5EA6\u5B66\u4E60");
-    VFP_REG(OpencvClassifyNode,       "OpencvClassifyNode",       "分类推理", "Classify",
+    VFP_REG(OpencvClassifyNode,       "OpencvClassifyNode",       "分类推理", "Classify Inference",
             NodeBase::IMAGE_PROCESSING, "\u6DF1\u5EA6\u5B66\u4E60");
     VFP_REG(DnnInferNode,             "DnnInferNode",             "ONNX深度学习推理", "ONNX DNN Inference",
             NodeBase::IMAGE_PROCESSING, "\u6DF1\u5EA6\u5B66\u4E60");

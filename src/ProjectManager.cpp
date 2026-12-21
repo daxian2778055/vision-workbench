@@ -608,14 +608,34 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
         if (!root.contains(section))
             continue;
         const QString arrayKey = QString::fromLatin1(entry.arrayKey);
+        // 项目未上线：不保留旧格式兼容。段存在就必须带数组键，缺键与类型错误同样拒绝。
         const QJsonValue arrayValue = root.value(section).toObject().value(arrayKey);
-        if (arrayValue.isUndefined())
-            continue;   // 旧项目/局部对象缺内层键：维持既有语义，不据此拒绝
         if (!arrayValue.isArray()) {
             reportLoadNote(
-                QStringLiteral("方案载入失败：全局配置段 %1 的 %2 不是数组，已拒绝应用并回滚")
+                QStringLiteral("方案载入失败：全局配置段 %1 缺少数组 %2 或类型不是数组，已拒绝应用并回滚")
                     .arg(section, arrayKey));
             return false;
+        }
+        // 元素级：非对象元素会被各管理器静默跳过（变量表）或当成空条目（设备/相机），
+        // 同样属于损坏载荷，整组拒绝。
+        const QJsonArray array = arrayValue.toArray();
+        for (int i = 0; i < array.size(); ++i) {
+            if (!array.at(i).isObject()) {
+                reportLoadNote(
+                    QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个元素不是对象，已拒绝应用并回滚")
+                        .arg(section)
+                        .arg(i));
+                return false;
+            }
+            // 变量条目还必须带非空 name：空名会被插进变量表并覆盖同名键。
+            if (section == QStringLiteral("globalVariables")
+                && array.at(i).toObject().value(QStringLiteral("name")).toString().isEmpty()) {
+                reportLoadNote(
+                    QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个元素缺少 name，已拒绝应用并回滚")
+                        .arg(section)
+                        .arg(i));
+                return false;
+            }
         }
     }
     // 恢复全局配置（兼容旧项目文件：缺失字段时跳过）

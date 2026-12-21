@@ -1091,15 +1091,29 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
         qDeleteAll(loaded);
     }
 
-    // 内层数组键显式存在但类型不对：fromJson 会先清空内存表，必须在应用前拒绝并保留现场。
-    // 缺键维持既有兼容语义（局部对象可以只有事件没有设备），不据此拒绝。
+    // 项目未上线：不做旧格式兼容。段存在时内层数组键缺失或类型错误都必须拒绝并保留现场。
     const QVector<QPair<QString, QJsonObject>> badInnerSections = {
+        {QStringLiteral("globalVariables"), QJsonObject{}},
         {QStringLiteral("globalVariables"),
          QJsonObject{{QStringLiteral("variables"), QStringLiteral("bad")}}},
+        {QStringLiteral("communication"), QJsonObject{}},
         {QStringLiteral("communication"),
          QJsonObject{{QStringLiteral("devices"), 1}}},
+        {QStringLiteral("cameras"), QJsonObject{}},
         {QStringLiteral("cameras"),
          QJsonObject{{QStringLiteral("cameras"), QStringLiteral("bad")}}},
+        // 数组元素不是对象：不得被各管理器静默跳过/当成空条目
+        {QStringLiteral("globalVariables"),
+         QJsonObject{{QStringLiteral("variables"), QJsonArray{42}}}},
+        {QStringLiteral("communication"),
+         QJsonObject{{QStringLiteral("devices"), QJsonArray{QStringLiteral("x")}}}},
+        {QStringLiteral("cameras"),
+         QJsonObject{{QStringLiteral("cameras"), QJsonArray{1}}}},
+        // 变量条目缺 name：会被插成空名变量并覆盖同名键
+        {QStringLiteral("globalVariables"),
+         QJsonObject{{QStringLiteral("variables"),
+                      QJsonArray{QJsonObject{{QStringLiteral("type"), 1},
+                                             {QStringLiteral("value"), 5}}}}}},
     };
     for (const auto &item : badInnerSections) {
         const QJsonObject root{
