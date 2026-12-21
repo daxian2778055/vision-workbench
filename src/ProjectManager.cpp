@@ -30,6 +30,7 @@
 #include <QMessageBox>
 #include <QWidget>
 #include <cmath>
+#include <limits>
 
 namespace {
 /// 运行界面布局文件（与 RuntimeInterfaceDesigner::defaultLayoutPath 一致）
@@ -619,6 +620,7 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
         // 元素级：非对象元素会被各管理器静默跳过（变量表）或当成空条目（设备/相机），
         // 同样属于损坏载荷，整组拒绝。
         const QJsonArray array = arrayValue.toArray();
+        QSet<QString> seenNames;   // 同段内重名条目会被后者覆盖，按损坏载荷拒绝
         for (int i = 0; i < array.size(); ++i) {
             if (!array.at(i).isObject()) {
                 reportLoadNote(
@@ -627,15 +629,87 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                         .arg(i));
                 return false;
             }
-            // 变量条目还必须带非空 name：空名会被插进变量表并覆盖同名键。
-            if (section == QStringLiteral("globalVariables")
-                && array.at(i).toObject().value(QStringLiteral("name")).toString().isEmpty()) {
-                reportLoadNote(
-                    QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个元素缺少 name，已拒绝应用并回滚")
-                        .arg(section)
-                        .arg(i));
-                return false;
+            // 变量条目还必须带非空 name 与合法 type：空名会覆盖同名键，越界枚举会流进 UI/执行侧。
+            if (section == QStringLiteral("globalVariables")) {
+                const QJsonObject varObj = array.at(i).toObject();
+                const int varType = varObj.value(QStringLiteral("type")).toInt(-1);
+                if (varObj.value(QStringLiteral("name")).toString().isEmpty()
+                    || varType < int(GlobalVariableManager::IntType)
+                    || varType > int(GlobalVariableManager::StringType)) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个元素 name/type 非法，已拒绝应用并回滚")
+                            .arg(section)
+                            .arg(i));
+                    return false;
+                }
+                const QString varName = varObj.value(QStringLiteral("name")).toString();
+                if (seenNames.contains(varName)) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的变量名 %2 重复，已拒绝应用并回滚")
+                            .arg(section, varName));
+                    return false;
+                }
+                seenNames.insert(varName);
             }
+            // 相机条目：params 类型错误会让 fromJson 把曝光/增益/分辨率等静默清零。
+            if (section == QStringLiteral("cameras")) {
+                const QJsonObject camObj = array.at(i).toObject();
+                const QJsonObject paramsObj = camObj.value(QStringLiteral("params")).toObject();
+                const bool paramsTyped =
+                    paramsObj.value(QStringLiteral("exposureTime")).isDouble()
+                    && paramsObj.value(QStringLiteral("gain")).isDouble()
+                    && paramsObj.value(QStringLiteral("frameRate")).isDouble()
+                    && paramsObj.value(QStringLiteral("width")).isDouble()
+                    && paramsObj.value(QStringLiteral("height")).isDouble()
+                    && paramsObj.value(QStringLiteral("pixelFormat")).isString()
+                    && paramsObj.value(QStringLiteral("triggerMode")).isString()
+                    && paramsObj.value(QStringLiteral("triggerSource")).isString();
+                const bool paramsSane =
+                    paramsObj.value(QStringLiteral("exposureTime")).toDouble() >= 0.0
+                    && paramsObj.value(QStringLiteral("gain")).toDouble() >= 0.0
+                    && paramsObj.value(QStringLiteral("frameRate")).toDouble() >= 0.0
+                    && paramsObj.value(QStringLiteral("width")).toDouble() >= 0.0
+                    && paramsObj.value(QStringLiteral("width")).toDouble()
+                           <= double(std::numeric_limits<int>::max())
+                    && paramsObj.value(QStringLiteral("width")).toDouble()
+                           == std::floor(paramsObj.value(QStringLiteral("width")).toDouble())
+                    && paramsObj.value(QStringLiteral("height")).toDouble() >= 0.0
+                    && paramsObj.value(QStringLiteral("height")).toDouble()
+                           <= double(std::numeric_limits<int>::max())
+                    && paramsObj.value(QStringLiteral("height")).toDouble()
+                           == std::floor(paramsObj.value(QStringLiteral("height")).toDouble());
+                if (camObj.value(QStringLiteral("name")).toString().isEmpty()
+                    || !camObj.value(QStringLiteral("deviceName")).isString()
+                    || !camObj.value(QStringLiteral("params")).isObject()
+                    || !paramsTyped || !paramsSane) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个元素缺少 name/deviceName/params 或参数字段类型不符，已拒绝应用并回滚")
+                            .arg(section)
+                            .arg(i));
+                    return false;
+                }
+            }
+            // 通信设备条目：config 类型错误会让 addDevice 拿到空配置并静默丢参数。
+            if (section == QStringLiteral("communication")) {
+                const QJsonObject devObj = array.at(i).toObject();
+                if (devObj.value(QStringLiteral("name")).toString().isEmpty()
+                    || devObj.value(QStringLiteral("type")).toString().isEmpty()
+                    || !devObj.value(QStringLiteral("config")).isObject()) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个设备缺少 name/type/config，已拒绝应用并回滚")
+                            .arg(section)
+                            .arg(i));
+                    return false;
+                }
+            }
+        }
+        // 通信段的响应配置：显式存在但不是对象时 fromJson 会静默清空。
+        if (section == QStringLiteral("communication")
+            && root.value(section).toObject().contains(QStringLiteral("responseConfig"))
+            && !root.value(section).toObject().value(QStringLiteral("responseConfig")).isObject()) {
+            reportLoadNote(
+                QStringLiteral("方案载入失败：全局配置段 communication 的 responseConfig 不是对象，已拒绝应用并回滚"));
+            return false;
         }
     }
     // 恢复全局配置（兼容旧项目文件：缺失字段时跳过）

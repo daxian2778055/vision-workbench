@@ -227,6 +227,11 @@ bool GlobalVariableManager::loadFromFile(const QString &fileName)
             VFP_DEBUG << "Invalid variable entry in file" << fileName;
             return false;
         }
+        const int type = value.toObject().value(QStringLiteral("type")).toInt(-1);
+        if (type < int(IntType) || type > int(StringType)) {
+            VFP_DEBUG << "Invalid variable type in file" << fileName << type;
+            return false;
+        }
     }
 
     fromJson(doc.object());

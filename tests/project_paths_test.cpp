@@ -1092,7 +1092,7 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
     }
 
     // 项目未上线：不做旧格式兼容。段存在时内层数组键缺失或类型错误都必须拒绝并保留现场。
-    const QVector<QPair<QString, QJsonObject>> badInnerSections = {
+    QVector<QPair<QString, QJsonObject>> badInnerSections = {
         {QStringLiteral("globalVariables"), QJsonObject{}},
         {QStringLiteral("globalVariables"),
          QJsonObject{{QStringLiteral("variables"), QStringLiteral("bad")}}},
@@ -1114,7 +1114,69 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
          QJsonObject{{QStringLiteral("variables"),
                       QJsonArray{QJsonObject{{QStringLiteral("type"), 1},
                                              {QStringLiteral("value"), 5}}}}}},
+        // 变量条目 type 越界：非法枚举不得流进 UI/执行侧
+        {QStringLiteral("globalVariables"),
+         QJsonObject{{QStringLiteral("variables"),
+                      QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("x")},
+                                             {QStringLiteral("type"), 99}}}}}},
+        // 相机条目 params 类型错误：fromJson 会把曝光/增益/分辨率等静默清零
+        {QStringLiteral("cameras"),
+         QJsonObject{{QStringLiteral("cameras"),
+                      QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("Camera1")},
+                                             {QStringLiteral("deviceName"), QString()},
+                                             {QStringLiteral("params"), QStringLiteral("bad")}}}}}},
+        // 通信设备条目 config 类型错误：addDevice 会拿到空配置并静默丢参数
+        {QStringLiteral("communication"),
+         QJsonObject{{QStringLiteral("devices"),
+                      QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("d")},
+                                             {QStringLiteral("type"), QStringLiteral("TCP")},
+                                             {QStringLiteral("config"), QStringLiteral("bad")}}}}}},
+        // 变量重名：后者会覆盖前者
+        {QStringLiteral("globalVariables"),
+         QJsonObject{{QStringLiteral("variables"),
+                      QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("x")},
+                                             {QStringLiteral("type"), 0}},
+                                 QJsonObject{{QStringLiteral("name"), QStringLiteral("x")},
+                                             {QStringLiteral("type"), 1}}}}}},
     };
+    // 相机 params 用例：字段类型错误 / 负曝光 / 宽度超 int 范围
+    {
+        QJsonObject base;
+        base[QStringLiteral("exposureTime")] = 100.0;
+        base[QStringLiteral("gain")] = 0.0;
+        base[QStringLiteral("frameRate")] = 30.0;
+        base[QStringLiteral("width")] = 1280;
+        base[QStringLiteral("height")] = 1024;
+        base[QStringLiteral("pixelFormat")] = QStringLiteral("Mono8");
+        base[QStringLiteral("triggerMode")] = QStringLiteral("Off");
+        base[QStringLiteral("triggerSource")] = QString();
+        auto appendCameraCase = [&badInnerSections](const QJsonObject &paramsObj) {
+            QJsonObject cameraObj;
+            cameraObj[QStringLiteral("name")] = QStringLiteral("Camera1");
+            cameraObj[QStringLiteral("deviceName")] = QString();
+            cameraObj[QStringLiteral("params")] = paramsObj;
+            badInnerSections.append(
+                {QStringLiteral("cameras"),
+                 QJsonObject{{QStringLiteral("cameras"), QJsonArray{cameraObj}}}});
+        };
+        QJsonObject wrongType = base;
+        wrongType[QStringLiteral("exposureTime")] = QStringLiteral("100");
+        appendCameraCase(wrongType);
+        QJsonObject negativeExposure = base;
+        negativeExposure[QStringLiteral("exposureTime")] = -1.0;
+        appendCameraCase(negativeExposure);
+        QJsonObject hugeWidth = base;
+        hugeWidth[QStringLiteral("width")] = 1e300;
+        appendCameraCase(hugeWidth);
+        QJsonObject fractionalWidth = base;
+        fractionalWidth[QStringLiteral("width")] = 12.5;
+        appendCameraCase(fractionalWidth);
+    }
+    badInnerSections.append(
+        {QStringLiteral("communication"),
+         QJsonObject{{QStringLiteral("devices"), QJsonArray{}},
+                     {QStringLiteral("responseConfig"), QStringLiteral("bad")}}});
+    QStringList innerProblems;
     for (const auto &item : badInnerSections) {
         const QJsonObject root{
             {QStringLiteral("schemaVersion"), 2},
@@ -1129,12 +1191,18 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
 
         ProjectManager loader;
         QList<FlowScene *> loaded;
-        QVERIFY2(loader.loadProject(path, loaded), qPrintable(item.first));
-        QVERIFY2(!loader.commitLoadedGlobals(), qPrintable(item.first));
-        QVERIFY2(gvm->variableExists(probeName), qPrintable(item.first));
-        QCOMPARE(gvm->getVariable(probeName).toInt(), 7);
+        if (!loader.loadProject(path, loaded)) {
+            innerProblems << item.first + QStringLiteral(": loadProject");
+            qDeleteAll(loaded);
+            continue;
+        }
+        if (loader.commitLoadedGlobals())
+            innerProblems << item.first + QStringLiteral(": commit 未被拒绝");
+        if (!gvm->variableExists(probeName) || gvm->getVariable(probeName).toInt() != 7)
+            innerProblems << item.first + QStringLiteral(": 现场变量被清/改");
         qDeleteAll(loaded);
     }
+    QVERIFY2(innerProblems.isEmpty(), qPrintable(innerProblems.join(QStringLiteral("; "))));
     ProjectPaths::setCurrentSchemeFilePath(QString());
 }
 
