@@ -593,16 +593,22 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
         }
     }
     // OP-081 续：对象壳对了还不够——这几个 fromJson 会先清空内存表再读数组，
-    // 内层数组键缺失/类型不对同样会静默清空（独立配置文件入口已拒载，方案内嵌路径必须同口径）。
+    // 内层数组键缺失/类型不对同样会静默清空：变量/设备/相机做元素级校验，
+    // 心跳/触发/收发事件键只校验数组类型，条目级拒绝仍走各管理器既有留痕通道。
     struct SectionArray
     {
         const char *section;
         const char *arrayKey;
+        bool validateEntries;
     };
     static const SectionArray arraySections[] = {
-        {"globalVariables", "variables"},
-        {"communication", "devices"},
-        {"cameras", "cameras"},
+        {"globalVariables", "variables", true},
+        {"communication", "devices", true},
+        {"communication", "receiveEvents", false},
+        {"communication", "sendEvents", false},
+        {"globalTriggers", "triggers", false},
+        {"heartbeat", "heartbeats", false},
+        {"cameras", "cameras", true},
     };
     for (const SectionArray &entry : arraySections) {
         const QString section = QString::fromLatin1(entry.section);
@@ -617,6 +623,8 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                     .arg(section, arrayKey));
             return false;
         }
+        if (!entry.validateEntries)
+            continue;
         // 元素级：非对象元素会被各管理器静默跳过（变量表）或当成空条目（设备/相机），
         // 同样属于损坏载荷，整组拒绝。
         const QJsonArray array = arrayValue.toArray();
@@ -651,9 +659,11 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                 }
                 seenNames.insert(varName);
             }
-            // 相机条目：params 类型错误会让 fromJson 把曝光/增益/分辨率等静默清零。
+            // 相机条目：params 类型错误会让 fromJson 把曝光/增益/分辨率等静默清零；
+            // 重名会被后一条覆盖，注册表外名称会被 fromJson 直接跳过且不报失败。
             if (section == QStringLiteral("cameras")) {
                 const QJsonObject camObj = array.at(i).toObject();
+                const QString camName = camObj.value(QStringLiteral("name")).toString();
                 const QJsonObject paramsObj = camObj.value(QStringLiteral("params")).toObject();
                 const bool paramsTyped =
                     paramsObj.value(QStringLiteral("exposureTime")).isDouble()
@@ -678,7 +688,7 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                            <= double(std::numeric_limits<int>::max())
                     && paramsObj.value(QStringLiteral("height")).toDouble()
                            == std::floor(paramsObj.value(QStringLiteral("height")).toDouble());
-                if (camObj.value(QStringLiteral("name")).toString().isEmpty()
+                if (camName.isEmpty()
                     || !camObj.value(QStringLiteral("deviceName")).isString()
                     || !camObj.value(QStringLiteral("params")).isObject()
                     || !paramsTyped || !paramsSane) {
@@ -688,6 +698,19 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                             .arg(i));
                     return false;
                 }
+                if (seenNames.contains(camName)) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的相机名 %2 重复，已拒绝应用并回滚")
+                            .arg(section, camName));
+                    return false;
+                }
+                if (GlobalCameraManager::instance()->getCamera(camName).name != camName) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的相机名 %2 未在注册表中，已拒绝应用并回滚")
+                            .arg(section, camName));
+                    return false;
+                }
+                seenNames.insert(camName);
             }
             // 通信设备条目：config 类型错误会让 addDevice 拿到空配置并静默丢参数。
             if (section == QStringLiteral("communication")) {

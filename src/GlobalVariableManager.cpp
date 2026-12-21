@@ -3,6 +3,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QSet>
 #include <QFile>
 #include <QSaveFile>
 #include <QDebug>
@@ -220,14 +221,25 @@ bool GlobalVariableManager::loadFromFile(const QString &fileName)
         VFP_DEBUG << "Wrong schema in global variables file" << fileName;
         return false;
     }
-    // 条目级：非对象或缺 name 的条目会被 fromJson 跳过/插成空名变量，属于损坏载荷。
+    // 条目级：非对象/缺 name/重名的条目会被 fromJson 跳过或后者覆盖前者，属于损坏载荷。
+    QSet<QString> seenNames;
     for (const QJsonValue &value : doc.object().value(QStringLiteral("variables")).toArray()) {
-        if (!value.isObject()
-            || value.toObject().value(QStringLiteral("name")).toString().isEmpty()) {
+        if (!value.isObject()) {
             VFP_DEBUG << "Invalid variable entry in file" << fileName;
             return false;
         }
-        const int type = value.toObject().value(QStringLiteral("type")).toInt(-1);
+        const QJsonObject varObj = value.toObject();
+        const QString name = varObj.value(QStringLiteral("name")).toString();
+        if (name.isEmpty()) {
+            VFP_DEBUG << "Invalid variable entry in file" << fileName;
+            return false;
+        }
+        if (seenNames.contains(name)) {
+            VFP_DEBUG << "Duplicate variable name in file" << fileName << name;
+            return false;
+        }
+        seenNames.insert(name);
+        const int type = varObj.value(QStringLiteral("type")).toInt(-1);
         if (type < int(IntType) || type > int(StringType)) {
             VFP_DEBUG << "Invalid variable type in file" << fileName << type;
             return false;

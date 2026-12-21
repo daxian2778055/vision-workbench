@@ -4017,6 +4017,7 @@ void ReliabilityRegressionTest::bytePackLoadNoteAndMigration()
     root[QStringLiteral("scenes")] = scenes;
     QJsonObject comm;
     comm[QStringLiteral("devices")] = QJsonArray{};   // 夹具自洽：非兼容旧格式
+    comm[QStringLiteral("receiveEvents")] = QJsonArray{};
     comm[QStringLiteral("sendEvents")] = QJsonArray{bad.toJson()};
     root[QStringLiteral("communication")] = comm;
 

@@ -1348,8 +1348,12 @@ void CommWritebackTest::testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss()
     const QString badTypeVar = writeJson(
         QStringLiteral("bad-type-var.json"),
         QByteArrayLiteral("{\"variables\":[{\"name\":\"x\",\"type\":99,\"value\":5}]}"));
+    const QString duplicateVar = writeJson(
+        QStringLiteral("duplicate-var.json"),
+        QByteArrayLiteral("{\"variables\":[{\"name\":\"x\",\"type\":0,\"value\":1},"
+                          "{\"name\":\"x\",\"type\":0,\"value\":2}]}"));
     QVERIFY(!wrongVars.isEmpty() && !wrongCams.isEmpty() && !wrongComm.isEmpty()
-            && !namelessVar.isEmpty() && !badTypeVar.isEmpty());
+            && !namelessVar.isEmpty() && !badTypeVar.isEmpty() && !duplicateVar.isEmpty());
 
     QVERIFY2(!vars->loadFromFile(wrongVars), "结构不符的变量表文件被当成功加载");
     QVERIFY2(vars->variableExists(keepVar), "错误结构加载清空了既有全局变量");
@@ -1358,6 +1362,8 @@ void CommWritebackTest::testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss()
     QVERIFY2(vars->variableExists(keepVar), "缺 name 条目加载清空了既有全局变量");
     QVERIFY2(!vars->loadFromFile(badTypeVar), "越界 type 的变量条目被当成功加载");
     QVERIFY2(vars->variableExists(keepVar), "越界 type 条目加载清空了既有全局变量");
+    QVERIFY2(!vars->loadFromFile(duplicateVar), "重名变量条目被当成功加载");
+    QVERIFY2(vars->variableExists(keepVar), "重名条目加载清空了既有全局变量");
     QVERIFY2(!cams->loadFromFile(wrongCams), "结构不符的相机注册表被当成功加载");
     QCOMPARE(cams->getCamera(QStringLiteral("Camera1")).params.exposureTime, exposureBefore);
     QVERIFY2(!comm->loadFromFile(wrongComm), "结构不符的通信配置被当成功加载");

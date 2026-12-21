@@ -961,6 +961,8 @@ void ProjectPathsTest::testApplyProjectJsonRejectsUnknownCommDevice()
     devices.append(bad);
     QJsonObject comm;
     comm[QStringLiteral("devices")] = devices;
+    comm[QStringLiteral("receiveEvents")] = QJsonArray{};
+    comm[QStringLiteral("sendEvents")] = QJsonArray{};
     QJsonArray scenes;
     scenes.append(QJsonObject());
     QJsonObject root;
@@ -1020,7 +1022,9 @@ void ProjectPathsTest::testCommitGlobalsFailureRollsBack()
         {QStringLiteral("name"), QStringLiteral("OP012_BAD_DEVICE")},
         {QStringLiteral("type"), QStringLiteral("NO_SUCH_TYPE")}
     });
-    const QJsonObject communication{{QStringLiteral("devices"), devices}};
+    const QJsonObject communication{{QStringLiteral("devices"), devices},
+                                    {QStringLiteral("receiveEvents"), QJsonArray{}},
+                                    {QStringLiteral("sendEvents"), QJsonArray{}}};
     const QJsonArray scenes{QJsonObject{}};
     const QJsonObject root{
         {QStringLiteral("schemaVersion"), 2},
@@ -1102,11 +1106,31 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
         {QStringLiteral("cameras"), QJsonObject{}},
         {QStringLiteral("cameras"),
          QJsonObject{{QStringLiteral("cameras"), QStringLiteral("bad")}}},
+        // 心跳/触发段缺内层数组或类型错误：fromJson 先清空容器再读空数组，不得静默成功
+        {QStringLiteral("heartbeat"), QJsonObject{}},
+        {QStringLiteral("heartbeat"),
+         QJsonObject{{QStringLiteral("heartbeats"), QStringLiteral("bad")}}},
+        {QStringLiteral("globalTriggers"), QJsonObject{}},
+        {QStringLiteral("globalTriggers"),
+         QJsonObject{{QStringLiteral("triggers"), 1}}},
+        // 通信事件数组缺失或类型错误：fromJson 会清空既有收发事件且不触发回滚
+        {QStringLiteral("communication"),
+         QJsonObject{{QStringLiteral("devices"), QJsonArray{}}}},
+        {QStringLiteral("communication"),
+         QJsonObject{{QStringLiteral("devices"), QJsonArray{}},
+                     {QStringLiteral("receiveEvents"), QStringLiteral("bad")},
+                     {QStringLiteral("sendEvents"), QJsonArray{}}}},
+        {QStringLiteral("communication"),
+         QJsonObject{{QStringLiteral("devices"), QJsonArray{}},
+                     {QStringLiteral("receiveEvents"), QJsonArray{}},
+                     {QStringLiteral("sendEvents"), 2}}},
         // 数组元素不是对象：不得被各管理器静默跳过/当成空条目
         {QStringLiteral("globalVariables"),
          QJsonObject{{QStringLiteral("variables"), QJsonArray{42}}}},
         {QStringLiteral("communication"),
-         QJsonObject{{QStringLiteral("devices"), QJsonArray{QStringLiteral("x")}}}},
+         QJsonObject{{QStringLiteral("devices"), QJsonArray{QStringLiteral("x")}},
+                     {QStringLiteral("receiveEvents"), QJsonArray{}},
+                     {QStringLiteral("sendEvents"), QJsonArray{}}}},
         {QStringLiteral("cameras"),
          QJsonObject{{QStringLiteral("cameras"), QJsonArray{1}}}},
         // 变量条目缺 name：会被插成空名变量并覆盖同名键
@@ -1130,7 +1154,9 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
          QJsonObject{{QStringLiteral("devices"),
                       QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("d")},
                                              {QStringLiteral("type"), QStringLiteral("TCP")},
-                                             {QStringLiteral("config"), QStringLiteral("bad")}}}}}},
+                                             {QStringLiteral("config"), QStringLiteral("bad")}}}},
+                     {QStringLiteral("receiveEvents"), QJsonArray{}},
+                     {QStringLiteral("sendEvents"), QJsonArray{}}}},
         // 变量重名：后者会覆盖前者
         {QStringLiteral("globalVariables"),
          QJsonObject{{QStringLiteral("variables"),
@@ -1171,10 +1197,29 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
         QJsonObject fractionalWidth = base;
         fractionalWidth[QStringLiteral("width")] = 12.5;
         appendCameraCase(fractionalWidth);
+        // 相机重名会被后一条覆盖；未注册名称会被 fromJson 静默跳过
+        auto makeCamera = [&base](const QString &name) {
+            QJsonObject cameraObj;
+            cameraObj[QStringLiteral("name")] = name;
+            cameraObj[QStringLiteral("deviceName")] = QString();
+            cameraObj[QStringLiteral("params")] = base;
+            return cameraObj;
+        };
+        badInnerSections.append(
+            {QStringLiteral("cameras"),
+             QJsonObject{{QStringLiteral("cameras"),
+                          QJsonArray{makeCamera(QStringLiteral("Camera1")),
+                                     makeCamera(QStringLiteral("Camera1"))}}}});
+        badInnerSections.append(
+            {QStringLiteral("cameras"),
+             QJsonObject{{QStringLiteral("cameras"),
+                          QJsonArray{makeCamera(QStringLiteral("Camera99"))}}}});
     }
     badInnerSections.append(
         {QStringLiteral("communication"),
          QJsonObject{{QStringLiteral("devices"), QJsonArray{}},
+                     {QStringLiteral("receiveEvents"), QJsonArray{}},
+                     {QStringLiteral("sendEvents"), QJsonArray{}},
                      {QStringLiteral("responseConfig"), QStringLiteral("bad")}}});
     QStringList innerProblems;
     for (const auto &item : badInnerSections) {
