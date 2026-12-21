@@ -1090,6 +1090,37 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
         QCOMPARE(gvm->getVariable(probeName).toInt(), 7);
         qDeleteAll(loaded);
     }
+
+    // 内层数组键显式存在但类型不对：fromJson 会先清空内存表，必须在应用前拒绝并保留现场。
+    // 缺键维持既有兼容语义（局部对象可以只有事件没有设备），不据此拒绝。
+    const QVector<QPair<QString, QJsonObject>> badInnerSections = {
+        {QStringLiteral("globalVariables"),
+         QJsonObject{{QStringLiteral("variables"), QStringLiteral("bad")}}},
+        {QStringLiteral("communication"),
+         QJsonObject{{QStringLiteral("devices"), 1}}},
+        {QStringLiteral("cameras"),
+         QJsonObject{{QStringLiteral("cameras"), QStringLiteral("bad")}}},
+    };
+    for (const auto &item : badInnerSections) {
+        const QJsonObject root{
+            {QStringLiteral("schemaVersion"), 2},
+            {QStringLiteral("scenes"), QJsonArray{QJsonObject{}}},
+            {item.first, item.second}
+        };
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray payload = QJsonDocument(root).toJson();
+        QCOMPARE(file.write(payload), qint64(payload.size()));
+        file.close();
+
+        ProjectManager loader;
+        QList<FlowScene *> loaded;
+        QVERIFY2(loader.loadProject(path, loaded), qPrintable(item.first));
+        QVERIFY2(!loader.commitLoadedGlobals(), qPrintable(item.first));
+        QVERIFY2(gvm->variableExists(probeName), qPrintable(item.first));
+        QCOMPARE(gvm->getVariable(probeName).toInt(), 7);
+        qDeleteAll(loaded);
+    }
     ProjectPaths::setCurrentSchemeFilePath(QString());
 }
 

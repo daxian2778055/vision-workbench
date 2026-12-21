@@ -203,8 +203,18 @@ bool isImageValid(const HImage &img)
         HTuple w, h;
         GetImageSize(img, &w, &h);
         if (w.I() <= 0 || h.I() <= 0) return false;
+        HTuple channels;
+        CountChannels(img, &channels);
+        // GetImagePointer1 只接受单通道对象：三通道图此前会抛异常并被 catch 成“无效”，
+        // 把合法彩色图误报为桥接失败。按通道数选对应的指针接口。
+        if (channels.I() == 3) {
+            HTuple ptrR, ptrG, ptrB, type;
+            GetImagePointer3(img, &ptrR, &ptrG, &ptrB, &type, &w, &h);
+            return ptrR.L() != 0 && ptrG.L() != 0 && ptrB.L() != 0;
+        }
+        HImage first = channels.I() == 1 ? img : img.AccessChannel(1);
         HTuple pointer, type;
-        GetImagePointer1(img, &pointer, &type, &w, &h);
+        GetImagePointer1(first, &pointer, &type, &w, &h);
         return pointer.L() != 0;
     } catch (const HException &) {
         return false;
@@ -217,8 +227,19 @@ bool requireGray8(const cv::Mat &mat, QString *why)
         if (why) *why = QStringLiteral("输入图像为空");
         return false;
     }
-    if (mat.depth() == CV_8U)
-        return true;
+    if (mat.depth() == CV_8U) {
+        // 头文件契约：只放行单/三通道。多通道 8 位图 downstream 会按单通道 at<uchar>
+        // 或 cvtColor 误读，必须在入口拒绝（2 通道 HImage 经桥接可能到达这里）。
+        if (mat.channels() == 1 || mat.channels() == 3)
+            return true;
+        if (why) {
+            *why = QStringLiteral(
+                       "该算子只支持单/三通道 8 位图（当前 8 位、%1 通道）："
+                       "请先用「通道拆分」或「颜色转换」收成单通道")
+                       .arg(mat.channels());
+        }
+        return false;
+    }
     if (why) {
         const int bits = CV_ELEM_SIZE(mat.depth()) * 8;
         // 补救路径必须写对（2026-10-26 复核）：早先指向「类型转换」的 byte 目标，那是

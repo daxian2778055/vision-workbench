@@ -591,6 +591,33 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
             return false;
         }
     }
+    // OP-081 续：对象壳对了还不够——这几个 fromJson 会先清空内存表再读数组，
+    // 内层数组键缺失/类型不对同样会静默清空（独立配置文件入口已拒载，方案内嵌路径必须同口径）。
+    struct SectionArray
+    {
+        const char *section;
+        const char *arrayKey;
+    };
+    static const SectionArray arraySections[] = {
+        {"globalVariables", "variables"},
+        {"communication", "devices"},
+        {"cameras", "cameras"},
+    };
+    for (const SectionArray &entry : arraySections) {
+        const QString section = QString::fromLatin1(entry.section);
+        if (!root.contains(section))
+            continue;
+        const QString arrayKey = QString::fromLatin1(entry.arrayKey);
+        const QJsonValue arrayValue = root.value(section).toObject().value(arrayKey);
+        if (arrayValue.isUndefined())
+            continue;   // 旧项目/局部对象缺内层键：维持既有语义，不据此拒绝
+        if (!arrayValue.isArray()) {
+            reportLoadNote(
+                QStringLiteral("方案载入失败：全局配置段 %1 的 %2 不是数组，已拒绝应用并回滚")
+                    .arg(section, arrayKey));
+            return false;
+        }
+    }
     // 恢复全局配置（兼容旧项目文件：缺失字段时跳过）
     if (root.contains(QStringLiteral("globalVariables")))
         GlobalVariableManager::instance()->fromJson(root[QStringLiteral("globalVariables")].toObject());

@@ -42,6 +42,7 @@ private slots:
     void modelCacheCapacityAndLruEviction();
     void maskAndRoiHelpersTruth();           // OP-051：掩膜/ROI 共用口径真值
     void warpAffineVmTruth();                // OP-051：几何仿射共用核真值
+    void requireGray8ChannelsContract();    // OP-051：8 位输入策略只放行单/三通道
 
 };
 
@@ -816,6 +817,30 @@ void OpencvBridgeTest::warpAffineVmTruth()
         const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, 0, 0, 1, 0);
         QVERIFY(OpencvUtil::warpAffineVm(cv::Mat(), m, true, 0, 0, 0).empty());
     }
+}
+
+// OP-051：requireGray8 的文档契约是“只放行 8 位单/三通道”，不能只查位深。
+void OpencvBridgeTest::requireGray8ChannelsContract()
+{
+    QString why;
+    QVERIFY(OpencvUtil::requireGray8(cv::Mat(4, 4, CV_8UC1, cv::Scalar(1)), &why));
+    QVERIFY(why.isEmpty());
+    QVERIFY(OpencvUtil::requireGray8(cv::Mat(4, 4, CV_8UC3, cv::Scalar(1, 2, 3)), &why));
+    QVERIFY(why.isEmpty());
+    QVERIFY2(!OpencvUtil::requireGray8(cv::Mat(4, 4, CV_8UC2, cv::Scalar(1)), &why),
+             "2 通道 8 位图不得放行");
+    QVERIFY2(why.contains(QStringLiteral("2 通道")), qPrintable(why));
+    why.clear();
+    QVERIFY2(!OpencvUtil::requireGray8(cv::Mat(4, 4, CV_8UC4, cv::Scalar(1)), &why),
+             "4 通道 8 位图不得放行");
+    QVERIFY2(why.contains(QStringLiteral("4 通道")), qPrintable(why));
+    why.clear();
+    QVERIFY2(!OpencvUtil::requireGray8(cv::Mat(4, 4, CV_16UC1, cv::Scalar(1)), &why),
+             "16 位不得放行");
+    QVERIFY2(why.contains(QStringLiteral("16 位")), qPrintable(why));
+    why.clear();
+    QVERIFY2(!OpencvUtil::requireGray8(cv::Mat(), &why), "空图不得放行");
+    QVERIFY(!why.isEmpty());
 }
 
 QTEST_MAIN(OpencvBridgeTest)

@@ -231,15 +231,17 @@ bool CalibrationBoard::save(const QString &filePath, const CalibrationBoardSpec 
                              .arg(QDir::toNativeSeparators(path), file.errorString()));
         return false;
     }
-    QImageWriter writer(&file, info.suffix().toLower().toLatin1());
-    writer.setQuality(100);   // 有损格式按最高质量写入；PNG/BMP 忽略质量参数
-    if (!writer.write(image)) {
-        const QString why = writer.errorString();
-        file.cancelWriting();
-        setError(error, QStringLiteral("写入图片失败：%1（%2）")
-                             .arg(QDir::toNativeSeparators(path), why));
-        return false;
-    }
+    {
+        QImageWriter writer(&file, info.suffix().toLower().toLatin1());
+        writer.setQuality(100);   // 有损格式按最高质量写入；PNG/BMP 忽略质量参数
+        if (!writer.write(image)) {
+            const QString why = writer.errorString();
+            file.cancelWriting();
+            setError(error, QStringLiteral("写入图片失败：%1（%2）")
+                                 .arg(QDir::toNativeSeparators(path), why));
+            return false;
+        }
+    }   // 提交前结束写入器生命周期（它持有 file 指针）
     if (!file.commit()) {
         const QString why = file.errorString();
         setError(error, QStringLiteral("写入图片失败：%1（%2）")

@@ -43,6 +43,9 @@ bool FormatNode::process()
 
 void FormatNode::run(bool /*autoSwitch*/)
 {
+    // 直接 run() 不经过 process() 的每轮清场：先清上一轮输出；
+    // 空模板+空输入轮只 return，不清就会把上一轮格式化结果留给下游。
+    clearAllOutputData();
     // 参数唯一来源：本轮取一次（局部快照）——避免逐次加锁，并保证同一轮内模板/后缀一致
     const QString tmpl = getParam(QStringLiteral("template")).toString();
     const QString outputSuffix = getParam(QStringLiteral("outputSuffix")).toString();

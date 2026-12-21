@@ -137,7 +137,6 @@ RoiShape RoiGeometry::dragShape(const RoiShape &startShape, RoiHandle handle,
                                  const QPointF &imgPos, const QPointF &startImgPos)
 {
     // 非有限输入或非有限起始 ROI 不得把 NaN/Inf 写进几何体：原样返回，保持起态
-    // 非有限输入或非有限起始 ROI 不得把 NaN/Inf 写进几何体：原样返回，保持起态
     if (!finitePoint(imgPos) || !finitePoint(startImgPos)
         || startShape.type == RoiType::None || !finiteShapeGeometry(startShape))
         return startShape;
@@ -203,6 +202,21 @@ RoiShape RoiGeometry::dragShape(const RoiShape &startShape, RoiHandle handle,
             s.p2 += delta;
         } else if (handle == RoiHandle::C0) {
             s.p2 = imgPos;
+            // 半径点拖到圆心附近不得塌成零面积（与矩形/旋转矩形的最小 2 像素同原则）：
+            // 方向优先取本次拖拽向量，退化时保留原半径方向。
+            QPointF d = s.p2 - s.p1;
+            double len = std::hypot(d.x(), d.y());
+            if (len < 2.0) {
+                if (len < 1e-9) {
+                    d = startShape.p2 - startShape.p1;
+                    len = std::hypot(d.x(), d.y());
+                }
+                if (len < 1e-9)
+                    d = QPointF(1.0, 0.0);
+                else
+                    d /= len;
+                s.p2 = s.p1 + d * 2.0;
+            }
         }
     } else if (s.type == RoiType::Point) {
         s.p1 = imgPos;

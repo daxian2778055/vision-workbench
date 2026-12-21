@@ -226,6 +226,14 @@ void RoiGeometryTest::testCircleAndPoint()
     QVERIFY(qAbs(afterC0.p2.x() - 80.0) < 1e-9);
     QVERIFY(qAbs(afterC0.p2.y() - 50.0) < 1e-9);
 
+    // 半径点拖到圆心：不得塌成零面积；保留原方向并夹到最小直径 2（与矩形最小 2 像素同原则）
+    const RoiShape collapsed = RoiGeometry::dragShape(circle, RoiHandle::C0, circle.p1, circle.p2);
+    QCOMPARE(collapsed.p2, QPointF(52, 50));
+    // 非零但过短的拖拽向量按自身方向放大到 2
+    const RoiShape shortDrag =
+        RoiGeometry::dragShape(circle, RoiHandle::C0, QPointF(50, 51), circle.p2);
+    QCOMPARE(shortDrag.p2, QPointF(50, 52));
+
     const RoiShape afterMove = RoiGeometry::dragShape(circle, RoiHandle::Move, QPointF(55, 55), QPointF(50, 50));
     QVERIFY(qAbs(afterMove.p1.x() - 55.0) < 1e-9);
     QVERIFY(qAbs(afterMove.p1.y() - 55.0) < 1e-9);

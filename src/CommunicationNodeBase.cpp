@@ -390,7 +390,7 @@ void CommunicationNodeBase::run(bool /*autoSwitch*/)
     }
     // 直接 run() 不走基类轮首清场：先作废旧原因，再按本轮连接态写状态；
     // 未连接轮必须留下可读原因，不能只把 moduleStatus 置 false（红灯无原因）。
-    m_params.remove(QStringLiteral("lastError"));
+    invalidateRoundReasonFields();
     const bool connected = m_connected.load();
     m_params[QStringLiteral("moduleStatus")] = connected;
     if (!connected)

@@ -1641,6 +1641,17 @@ void NodeExecuteSmokeTest::logicFamilyChainHasIndependentTruthAndFailurePaths()
     QCOMPARE(formatReloaded.getParam(QStringLiteral("outputSuffix")).toString(),
              QStringLiteral("\r\n"));
 
+    // 直接 run()：成功写出结果后，空模板+空输入轮不得残留上一轮输出（run 内只 return）
+    format.setInputData(0, makeString(QStringLiteral("{\"name\":\"A\",\"value\":12}")));
+    format.setParam(QStringLiteral("moduleStatus"), true);
+    format.run();
+    QVERIFY(format.getOutputData(0));
+    format.setParam(QStringLiteral("template"), QString());
+    format.setInputData(0, QSharedPointer<DataObject>());
+    format.run();
+    QVERIFY2(!format.getOutputData(0),
+             "Format 空模板+空输入直接 run 不得残留上一轮输出");
+
     // 7) 组合链：Formula -> Filter -> Counter -> Format，逐级消费上游真实输出
     FormulaNode chainFormula;
     chainFormula.init();
