@@ -59,6 +59,34 @@ QPixmap renderFlowEagleThumbnail(QGraphicsScene *scene, const QRectF &bounds,
     painter.translate(-bounds.topLeft());
 
     const QList<QGraphicsItem *> items = scene->items();
+    // 单趟分类：原来两趟全场景遍历各做一次 dynamic_cast；先把要画的东西收进小数组，
+    // 再按“先连线、后节点”的顺序绘制（保持叠放语义）。sceneBoundingRect() 等价于
+    // mapRectToScene(boundingRect())，但走 Qt 自己的映射缓存。
+    struct NodeDraw
+    {
+        QRectF rect;
+        QColor accent;
+    };
+    QVector<NodeDraw> nodeDraws;
+    nodeDraws.reserve(items.size());
+    QVector<QPainterPath> edgePaths;
+    edgePaths.reserve(items.size());
+    for (QGraphicsItem *item : items) {
+        if (auto *connItem = dynamic_cast<ConnectionGraphicsItem *>(item)) {
+            if (!connItem->path().isEmpty())
+                edgePaths.append(connItem->path());
+            continue;
+        }
+        if (auto *nodeItem = dynamic_cast<NodeGraphicsItem *>(item)) {
+            NodeBase *node = nodeItem->node();
+            if (!node)
+                continue;
+            nodeDraws.append({nodeItem->sceneBoundingRect(),
+                              node->isEnabled() ? FlowCanvasStyle::accentColor(node->type())
+                                                : FlowCanvasStyle::disabledColor()});
+        }
+    }
+
     // 先画连线（位于节点下方）：复用 ConnectionGraphicsItem 已缓存的三次贝塞尔路径，
     // 使用 cosmetic 画笔保证缩略后仍为 1px 左右可见线宽。
     QPen edgePen(FlowCanvasStyle::edgeColor());
@@ -66,32 +94,19 @@ QPixmap renderFlowEagleThumbnail(QGraphicsScene *scene, const QRectF &bounds,
     edgePen.setWidthF(1.1);
     painter.setPen(edgePen);
     painter.setBrush(Qt::NoBrush);
-    for (QGraphicsItem *item : items) {
-        if (auto *connItem = dynamic_cast<ConnectionGraphicsItem *>(item)) {
-            if (!connItem->path().isEmpty())
-                painter.drawPath(connItem->path());
-        }
-    }
+    for (const QPainterPath &path : edgePaths)
+        painter.drawPath(path);
 
     // 节点仅画中性卡片底色 + 分类强调条（缩略图约 10x6 px/节点，无需文本/图标/边框）；
     // 全部使用 fillRect 关闭抗锯齿，不触发 NodeGraphicsItem 的 paint/设备缓存。
     painter.setRenderHint(QPainter::Antialiasing, false);
     painter.setPen(Qt::NoPen);
-    for (QGraphicsItem *item : items) {
-        auto *nodeItem = dynamic_cast<NodeGraphicsItem *>(item);
-        if (!nodeItem)
-            continue;
-        NodeBase *node = nodeItem->node();
-        if (!node)
-            continue;
-        const QRectF rect = nodeItem->mapRectToScene(nodeItem->boundingRect());
-        const QColor accent = node->isEnabled() ? FlowCanvasStyle::accentColor(node->type())
-                                                : FlowCanvasStyle::disabledColor();
-        painter.fillRect(rect, FlowCanvasStyle::cardFill());
+    for (const NodeDraw &draw : nodeDraws) {
+        painter.fillRect(draw.rect, FlowCanvasStyle::cardFill());
         const qreal accentWidth = qMax(2.0, 1.4 / scale);
-        painter.fillRect(QRectF(rect.left(), rect.top(),
-                                qMin(rect.width(), accentWidth), rect.height()),
-                         accent);
+        painter.fillRect(QRectF(draw.rect.left(), draw.rect.top(),
+                                qMin(draw.rect.width(), accentWidth), draw.rect.height()),
+                         draw.accent);
     }
     return pixmap;
 }

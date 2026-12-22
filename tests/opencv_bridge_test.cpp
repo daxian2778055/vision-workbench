@@ -21,6 +21,9 @@
 #include <QtTest/QtTest>
 #include <QImage>
 #include <vector>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 
 class OpencvBridgeTest : public QObject
 {
@@ -43,6 +46,8 @@ private slots:
     void maskAndRoiHelpersTruth();           // OP-051：掩膜/ROI 共用口径真值
     void warpAffineVmTruth();                // OP-051：几何仿射共用核真值
     void requireGray8ChannelsContract();    // OP-051：8 位输入策略只放行单/三通道
+    void conversionStageBreakdown5mp();     // OP-070/071：5MP 转换分阶段耗时构成
+    void genImage3ExternLifetimeProbe();    // OP-071：GenImage3Extern 的 ClearProc 语义与耗时
 
 };
 
@@ -503,9 +508,10 @@ void OpencvBridgeTest::conversionCopyAccountingCoversGrayAndThreeChannel()
     QCOMPARE(splitAcc.allocations, quint64(3));    // split 输出 3 个平面缓冲
     QCOMPARE(splitAcc.allocatedBytes, quint64(18));
     QCOMPARE(splitAcc.copiedBytes, quint64(18));
-    QCOMPARE(genAcc.allocations, quint64(2));
-    QCOMPARE(genAcc.allocatedBytes, quint64(34));
-    QCOMPARE(genAcc.copiedBytes, quint64(34));
+    // 灰度 4×4 走 GenImage1（1 次 16 字节）；三通道改用 GenImage3Extern 借用平面，不再分配/拷贝
+    QCOMPARE(genAcc.allocations, quint64(1));
+    QCOMPARE(genAcc.allocatedBytes, quint64(16));
+    QCOMPARE(genAcc.copiedBytes, quint64(16));
 
     // 方向合计口径不受拷贝细项影响
     const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
@@ -584,9 +590,9 @@ void OpencvBridgeTest::colorConversion5mpCopyAccounting()
     QCOMPARE(splitAcc.allocations, quint64(iterations) * 3);
     QCOMPARE(splitAcc.allocatedBytes, totalColorBytes);
     QCOMPARE(splitAcc.copiedBytes, totalColorBytes);
-    QCOMPARE(genAcc.allocations, quint64(iterations));
-    QCOMPARE(genAcc.allocatedBytes, totalColorBytes);
-    QCOMPARE(genAcc.copiedBytes, totalColorBytes);
+    QCOMPARE(genAcc.allocations, quint64(0));
+    QCOMPARE(genAcc.allocatedBytes, quint64(0));
+    QCOMPARE(genAcc.copiedBytes, quint64(0));   // OP-071：GenImage3Extern 借用平面，不再整图拷贝
 
     const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
     QCOMPARE(directions.value(QStringLiteral("mat_to_himage")).calls, quint64(iterations));
@@ -841,6 +847,162 @@ void OpencvBridgeTest::requireGray8ChannelsContract()
     why.clear();
     QVERIFY2(!OpencvUtil::requireGray8(cv::Mat(), &why), "空图不得放行");
     QVERIFY(!why.isEmpty());
+}
+
+// OP-070/071：5MP 三通道转换各阶段耗时构成（只打印读数，不做硬阈值，避免负载抖动误判）。
+void OpencvBridgeTest::conversionStageBreakdown5mp()
+{
+    const int width = 2448;
+    const int height = 2048;
+    const int iterations = 5;
+    cv::Mat color(height, width, CV_8UC3);
+    cv::RNG rng(0x5A17);
+    rng.fill(color, cv::RNG::UNIFORM, 0, 256);
+
+    qint64 tFullToHalcon = 0, tSplit = 0, tGen3 = 0, tFullToMat = 0, tMerge = 0;
+    for (int i = 0; i <= iterations; ++i) {
+        QElapsedTimer timer;
+        timer.start();
+        const HImage image = OpencvUtil::matToHimage(color);
+        const qint64 toHalcon = timer.nsecsElapsed();
+
+        std::vector<cv::Mat> planes;
+        timer.restart();
+        cv::split(color, planes);
+        const qint64 split = timer.nsecsElapsed();
+
+        HImage gen;
+        timer.restart();
+        GenImage3(&gen, "byte", width, height,
+                  reinterpret_cast<Hlong>(planes[2].data),
+                  reinterpret_cast<Hlong>(planes[1].data),
+                  reinterpret_cast<Hlong>(planes[0].data));
+        const qint64 gen3 = timer.nsecsElapsed();
+
+        timer.restart();
+        const cv::Mat back = OpencvUtil::himageToMat(image);
+        const qint64 toMat = timer.nsecsElapsed();
+        QVERIFY(!back.empty());
+
+        cv::Mat merged;
+        timer.restart();
+        cv::merge(planes, merged);
+        const qint64 merge = timer.nsecsElapsed();
+
+        if (i == 0)
+            continue;   // 预热轮不计数
+        tFullToHalcon += toHalcon;
+        tSplit += split;
+        tGen3 += gen3;
+        tFullToMat += toMat;
+        tMerge += merge;
+    }
+    auto perIterMs = [iterations](qint64 ns) { return double(ns) / 1e6 / iterations; };
+    qInfo("5MP-3CH MS matToHimage=%.2f split=%.2f gen3=%.2f himageToMat=%.2f merge=%.2f",
+          perIterMs(tFullToHalcon), perIterMs(tSplit), perIterMs(tGen3),
+          perIterMs(tFullToMat), perIterMs(tMerge));
+
+    // OP-072/071：大文件存图的 PNG 编码在调用线程上，量化各压缩级别的耗时/体积取舍。
+    for (const int level : {0, 1, 3, 9}) {
+        std::vector<uchar> encoded;
+        const std::vector<int> encodeParams{cv::IMWRITE_PNG_COMPRESSION, level};
+        QElapsedTimer encodeTimer;
+        encodeTimer.start();
+        QVERIFY(cv::imencode(".png", color, encoded, encodeParams));
+        const double encodeMs = double(encodeTimer.nsecsElapsed()) / 1.0e6;
+        qInfo("PNG-5MP level=%d ms=%.2f KB=%d", level, encodeMs, int(encoded.size() / 1024));
+    }
+}
+
+namespace {
+struct Gen3ExternProbe
+{
+    static std::atomic<int> calls;
+    static void *seen[4];
+    static void clear(void *p)
+    {
+        const int i = calls.fetch_add(1);
+        if (i < 4)
+            seen[i] = p;
+    }
+};
+std::atomic<int> Gen3ExternProbe::calls{0};
+void *Gen3ExternProbe::seen[4] = {nullptr, nullptr, nullptr, nullptr};
+}   // namespace
+
+// OP-071：量化 GenImage3Extern 是否能免掉 GenImage3 的整图拷贝，以及 ClearProc 被调用的形态。
+void OpencvBridgeTest::genImage3ExternLifetimeProbe()
+{
+    {
+        const int w = 64, h = 48;
+        const size_t bytes = size_t(w) * h;
+        uchar *bufs[3] = {static_cast<uchar *>(malloc(bytes)),
+                         static_cast<uchar *>(malloc(bytes)),
+                         static_cast<uchar *>(malloc(bytes))};
+        for (int i = 0; i < 3; ++i)
+            memset(bufs[i], 10 + i, bytes);
+        {
+            HImage img;
+            img.GenImage3Extern("byte", w, h, bufs[0], bufs[1], bufs[2],
+                                reinterpret_cast<void *>(&Gen3ExternProbe::clear));
+            QVERIFY(img.IsInitialized());
+            HTuple ww, hh, ch;
+            GetImageSize(img, &ww, &hh);
+            CountChannels(img, &ch);
+            QCOMPARE(ww.I(), w);
+            QCOMPARE(hh.I(), h);
+            QCOMPARE(ch.I(), 3);
+        }
+        qInfo("GEN3EXTERN calls=%d seen0=%p seen1=%p seen2=%p base=%p,%p,%p",
+              Gen3ExternProbe::calls.load(), Gen3ExternProbe::seen[0], Gen3ExternProbe::seen[1],
+              Gen3ExternProbe::seen[2], bufs[0], bufs[1], bufs[2]);
+        // 探针的 ClearProc 只记录不释放：内存所有权仍在本测试，统一释放。
+        for (int i = 0; i < 3; ++i)
+            free(bufs[i]);
+    }
+
+    // 5MP：split 后 GenImage3 vs GenImage3Extern 的耗时对比（Extern 的内存由探针回收）。
+    const int width = 2448, height = 2048, iterations = 5;
+    cv::Mat color(height, width, CV_8UC3);
+    cv::RNG rng(0x5A17);
+    rng.fill(color, cv::RNG::UNIFORM, 0, 256);
+    std::vector<cv::Mat> planes;
+    cv::split(color, planes);
+    qint64 tGen = 0, tExtern = 0;
+    for (int i = 0; i <= iterations; ++i) {
+        QElapsedTimer timer;
+        timer.start();
+        HImage gen;
+        GenImage3(&gen, "byte", width, height,
+                  reinterpret_cast<Hlong>(planes[2].data),
+                  reinterpret_cast<Hlong>(planes[1].data),
+                  reinterpret_cast<Hlong>(planes[0].data));
+        const qint64 genNs = timer.nsecsElapsed();
+
+        // Extern 路径：单独分配三平面并拷入，再交给 HALCON 借用。
+        const size_t bytes = size_t(width) * height;
+        uchar *bufs[3] = {static_cast<uchar *>(malloc(bytes)),
+                         static_cast<uchar *>(malloc(bytes)),
+                         static_cast<uchar *>(malloc(bytes))};
+        memcpy(bufs[0], planes[2].data, bytes);
+        memcpy(bufs[1], planes[1].data, bytes);
+        memcpy(bufs[2], planes[0].data, bytes);
+        timer.restart();
+        HImage ext;
+        ext.GenImage3Extern("byte", width, height, bufs[0], bufs[1], bufs[2],
+                            reinterpret_cast<void *>(&Gen3ExternProbe::clear));
+        const qint64 externNs = timer.nsecsElapsed();
+        // ext 离开作用域后 HALCON 不再引用；探针不释放，这里统一回收三平面。
+        ext = HImage();
+        for (int k = 0; k < 3; ++k)
+            free(bufs[k]);
+        if (i == 0)
+            continue;
+        tGen += genNs;
+        tExtern += externNs;
+    }
+    qInfo("5MP-3CH GEN ms GenImage3=%.2f GenImage3Extern(不含三平面拷贝)=%.2f",
+          double(tGen) / 1e6 / iterations, double(tExtern) / 1e6 / iterations);
 }
 
 QTEST_MAIN(OpencvBridgeTest)

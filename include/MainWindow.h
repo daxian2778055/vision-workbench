@@ -608,6 +608,8 @@ protected:
     bool m_sessionSignalsConnected = false;
     /// 已从 QSettings 恢复过停靠布局 ⇒ 首帧不再套用默认比例（否则用户拖过的占比被覆盖）
     bool m_dockLayoutRestored = false;
+    /// 首帧归一化只做一次（实例级：static 会跨 MainWindow 实例失效，测试里的第二个窗口就漏了）
+    bool m_firstShowDone = false;
 
     // 自定义运行界面（对齐 VisionMaster 4.4 运行界面）
     RuntimeInterfaceView *m_runtimeView = nullptr;

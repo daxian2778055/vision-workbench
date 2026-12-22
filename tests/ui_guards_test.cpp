@@ -1392,8 +1392,8 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "流程耗时历史必须有界，防止连续运行无界增长");
 
     // P10 存储健壮性：写侧单张上限、序号同域、两处 flush 告知
-    QVERIFY2(store.contains(QStringLiteral("encoded.size()) > kMaxEntryBytes")),
-             "写侧单张 PNG 必须与读侧共用上限，超限拒写");
+    QVERIFY2(store.contains(QStringLiteral("ownedBytes > kMaxEntryBytes")),
+             "写侧单张图像必须与读侧共用上限，超限拒写");
     QVERIFY2(store.contains(QStringLiteral("m_batchSeq = (m_batchSeq + 1) % 10000")),
              "序号写出取模须与加载钳制 [0,9999] 同域，往返一致");
     QFile mw2(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));

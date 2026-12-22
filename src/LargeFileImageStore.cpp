@@ -16,10 +16,10 @@
 #include <opencv2/imgcodecs.hpp>
 
 namespace {
-constexpr char kMagic[8] = {'V', 'F', 'P', 'I', 'M', 'G', '0', '1'};
+constexpr char kMagic[8] = {'V', 'F', 'P', 'I', 'M', 'G', '0', '2'};   // v2：条目为原始像素
 constexpr int kMaxEntries = 100000;   ///< 防坏文件：条目数上界
-constexpr int kMaxEntryBytes = 64 * 1024 * 1024;  ///< P10：单张 PNG 上界，防坏文件声明超大长度触发巨量分配
-/// 单批内存预算：batchSize 可能被设成很大（现场常见 1000+），5MP 彩色图 PNG 单张可达数 MB，
+constexpr int kMaxEntryBytes = 64 * 1024 * 1024;  ///< 单张原始像素上界，防坏文件声明超大长度触发巨量分配
+/// 单批内存预算：batchSize 可能被设成很大（现场常见 1000+），5MP 彩色原始图单张 15MB，
 /// 只按张数攒批会把内存吃光。超过预算就提前落盘（批次文件略小，但不会 OOM）。
 constexpr qint64 kMaxPendingBytes = 256LL * 1024 * 1024;
 /// 临时文件序号：进程内唯一，配合 PID 避免多进程共享目录时互写同一个 .tmp。
@@ -138,18 +138,22 @@ bool LargeFileImageStore::append(const cv::Mat &image, const QString &sourceName
                                 .arg(image.depth());
         return false;
     }
-
-    std::vector<uchar> encoded;
-    std::vector<int> encodeParams{cv::IMWRITE_PNG_COMPRESSION, 3};
-    if (!cv::imencode(".png", image, encoded, encodeParams)) {
-        if (error) *error = QStringLiteral("PNG 编码失败");
+    if (image.channels() != 1 && image.channels() != 3 && image.channels() != 4) {
+        if (error) *error = QStringLiteral("大文件存图只支持 1/3/4 通道（当前 %1）")
+                                .arg(image.channels());
         return false;
     }
-    // P10 修复：读侧 readBounded 用 kMaxEntryBytes（64MB）防坏文件巨量分配；写侧此前只受
-    // 256MB 总预算约束，一张合法的大 PNG 可超过单条上限——写出的批次随后自己解不开。
-    // 两侧共用同一常量，超限即拒写并给原因。
-    if (static_cast<qint64>(encoded.size()) > kMaxEntryBytes) {
-        if (error) *error = QStringLiteral("单张 PNG 超过 %1 MB 上限（读侧同限，超限批次无法解包）")
+    if (!enabled()) {
+        if (error) *error = QStringLiteral("大文件存图未启用");
+        return false;
+    }
+    // 采集侧不做 PNG 压缩（5MP 最坏情况数百 ms，会直接卡采集线程）：只克隆原始像素入批，
+    // PNG 编码推迟到 extractBatch。clone 同时保证连续布局且内存归本对象所有。
+    cv::Mat owned = image.clone();
+    const qint64 ownedBytes =
+        static_cast<qint64>(owned.total()) * static_cast<qint64>(owned.elemSize());
+    if (ownedBytes > kMaxEntryBytes) {
+        if (error) *error = QStringLiteral("单张图像超过 %1 MB 上限（读侧同限，超限批次无法解包）")
                                 .arg(kMaxEntryBytes / (1024 * 1024));
         return false;
     }
@@ -161,14 +165,13 @@ bool LargeFileImageStore::append(const cv::Mat &image, const QString &sourceName
     }
     LargeImageEntry entry;
     entry.name = sourceName.isEmpty() ? QStringLiteral("image") : sourceName;
-    entry.pngData = QByteArray(reinterpret_cast<const char *>(encoded.data()),
-                               static_cast<int>(encoded.size()));
+    entry.image = owned;
 
     // OP-072：上次落盘失败后旧待写批次仍保留重试；若它已经达到批量张数或再加本张就超过
     // 256MB 预算，先尝试落盘，失败则拒绝接收新图（旧批次不丢、内存不再随持续失败增长）。
     const bool pendingWouldOverflow =
         m_pending.size() >= m_settings.batchSize
-        || m_pendingBytes + entry.pngData.size() > kMaxPendingBytes;
+        || m_pendingBytes + ownedBytes > kMaxPendingBytes;
     if (!m_pending.isEmpty() && pendingWouldOverflow) {
         QString why;
         if (!writePendingBatchLocked(nullptr, &why)) {
@@ -183,7 +186,7 @@ bool LargeFileImageStore::append(const cv::Mat &image, const QString &sourceName
     }
 
     m_pending.append(entry);
-    m_pendingBytes += entry.pngData.size();
+    m_pendingBytes += ownedBytes;
 
     if (m_pending.size() >= m_settings.batchSize || m_pendingBytes >= kMaxPendingBytes) {
         QString path, why;
@@ -267,8 +270,12 @@ bool LargeFileImageStore::writePendingBatchLocked(QString *outPath, QString *err
     out.writeRawData(kMagic, 8);
     out << quint32(m_pending.size());
     for (const LargeImageEntry &e : m_pending) {
+        // 原始像素 + 自描述头（行/列/类型）；append 保证连续、8 位、1/3/4 通道。
+        const qint64 bytes =
+            static_cast<qint64>(e.image.total()) * static_cast<qint64>(e.image.elemSize());
         out << e.name.toUtf8();
-        out << e.pngData;
+        out << qint32(e.image.rows) << qint32(e.image.cols) << qint32(e.image.type());
+        out.writeRawData(reinterpret_cast<const char *>(e.image.data), int(bytes));
     }
     const bool streamOk = (out.status() == QDataStream::Ok);
     const bool flushOk = file.flush();
@@ -368,14 +375,37 @@ bool LargeFileImageStore::readBatch(const QString &path, QVector<LargeImageEntry
             return true;
         };
         QByteArray name;
-        QByteArray data;
-        if (!readBounded(&name, 4096) || !readBounded(&data, kMaxEntryBytes) || data.isEmpty()) {
-            if (error) *error = QStringLiteral("第 %1 条数据损坏或超出大小上限").arg(i + 1);
+        if (!readBounded(&name, 4096)) {
+            if (error) *error = QStringLiteral("第 %1 条名称损坏").arg(i + 1);
             return false;
         }
+        qint32 rows = 0, cols = 0, type = 0;
+        in >> rows >> cols >> type;
+        if (in.status() != QDataStream::Ok || rows <= 0 || cols <= 0) {
+            if (error) *error = QStringLiteral("第 %1 条图像头损坏").arg(i + 1);
+            return false;
+        }
+        const int depth = CV_MAT_DEPTH(type);
+        const int channels = CV_MAT_CN(type);
+        if (depth != CV_8U || channels < 1 || channels > 4) {
+            if (error) *error = QStringLiteral("第 %1 条图像类型不支持").arg(i + 1);
+            return false;
+        }
+        const qint64 elemSize = CV_ELEM_SIZE(type);
+        // 上界比较先除后乘：坏文件里的超大 rows/cols 不得把乘法溢出成一个小正数。
+        if (qint64(cols) > kMaxEntryBytes / (qint64(rows) * elemSize)) {
+            if (error) *error = QStringLiteral("第 %1 条超出大小上限").arg(i + 1);
+            return false;
+        }
+        const qint64 bytes = qint64(rows) * qint64(cols) * elemSize;
         LargeImageEntry entry;
         entry.name = QString::fromUtf8(name);
-        entry.pngData = data;
+        entry.image.create(rows, cols, type);
+        if (in.readRawData(reinterpret_cast<char *>(entry.image.data), int(bytes))
+            != int(bytes)) {
+            if (error) *error = QStringLiteral("第 %1 条像素数据不完整").arg(i + 1);
+            return false;
+        }
         result.append(entry);
     }
     if (entries) *entries = result;
@@ -399,6 +429,13 @@ int LargeFileImageStore::extractBatch(const QString &path, const QString &outDir
             base = QStringLiteral("image");
         const QString outPath = QDir(outDir).filePath(
             QStringLiteral("%1_%2.png").arg(i + 1, 4, 10, QLatin1Char('0')).arg(base));
+        // 压缩在解包侧做（采集侧只写原始像素）：这里按需编码 PNG。
+        std::vector<uchar> png;
+        if (!cv::imencode(".png", entries[i].image, png)) {
+            if (error) *error = QStringLiteral("PNG 编码失败：%1").arg(outPath);
+            return written;
+        }
+        const QByteArray pngData(reinterpret_cast<const char *>(png.data()), int(png.size()));
         // OP-081：QSaveFile 原子写，写入/提交失败保留既有 PNG 不留下半张。
         QSaveFile out(outPath);
         if (!out.open(QIODevice::WriteOnly)) {
@@ -406,7 +443,7 @@ int LargeFileImageStore::extractBatch(const QString &path, const QString &outDir
                 *error = QStringLiteral("解包写出失败：%1（%2）").arg(outPath, out.errorString());
             return written;
         }
-        if (out.write(entries[i].pngData) != entries[i].pngData.size()) {
+        if (out.write(pngData) != pngData.size()) {
             const QString why = out.errorString();
             out.cancelWriting();
             if (error)

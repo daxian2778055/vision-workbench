@@ -3,6 +3,7 @@
 // 不加载真实方案、不连接设备、不写业务 DB，仅创建空场景与执行器。
 #include <QtTest>
 #include <QAction>
+#include <QDockWidget>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -141,6 +142,7 @@ private slots:
     void replayInspectionJsonlActionAndOutcomeCounters();
     void uiEventConsumerProfileIsOptInAndMeasuresRealWindowSlots();
     void uiEventConsumerProfileCoversExecutionErrorPath();
+    void dockPanelsVisibleEvenWithHiddenSavedLayout();
 
 private:
     // 构造函数是测试私有权限；直接在本友元测试类里 new/delete，避免 make_unique
@@ -2196,6 +2198,50 @@ void MainWindowPlanUiTest::replayInspectionJsonlActionAndOutcomeCounters()
     SessionManager::instance()->login(QStringLiteral("engineer-ui"), QStringLiteral("Engineer"));
     m_window->applyPermissionRestrictions();
     QVERIFY(action->isEnabled());
+}
+
+// OP-051/OP-054：启动默认必须能看到「工具箱」「图像显示」。
+// 旧存档可能是用户关掉面板后的状态：restoreState 会把它们隐藏，启动路径必须强制 show
+// 并把「设置→面板显示」的勾选同步回来。
+void MainWindowPlanUiTest::dockPanelsVisibleEvenWithHiddenSavedLayout()
+{
+    QSettings settings;
+    settings.remove(QStringLiteral("ui/mainWindowState2"));
+    QByteArray hiddenLayout;
+    {
+        MainWindow *first = new MainWindow(nullptr, false, true);
+        auto *tool = first->findChild<QDockWidget *>(QStringLiteral("toolDock"));
+        auto *image = first->findChild<QDockWidget *>(QStringLiteral("imageDock"));
+        if (tool && image) {
+            tool->hide();
+            image->hide();
+            hiddenLayout = first->saveState();
+        }
+        first->close();
+        delete first;
+    }
+    QVERIFY2(!hiddenLayout.isEmpty(), "无法构造“面板已关闭”的旧存档");
+    settings.setValue(QStringLiteral("ui/mainWindowState2"), hiddenLayout);
+    settings.sync();
+
+    m_window = new MainWindow(nullptr, false, true);
+    auto *tool = m_window->findChild<QDockWidget *>(QStringLiteral("toolDock"));
+    auto *image = m_window->findChild<QDockWidget *>(QStringLiteral("imageDock"));
+    auto *toolAct = m_window->findChild<QAction *>(QStringLiteral("actionToggleToolDock"));
+    auto *imageAct = m_window->findChild<QAction *>(QStringLiteral("actionToggleImageDock"));
+    QVERIFY(tool && image && toolAct && imageAct);
+    m_window->show();
+    QCoreApplication::processEvents();
+    QVERIFY2(tool->isVisible(), "工具箱默认必须显示（不得沿用已关闭的旧存档）");
+    QVERIFY2(image->isVisible(),
+             qPrintable(QStringLiteral("图像显示默认必须显示 hidden=%1 floating=%2 tabs=%3 checked=%4")
+                            .arg(image->isHidden())
+                            .arg(image->isFloating())
+                            .arg(m_window->tabifiedDockWidgets(image).size())
+                            .arg(imageAct->isChecked())));
+    QVERIFY2(toolAct->isChecked(), "工具箱菜单勾选必须与显示状态一致");
+    QVERIFY2(imageAct->isChecked(), "图像显示菜单勾选必须与显示状态一致");
+    settings.remove(QStringLiteral("ui/mainWindowState2"));
 }
 
 QTEST_MAIN(MainWindowPlanUiTest)

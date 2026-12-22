@@ -4,6 +4,7 @@
 #include <QImage>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <QMutex>
 #include <QElapsedTimer>
 #include <cmath>
@@ -16,6 +17,13 @@ namespace OpencvUtil {
 
 namespace {
 void recordCopyStage(const QString &stage, qint64 us, quint64 allocations, quint64 bytes);
+
+/// OP-071：GenImage3Extern 的 ClearProc。HALCON 释放多通道图像时对每个通道调用一次
+/// （实测 3 次、参数为传入的三个平面指针），因此逐平面 free 是安全的。
+void freeExternPlane(void *p)
+{
+    std::free(p);
+}
 }
 
 // HALCON 像素类型串 → OpenCV 深度（2026-10-25 复核 P1-1：原实现取了 type 却直接按
@@ -157,37 +165,58 @@ static HImage matToHimageImpl(const cv::Mat &matIn, bool profile)
             return img;
         }
         if (mat.channels() == 3) {
-            // BGR 交织 → HALCON RGB 平面：改用 cv::split（SIMD，全深度通用），
-            // 去掉原逐像素三次 memcpy（1280x720 实测约慢一个数量级）。
-            // split 输出通道序为 B/G/R，GenImage3 需要 R/G/B。
-            cv::Mat planes[3];
+            // BGR 交织 → HALCON RGB 平面：cv::split（SIMD，全深度通用）。
+            // split 输出通道序为 B/G/R，HALCON 需要 R/G/B。
             const quint64 bytes = quint64(mat.cols) * quint64(mat.rows)
                                   * static_cast<quint64>(mat.elemSize());
-            if (profile) {
-                QElapsedTimer timer;
-                timer.start();
-                cv::split(mat, planes);
-                recordCopyStage(QStringLiteral("mat_to_himage_split"),
-                                timer.nsecsElapsed() / 1000, 3, bytes);
-            } else {
-                cv::split(mat, planes);
+            // OP-071：GenImage3 会整图再拷贝一次（5MP 实测 3.3ms，占 matToHimage 近一半）。
+            // GenImage3Extern 借用三平面内存，HALCON 释放图像时经 ClearProc 逐平面 free
+            // （实测调用 3 次、参数正是三个平面指针）。分配失败时回退整图拷贝路径。
+            const size_t planeBytes =
+                size_t(mat.cols) * size_t(mat.rows) * size_t(mat.elemSize1());
+            uchar *buffers[3] = {static_cast<uchar *>(std::malloc(planeBytes)),
+                                static_cast<uchar *>(std::malloc(planeBytes)),
+                                static_cast<uchar *>(std::malloc(planeBytes))};
+            if (buffers[0] && buffers[1] && buffers[2]) {
+                const int planeType = CV_MAKETYPE(depth, 1);
+                std::vector<cv::Mat> dst = {
+                    cv::Mat(mat.rows, mat.cols, planeType, buffers[0]),
+                    cv::Mat(mat.rows, mat.cols, planeType, buffers[1]),
+                    cv::Mat(mat.rows, mat.cols, planeType, buffers[2])};
+                if (profile) {
+                    QElapsedTimer timer;
+                    timer.start();
+                    cv::split(mat, dst);
+                    recordCopyStage(QStringLiteral("mat_to_himage_split"),
+                                    timer.nsecsElapsed() / 1000, 3, bytes);
+                } else {
+                    cv::split(mat, dst);
+                }
+                HImage img;
+                if (profile) {
+                    QElapsedTimer timer;
+                    timer.start();
+                    img.GenImage3Extern(halType, mat.cols, mat.rows,
+                                        buffers[2], buffers[1], buffers[0],
+                                        reinterpret_cast<void *>(&freeExternPlane));
+                    recordCopyStage(QStringLiteral("mat_to_himage_gen"),
+                                    timer.nsecsElapsed() / 1000, 0, 0);
+                } else {
+                    img.GenImage3Extern(halType, mat.cols, mat.rows,
+                                        buffers[2], buffers[1], buffers[0],
+                                        reinterpret_cast<void *>(&freeExternPlane));
+                }
+                return img;
             }
+            for (int i = 0; i < 3; ++i)
+                std::free(buffers[i]);   // free(nullptr) 安全
+            cv::Mat planes[3];
+            cv::split(mat, planes);
             HImage img;
-            if (profile) {
-                QElapsedTimer timer;
-                timer.start();
-                GenImage3(&img, halType, mat.cols, mat.rows,
-                          reinterpret_cast<Hlong>(planes[2].data),
-                          reinterpret_cast<Hlong>(planes[1].data),
-                          reinterpret_cast<Hlong>(planes[0].data));
-                recordCopyStage(QStringLiteral("mat_to_himage_gen"),
-                                timer.nsecsElapsed() / 1000, 1, bytes);
-            } else {
-                GenImage3(&img, halType, mat.cols, mat.rows,
-                          reinterpret_cast<Hlong>(planes[2].data),
-                          reinterpret_cast<Hlong>(planes[1].data),
-                          reinterpret_cast<Hlong>(planes[0].data));
-            }
+            GenImage3(&img, halType, mat.cols, mat.rows,
+                      reinterpret_cast<Hlong>(planes[2].data),
+                      reinterpret_cast<Hlong>(planes[1].data),
+                      reinterpret_cast<Hlong>(planes[0].data));
             return img;
         }
         return HImage();

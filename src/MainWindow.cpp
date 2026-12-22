@@ -8331,7 +8331,6 @@ void MainWindow::setupDockWidgets()
     if (ui->imageDock)
         ui->imageDock->raise();
     // 菜单勾选态必须与上面的强制 show 对齐（2026-11-18 现场反馈）：
-    // restoreState 把存档中"已关闭"的 dock 隐藏时会经 visibilityChanged 把 QAction 置为未勾选，
     // 而 tabbed dock 的 show() 在"已视为非隐藏"时可能不发 visibilityChanged —— 结果面板明明
     // 显示着、设置→面板显示里却是空的。这里显式回写并阻断信号，避免 setChecked 再触发 setVisible。
     {
@@ -10217,10 +10216,27 @@ void MainWindow::showEvent(QShowEvent *event)
 {
     QMainWindow::showEvent(event);
     updateStatusHint();   // 启动/再显示时按当前流程模块数刷新左侧提示
-    static bool s_firstShow = true;
-    if (s_firstShow) {
-        s_firstShow = false;
+    if (!m_firstShowDone) {
+        m_firstShowDone = true;
         QTimer::singleShot(0, this, [this]() {
+            // restoreState 的“已关闭”状态可能在窗口首次真正显示时才生效：构造期 show() 不够。
+            // 首帧后再强制一次设计态主面板并同步菜单勾选（只做一次，不覆盖运行中的手动关闭）。
+            if (ui->toolDock) {
+                ui->toolDock->show();
+                ui->toolDock->raise();
+            }
+            if (ui->imageDock) {
+                ui->imageDock->show();
+                ui->imageDock->raise();
+            }
+            {
+                const QSignalBlocker bTool(ui->actionToggleToolDock);
+                const QSignalBlocker bImage(ui->actionToggleImageDock);
+                if (ui->actionToggleToolDock)
+                    ui->actionToggleToolDock->setChecked(true);
+                if (ui->actionToggleImageDock)
+                    ui->actionToggleImageDock->setChecked(true);
+            }
             // 用户上次退出时拖过的停靠比例优先，只有没有存档时才套默认比例
             if (!m_dockLayoutRestored) {
                 applyDefaultDockSizes();

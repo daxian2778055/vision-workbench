@@ -691,14 +691,21 @@ void FlowCanvasTest::testEagleThumbnailRefreshImpact()
     const QRgb background = FlowCanvasStyle::canvasBackground().rgb();
     const QImage thumbImage = firstThumb.toImage();
     int changedPixels = 0;
+    int cardPixels = 0;
+    const QRgb cardFill = FlowCanvasStyle::cardFill().rgb();
     for (int y = 0; y < thumbImage.height(); y += 2) {
         for (int x = 0; x < thumbImage.width(); x += 2) {
-            if (thumbImage.pixel(x, y) != background)
+            const QRgb px = thumbImage.pixel(x, y);
+            if (px != background)
                 ++changedPixels;
+            if (px == cardFill)
+                ++cardPixels;
         }
     }
     QVERIFY2(changedPixels > 100,
              qPrintable(QStringLiteral("鹰眼缩略图未绘出节点/连线（非背景像素 %1）").arg(changedPixels)));
+    QVERIFY2(cardPixels > 0,
+             "鹰眼缩略图未绘出节点卡片（只有连线或空白）");
 
     const int thumbReps = 10;
     QList<double> thumbMs;

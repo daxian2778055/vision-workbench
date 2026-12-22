@@ -2,6 +2,8 @@
 #include <QtTest/QtTest>
 #include <QTemporaryDir>
 #include <QDateTime>
+#include <QDataStream>
+#include <QElapsedTimer>
 #include <QDir>
 #include <QFile>
 #include <QScopeGuard>
@@ -39,6 +41,7 @@ private slots:
     void batchFileSkipsExistingNameCollision();    // OP-072：同秒同名批次已存在时跳过占用序号
     void batchFileRetriesWhenTargetAppearsBeforeRename(); // OP-072：改名瞬间被并发占名时换序号重试
     void settingsRefusedWhenWritesBlocked();      // OP-083：写闸下不得改采集落盘配置
+    void append5mpDoesNotCompressOnCallerThread(); // OP-071/072：采集侧只写原始像素
 
 private:
     LargeFileImageStore::Settings m_original;
@@ -101,11 +104,10 @@ void LargeFileStoreTest::batchWritesWhenFull()
     QCOMPARE(entries[0].name, QStringLiteral("m1"));
     QCOMPARE(entries[1].name, QStringLiteral("m2"));
 
-    std::vector<uchar> bytes(entries[0].pngData.begin(), entries[0].pngData.end());
-    const cv::Mat decoded = cv::imdecode(bytes, cv::IMREAD_UNCHANGED);
-    QVERIFY2(!decoded.empty(), "批次条目应能解码成图像");
-    QCOMPARE(decoded.cols, img1.cols);
-    QCOMPARE(decoded.rows, img1.rows);
+    QCOMPARE(entries[0].image.cols, img1.cols);
+    QCOMPARE(entries[0].image.rows, img1.rows);
+    QCOMPARE(entries[0].image.type(), img1.type());
+    QCOMPARE(cv::norm(entries[0].image, img1, cv::NORM_INF), 0.0);
 
     // 关闭开关，避免污染同进程后续用例
     s.enabled = false;
@@ -227,17 +229,16 @@ void LargeFileStoreTest::readBatchRejectsOversizedEntry()
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     const QString bad = dir.path() + QStringLiteral("/bad.dat");
-    // 合法文件头 + 1 条 + 名称长度 0 + 数据长度声明为 0x7FFFFFFF（2GB），但文件里没有数据体
+    // 合法 v2 文件头 + 1 条 + 名称长度 0 + 超大 rows/cols/type，但文件里没有像素数据
     QFile f(bad);
     QVERIFY(f.open(QIODevice::WriteOnly));
-    const char magic[8] = {'V','F','P','I','M','G','0','1'};
-    f.write(magic, 8);
-    const quint32 count = 1;
-    const quint32 nameLen = 0;
-    const quint32 dataLen = 0x7FFFFFFFu;
-    f.write(reinterpret_cast<const char *>(&count), 4);
-    f.write(reinterpret_cast<const char *>(&nameLen), 4);
-    f.write(reinterpret_cast<const char *>(&dataLen), 4);
+    QDataStream out(&f);
+    out.setByteOrder(QDataStream::LittleEndian);
+    const char magic[8] = {'V','F','P','I','M','G','0','2'};
+    out.writeRawData(magic, 8);
+    out << quint32(1);
+    out << QByteArray();   // 名称（长度前缀 0）
+    out << qint32(0x7FFFFFFF) << qint32(0x7FFFFFFF) << qint32(CV_8UC1);
     f.close();
 
     QVector<LargeImageEntry> entries;
@@ -564,6 +565,47 @@ void LargeFileStoreTest::settingsRefusedWhenWritesBlocked()
     session->setWritesBlocked(false);
     QVERIFY2(store->setSettings(changed, &error), qPrintable(error));
     QCOMPARE(store->settings().batchSize, changed.batchSize);
+}
+
+// OP-071/072：采集侧 append 只克隆原始像素，不得在调用线程做 PNG 压缩
+//（5MP 随机图实测编码约 750ms；这里阈值 200ms 留足负载余量）。
+void LargeFileStoreTest::append5mpDoesNotCompressOnCallerThread()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.path();
+    s.batchSize = 100;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+
+    cv::Mat color(2048, 2448, CV_8UC3);
+    cv::RNG rng(0x5A17);
+    rng.fill(color, cv::RNG::UNIFORM, 0, 256);
+
+    QString batch;
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY2(store->append(color, QStringLiteral("big"), &batch, &error), qPrintable(error));
+    const qint64 elapsedMs = timer.elapsed();
+    QVERIFY2(elapsedMs < 200,
+             qPrintable(QStringLiteral("5MP append 在采集线程做了压缩：%1 ms").arg(elapsedMs)));
+
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    const QStringList dats = QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files);
+    QCOMPARE(dats.size(), 1);
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(QDir(dir.path()).filePath(dats.first()), &entries,
+                                            &error),
+             qPrintable(error));
+    QCOMPARE(entries.size(), 1);
+    QCOMPARE(entries[0].image.type(), color.type());
+    QCOMPARE(cv::norm(entries[0].image, color, cv::NORM_INF), 0.0);
+
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
 }
 
 QTEST_MAIN(LargeFileStoreTest)
