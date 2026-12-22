@@ -14,6 +14,7 @@
 #endif
 
 #include "LargeFileImageStore.h"
+#include "SessionManager.h"
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/core.hpp>
@@ -37,6 +38,7 @@ private slots:
     void failedBatchBoundsPendingUntilRecovered(); // OP-072：持续落盘失败时待写批次内存有界
     void batchFileSkipsExistingNameCollision();    // OP-072：同秒同名批次已存在时跳过占用序号
     void batchFileRetriesWhenTargetAppearsBeforeRename(); // OP-072：改名瞬间被并发占名时换序号重试
+    void settingsRefusedWhenWritesBlocked();      // OP-083：写闸下不得改采集落盘配置
 
 private:
     LargeFileImageStore::Settings m_original;
@@ -537,6 +539,31 @@ void LargeFileStoreTest::batchFileRetriesWhenTargetAppearsBeforeRename()
 
     s.enabled = false;
     QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
+// OP-083：采集落盘配置属于工程配置，写操作闸下必须拒绝且不改内存/磁盘配置。
+void LargeFileStoreTest::settingsRefusedWhenWritesBlocked()
+{
+    auto *store = LargeFileImageStore::instance();
+    SessionManager *session = SessionManager::instance();
+    const bool wasBlocked = session->writesBlocked();
+    const auto restoreGate = qScopeGuard([session, wasBlocked] {
+        session->setWritesBlocked(wasBlocked);
+    });
+
+    const LargeFileImageStore::Settings before = store->settings();
+    LargeFileImageStore::Settings changed = before;
+    changed.batchSize = qBound(1, before.batchSize + 1, 10000);
+
+    session->setWritesBlocked(true);
+    QString error;
+    QVERIFY2(!store->setSettings(changed, &error), "写闸下仍能修改大文件存图设置");
+    QVERIFY2(!error.isEmpty(), "拒绝时必须写原因");
+    QCOMPARE(store->settings().batchSize, before.batchSize);
+
+    session->setWritesBlocked(false);
+    QVERIFY2(store->setSettings(changed, &error), qPrintable(error));
+    QCOMPARE(store->settings().batchSize, changed.batchSize);
 }
 
 QTEST_MAIN(LargeFileStoreTest)

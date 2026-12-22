@@ -279,7 +279,8 @@ StatisticsReport::Granularity StatisticsReportDialog::currentGranularity() const
 
 void StatisticsReportDialog::saveAutoExportSettings()
 {
-    if (!ReportAutoExport::configWritable()) {
+    // 写不进去时把控件还原到已持久化的配置（权限闸或 QSettings 失败同一口径）。
+    auto revertToStored = [this]() {
         const ReportAutoExport::Config current = ReportAutoExport::loadConfig();
         if (m_autoExportCheck) {
             const QSignalBlocker blocker(m_autoExportCheck);
@@ -290,6 +291,9 @@ void StatisticsReportDialog::saveAutoExportSettings()
             m_autoExportInterval->setValue(current.intervalMinutes);
             m_autoExportInterval->setEnabled(current.enabled);
         }
+    };
+    if (!ReportAutoExport::configWritable()) {
+        revertToStored();
         return;
     }
     ReportAutoExport::Config cfg = ReportAutoExport::loadConfig();
@@ -298,7 +302,12 @@ void StatisticsReportDialog::saveAutoExportSettings()
         cfg.intervalMinutes = m_autoExportInterval->value();
     if (cfg.dir.trimmed().isEmpty())
         cfg.dir = ReportAutoExport::defaultDir();   // 把默认目录固化进配置：用户能看到实际会写到哪
-    ReportAutoExport::saveConfig(cfg);
+    if (!ReportAutoExport::saveConfig(cfg)) {
+        // 闸门在调用前刚查过，这里只可能是并发改权限或 QSettings 落盘失败：
+        // 不能让界面显示未生效的值。
+        revertToStored();
+        return;
+    }
 
     if (m_autoExportInterval)
         m_autoExportInterval->setEnabled(cfg.enabled);

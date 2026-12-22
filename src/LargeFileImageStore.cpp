@@ -1,5 +1,6 @@
 #include "LargeFileImageStore.h"
 #include "VmSharedText.h"
+#include "SessionManager.h"
 
 #include <QCoreApplication>
 #include <QDataStream>
@@ -50,6 +51,15 @@ LargeFileImageStore::Settings LargeFileImageStore::settings() const
 
 bool LargeFileImageStore::setSettings(const Settings &settings, QString *error)
 {
+    // OP-083：采集落盘配置属于工程配置，写操作闸/只读角色下拒绝（启动时读配置不走本入口）。
+    // VM 4.4 对标：运行开关归操作员，采集/存图配置归工程配置。
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty()
+        || (session->isLoggedIn() && !session->canEditScheme())) {
+        if (error)
+            *error = QStringLiteral("当前为只读/写保护状态或无方案编辑权限，禁止修改大文件存图设置");
+        return false;
+    }
     QMutexLocker locker(&m_mutex);
     Settings next = settings;
     next.batchSize = qBound(1, next.batchSize, 10000);

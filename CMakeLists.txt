@@ -57,6 +57,15 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# OP-080：确定性构建（可复现产物哈希）。
+# /Brepro 去掉 PE 时间戳与增量链接噪声；/PDBALTPATH 让产物里只记 PDB 文件名。
+# 注：/pathmap 需要 /experimental:deterministic（本机 MSVC 实测被忽略并告警 D9007），
+# 产品产物在仅 /Brepro + /PDBALTPATH 下已逐字节一致，故不启用实验性开关。
+if(MSVC)
+    add_compile_options(/Brepro)
+    add_link_options(/Brepro "/PDBALTPATH:%_PDB%")
+endif()
+
 # Qt 自动编译
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTOMOC ON)
