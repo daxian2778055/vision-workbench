@@ -171,6 +171,7 @@ private slots:
     void readOnlyDatabaseFileIsRejectedAndSpilled();
     void multipleFailedRoundsAccumulateSpillAndReplayAll();
     void spillFileExceedingSizeLimitRotatesOnce();
+    void spillRotationFailureReportsReasonAndRefusesOversizedAppend();
     void concurrentSpillWritersPreserveEveryJsonlLine();
     void sqliteWriteLockExhaustsRetriesSpillsAndReplays();
     void sqliteDeferredConstraintCommitFailureSpillsAndReplays();
@@ -1019,6 +1020,59 @@ void ReliabilityRegressionTest::spillFileExceedingSizeLimitRotatesOnce()
 
     QFile::remove(spill);
     QFile::remove(backup);
+}
+
+void ReliabilityRegressionTest::spillRotationFailureReportsReasonAndRefusesOversizedAppend()
+{
+    // OP-072：兜底 JSONL 超 64MB 需要轮转；旧 .1 备份被占用/无法删除时轮转失败，
+    // 必须明确报原因并拒绝继续向已超限文件追加，不能在“轮转没成功”的情况下无限增长。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("db/visionflow.db"));
+    const QString spill = FlowExecutor::spillFilePath(dbPath);
+    QVERIFY(QDir().mkpath(QFileInfo(spill).absolutePath()));
+
+    // 用目录占住 .1 路径：QFile::remove 无法删除非空目录，跨平台稳定注入轮转失败。
+    const QString backup = spill + QStringLiteral(".1");
+    QVERIFY(QDir().mkpath(backup));
+    {
+        QFile sentinel(backup + QStringLiteral("/keep"));
+        QVERIFY(sentinel.open(QIODevice::WriteOnly));
+        sentinel.write("keep");
+    }
+    constexpr qint64 kOverLimit = 64LL * 1024 * 1024 + 1;
+    {
+        QFile huge(spill);
+        QVERIFY(huge.open(QIODevice::WriteOnly));
+        QVERIFY(huge.resize(kOverLimit));
+    }
+    QCOMPARE(QFileInfo(spill).size(), kOverLimit);
+
+    InspectionRecord record;
+    record.flowName = QStringLiteral("rotate-fail-flow");
+    record.nodeName = QStringLiteral("rotate-fail-node");
+    record.passed = true;
+    record.value = QStringLiteral("OK");
+    QString written;
+    QString error;
+    QVERIFY2(!FlowExecutor::spillBatchToDisk(dbPath, {record}, &written, &error),
+             "旧备份占位导致轮转失败时仍返回成功");
+    QVERIFY2(error.contains(QStringLiteral("轮转失败")), qPrintable(error));
+    QVERIFY(written.isEmpty());
+    QCOMPARE(QFileInfo(spill).size(), kOverLimit);   // 超限文件不得继续追加变大
+    QVERIFY2(QDir(backup).exists(), "轮转失败时旧备份占位应原样保留");
+
+    // 解除占位后恢复：轮转成功、旧的超限文件成为 .1，当前文件只写本轮新批次。
+    QVERIFY(QFile::remove(backup + QStringLiteral("/keep")));
+    QVERIFY(QDir().rmdir(backup));
+    error.clear();
+    QVERIFY2(FlowExecutor::spillBatchToDisk(dbPath, {record}, &written, &error),
+             qPrintable(error));
+    QCOMPARE(written, spill);
+    QVERIFY(QFileInfo::exists(backup));
+    QCOMPARE(QFileInfo(backup).size(), kOverLimit);
+    QVERIFY2(QFileInfo(spill).size() < 1024 * 1024,
+             "轮转恢复后当前兜底文件只应包含本轮新批次");
 }
 
 void ReliabilityRegressionTest::concurrentSpillWritersPreserveEveryJsonlLine()

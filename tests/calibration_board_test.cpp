@@ -15,6 +15,7 @@
 #endif
 
 #include "CalibrationBoard.h"
+#include "SessionManager.h"
 
 class CalibrationBoardTest : public QObject
 {
@@ -28,6 +29,7 @@ private slots:
     void testSaveRoundTrip();           // 无扩展名补 .png、尺寸回读一致
     void testSaveErrors();              // 空路径 / 目录不存在 / 扩展名不支持
     void testSaveFailurePreservesExistingFile();   // 既有图片被占用时保存失败不损坏原文件
+    void testSaveRefusedByWriteGateAndRole();      // OP-083：写闸与 Operator 角色拒绝保存
 };
 
 namespace {
@@ -340,6 +342,37 @@ void CalibrationBoardTest::testSaveFailurePreservesExistingFile()
     QFile after(path);
     QVERIFY(after.open(QIODevice::ReadOnly));
     QVERIFY(!after.readAll().isEmpty());
+}
+
+void CalibrationBoardTest::testSaveRefusedByWriteGateAndRole()
+{
+    // OP-083：标定板图保存入口必须在入口自守写操作闸与角色闸，不能只靠菜单灰化。
+    QTemporaryDir dir;
+    QVERIFY2(dir.isValid(), "无法创建临时目录");
+    auto *session = SessionManager::instance();
+    session->setWritesBlocked(false);
+    session->logout();
+
+    const CalibrationBoardSpec spec = chessboardSpec();
+    const QString path = dir.filePath(QStringLiteral("blocked.png"));
+    QString error;
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!CalibrationBoard::save(path, spec, &error), "写闸下标定板图保存仍成功");
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!QFile::exists(path));
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    error.clear();
+    QVERIFY2(!CalibrationBoard::save(path, spec, &error), "Operator 角色下标定板图保存仍成功");
+    QVERIFY2(error.contains(QStringLiteral("无方案编辑权限")), qPrintable(error));
+    QVERIFY(!QFile::exists(path));
+
+    session->logout();
+    error.clear();
+    QVERIFY2(CalibrationBoard::save(path, spec, &error), qPrintable(error));
+    QVERIFY(QFile::exists(path));
 }
 
 QTEST_MAIN(CalibrationBoardTest)

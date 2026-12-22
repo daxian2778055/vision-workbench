@@ -32,6 +32,7 @@ private slots:
     void testNetCacheCapacityAndBorrowedRetention();
     void testNetCacheReloadsWhenModelFileChanges();
     void testNetCacheDoesNotCacheFailedLoad();
+    void testClassNamesCacheReloadsOnSameMtimeSizeChange();
 };
 
 // 在 2D [N,C] 矩阵中写入一个框（C = 4 + numClasses）
@@ -325,6 +326,34 @@ void DnnDetectTest::testNetCacheDoesNotCacheFailedLoad()
     QCOMPARE(loads, 1);
     DnnNetCache::setInjectionHook({});
     DnnNetCache::clear();
+}
+
+void DnnDetectTest::testClassNamesCacheReloadsOnSameMtimeSizeChange()
+{
+    // OP-072：classes.txt 同路径覆盖且保留 mtime 时，仅靠 mtime 的缓存会把旧类别表
+    // 继续用于新模型；键含文件大小后，大小变化必须重载。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString modelPath = dir.filePath(QStringLiteral("model.onnx"));
+    const QString clsPath = dir.filePath(QStringLiteral("classes.txt"));
+    QFile file(clsPath);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write("cat\ndog\n");
+    const QDateTime firstTime = QDateTime::currentDateTime().addSecs(-120);
+    QVERIFY(file.setFileTime(firstTime, QFileDevice::FileModificationTime));
+    file.close();
+
+    const QStringList expectedFirst{QStringLiteral("cat"), QStringLiteral("dog")};
+    QCOMPARE(DnnDetectNode::loadClassNames(modelPath, clsPath), expectedFirst);
+
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write("cat\ndog\nbird\n");
+    QVERIFY(file.setFileTime(firstTime, QFileDevice::FileModificationTime));
+    file.close();
+
+    const QStringList expectedSecond{QStringLiteral("cat"), QStringLiteral("dog"),
+                                    QStringLiteral("bird")};
+    QCOMPARE(DnnDetectNode::loadClassNames(modelPath, clsPath), expectedSecond);
 }
 
 QTEST_MAIN(DnnDetectTest)

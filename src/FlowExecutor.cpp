@@ -2789,29 +2789,44 @@ QString FlowExecutor::spillFilePath(const QString &dbPath)
 }
 
 bool FlowExecutor::spillBatchToDisk(const QString &dbPath, const QList<InspectionRecord> &batch,
-                                    QString *writtenPath)
+                                    QString *writtenPath, QString *error)
 {
+    if (error) error->clear();
     if (batch.isEmpty())
         return true;
+    auto fail = [error](const QString &reason) {
+        if (error) *error = reason;
+        return false;
+    };
     const QString path = spillFilePath(dbPath);
     // 兜底目录也要能建（库目录可能不存在——"库没建成"本身就是写库失败的一种）
     QDir().mkpath(QFileInfo(path).absolutePath());
 
     // 互斥 + 上限（r19 P2 复核）：多流程同时写库失败会交叉写同一个 JSONL；
     // 兜底文件本身是恢复数据，不能让它先坏。超上限就轮转成 .1（只留一份旧的）。
+    // OP-072：旧备份被占用/无权限导致轮转失败时拒绝继续追加，否则上限形同虚设；
+    // 明确报出轮转失败原因，由调用方在 executionError 中展示，不静默丢批次。
     static QMutex s_spillMutex;
     QMutexLocker<QMutex> spillLock(&s_spillMutex);
     constexpr qint64 kMaxSpillBytes = 64LL * 1024 * 1024;
     {
         const QFileInfo sfi(path);
         if (sfi.exists() && sfi.size() > kMaxSpillBytes) {
-            QFile::remove(path + QStringLiteral(".1"));
-            QFile::rename(path, path + QStringLiteral(".1"));
+            const QString backup = path + QStringLiteral(".1");
+            if (QFileInfo::exists(backup) && !QFile::remove(backup)) {
+                return fail(QStringLiteral("兜底文件轮转失败：旧备份 %1 无法删除（文件被占用或权限不足）")
+                                .arg(backup));
+            }
+            if (!QFile::rename(path, backup)) {
+                return fail(QStringLiteral("兜底文件轮转失败：%1 无法改名为 %2（文件被占用或权限不足）")
+                                .arg(path, backup));
+            }
         }
     }
     QFile f(path);
-    if (!f.open(QIODevice::Append | QIODevice::Text))
-        return false;
+    if (!f.open(QIODevice::Append | QIODevice::Text)) {
+        return fail(QStringLiteral("兜底文件无法打开追加：%1（%2）").arg(path, f.errorString()));
+    }
     QTextStream ts(&f);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     ts.setEncoding(QStringConverter::Utf8);
@@ -2844,9 +2859,11 @@ bool FlowExecutor::spillBatchToDisk(const QString &dbPath, const QList<Inspectio
     ts.flush();
     const bool ok = (f.flush() && f.error() == QFileDevice::NoError);
     f.close();
-    if (ok && writtenPath)
+    if (!ok)
+        return fail(QStringLiteral("兜底文件写入/刷盘失败：%1（%2）").arg(path, f.errorString()));
+    if (writtenPath)
         *writtenPath = path;
-    return ok;
+    return true;
 }
 
 void FlowExecutor::releaseRoundOutputsOverBudget()
@@ -3003,9 +3020,15 @@ void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
     // 三次仍失败：落 JSONL 兜底，**不静默丢**（r19 P1-1）。
     // 自定义端口同样保留这一最后防线；dbPath 为空时没有同目录可落，明确报错。
     QString spilled;
-    const bool spilledOk = !dbPath.isEmpty() && spillBatchToDisk(dbPath, batch, &spilled);
+    QString spillError;
+    bool spilledOk = false;
+    if (dbPath.isEmpty()) {
+        spillError = QStringLiteral("数据库路径为空，无法定位兜底目录");
+    } else {
+        spilledOk = spillBatchToDisk(dbPath, batch, &spilled, &spillError);
+    }
     VFP_EXEC_DEBUG << "Round results not saved:" << batch.size() << detail
-                   << "spilled=" << spilledOk << spilled;
+                   << "spilled=" << spilledOk << spilled << spillError;
     UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
     emit executionError(
         spilledOk
@@ -3014,9 +3037,10 @@ void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
                   .arg(batch.size())
                   .arg(detail)
                   .arg(spilled)
-            : QStringLiteral("本轮 %1 条检测结果未能写入数据库，且落盘兜底也失败：%2")
+            : QStringLiteral("本轮 %1 条检测结果未能写入数据库，且落盘兜底也失败：%2。兜底原因：%3")
                   .arg(batch.size())
-                  .arg(detail),
+                  .arg(detail)
+                  .arg(spillError),
         controlSignalSession());
 }
 

@@ -24,6 +24,7 @@
 
 #include "AnomalyDetectNode.h"
 #include "AnomalyBaseline.h"
+#include "SessionManager.h"
 #include "OpencvUtil.h"
 #include "DataObject.h"
 #include <opencv2/core.hpp>
@@ -131,6 +132,7 @@ private slots:
     void testSigmaFloorGuardsFlatRegions();
     void testSaveLoadEquivalence();
     void testSaveFailurePreservesExistingBaselineAndPcaModel();
+    void testSaveRefusedByWriteGateAndRole();
     void testLoadRejectsTruncatedBaselineAndPcaModel();
     void testLoadRejectsNonFiniteBaselineAndPcaModel();
     void testSizeMismatchNeverResizes();
@@ -351,6 +353,53 @@ void AnomalyDetectTest::testSaveFailurePreservesExistingBaselineAndPcaModel()
     AnomalyPcaModel reloadPca;
     QVERIFY2(reloadPca.load(modelPath, &error), qPrintable(error));
     QCOMPARE(reloadPca.sampleCount(), 2);
+}
+
+void AnomalyDetectTest::testSaveRefusedByWriteGateAndRole()
+{
+    // OP-083：异常基线与 PCA 模型保存入口必须自守写闸与角色闸，拒绝时不得留下新文件。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *session = SessionManager::instance();
+    session->setWritesBlocked(false);
+    session->logout();
+
+    AnomalyBaseline baseline;
+    QVERIFY(baseline.addSample(makePart()));
+    AnomalyPcaModel pca;
+    std::vector<cv::Mat> samples{ makePart(), addNoise(makePart(), 2.0) };
+    QString error;
+    QVERIFY2(pca.train(samples, 1, &error), qPrintable(error));
+
+    const QString baselinePath = dir.filePath(QStringLiteral("gated-baseline.bin"));
+    const QString modelPath = dir.filePath(QStringLiteral("gated-pca-model.bin"));
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!baseline.save(baselinePath, &error), "写闸下异常基线保存仍成功");
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!QFile::exists(baselinePath));
+    error.clear();
+    QVERIFY2(!pca.save(modelPath, &error), "写闸下 PCA 模型保存仍成功");
+    QVERIFY(!error.isEmpty());
+    QVERIFY(!QFile::exists(modelPath));
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    error.clear();
+    QVERIFY2(!baseline.save(baselinePath, &error), "Operator 角色下异常基线保存仍成功");
+    QVERIFY2(error.contains(QStringLiteral("无方案编辑权限")), qPrintable(error));
+    QVERIFY(!QFile::exists(baselinePath));
+    error.clear();
+    QVERIFY2(!pca.save(modelPath, &error), "Operator 角色下 PCA 模型保存仍成功");
+    QVERIFY2(error.contains(QStringLiteral("无方案编辑权限")), qPrintable(error));
+    QVERIFY(!QFile::exists(modelPath));
+
+    session->logout();
+    error.clear();
+    QVERIFY2(baseline.save(baselinePath, &error), qPrintable(error));
+    QVERIFY2(pca.save(modelPath, &error), qPrintable(error));
+    QVERIFY(QFile::exists(baselinePath));
+    QVERIFY(QFile::exists(modelPath));
 }
 
 void AnomalyDetectTest::testLoadRejectsTruncatedBaselineAndPcaModel()

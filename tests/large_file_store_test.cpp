@@ -1,8 +1,10 @@
 // 采集策略·大文件存图（VM 4.4 手册 11.5）：批量写盘 / 读取 / 解包
 #include <QtTest/QtTest>
 #include <QTemporaryDir>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QScopeGuard>
 
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
@@ -32,6 +34,9 @@ private slots:
     void appendRejectsOversizedEntry();      // P10：写侧单张超上限必须拒写，与读侧同限
     void settingsDisableFlushesPending();    // OP-081：关闭开关前先落盘未满批次
     void extractFailurePreservesExistingFile(); // OP-081：解包写出占用失败不改写原有 PNG
+    void failedBatchBoundsPendingUntilRecovered(); // OP-072：持续落盘失败时待写批次内存有界
+    void batchFileSkipsExistingNameCollision();    // OP-072：同秒同名批次已存在时跳过占用序号
+    void batchFileRetriesWhenTargetAppearsBeforeRename(); // OP-072：改名瞬间被并发占名时换序号重试
 
 private:
     LargeFileImageStore::Settings m_original;
@@ -348,6 +353,188 @@ void LargeFileStoreTest::extractFailurePreservesExistingFile()
     error.clear();
     QCOMPARE(LargeFileImageStore::extractBatch(batch, outDir, &error), 1);
     QVERIFY(error.isEmpty());
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
+void LargeFileStoreTest::failedBatchBoundsPendingUntilRecovered()
+{
+    // OP-072：上次落盘失败后旧批次保留重试；待写批次已满/超预算却持续写失败时，
+    // 必须拒绝接收新图，不能每来一张就继续堆在内存里。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    store->flush();
+
+    // 目录路径中间是普通文件，mkpath 必定失败，稳定注入落盘失败。
+    const QString blocker = dir.filePath(QStringLiteral("blocker"));
+    QFile blockerFile(blocker);
+    QVERIFY(blockerFile.open(QIODevice::WriteOnly));
+    blockerFile.close();
+    const QString badDir = blocker + QStringLiteral("/sub");
+
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = badDir;
+    s.batchSize = 2;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+
+    cv::Mat img1(8, 8, CV_8UC1, cv::Scalar(11));
+    cv::Mat img2(8, 8, CV_8UC1, cv::Scalar(22));
+    cv::Mat img3(8, 8, CV_8UC1, cv::Scalar(33));
+    cv::Mat img4(8, 8, CV_8UC1, cv::Scalar(44));
+
+    QVERIFY2(store->append(img1, QStringLiteral("m1"), nullptr, &error), qPrintable(error));
+    QCOMPARE(store->pendingCount(), 1);
+
+    error.clear();
+    QVERIFY2(!store->append(img2, QStringLiteral("m2"), nullptr, &error),
+             "批次落盘失败时本次追加应返回失败");
+    QVERIFY2(!error.isEmpty(), "落盘失败必须给出原因");
+    QCOMPARE(store->pendingCount(), 2);   // 旧批次不丢，留给后续重试
+
+    error.clear();
+    QVERIFY2(!store->append(img3, QStringLiteral("m3"), nullptr, &error),
+             "待写批次已满且落盘失败时仍接收新图");
+    QCOMPARE(store->pendingCount(), 2);   // 内存有界：不再增长到 3 张
+    QVERIFY2(error.contains(QStringLiteral("未接收新图像")), qPrintable(error));
+
+    // 恢复可写后，追加前先落地旧的两张批次，再正常收下新图。
+    QVERIFY(QFile::remove(blocker));
+    QVERIFY(QDir().mkpath(badDir));
+    error.clear();
+    QString batch;
+    QVERIFY2(store->append(img4, QStringLiteral("m4"), &batch, &error), qPrintable(error));
+    QVERIFY2(batch.isEmpty(), "旧批次落盘不包含本次新图，不应把旧批次路径报成新图已落盘");
+    QCOMPARE(store->pendingCount(), 1);
+
+    const QStringList dats = QDir(badDir).entryList({QStringLiteral("*.dat")}, QDir::Files,
+                                                    QDir::Name);
+    QCOMPARE(dats.size(), 1);
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(QDir(badDir).filePath(dats.first()), &entries, &error),
+             qPrintable(error));
+    QCOMPARE(entries.size(), 2);
+    QCOMPARE(entries[0].name, QStringLiteral("m1"));
+    QCOMPARE(entries[1].name, QStringLiteral("m2"));
+
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    QCOMPARE(store->pendingCount(), 0);
+    QCOMPARE(QDir(badDir).entryList({QStringLiteral("*.dat")}, QDir::Files).size(), 2);
+
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
+void LargeFileStoreTest::batchFileSkipsExistingNameCollision()
+{
+    // OP-072：同秒同序号批次文件已存在（残留/序号回退/并发）时，
+    // 旧实现直接 rename 失败且不推进序号，持续失败；现在应跳过已占用序号并完整落盘。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    store->flush();
+
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.path();
+    s.batchSize = 1;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+    store->setBatchSeqForTest(7);
+
+    // 预占当前秒及随后几秒的 0007 号文件名：测试只阻塞同序号，不依赖精确时钟边界。
+    const QDateTime now = QDateTime::currentDateTime();
+    QVector<QString> occupiedPaths;
+    for (int offset = 0; offset <= 5; ++offset) {
+        const QString name = QStringLiteral("vmbatch_%1_%2.dat")
+                                 .arg(now.addSecs(offset).toString(
+                                     QStringLiteral("yyyyMMdd_HHmmss")))
+                                 .arg(7, 4, 10, QLatin1Char('0'));
+        const QString path = dir.filePath(name);
+        QFile f(path);
+        QVERIFY2(f.open(QIODevice::WriteOnly), qPrintable(path));
+        QCOMPARE(f.write("occupied"), 8);
+        f.close();
+        occupiedPaths.append(path);
+    }
+
+    cv::Mat img(8, 8, CV_8UC1, cv::Scalar(5));
+    QString batch;
+    error.clear();
+    QVERIFY2(store->append(img, QStringLiteral("collide"), &batch, &error), qPrintable(error));
+    QVERIFY2(!batch.isEmpty(), "批次落盘后应返回实际批次路径");
+    QVERIFY2(!occupiedPaths.contains(batch), "落盘不得覆盖已存在的同秒同名批次文件");
+    QCOMPARE(store->pendingCount(), 0);
+
+    for (const QString &path : occupiedPaths) {
+        QFile f(path);
+        QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(path));
+        QCOMPARE(f.readAll(), QByteArrayLiteral("occupied"));
+    }
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(batch, &entries, &error), qPrintable(error));
+    QCOMPARE(entries.size(), 1);
+    QCOMPARE(entries[0].name, QStringLiteral("collide"));
+
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
+void LargeFileStoreTest::batchFileRetriesWhenTargetAppearsBeforeRename()
+{
+    // OP-072：探测到空闲序号后、rename 之前被另一实例抢占同名（或外部刚好创建）时，
+    // 已写好的临时批次应换下一个空闲序号重试，不能因竞态直接丢掉本次落盘。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    store->flush();
+
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.path();
+    s.batchSize = 1;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+    store->setBatchSeqForTest(9);
+
+    bool hookFired = false;
+    bool wroteRaced = false;
+    QString racedPath;
+    store->setPreRenameHookForTest([&](const QString &finalPath) {
+        if (hookFired)
+            return;
+        hookFired = true;
+        racedPath = finalPath;
+        QFile f(finalPath);
+        if (f.open(QIODevice::WriteOnly)) {
+            wroteRaced = (f.write(QByteArrayLiteral("raced")) == 5);
+            f.close();
+        }
+    });
+    const auto hookGuard = qScopeGuard([store]() { store->setPreRenameHookForTest({}); });
+
+    cv::Mat img(12, 9, CV_8UC1, cv::Scalar(3));
+    QString batch;
+    error.clear();
+    QVERIFY2(store->append(img, QStringLiteral("race"), &batch, &error), qPrintable(error));
+    QVERIFY2(hookFired && wroteRaced && !racedPath.isEmpty(), "测试钩子未成功注入占名竞争");
+    QVERIFY2(batch != racedPath, "rename 被抢占后应换用新的批次路径，不得覆盖占名文件");
+    QVERIFY2(QFileInfo::exists(batch), "重试后的批次文件不存在");
+
+    QFile raced(racedPath);
+    QVERIFY2(raced.open(QIODevice::ReadOnly), qPrintable(racedPath));
+    QCOMPARE(raced.readAll(), QByteArrayLiteral("raced"));
+
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(batch, &entries, &error), qPrintable(error));
+    QCOMPARE(entries.size(), 1);
+    QCOMPARE(entries[0].name, QStringLiteral("race"));
+    const QStringList leftovers =
+        QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.tmp"), QDir::Files);
+    QVERIFY2(leftovers.isEmpty(), qPrintable(leftovers.join(QStringLiteral(","))));
+
     s.enabled = false;
     QVERIFY2(store->setSettings(s, &error), qPrintable(error));
 }

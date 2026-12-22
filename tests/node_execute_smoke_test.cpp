@@ -3495,6 +3495,51 @@ void NodeExecuteSmokeTest::recognitionAndTrackingFamilyFailuresAndChain()
                       && !cls.getOutputData(1),
                   QStringLiteral("分类推理：16 位必须失败清读数与输出，原因=%1")
                       .arg(cls.getParam(QStringLiteral("lastError")).toString()));
+
+            // OP-072 边界：同路径覆盖模型但保留原 mtime，缓存键必须含文件大小才能重载换型。
+            const QFileInfo modelInfoA(modelPath);
+            const QDateTime mtimeA = modelInfoA.lastModified();
+            const qint64 sizeA = modelInfoA.size();
+            QDir root2(dir.path());
+            for (const QString &clsName : {QStringLiteral("bright"), QStringLiteral("dark"),
+                                          QStringLiteral("gray")}) {
+                root2.mkpath(QStringLiteral("train2/") + clsName);
+            }
+            for (int i = 0; i < 3; ++i) {
+                cv::Mat b(64, 64, CV_8UC1, cv::Scalar(230));
+                b(cv::Rect(8 + i * 4, 10, 18, 22)).setTo(cv::Scalar(100));
+                cv::Mat d(64, 64, CV_8UC1, cv::Scalar(20));
+                d(cv::Rect(8 + i * 4, 10, 18, 22)).setTo(cv::Scalar(60));
+                cv::Mat g(64, 64, CV_8UC1, cv::Scalar(128));
+                cv::rectangle(g, cv::Rect(5, 5 + i * 3, 50, 12), cv::Scalar(200), cv::FILLED);
+                cv::imwrite(root2.filePath(QStringLiteral("train2/bright/%1.png").arg(i)).toLocal8Bit().toStdString(), b);
+                cv::imwrite(root2.filePath(QStringLiteral("train2/dark/%1.png").arg(i)).toLocal8Bit().toStdString(), d);
+                cv::imwrite(root2.filePath(QStringLiteral("train2/gray/%1.png").arg(i)).toLocal8Bit().toStdString(), g);
+            }
+            const ClsTrainer::TrainStats stats2 = ClsTrainer::trainFromDir(
+                root2.filePath(QStringLiteral("train2")).toLocal8Bit().toStdString(),
+                modelPath.toLocal8Bit().toStdString(), 1, 4, 120);
+            bool replacedSameMtime = stats2.ok && stats2.classes == 3;
+            if (replacedSameMtime) {
+                QFile modelFile(modelPath);
+                replacedSameMtime = modelFile.open(QIODevice::ReadWrite)
+                    && modelFile.setFileTime(mtimeA, QFileDevice::FileModificationTime);
+                modelFile.close();
+            }
+            check(replacedSameMtime && QFileInfo(modelPath).size() != sizeA,
+                  QStringLiteral("分类推理：三分类替换模型准备失败 ok=%1 classes=%2 sizeA=%3 sizeB=%4")
+                      .arg(stats2.ok).arg(stats2.classes).arg(sizeA).arg(QFileInfo(modelPath).size()));
+            if (replacedSameMtime) {
+                cv::Mat gray(64, 64, CV_8UC1, cv::Scalar(128));
+                cv::rectangle(gray, cv::Rect(5, 8, 50, 12), cv::Scalar(200), cv::FILLED);
+                cls.setInputData(0, makeImage(gray));
+                const bool ok2 = cls.execute();
+                check(ok2 && cls.getParam(QStringLiteral("className")).toString() == QStringLiteral("gray")
+                          && cls.getParam(QStringLiteral("classId")).toInt() >= 0,
+                      QStringLiteral("分类推理：同 mtime 换模型后仍命中旧缓存，实际类=%1 原因=%2")
+                          .arg(cls.getParam(QStringLiteral("className")).toString())
+                          .arg(cls.getParam(QStringLiteral("lastError")).toString()));
+            }
         }
         const QString badModel = dir.filePath(QStringLiteral("bad.yaml"));
         QFile badFile(badModel);

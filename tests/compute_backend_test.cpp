@@ -7,8 +7,11 @@
 #include <opencv2/core.hpp>
 #include <opencv2/core/ocl.hpp>
 #include <opencv2/imgproc.hpp>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QtTest/QtTest>
+
+#include "SessionManager.h"
 
 class ComputeBackendTest : public QObject
 {
@@ -18,6 +21,7 @@ private slots:
     void modeSwitchTogglesOpenCl();
     void resultsAreIdenticalWithAndWithoutOpenCl();
     void describeAlwaysTellsTheTruth();
+    void configWritesRespectGateAndRole();
 };
 
 void ComputeBackendTest::initTestCase()
@@ -90,6 +94,45 @@ void ComputeBackendTest::describeAlwaysTellsTheTruth()
         QVERIFY2(s.contains(QStringLiteral("加速")), qPrintable(s));
     else
         QVERIFY2(s.contains(QStringLiteral("回退")), qPrintable(s));
+}
+
+void ComputeBackendTest::configWritesRespectGateAndRole()
+{
+    // OP-083：计算后端切换写 QSettings 且影响整机后续处理，写闸或已登录 Operator 下必须拒绝，
+    // 且保持实际模式与配置键不变；解除限制后恢复可切换。
+    auto &cb = ComputeBackend::instance();
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto guard = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    QVERIFY(cb.setMode(ComputeBackend::Mode::Cpu));
+    QVERIFY(cb.mode() == ComputeBackend::Mode::Cpu);
+    QCOMPARE(QSettings().value(QStringLiteral("compute/backend")).toString(),
+             QStringLiteral("off"));
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!cb.setMode(ComputeBackend::Mode::OpenCL), "写闸下仍能切换计算后端");
+    QVERIFY(cb.mode() == ComputeBackend::Mode::Cpu);
+    QCOMPARE(QSettings().value(QStringLiteral("compute/backend")).toString(),
+             QStringLiteral("off"));
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY2(!cb.setMode(ComputeBackend::Mode::Auto), "Operator 仍能切换计算后端");
+    QVERIFY(cb.mode() == ComputeBackend::Mode::Cpu);
+    QCOMPARE(QSettings().value(QStringLiteral("compute/backend")).toString(),
+             QStringLiteral("off"));
+    session->logout();
+
+    QVERIFY(cb.setMode(ComputeBackend::Mode::Auto));
+    QVERIFY(cb.mode() == ComputeBackend::Mode::Auto);
+    QCOMPARE(QSettings().value(QStringLiteral("compute/backend")).toString(),
+             QStringLiteral("auto"));
+    QCOMPARE(cv::ocl::useOpenCL(), cv::ocl::haveOpenCL());
 }
 
 QTEST_MAIN(ComputeBackendTest)

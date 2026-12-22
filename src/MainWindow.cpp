@@ -8957,22 +8957,37 @@ void MainWindow::setupSystemMenu()
         // 这是性能设置不是安全设置，不落审计，但切换后状态栏显示当前实际后端。
         {
             auto *backendMenu = ui->menuSystem->addMenu(tr("计算后端"));
+            backendMenu->setObjectName(QStringLiteral("menuComputeBackend"));
             auto *grp = new QActionGroup(backendMenu);
             grp->setExclusive(true);
             const auto mode = ComputeBackend::instance().mode();
             struct Item { QString text; ComputeBackend::Mode m; };
+            struct BackendAction { QAction *action = nullptr; ComputeBackend::Mode mode = ComputeBackend::Mode::Auto; };
             const Item items[] = {
                 {tr("自动（有 OpenCL 就用）"), ComputeBackend::Mode::Auto},
                 {tr("强制 OpenCL"), ComputeBackend::Mode::OpenCL},
                 {tr("仅 CPU"), ComputeBackend::Mode::Cpu},
             };
+            QVector<BackendAction> backendActions;
             for (const Item &it : items) {
-                auto *act = backendMenu->addAction(it.text);
+                QAction *act = backendMenu->addAction(it.text);
                 act->setCheckable(true);
                 act->setActionGroup(grp);
                 act->setChecked(it.m == mode);
-                connect(act, &QAction::triggered, this, [this, it]() {
-                    ComputeBackend::instance().setMode(it.m);
+                backendActions.append({act, it.m});
+            }
+            for (const BackendAction &entry : backendActions) {
+                connect(entry.action, &QAction::triggered, this, [this, entry, backendActions]() {
+                    if (!ComputeBackend::instance().setMode(entry.mode)) {
+                        // OP-083：权限拒绝时把勾选状态还原到实际生效模式，避免界面与进程状态不一致
+                        const auto current = ComputeBackend::instance().mode();
+                        for (const BackendAction &other : backendActions) {
+                            const QSignalBlocker blocker(other.action);
+                            other.action->setChecked(other.mode == current);
+                        }
+                        statusBar()->showMessage(tr("当前权限不允许切换计算后端"), 5000);
+                        return;
+                    }
                     statusBar()->showMessage(
                         QStringLiteral("计算后端：%1").arg(ComputeBackend::instance().describe()), 8000);
                 });
@@ -9277,6 +9292,13 @@ void MainWindow::applyPermissionRestrictions()
         m_recentFiles->menu()->setEnabled(canEdit);
     if (ui->actionCodeExport)
         ui->actionCodeExport->setEnabled(canEdit);
+    // OP-083：计算后端切换会改变整机处理路径并写 QSettings，随角色/写闸一并灰化；
+    // setMode 内部同判据再拦一次，防止绕过菜单直接调用。
+    if (ui->menuSystem) {
+        if (auto *backendMenu =
+                ui->menuSystem->findChild<QMenu *>(QStringLiteral("menuComputeBackend")))
+            backendMenu->setEnabled(canEdit);
+    }
     if (m_editMenu)
         m_editMenu->setEnabled(canEdit);
     if (m_actionAcquisitionStrategy)

@@ -4,11 +4,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTime>
 
 #include "ReportAutoExport.h"
+#include "SessionManager.h"
 #include "StatisticsReport.h"
 #include "InspectionRecord.h"
 
@@ -30,6 +32,7 @@ private slots:
     void testPruneKeepsNewestWholeSets();
     void testPruneIgnoresForeignFiles();
     void testConfigRoundTripWithInjectedSettings();
+    void testConfigWritesRespectGateAndRole();
     void testLastExportPersisted();
 };
 
@@ -286,7 +289,7 @@ void ReportAutoExportTest::testConfigRoundTripWithInjectedSettings()
     out.html = false;
     {
         QSettings settings(iniPath, QSettings::IniFormat);
-        ReportAutoExport::saveConfig(out, &settings);
+        QVERIFY2(ReportAutoExport::saveConfig(out, &settings), "未登录无写闸时保存配置应可用");
         QCOMPARE(ReportAutoExport::lastExportMs(&settings), qint64(0));   // 未记录过 = 0
         ReportAutoExport::setLastExportMs(1712345678000LL, &settings);
     }
@@ -316,6 +319,62 @@ void ReportAutoExportTest::testLastExportPersisted()
     QVERIFY(cfg.isValid());                                  // 默认值本身必须合法
     QVERIFY(!cfg.dir.trimmed().isEmpty() || cfg.dir.isEmpty());   // effectiveDir 负责兜底默认目录
     QVERIFY(!cfg.effectiveDir().isEmpty());
+}
+
+void ReportAutoExportTest::testConfigWritesRespectGateAndRole()
+{
+    // OP-083：统计报表对话框可被 Operator 打开，定时导出与良率目标配置写入必须与
+    // 其它系统配置同口径过写操作闸/已登录角色判据，拒绝时配置文件字节不变。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString iniPath = QDir(tmp.path()).filePath(QStringLiteral("guard.ini"));
+    QSettings settings(iniPath, QSettings::IniFormat);
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto guard = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    ReportAutoExport::Config seed;
+    seed.enabled = true;
+    seed.intervalMinutes = 30;
+    QVERIFY2(ReportAutoExport::saveConfig(seed, &settings), "未登录无写闸时配置写入应可用");
+    QVERIFY2(ReportAutoExport::saveYieldTargetPercent(97.5, &settings), "良率目标写入应可用");
+    QCOMPARE(ReportAutoExport::yieldTargetPercent(&settings), 97.5);
+
+    ReportAutoExport::Config changed = seed;
+    changed.enabled = false;
+    changed.intervalMinutes = 5;
+
+    session->setWritesBlocked(true);
+    QVERIFY(!ReportAutoExport::configWritable());
+    QVERIFY2(!ReportAutoExport::saveConfig(changed, &settings), "写闸下仍能写定时导出配置");
+    QVERIFY2(!ReportAutoExport::saveYieldTargetPercent(12.0, &settings), "写闸下仍能改良率目标");
+    ReportAutoExport::Config current = ReportAutoExport::loadConfig(&settings);
+    QCOMPARE(current.enabled, true);
+    QCOMPARE(current.intervalMinutes, 30);
+    QCOMPARE(ReportAutoExport::yieldTargetPercent(&settings), 97.5);
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!ReportAutoExport::configWritable());
+    QVERIFY2(!ReportAutoExport::saveConfig(changed, &settings), "Operator 仍能写定时导出配置");
+    QVERIFY2(!ReportAutoExport::saveYieldTargetPercent(12.0, &settings), "Operator 仍能改良率目标");
+    current = ReportAutoExport::loadConfig(&settings);
+    QCOMPARE(current.enabled, true);
+    QCOMPARE(current.intervalMinutes, 30);
+    QCOMPARE(ReportAutoExport::yieldTargetPercent(&settings), 97.5);
+    session->logout();
+
+    QVERIFY(ReportAutoExport::configWritable());
+    QVERIFY(ReportAutoExport::saveConfig(changed, &settings));
+    QVERIFY(ReportAutoExport::saveYieldTargetPercent(12.0, &settings));
+    current = ReportAutoExport::loadConfig(&settings);
+    QCOMPARE(current.enabled, false);
+    QCOMPARE(current.intervalMinutes, 5);
+    QCOMPARE(ReportAutoExport::yieldTargetPercent(&settings), 12.0);
 }
 
 QTEST_MAIN(ReportAutoExportTest)

@@ -156,6 +156,7 @@ private slots:
     void testCorruptTemplateStorageIsBackedUpBeforeOverwrite();
     void testConfigStoresBackUpCorruptFilesBeforeOverwrite();
     void testGlobalConfigSavesRefusedByGateAndRole();
+    void testCommDialogGtdRefusedByGateAndRole();
     void testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
@@ -1519,6 +1520,89 @@ void CommWritebackTest::testGlobalConfigSavesRefusedByGateAndRole()
         QVERIFY2(QJsonDocument::fromJson(fileBytes(path)).isObject(), qPrintable(path));
         QVERIFY2(QFile::exists(path + QStringLiteral(".corrupt")), qPrintable(path));
     }
+}
+
+void CommWritebackTest::testCommDialogGtdRefusedByGateAndRole()
+{
+    // OP-083：gtd 导入/导出是通信配置的替代出入口，此前对话框直接读写文件/整包替换现场配置，
+    // 绕过写操作闸与已登录角色判据；闸开或 Operator 时两向均拒绝且原文件/现场配置不变。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const QString dev = QStringLiteral("GTD_GUARD_DEV");
+    const QString rxId = QStringLiteral("GTD_GUARD_RX");
+    const QString txId = QStringLiteral("GTD_GUARD_TX");
+    const QString trigger = QStringLiteral("GTD_GUARD_G");
+    auto *cm = CommunicationManager::instance();
+    auto *gtm = GlobalTriggerManager::instance();
+    auto *hb = HeartbeatManager::instance();
+    const auto cleanup = qScopeGuard([session, cm, gtm, hb, dev, trigger]() {
+        session->logout();
+        session->setWritesBlocked(false);
+        if (cm->hasDevice(dev))
+            cm->removeDevice(dev, true);
+        gtm->removeStringTrigger(trigger);
+        hb->unregisterHeartbeat(dev);
+    });
+
+    if (cm->hasDevice(dev))
+        QVERIFY(cm->removeDevice(dev, true));
+    QVERIFY(cm->addDevice(dev, QStringLiteral("TCP"), tcpClientConfig(1)));
+    auto *rx = new TextProtocolReceiveEvent(rxId, dev);
+    rx->setDelimiter(QStringLiteral(","));
+    QVERIFY(cm->addReceiveEvent(rx));
+    auto *tx = new TextDirectSendEvent(txId, dev);
+    QVERIFY(cm->addSendEvent(tx));
+    QVERIFY(gtm->setStringTrigger(trigger, QStringLiteral("FlowGuardG")));
+    QVERIFY(hb->registerHeartbeat(dev, 500, QStringLiteral("HB_G_A"), QStringLiteral("HB_G_B")));
+
+    CommunicationManagerDialog dlg;
+    const auto callGtd = [&dlg](const char *method, const QString &path) {
+        bool ok = false;
+        const bool invoked = QMetaObject::invokeMethod(&dlg, method, Qt::DirectConnection,
+                                                       Q_RETURN_ARG(bool, ok), Q_ARG(QString, path));
+        return invoked && ok;
+    };
+    const QString gtdPath = tmp.filePath(QStringLiteral("guard.gtd"));
+    QVERIFY2(callGtd("exportGtdTo", gtdPath), "无写闸且未登录时 gtd 导出应可用");
+    QVERIFY(QFileInfo(gtdPath).size() > 0);
+
+    const auto readBytes = [](const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    };
+    const QString blockedPath = tmp.filePath(QStringLiteral("blocked.gtd"));
+    {
+        QFile f(blockedPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write("KEEP"), 4);
+    }
+    const QByteArray before = readBytes(blockedPath);
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!callGtd("exportGtdTo", blockedPath), "写闸下仍能导出 gtd 配置");
+    QCOMPARE(readBytes(blockedPath), before);
+    QVERIFY2(!callGtd("importGtdFrom", gtdPath), "写闸下仍能导入 gtd 配置");
+    QVERIFY2(cm->hasDevice(dev), "被拒绝的导入改动了现场配置");
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY2(!callGtd("exportGtdTo", blockedPath), "Operator 仍能导出 gtd 配置");
+    QCOMPARE(readBytes(blockedPath), before);
+    QVERIFY2(!callGtd("importGtdFrom", gtdPath), "Operator 仍能导入 gtd 配置");
+    QVERIFY2(cm->hasDevice(dev), "被拒绝的导入改动了现场配置");
+    session->logout();
+
+    // 解除限制后导入恢复可用（整体替换语义）：先移除现场设备再导入应完整恢复。
+    QVERIFY(cm->removeDevice(dev, true));
+    QVERIFY(!cm->hasDevice(dev));
+    QVERIFY2(callGtd("importGtdFrom", gtdPath), "解除限制后 gtd 导入失败");
+    QVERIFY(cm->hasDevice(dev));
+    QVERIFY(cm->receiveEvent(rxId) != nullptr);
+    QVERIFY(cm->sendEvent(txId) != nullptr);
+    QCOMPARE(gtm->flowForStringTrigger(trigger), QStringLiteral("FlowGuardG"));
 }
 
 void CommWritebackTest::testRecipeExportFailurePreservesExistingFile()

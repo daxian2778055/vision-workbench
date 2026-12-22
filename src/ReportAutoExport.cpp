@@ -1,5 +1,7 @@
 #include "ReportAutoExport.h"
 #include "RecoveryStore.h"
+#include "AppLog.h"
+#include "SessionManager.h"
 
 #include <QDir>
 #include <QSaveFile>
@@ -12,6 +14,7 @@ namespace {
 /// 配置键前缀（与报表窗口共用 `reporting/` 前缀；目标良率键也是这个前缀）
 const QString kKeyPrefix = QStringLiteral("reporting/autoExport");
 const QString kLastMsKey = QStringLiteral("reporting/autoExportLastMs");
+const QString kYieldTargetKey = QStringLiteral("reporting/yieldTargetPercent");
 
 /// 生成的文件名前缀；清理时只认这个前缀，不动目录里的其它文件
 const QString kFilePrefix = QStringLiteral("report_");
@@ -38,6 +41,14 @@ bool ReportAutoExport::Config::isValid() const
     return intervalMinutes >= 1 && rangeHours >= 1 && keepFiles >= 1 && (csv || html);
 }
 
+bool ReportAutoExport::configWritable()
+{
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty())
+        return false;
+    return !session->isLoggedIn() || session->canEditScheme();
+}
+
 ReportAutoExport::Config ReportAutoExport::loadConfig(QSettings *settings)
 {
     QSettings local;
@@ -55,8 +66,12 @@ ReportAutoExport::Config ReportAutoExport::loadConfig(QSettings *settings)
     return c;
 }
 
-void ReportAutoExport::saveConfig(const Config &c, QSettings *settings)
+bool ReportAutoExport::saveConfig(const Config &c, QSettings *settings)
 {
+    if (!configWritable()) {
+        VFP_DEBUG << "定时导出配置写入被写操作闸或角色权限拒绝";
+        return false;
+    }
     QSettings local;
     QSettings &s = settings ? *settings : local;
 
@@ -68,6 +83,28 @@ void ReportAutoExport::saveConfig(const Config &c, QSettings *settings)
     s.setValue(kKeyPrefix + QStringLiteral("Csv"), c.csv);
     s.setValue(kKeyPrefix + QStringLiteral("Html"), c.html);
     s.sync();
+    return true;
+}
+
+double ReportAutoExport::yieldTargetPercent(QSettings *settings)
+{
+    QSettings local;
+    QSettings &s = settings ? *settings : local;
+    return qBound(0.0, s.value(kYieldTargetKey, 0.0).toDouble(), 100.0);
+}
+
+bool ReportAutoExport::saveYieldTargetPercent(double percent, QSettings *settings)
+{
+    if (!configWritable()) {
+        VFP_DEBUG << "良率目标配置写入被写操作闸或角色权限拒绝";
+        return false;
+    }
+    const double valid = (percent > 0.0 && percent <= 100.0) ? percent : 0.0;
+    QSettings local;
+    QSettings &s = settings ? *settings : local;
+    s.setValue(kYieldTargetKey, valid);
+    s.sync();
+    return true;
 }
 
 qint64 ReportAutoExport::lastExportMs(QSettings *settings)

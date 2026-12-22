@@ -1,5 +1,6 @@
 #include "CalibrationBoard.h"
 #include "VmSharedText.h"
+#include "SessionManager.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -200,6 +201,17 @@ QImage CalibrationBoard::render(const CalibrationBoardSpec &spec, QString *error
 bool CalibrationBoard::save(const QString &filePath, const CalibrationBoardSpec &spec,
                             QString *error)
 {
+    // OP-083：标定板图保存属于配置产物落盘，菜单禁用不能替代入口自守；
+    // 写操作闸与已登录 Operator 角色都必须拒绝，且不产生半份文件。
+    SessionManager *session = SessionManager::instance();
+    if (const QString refusal = session->writeGateRefusal(); !refusal.isEmpty()) {
+        setError(error, refusal);
+        return false;
+    }
+    if (session->isLoggedIn() && !session->canEditScheme()) {
+        setError(error, QStringLiteral("当前角色无方案编辑权限，禁止保存标定板图"));
+        return false;
+    }
     if (filePath.trimmed().isEmpty()) {
         setError(error, QStringLiteral("保存路径为空"));
         return false;

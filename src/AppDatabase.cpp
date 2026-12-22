@@ -1295,7 +1295,7 @@ QList<OperationLogRecord> AppDatabase::queryOperationLogs(const QDateTime &from,
     return records;
 }
 
-int AppDatabase::purgeOldRecords(int retainDays)
+int AppDatabase::purgeOldRecords(int retainDays, bool *complete)
 {
     if (retainDays < 1) retainDays = 30;
     // cutoff 与存储同口径（UTC）：用本地时间串会让清理边界比预期早一个时区偏移
@@ -1304,6 +1304,7 @@ int AppDatabase::purgeOldRecords(int retainDays)
                                .toString(QString::fromLatin1(kTsFormat));
 
     int total = 0;
+    bool allOk = true;
     const QSqlDatabase db = threadDatabase();
 
     // 表名 + 时间列（r19 P2）：feature_samples 用的是 created_at，其余是 timestamp。
@@ -1330,12 +1331,14 @@ int AppDatabase::purgeOldRecords(int retainDays)
                               QStringLiteral("DELETE FROM %1 WHERE %2 < ?")
                                   .arg(QLatin1String(t.table), QLatin1String(t.tsColumn)),
                               op)) {
+                allOk = false;
                 continue;   // 这条表本轮清不动，计数不含它
             }
             q.addBindValue(cutoff);
             if (q.exec()) {
                 total += q.numRowsAffected();
             } else {
+                allOk = false;
                 noteFailure(op, db, q.lastError().text());
             }
         }
@@ -1346,11 +1349,14 @@ int AppDatabase::purgeOldRecords(int retainDays)
         QSqlQuery vq(db);
         if (!vq.exec(QStringLiteral("VACUUM"))) {
             // 记录已删但库文件没收缩：现场问"为什么还在涨"时这条是唯一线索
+            allOk = false;
             noteFailure(QStringLiteral("purgeOldRecords/VACUUM"), db, vq.lastError().text());
         }
         VFP_DEBUG << "AppDatabase::purgeOldRecords removed" << total
                   << "records older than" << retainDays << "days";
     }
+    if (complete)
+        *complete = allOk;
     return total;
 }
 

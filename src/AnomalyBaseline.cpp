@@ -1,5 +1,6 @@
 #include "AnomalyBaseline.h"
 #include "VmSharedText.h"
+#include "SessionManager.h"
 
 #include <QDataStream>
 #include <QDir>
@@ -119,6 +120,12 @@ bool AnomalyBaseline::save(const QString &path, QString *error) const
             *error = reason;
         return false;
     };
+    // OP-083：基线教学落盘是配置产物写入，须与方案保存同过写闸/角色判据。
+    SessionManager *session = SessionManager::instance();
+    if (const QString refusal = session->writeGateRefusal(); !refusal.isEmpty())
+        return fail(refusal);
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return fail(QStringLiteral("当前角色无方案编辑权限，禁止保存异常基线"));
     if (m_mean.empty())
         return fail(QStringLiteral("基线为空，无内容可保存"));
     const QFileInfo fi(path);
@@ -294,6 +301,12 @@ bool AnomalyPcaModel::save(const QString &path, QString *error) const
             *error = reason;
         return false;
     };
+    // OP-083：PCA 模型落盘是配置产物写入，须与方案保存同过写闸/角色判据。
+    SessionManager *session = SessionManager::instance();
+    if (const QString refusal = session->writeGateRefusal(); !refusal.isEmpty())
+        return fail(refusal);
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return fail(QStringLiteral("当前角色无方案编辑权限，禁止保存 PCA 异常模型"));
     if (m_basis.empty())
         return fail(QStringLiteral("PCA 模型为空，无内容可保存"));
     const QFileInfo fi(path);

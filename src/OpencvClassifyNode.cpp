@@ -18,7 +18,7 @@ OpencvClassifyNode::OpencvClassifyNode(QObject *parent) : HalconNode(parent)
 
 namespace {
 
-/// 分类模型缓存（r19 P1-7）：键含 mtime，换文件自动重载
+/// 分类模型缓存（r19 P1-7）：键含 mtime 与大小，同路径覆盖换型（即便保留 mtime）也能重载
 ClsTrainer::Model cachedClassifyModel(const QString &absPath)
 {
     static QMutex s_mu;
@@ -27,7 +27,8 @@ ClsTrainer::Model cachedClassifyModel(const QString &absPath)
     const QFileInfo fi(absPath);
     const QString key = fi.exists()
                             ? (fi.absoluteFilePath() + QLatin1Char('|')
-                               + QString::number(fi.lastModified().toMSecsSinceEpoch()))
+                               + QString::number(fi.lastModified().toMSecsSinceEpoch())
+                               + QLatin1Char('|') + QString::number(fi.size()))
                             : absPath;
     QMutexLocker<QMutex> locker(&s_mu);
     if (key != s_key) {

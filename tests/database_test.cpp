@@ -143,6 +143,8 @@ private slots:
 
     // r19 P2：feature_samples 原先不在保留清理的表里，BLOB 只涨不消
     void purgeAlsoCoversFeatureSamples();
+    void purgeCoversAllFourTables();
+    void purgeReportsIncompleteWhenOneTableFails();
     void testFailedInitializeIsFailClosedAndRecoverable();
     void testCommittedDataSurvivesWalSnapshotWithoutCleanClose();
 
@@ -1716,6 +1718,178 @@ void DatabaseTest::purgeAlsoCoversFeatureSamples()
                  "feature_samples 的过期行没被清理（P2）");
         QVERIFY2(names.contains(QStringLiteral("fresh")), "保留窗口内的行被误删");
     }
+}
+
+void DatabaseTest::purgeCoversAllFourTables()
+{
+    // OP-072：保留清理必须同时覆盖 alarms / inspection_results / operation_logs / feature_samples
+    // 四张表，且只删窗外行；漏掉任意一张都会让该表长期只增不减。
+    auto *db = AppDatabase::instance();
+    const QString oldTs = QDateTime::currentDateTimeUtc().addDays(-40)
+                              .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    const QString freshTs = QDateTime::currentDateTimeUtc()
+                                .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    const QString oldTag = QStringLiteral("purge4_old_%1")
+                               .arg(QDateTime::currentMSecsSinceEpoch());
+    const QString freshTag = oldTag + QStringLiteral("_fresh");
+
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                       QStringLiteral("p4_probe"));
+        probe.setDatabaseName(db->databasePath());
+        QVERIFY2(probe.open(), qPrintable(probe.lastError().text()));
+        auto exec = [&probe](const QString &sql) {
+            QSqlQuery q(probe);
+            QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
+        };
+        exec(QStringLiteral("INSERT INTO alarms (module,level,message,timestamp) VALUES "
+                            "('%1','Error','old','%2'),('%3','Error','fresh','%4')")
+                 .arg(oldTag, oldTs, freshTag, freshTs));
+        exec(QStringLiteral("INSERT INTO inspection_results (flow_name,node_name,passed,value,timestamp) "
+                            "VALUES ('%1','n',1,'0','%2'),('%3','n',1,'0','%4')")
+                 .arg(oldTag, oldTs, freshTag, freshTs));
+        exec(QStringLiteral("INSERT INTO operation_logs (user,action,detail,timestamp) VALUES "
+                            "('%1','purge','old','%2'),('%3','purge','fresh','%4')")
+                 .arg(oldTag, oldTs, freshTag, freshTs));
+        exec(QStringLiteral("INSERT INTO feature_samples (name,detector,keypoints,descriptors,"
+                            "desc_rows,desc_cols,desc_type,created_at) VALUES "
+                            "('%1','sift',zeroblob(0),zeroblob(0),0,0,0,'%2'),"
+                            "('%3','sift',zeroblob(0),zeroblob(0),0,0,0,'%4')")
+                 .arg(oldTag, oldTs, freshTag, freshTs));
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("p4_probe"));
+
+    QVERIFY2(db->purgeOldRecords(7) >= 4,
+             "purgeOldRecords(7) 未同时清理四张表的窗外行");
+
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                       QStringLiteral("p4_verify"));
+        probe.setDatabaseName(db->databasePath());
+        QVERIFY2(probe.open(), qPrintable(probe.lastError().text()));
+        auto countRows = [&probe](const QString &sql, const QString &arg) -> int {
+            QSqlQuery q(probe);
+            if (!q.prepare(sql))
+                return -1;
+            q.addBindValue(arg);
+            if (!q.exec())
+                return -1;
+            return q.next() ? q.value(0).toInt() : -1;
+        };
+        const QString alarmSql = QStringLiteral("SELECT COUNT(*) FROM alarms WHERE module=?");
+        const QString resultSql =
+            QStringLiteral("SELECT COUNT(*) FROM inspection_results WHERE flow_name=?");
+        const QString logSql = QStringLiteral("SELECT COUNT(*) FROM operation_logs WHERE user=?");
+        const QString sampleSql = QStringLiteral("SELECT COUNT(*) FROM feature_samples WHERE name=?");
+        QCOMPARE(countRows(alarmSql, oldTag), 0);
+        QCOMPARE(countRows(alarmSql, freshTag), 1);
+        QCOMPARE(countRows(resultSql, oldTag), 0);
+        QCOMPARE(countRows(resultSql, freshTag), 1);
+        QCOMPARE(countRows(logSql, oldTag), 0);
+        QCOMPARE(countRows(logSql, freshTag), 1);
+        QCOMPARE(countRows(sampleSql, oldTag), 0);
+        QCOMPARE(countRows(sampleSql, freshTag), 1);
+        // 清理本腿新插入的保留窗内探针行，避免污染其它用例的计数。
+        const QStringList cleanups{
+            QStringLiteral("DELETE FROM alarms WHERE module='%1'").arg(freshTag),
+            QStringLiteral("DELETE FROM inspection_results WHERE flow_name='%1'").arg(freshTag),
+            QStringLiteral("DELETE FROM operation_logs WHERE user='%1'").arg(freshTag),
+            QStringLiteral("DELETE FROM feature_samples WHERE name='%1'").arg(freshTag),
+        };
+        for (const QString &sql : cleanups) {
+            QSqlQuery cleanup(probe);
+            QVERIFY2(cleanup.exec(sql), qPrintable(cleanup.lastError().text()));
+        }
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("p4_verify"));
+}
+
+void DatabaseTest::purgeReportsIncompleteWhenOneTableFails()
+{
+    // OP-072：任一表 DELETE 失败时清理结果必须显式标记不完整（complete=false），
+    // 其它表仍继续清理、失败原因留在 lastDatabaseError，不能静默当作全部成功。
+    auto *db = AppDatabase::instance();
+    const QString oldTs = QDateTime::currentDateTimeUtc().addDays(-40)
+                              .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    const QString freshTs = QDateTime::currentDateTimeUtc()
+                                .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    const QString oldTag = QStringLiteral("purgefail_old_%1")
+                               .arg(QDateTime::currentMSecsSinceEpoch());
+    const QString freshTag = oldTag + QStringLiteral("_fresh");
+    const QString triggerName = QStringLiteral("purge_fail_probe");
+    // 无论断言在哪一步失败，都还原触发器与探针行，避免污染后续用例。
+    const auto cleanup = qScopeGuard([triggerName, oldTag, freshTag]() {
+        {
+            QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                           QStringLiteral("p5_cleanup"));
+            probe.setDatabaseName(AppDatabase::instance()->databasePath());
+            if (probe.open()) {
+                QSqlQuery q(probe);
+                q.exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(triggerName));
+                q.exec(QStringLiteral("DELETE FROM operation_logs WHERE user IN ('%1','%2')")
+                          .arg(oldTag, freshTag));
+                q.exec(QStringLiteral("DELETE FROM alarms WHERE module IN ('%1','%2')")
+                          .arg(oldTag, freshTag));
+                probe.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(QStringLiteral("p5_cleanup"));
+    });
+
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                       QStringLiteral("p5_probe"));
+        probe.setDatabaseName(db->databasePath());
+        QVERIFY2(probe.open(), qPrintable(probe.lastError().text()));
+        auto exec = [&probe](const QString &sql) {
+            QSqlQuery q(probe);
+            QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
+        };
+        exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(triggerName));
+        exec(QStringLiteral("CREATE TRIGGER %1 BEFORE DELETE ON operation_logs "
+                            "BEGIN SELECT RAISE(ABORT, 'purge blocked'); END")
+                 .arg(triggerName));
+        exec(QStringLiteral("INSERT INTO alarms (module,level,message,timestamp) VALUES "
+                            "('%1','Error','old','%2'),('%3','Error','fresh','%4')")
+                 .arg(oldTag, oldTs, freshTag, freshTs));
+        exec(QStringLiteral("INSERT INTO operation_logs (user,action,detail,timestamp) VALUES "
+                            "('%1','purge','old','%2'),('%3','purge','fresh','%4')")
+                 .arg(oldTag, oldTs, freshTag, freshTs));
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("p5_probe"));
+
+    bool complete = true;
+    const int removed = db->purgeOldRecords(7, &complete);
+    QVERIFY2(!complete, "单表 DELETE 失败时清理仍报告为完整");
+    QVERIFY2(removed >= 1, "单表失败不应阻断其它表的过期行清理");
+    const QString why = db->lastDatabaseError();
+    QVERIFY2(why.contains(QStringLiteral("purgeOldRecords operation_logs")),
+             qPrintable(QStringLiteral("失败表未写入 lastDatabaseError：%1").arg(why)));
+
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                       QStringLiteral("p5_verify"));
+        probe.setDatabaseName(db->databasePath());
+        QVERIFY2(probe.open(), qPrintable(probe.lastError().text()));
+        auto countRows = [&probe](const QString &sql, const QString &arg) -> int {
+            QSqlQuery q(probe);
+            if (!q.prepare(sql))
+                return -1;
+            q.addBindValue(arg);
+            if (!q.exec())
+                return -1;
+            return q.next() ? q.value(0).toInt() : -1;
+        };
+        QCOMPARE(countRows(QStringLiteral("SELECT COUNT(*) FROM alarms WHERE module=?"), oldTag), 0);
+        QCOMPARE(countRows(QStringLiteral("SELECT COUNT(*) FROM alarms WHERE module=?"), freshTag), 1);
+        QCOMPARE(countRows(QStringLiteral("SELECT COUNT(*) FROM operation_logs WHERE user=?"), oldTag), 1);
+        QCOMPARE(countRows(QStringLiteral("SELECT COUNT(*) FROM operation_logs WHERE user=?"), freshTag), 1);
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("p5_verify"));
 }
 
 void DatabaseTest::testOperationLogUserFilterPushedDown()

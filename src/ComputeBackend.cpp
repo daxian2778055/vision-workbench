@@ -1,4 +1,6 @@
 #include "ComputeBackend.h"
+#include "AppLog.h"
+#include "SessionManager.h"
 
 #include <QSettings>
 
@@ -24,8 +26,16 @@ void ComputeBackend::init()
     apply();
 }
 
-void ComputeBackend::setMode(Mode m)
+bool ComputeBackend::setMode(Mode m)
 {
+    // OP-083：计算后端是整机处理路径配置（写 QSettings 且影响后续全部算子），
+    // 与其它系统配置同口径过写操作闸与已登录角色判据（未登录测试/启动路径不受影响）。
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty()
+        || (session->isLoggedIn() && !session->canEditScheme())) {
+        VFP_DEBUG << "计算后端切换被写操作闸或角色权限拒绝";
+        return false;
+    }
     m_mode = m;
     QSettings s;
     s.setValue(QStringLiteral("compute/backend"),
@@ -33,6 +43,7 @@ void ComputeBackend::setMode(Mode m)
                : m == Mode::Cpu  ? QStringLiteral("off")
                                  : QStringLiteral("auto"));
     apply();
+    return true;
 }
 
 void ComputeBackend::apply()

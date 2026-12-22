@@ -21,6 +21,7 @@
 #include "HeartbeatManager.h"
 #include "GlobalTriggerManager.h"
 #include "AppLog.h"
+#include "SessionManager.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -71,6 +72,16 @@ namespace {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const QColor kVmOrange("#f26b21");
+
+/// OP-083：gtd 导入/导出是通信配置的替代出入口，必须与 CommunicationManager::saveToFile
+/// 同口径过写操作闸与已登录角色判据（未登录测试/首次配置路径保持可用）。
+bool commDialogConfigWritable()
+{
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty())
+        return false;
+    return !session->isLoggedIn() || session->canEditScheme();
+}
 
 enum class NavIconKind { Device, Receive, Send, Trigger, Response, Heartbeat };
 
@@ -636,6 +647,10 @@ void CommunicationManagerDialog::onExportGtd()
 
 bool CommunicationManagerDialog::exportGtdTo(const QString &path)
 {
+    if (!commDialogConfigWritable()) {
+        VFP_DEBUG << "通信配置 gtd 导出被写操作闸或角色权限拒绝:" << path;
+        return false;
+    }
     QJsonObject root;
     root[QStringLiteral("format")] = QStringLiteral("visionflow-communication");
     root[QStringLiteral("version")] = 1;
@@ -685,6 +700,10 @@ void CommunicationManagerDialog::onImportGtd()
 bool CommunicationManagerDialog::importGtdFrom(const QString &path)
 {
     m_gtdImportRejected.clear();
+    if (!commDialogConfigWritable()) {
+        VFP_DEBUG << "通信配置 gtd 导入被写操作闸或角色权限拒绝:" << path;
+        return false;
+    }
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly))
         return false;

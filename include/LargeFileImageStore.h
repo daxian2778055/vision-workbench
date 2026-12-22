@@ -4,6 +4,7 @@
 #include <QVector>
 #include <QString>
 #include <QMutex>
+#include <functional>
 #include <opencv2/core.hpp>
 
 /// 一个批次条目（名称 + 原始 PNG 编码字节；读取时按需解码）
@@ -34,9 +35,14 @@ public:
     bool setSettings(const Settings &settings, QString *error = nullptr);
     bool enabled() const;
     int pendingCount() const;
+    /// 测试用（OP-072）：设置下一次落盘起始批次序号，用于验证同秒同名冲突时跳过已占用序号。
+    void setBatchSeqForTest(int seq);
+    /// 测试用（OP-072）：临时文件写完、改名落最终批次前回调当前目标路径，用于注入并发占名竞争。
+    void setPreRenameHookForTest(std::function<void(const QString &finalPath)> hook);
 
     /// 追加一张 8 位图像。成功返回 true；若本次触发了落盘，batchFile 返回写出的 .dat 路径
     /// （未触发时为空）。失败原因写入 error。
+    /// 落盘失败时旧待写批次保留待重试；达到批量张数或内存预算后拒绝接收新图，保证待写内存有界。
     bool append(const cv::Mat &image, const QString &sourceName,
                 QString *batchFile, QString *error);
     /// 立即把未满一批写入磁盘的结果（P10：区分"无数据"与"写失败"，不能都返回 0）
@@ -64,4 +70,5 @@ private:
     QVector<LargeImageEntry> m_pending;
     qint64 m_pendingBytes = 0;   ///< 待写批次的内存占用（防止“每批张数”设太大导致 OOM）
     int m_batchSeq = 0;   ///< 同秒内多次落盘时的序号，避免文件名冲突
+    std::function<void(const QString &)> m_preRenameHookForTest;   ///< 仅测试注入
 };

@@ -84,14 +84,16 @@ QStringList DnnDetectNode::loadClassNames(const QString &modelPath,
     if (clsPath.isEmpty())
         clsPath = QFileInfo(modelPath).absolutePath() + QStringLiteral("/classes.txt");
 
-    // 每帧重读 classes.txt 是浪费（r19 P2）：按 (路径, mtime) 缓存，换文件自动重载
+    // 每帧重读 classes.txt 是浪费（r19 P2）：按 (路径, mtime, 大小) 缓存，换文件自动重载；
+    // OP-072：同路径覆盖但保留 mtime 时仅靠 mtime 会继续命中旧类别表。
     {
         static QMutex s_mu;
         static QHash<QString, QStringList> s_cache;
         const QFileInfo fi(clsPath);
         const QString key = fi.exists()
                                 ? (QDir::cleanPath(clsPath) + QLatin1Char('|')
-                                   + QString::number(fi.lastModified().toMSecsSinceEpoch()))
+                                   + QString::number(fi.lastModified().toMSecsSinceEpoch())
+                                   + QLatin1Char('|') + QString::number(fi.size()))
                                 : (QDir::cleanPath(clsPath) + QStringLiteral("|missing"));
         QMutexLocker<QMutex> locker(&s_mu);
         QHash<QString, QStringList>::const_iterator hit = s_cache.constFind(key);

@@ -111,7 +111,7 @@ public:
     /// 落盘路径与库同目录（inspection-spill.jsonl），现场可直接发回开发。
     static QString spillFilePath(const QString &dbPath);
     static bool spillBatchToDisk(const QString &dbPath, const QList<InspectionRecord> &batch,
-                                 QString *writtenPath = nullptr);
+                                 QString *writtenPath = nullptr, QString *error = nullptr);
     /// 构造：**不接受父对象**（U-203 期：删除权归令牌，父对象是第二条删除路径）。
     /// 析构在 C++ 里是隐式 public 的，这里刻意把它收进 private 段——直接 delete 本体的写法
     /// 因此**编译期就写不出来**，不是靠约定。

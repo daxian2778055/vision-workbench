@@ -18,8 +18,8 @@ public:
     /// 读配置并应用（main() 里调一次）。配置键 compute/backend: auto | on | off
     void init();
 
-    /// 切换并持久化
-    void setMode(Mode m);
+    /// 切换并持久化。写操作闸开启或已登录角色低于 Engineer 时返回 false（不切模式、不落配置）。
+    bool setMode(Mode m);
     Mode mode() const { return m_mode; }
 
     /// OpenCL 设备是否存在（与"当前是否启用"是两回事）

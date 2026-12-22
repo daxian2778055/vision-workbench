@@ -172,7 +172,8 @@ public:
 
     /// \u6E05\u7406\u8FC7\u671F\u6570\u636E\uFF1A\u5220\u9664\u6309\u65E5\u671F\u8FC7\u4E8E\u4FDD\u7559\u5929\u6570\u7684\u62A5\u8B66/\u68C0\u6D4C\u7ED3\u679C/\u64CD\u4F5C\u65E5\u5FD7\u8BB0\u5F55
     /// \u9ED8\u8BA4\u4FDD\u7559 30 \u5929\uFF0C\u8FD4\u56DE\u88AB\u5220\u9664\u7684\u8BB0\u5F55\u603B\u6570\u3002\u53EF\u5728\u8FDE\u7EED\u8FD0\u884C\u4E0B\u5B9A\u671F\u8C03\u7528\u4EE5\u63A7\u5236\u6570\u636E\u5E93\u589E\u957F\u3002
-    int purgeOldRecords(int retainDays = 30);
+    /// complete 非空时写回本次清理是否全部成功（任一表 DELETE 或 VACUUM 失败为 false，原因见 lastDatabaseError）。
+    int purgeOldRecords(int retainDays = 30, bool *complete = nullptr);
 
 // ---- 密码哈希 ----
     /// 生成加盐迭代哈希（格式："<saltHex>:<hashHex>"），用于新增用户 / 默认账户 / 登录迁移

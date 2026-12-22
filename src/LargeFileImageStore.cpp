@@ -1,6 +1,7 @@
 #include "LargeFileImageStore.h"
 #include "VmSharedText.h"
 
+#include <QCoreApplication>
 #include <QDataStream>
 #include <QDateTime>
 #include <QDir>
@@ -9,6 +10,7 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QMutexLocker>
+#include <atomic>
 #include <cstring>
 #include <opencv2/imgcodecs.hpp>
 
@@ -19,6 +21,8 @@ constexpr int kMaxEntryBytes = 64 * 1024 * 1024;  ///< P10：单张 PNG 上界�
 /// 单批内存预算：batchSize 可能被设成很大（现场常见 1000+），5MP 彩色图 PNG 单张可达数 MB，
 /// 只按张数攒批会把内存吃光。超过预算就提前落盘（批次文件略小，但不会 OOM）。
 constexpr qint64 kMaxPendingBytes = 256LL * 1024 * 1024;
+/// 临时文件序号：进程内唯一，配合 PID 避免多进程共享目录时互写同一个 .tmp。
+std::atomic<quint64> s_tmpCounter{0};
 }   // namespace
 
 LargeFileImageStore::LargeFileImageStore()
@@ -89,6 +93,19 @@ int LargeFileImageStore::pendingCount() const
     return m_pending.size();
 }
 
+void LargeFileImageStore::setBatchSeqForTest(int seq)
+{
+    QMutexLocker locker(&m_mutex);
+    m_batchSeq = qBound(0, seq, 9999);
+}
+
+void LargeFileImageStore::setPreRenameHookForTest(
+    std::function<void(const QString &finalPath)> hook)
+{
+    QMutexLocker locker(&m_mutex);
+    m_preRenameHookForTest = std::move(hook);
+}
+
 void LargeFileImageStore::persistSettings() const
 {
     QSettings s;
@@ -136,6 +153,25 @@ bool LargeFileImageStore::append(const cv::Mat &image, const QString &sourceName
     entry.name = sourceName.isEmpty() ? QStringLiteral("image") : sourceName;
     entry.pngData = QByteArray(reinterpret_cast<const char *>(encoded.data()),
                                static_cast<int>(encoded.size()));
+
+    // OP-072：上次落盘失败后旧待写批次仍保留重试；若它已经达到批量张数或再加本张就超过
+    // 256MB 预算，先尝试落盘，失败则拒绝接收新图（旧批次不丢、内存不再随持续失败增长）。
+    const bool pendingWouldOverflow =
+        m_pending.size() >= m_settings.batchSize
+        || m_pendingBytes + entry.pngData.size() > kMaxPendingBytes;
+    if (!m_pending.isEmpty() && pendingWouldOverflow) {
+        QString why;
+        if (!writePendingBatchLocked(nullptr, &why)) {
+            if (error) {
+                *error = QStringLiteral("待写批次尚未落盘（%1 张/%2 字节），未接收新图像：%3")
+                             .arg(m_pending.size())
+                             .arg(m_pendingBytes)
+                             .arg(why);
+            }
+            return false;
+        }
+    }
+
     m_pending.append(entry);
     m_pendingBytes += entry.pngData.size();
 
@@ -182,12 +218,34 @@ bool LargeFileImageStore::writePendingBatchLocked(QString *outPath, QString *err
         return false;
     }
 
-    const QString fileName = QStringLiteral("vmbatch_%1_%2.dat")
-                                 .arg(QDateTime::currentDateTime().toString(
-                                     QStringLiteral("yyyyMMdd_HHmmss")))
-                                 .arg(m_batchSeq, 4, 10, QLatin1Char('0'));
-    const QString finalPath = QDir(dir).filePath(fileName);
-    const QString tmpPath = finalPath + QStringLiteral(".tmp");
+    // OP-072：同秒同名冲突（残留 .dat、QSettings 序号回退或两实例共用目录）时
+    // Windows 上 QFile::rename 因目标已存在直接失败，且原实现不推进序号，重试会一直撞同一路径。
+    // 写前先跳过已占用的序号；一个时间戳内 10000 个序号全占满则明确报因，不覆盖旧批次。
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
+    const auto pickFreePath = [&]() -> QString {
+        for (int attempt = 0; attempt < 10000; ++attempt) {
+            const QString fileName = QStringLiteral("vmbatch_%1_%2.dat")
+                                         .arg(stamp)
+                                         .arg(m_batchSeq, 4, 10, QLatin1Char('0'));
+            const QString candidate = QDir(dir).filePath(fileName);
+            if (!QFileInfo::exists(candidate))
+                return candidate;
+            m_batchSeq = (m_batchSeq + 1) % 10000;
+        }
+        return QString();
+    };
+    QString finalPath = pickFreePath();
+    if (finalPath.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("同秒批次文件序号已占满，无法生成不冲突的批次路径：%1").arg(dir);
+        }
+        return false;
+    }
+    // OP-072：临时文件带 PID+序号，避免两个实例共用目录时先互相覆盖 .tmp 再抢改名。
+    const quint64 tmpSeq = s_tmpCounter.fetch_add(1) + 1;
+    const QString tmpPath = finalPath + QStringLiteral(".%1.%2.tmp")
+                                            .arg(QCoreApplication::applicationPid())
+                                            .arg(static_cast<qulonglong>(tmpSeq));
 
     QFile file(tmpPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -202,18 +260,51 @@ bool LargeFileImageStore::writePendingBatchLocked(QString *outPath, QString *err
         out << e.name.toUtf8();
         out << e.pngData;
     }
-    file.flush();
-    const bool writeOk = file.error() == QFileDevice::NoError;
+    const bool streamOk = (out.status() == QDataStream::Ok);
+    const bool flushOk = file.flush();
+    const bool closeOk = file.error() == QFileDevice::NoError;   // flush/close 任一阶段出错都留码
     file.close();
+    const bool writeOk = streamOk && flushOk && closeOk
+                         && file.error() == QFileDevice::NoError;
     if (!writeOk) {
         QFile::remove(tmpPath);
         if (error) *error = QStringLiteral("写入批次文件失败（磁盘空间不足？）：%1").arg(tmpPath);
         return false;
     }
-    // 临时文件 + 原子改名：中途失败不会留下半个 .dat 让人误以为数据完整
-    if (!QFile::rename(tmpPath, finalPath)) {
+    // 临时文件 + 原子改名：中途失败不会留下半个 .dat 让人误以为数据完整。
+    // OP-072：探测空闲序号与 rename 之间存在竞态（另一实例刚好占名），此时不丢已写好的批次，
+    // 跳过被抢占序号后重试 rename；非占名类失败仍立即报因。
+    bool renamed = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (m_preRenameHookForTest) {
+            const auto hook = m_preRenameHookForTest;   // 锁内拷贝，避免回调期间被改
+            hook(finalPath);
+        }
+        if (QFile::rename(tmpPath, finalPath)) {
+            renamed = true;
+            break;
+        }
+        if (!QFileInfo::exists(finalPath)) {
+            QFile::remove(tmpPath);
+            if (error) *error = QStringLiteral("批次文件改名失败：%1").arg(finalPath);
+            return false;
+        }
+        m_batchSeq = (m_batchSeq + 1) % 10000;
+        const QString nextPath = pickFreePath();
+        if (nextPath.isEmpty()) {
+            QFile::remove(tmpPath);
+            if (error) {
+                *error = QStringLiteral("同秒批次文件序号已占满，无法生成不冲突的批次路径：%1").arg(dir);
+            }
+            return false;
+        }
+        finalPath = nextPath;
+    }
+    if (!renamed) {
         QFile::remove(tmpPath);
-        if (error) *error = QStringLiteral("批次文件改名失败：%1").arg(finalPath);
+        if (error) {
+            *error = QStringLiteral("批次文件改名失败：并发占名重试次数已用尽：%1").arg(finalPath);
+        }
         return false;
     }
 

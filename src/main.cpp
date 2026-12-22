@@ -554,7 +554,12 @@ int main(int argc, char *argv[])
         auto purgeFuture = std::make_shared<QFuture<void>>();
         auto runPurge = [purgeFuture]() {
             *purgeFuture = QtConcurrent::run([]() {
-                AppDatabase::instance()->purgeOldRecords(kDatabaseRetainDays);
+                bool complete = true;
+                AppDatabase::instance()->purgeOldRecords(kDatabaseRetainDays, &complete);
+                if (!complete) {
+                    VFP_DEBUG << "AppDatabase purgeOldRecords incomplete:"
+                              << AppDatabase::instance()->lastDatabaseError();
+                }
             });
         };
         purgeTimer->setInterval(kDatabasePurgeIntervalMs);

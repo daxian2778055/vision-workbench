@@ -19,6 +19,7 @@
 #include <QCheckBox>
 #include <QSpinBox>
 #include <QSettings>
+#include <QSignalBlocker>
 
 #include "ReportAutoExport.h"
 
@@ -92,7 +93,7 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     m_targetSpin->setSpecialValueText(QStringLiteral("未设目标"));   // 取最小值(0)时显示为文字
     m_targetSpin->setToolTip(QStringLiteral("设为 0 表示不设目标：不画目标线、不判定达标，运行期也不报警。\n"
                                             "该值同时用于运行期报警（连续 N 轮良率低于目标时报警）"));
-    m_targetSpin->setValue(QSettings().value(QStringLiteral("reporting/yieldTargetPercent"), 0.0).toDouble());
+    m_targetSpin->setValue(ReportAutoExport::yieldTargetPercent());
     top->addWidget(m_targetSpin);
 
     top->addStretch(1);
@@ -190,6 +191,14 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     connect(pngBtn, &QPushButton::clicked, this, &StatisticsReportDialog::exportChartPng);
     connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
 
+    // OP-083：写操作闸或已登录 Operator/Viewer 下，定时导出与良率目标属系统配置写入，控件置灰；
+    // 运行时写入口仍在 ReportAutoExport 再判一次，防止绕过 UI。
+    if (!ReportAutoExport::configWritable()) {
+        m_targetSpin->setEnabled(false);
+        m_autoExportCheck->setEnabled(false);
+        m_autoExportInterval->setEnabled(false);
+    }
+
     reload();
 }
 
@@ -270,6 +279,19 @@ StatisticsReport::Granularity StatisticsReportDialog::currentGranularity() const
 
 void StatisticsReportDialog::saveAutoExportSettings()
 {
+    if (!ReportAutoExport::configWritable()) {
+        const ReportAutoExport::Config current = ReportAutoExport::loadConfig();
+        if (m_autoExportCheck) {
+            const QSignalBlocker blocker(m_autoExportCheck);
+            m_autoExportCheck->setChecked(current.enabled);
+        }
+        if (m_autoExportInterval) {
+            const QSignalBlocker blocker(m_autoExportInterval);
+            m_autoExportInterval->setValue(current.intervalMinutes);
+            m_autoExportInterval->setEnabled(current.enabled);
+        }
+        return;
+    }
     ReportAutoExport::Config cfg = ReportAutoExport::loadConfig();
     cfg.enabled = m_autoExportCheck && m_autoExportCheck->isChecked();
     if (m_autoExportInterval)
@@ -324,7 +346,12 @@ double StatisticsReportDialog::targetPercent() const
 
 void StatisticsReportDialog::saveTargetSetting()
 {
-    QSettings().setValue(QStringLiteral("reporting/yieldTargetPercent"), targetPercent());
+    if (!ReportAutoExport::saveYieldTargetPercent(targetPercent())) {
+        if (m_targetSpin) {
+            const QSignalBlocker blocker(m_targetSpin);
+            m_targetSpin->setValue(ReportAutoExport::yieldTargetPercent());
+        }
+    }
 }
 
 void StatisticsReportDialog::updateKpiAndHint()

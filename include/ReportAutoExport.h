@@ -39,10 +39,17 @@ public:
         bool isValid() const;
     };
 
+    /// 配置写入权限：写操作闸开启或已登录 Operator/Viewer 时拒绝（未登录测试/首次配置路径放行）。
+    /// 报表定时导出与运行期良率报警共用这一道判据，避免从对话框等替代入口绕过权限。
+    static bool configWritable();
     /// 读/写配置（键前缀 `reporting/autoExport*`）。settings 为空时用默认 QSettings；
-    /// 传入自定义实例便于测试（不污染用户配置）。
+    /// 传入自定义实例便于测试（不污染用户配置）。saveConfig 在无写权限时返回 false 且不落配置。
     static Config loadConfig(QSettings *settings = nullptr);
-    static void saveConfig(const Config &c, QSettings *settings = nullptr);
+    static bool saveConfig(const Config &c, QSettings *settings = nullptr);
+    /// 良率目标（`reporting/yieldTargetPercent`，0 = 未设目标）：运行期报警与报表目标线共用。
+    /// 读取按 [0,100] 钳位；写入同样受 configWritable() 闸门约束。
+    static double yieldTargetPercent(QSettings *settings = nullptr);
+    static bool saveYieldTargetPercent(double percent, QSettings *settings = nullptr);
     /// 最近一次导出时刻（毫秒时间戳；0 = 从未导出）。持久化，避免重启后立刻又导一份。
     static qint64 lastExportMs(QSettings *settings = nullptr);
     static void setLastExportMs(qint64 ms, QSettings *settings = nullptr);

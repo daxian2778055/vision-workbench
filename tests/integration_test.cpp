@@ -3240,6 +3240,22 @@ void IntegrationTest::testPlanCompilePhaseProfile()
     QCOMPARE(exec.planCompileBuildCount(), quint64(2));
     QCOMPARE(exec.planCompileCacheHitCount(), hitsBeforeEdit);
     QVERIFY(exec.runtimeStats().phases.contains(QStringLiteral("plan_compile")));
+
+    // OP-072：工程/配方载入走 fromJson 批量写参，配置版本必须随之推进并让计划缓存失效；
+    // 不能因为参数入口不是 setParam 就沿用旧计划。
+    const quint64 buildsBeforeLoad = exec.planCompileBuildCount();
+    const quint64 hitsBeforeLoad = exec.planCompileCacheHitCount();
+    QJsonObject edited = formula->toJson();
+    QJsonObject editedParams = edited.value(QStringLiteral("params")).toObject();
+    editedParams.insert(QStringLiteral("expression"), QStringLiteral("5 + 6"));
+    edited.insert(QStringLiteral("params"), editedParams);
+    formula->fromJson(edited);
+    exec.resetRuntimeStats();
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(exec.wait(5000));
+    QCOMPARE(exec.planCompileBuildCount(), buildsBeforeLoad + 1);
+    QCOMPARE(exec.planCompileCacheHitCount(), hitsBeforeLoad);
+    QVERIFY(exec.runtimeStats().phases.contains(QStringLiteral("plan_compile")));
     exec.setFlowScene(nullptr);
 }
 
