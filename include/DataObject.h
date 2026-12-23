@@ -78,6 +78,7 @@ public:
     }
 
     // 图像帧（ImageFrame 内部持有 cv::Mat，引用计数共享像素，无 HALCON 类型）
+    // 返回帧与内部共享像素：调用方不得就地修改；需要独立工作副本请用 cloneMat()。
     ImageFrame getImage() const;
     void setImage(const ImageFrame &image);
 

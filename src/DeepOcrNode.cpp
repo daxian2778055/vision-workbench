@@ -124,7 +124,11 @@ void DeepOcrNode::run(bool /*autoSwitch*/)
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("recognition 模式未返回 word 数组");
             } else {
-                haveResult = true;   // detection / auto：只返回检测结果，属正常
+                // detection/auto 没有 word 数组时不得仅凭“非空 dict”判绿：这正是
+                // 2026-11-08 复核修过的假绿链。显式 detection 的成功口径要等插件
+                // 报告检测框证据后再放开。
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("未返回 word 数组（不得仅凭非空 dict 判成功）");
             }
         }
         if (!haveResult) {

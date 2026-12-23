@@ -1221,6 +1221,20 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
                      {QStringLiteral("receiveEvents"), QJsonArray{}},
                      {QStringLiteral("sendEvents"), QJsonArray{}},
                      {QStringLiteral("responseConfig"), QStringLiteral("bad")}}});
+    {
+        // config 值为嵌套数组：设备侧 toInt() 会静默读成 0
+        QJsonObject devConfig;
+        devConfig[QStringLiteral("port")] = QJsonArray{1234};
+        QJsonObject devEntry;
+        devEntry[QStringLiteral("name")] = QStringLiteral("d");
+        devEntry[QStringLiteral("type")] = QStringLiteral("TCP");
+        devEntry[QStringLiteral("config")] = devConfig;
+        badInnerSections.append(
+            {QStringLiteral("communication"),
+             QJsonObject{{QStringLiteral("devices"), QJsonArray{devEntry}},
+                         {QStringLiteral("receiveEvents"), QJsonArray{}},
+                         {QStringLiteral("sendEvents"), QJsonArray{}}}});
+    }
     QStringList innerProblems;
     for (const auto &item : badInnerSections) {
         const QJsonObject root{

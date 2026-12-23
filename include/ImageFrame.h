@@ -59,8 +59,6 @@ public:
 
     /// 只读访问内部矩阵；调用方不得借此修改已发布帧。
     const cv::Mat &mat() const { return m_mat; }
-    /// 可写访问（节点私有工作副本/构造输出时使用）。
-    cv::Mat &matRef() { return m_mat; }
     /// 深拷贝像素，得到独立矩阵。
     cv::Mat cloneMat() const { return m_mat.clone(); }
 

@@ -50,6 +50,9 @@
            (tools/layout_field_pairing_gate.py -- layout and comm config)
       20 = end-to-end pipeline performance regressed against its frozen same-host baseline
             (tools/measure_pipeline_bench.py -- relative tolerance, not absolute milliseconds)
+      21 = the zero-HALCON runtime boundary broke: a non-OCR source includes HALCON, a binary
+           other than the DeepOCR plugin imports HALCON, or the plugin is gone
+           (tools/zero_halcon_runtime_gate.py)
 
     Note: this script is intentionally ASCII-only, and therefore carries no UTF-8 BOM
     (PowerShell 5.1 only needs a BOM when a .ps1 contains non-ASCII text). The two-sided
@@ -1015,6 +1018,20 @@ if ($testCode -ne 0 -or $failed -gt 0 -or $total -eq 0) {
     exit 2
 }
 Write-Ok "all $total tests passed"
+
+# ------------------------------------------------ 5a. zero-HALCON runtime boundary
+# ADR-20261223: only the optional DeepOCR plugin may touch HALCON. This scans sources,
+# CMake linkage and the built binaries' PE imports, so it must run after the build.
+Write-Step "Zero-HALCON runtime boundary"
+$zeroHalconLog = Join-Path $RepoRoot 'ci-zero-halcon.log'
+& $hygieneExe @hygienePre 'tools/zero_halcon_runtime_gate.py' 2>&1 | Tee-Object -FilePath $zeroHalconLog | Out-Null
+$zeroHalconCode = $LASTEXITCODE
+if ($zeroHalconCode -ne 0) {
+    Write-Err "zero-HALCON runtime boundary failed (exit $zeroHalconCode); see $zeroHalconLog"
+    Pop-Location
+    exit 21
+}
+Write-Ok "zero-HALCON runtime boundary OK"
 
 # ------------------------------------------------- 5b. pipeline performance baseline
 # AG5: protect optimizations with a same-host relative regression gate. Absolute

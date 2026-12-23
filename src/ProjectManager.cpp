@@ -724,6 +724,19 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                             .arg(i));
                     return false;
                 }
+                // config 值只能是标量：设备侧一律 toString/toInt/toBool，嵌套数组/对象/null
+                // 会被静默读成 0/false/空串。
+                const QJsonObject devConfig = devObj.value(QStringLiteral("config")).toObject();
+                for (auto it = devConfig.constBegin(); it != devConfig.constEnd(); ++it) {
+                    if (!(it.value().isString() || it.value().isDouble() || it.value().isBool())) {
+                        reportLoadNote(
+                            QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个设备配置项 %3 不是标量，已拒绝应用并回滚")
+                                .arg(section)
+                                .arg(i)
+                                .arg(it.key()));
+                        return false;
+                    }
+                }
             }
         }
         // 通信段的响应配置：显式存在但不是对象时 fromJson 会静默清空。
