@@ -1261,6 +1261,13 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
             QJsonArray{QJsonObject{{QStringLiteral("type"), 9}}};
         badInnerSections.append({QStringLiteral("globalTriggers"), triggerBadType});
 
+        // 触发 enabled 类型错误：会被 toBool() 静默读成默认值
+        QJsonObject triggerBadEnabled;
+        triggerBadEnabled[QStringLiteral("triggers")] =
+            QJsonArray{QJsonObject{{QStringLiteral("type"), 0},
+                                   {QStringLiteral("enabled"), QStringLiteral("yes")}}};
+        badInnerSections.append({QStringLiteral("globalTriggers"), triggerBadEnabled});
+
         // 接收事件 type 越界（设备已声明，确保走到 type 判据）
         QJsonObject badEvent;
         badEvent[QStringLiteral("id")] = QStringLiteral("e1");
@@ -1276,6 +1283,38 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
         commBadEvent[QStringLiteral("receiveEvents")] = QJsonArray{badEvent};
         commBadEvent[QStringLiteral("sendEvents")] = QJsonArray{};
         badInnerSections.append({QStringLiteral("communication"), commBadEvent});
+
+        // 事件 enabled 类型错误：会被 toBool() 静默读成默认值
+        QJsonObject badEnabledEvent;
+        badEnabledEvent[QStringLiteral("id")] = QStringLiteral("e2");
+        badEnabledEvent[QStringLiteral("deviceName")] = QStringLiteral("d");
+        badEnabledEvent[QStringLiteral("type")] = 0;
+        badEnabledEvent[QStringLiteral("enabled")] = QStringLiteral("yes");
+        QJsonObject commBadEnabled;
+        commBadEnabled[QStringLiteral("devices")] =
+            QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("d")},
+                                   {QStringLiteral("type"), QStringLiteral("TCP")},
+                                   {QStringLiteral("config"), QJsonObject{}}}};
+        commBadEnabled[QStringLiteral("receiveEvents")] = QJsonArray{badEnabledEvent};
+        commBadEnabled[QStringLiteral("sendEvents")] = QJsonArray{};
+        badInnerSections.append({QStringLiteral("communication"), commBadEnabled});
+
+        // responseConfig 内部：段不是对象 / 字段类型错误
+        QJsonObject respBadSection;
+        respBadSection[QStringLiteral("devices")] = QJsonArray{};
+        respBadSection[QStringLiteral("receiveEvents")] = QJsonArray{};
+        respBadSection[QStringLiteral("sendEvents")] = QJsonArray{};
+        respBadSection[QStringLiteral("responseConfig")] =
+            QJsonObject{{QStringLiteral("schemeLoad"), 1}};
+        badInnerSections.append({QStringLiteral("communication"), respBadSection});
+        QJsonObject respBadField;
+        respBadField[QStringLiteral("devices")] = QJsonArray{};
+        respBadField[QStringLiteral("receiveEvents")] = QJsonArray{};
+        respBadField[QStringLiteral("sendEvents")] = QJsonArray{};
+        respBadField[QStringLiteral("responseConfig")] = QJsonObject{
+            {QStringLiteral("flowControl"),
+             QJsonObject{{QStringLiteral("enabled"), QStringLiteral("yes")}}}};
+        badInnerSections.append({QStringLiteral("communication"), respBadField});
 
         // 心跳/接收事件指向未声明设备：永远发不出去/收不到
         QJsonObject hbGhost;

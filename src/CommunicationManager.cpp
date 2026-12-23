@@ -36,6 +36,9 @@ struct CfgField
 /// 返回空串表示通过。
 QString validateDeviceConfig(const QString &type, const QJsonObject &config)
 {
+    const bool readsRegisters =
+        type == QStringLiteral("Modbus") || type == QStringLiteral("PLC")
+        || type.compare(QStringLiteral("FINS TCP"), Qt::CaseInsensitive) == 0;
     QVector<CfgField> fields;
     if (type == QStringLiteral("Serial") || type == QStringLiteral("串口")) {
         fields = {{"portName", CfgKind::Str},      {"baudRate", CfgKind::Int},
@@ -96,6 +99,35 @@ QString validateDeviceConfig(const QString &type, const QJsonObject &config)
         }
         if (!ok)
             return QStringLiteral("配置项 %1 类型不符").arg(key);
+    }
+    // 寄存器表：非对象条目会变成 address=0 的幽灵寄存器，字段类型错误会被静默读成默认值。
+    if (readsRegisters && config.contains(QStringLiteral("registers"))) {
+        const QJsonValue regsValue = config.value(QStringLiteral("registers"));
+        if (!regsValue.isArray())
+            return QStringLiteral("registers 不是数组");
+        const QJsonArray regs = regsValue.toArray();
+        static const CfgField regFields[] = {
+            {"area", CfgKind::Str},          {"dataType", CfgKind::Str},
+            {"byteOrder", CfgKind::Str},     {"accessMode", CfgKind::Str},
+            {"enabled", CfgKind::Bool},      {"description", CfgKind::Str}};
+        for (int i = 0; i < regs.size(); ++i) {
+            if (!regs.at(i).isObject())
+                return QStringLiteral("registers 第 %1 项不是对象").arg(i);
+            const QJsonObject reg = regs.at(i).toObject();
+            if (!integerValue(reg.value(QStringLiteral("address"))))
+                return QStringLiteral("registers 第 %1 项 address 缺失或类型非法").arg(i);
+            for (const CfgField &rf : regFields) {
+                const QString rk = QString::fromLatin1(rf.key);
+                if (!reg.contains(rk))
+                    continue;
+                const QJsonValue rv = reg.value(rk);
+                const bool rOk = rf.kind == CfgKind::Str  ? rv.isString()
+                               : rf.kind == CfgKind::Bool ? rv.isBool()
+                                                         : integerValue(rv);
+                if (!rOk)
+                    return QStringLiteral("registers 第 %1 项 %2 类型不符").arg(i).arg(rk);
+            }
+        }
     }
     return QString();
 }

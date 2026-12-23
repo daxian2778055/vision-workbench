@@ -780,6 +780,16 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                             .arg(i));
                     return false;
                 }
+                if ((evObj.contains(QStringLiteral("enabled"))
+                     && !evObj.value(QStringLiteral("enabled")).isBool())
+                    || (evObj.contains(QStringLiteral("flowName"))
+                        && !evObj.value(QStringLiteral("flowName")).isString())) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的 %2 第 %3 个事件字段类型错误，已拒绝应用并回滚")
+                            .arg(section, arrayKey)
+                            .arg(i));
+                    return false;
+                }
             }
             // 触发条目：只校验对象与 type 数值；空字符串触发源由 GlobalTriggerManager
             // 按既有 U-154 闸带留痕拒装（不要在这里提前抢掉那条路径）。
@@ -790,6 +800,21 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                 if (!typeValue.isDouble() || typeValue.toInt() < 0 || typeValue.toInt() > 1) {
                     reportLoadNote(
                         QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个触发缺少数值 type 或越界，已拒绝应用并回滚")
+                            .arg(section)
+                            .arg(i));
+                    return false;
+                }
+                // 其余标量字段类型错误会被 toBool()/toString()/toInt() 静默读成默认值。
+                if ((trgObj.contains(QStringLiteral("enabled"))
+                     && !trgObj.value(QStringLiteral("enabled")).isBool())
+                    || (trgObj.contains(QStringLiteral("flowName"))
+                        && !trgObj.value(QStringLiteral("flowName")).isString())
+                    || (trgObj.contains(QStringLiteral("triggerSource"))
+                        && !trgObj.value(QStringLiteral("triggerSource")).isString())
+                    || (trgObj.contains(QStringLiteral("triggerCount"))
+                        && !trgObj.value(QStringLiteral("triggerCount")).isDouble())) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个触发字段类型错误，已拒绝应用并回滚")
                             .arg(section)
                             .arg(i));
                     return false;
@@ -822,6 +847,51 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
             reportLoadNote(
                 QStringLiteral("方案载入失败：全局配置段 communication 的 responseConfig 不是对象，已拒绝应用并回滚"));
             return false;
+        }
+        // 响应配置三段及其字段：toObject()/toBool()/toString()/toInt() 遇到错误类型会静默取默认值。
+        if (section == QStringLiteral("communication")) {
+            const QJsonObject respCfg =
+                root.value(section).toObject().value(QStringLiteral("responseConfig")).toObject();
+            static const char *const respSections[] = {"schemeLoad", "flowControl", "cameraResponse"};
+            struct RespField
+            {
+                const char *key;
+                enum Kind { Str, Int, Bool } kind;
+            };
+            static const RespField respFields[] = {
+                {"enabled", RespField::Bool},      {"device", RespField::Str},
+                {"terminator", RespField::Str},    {"content", RespField::Str},
+                {"delaySec", RespField::Int},      {"busyContent", RespField::Str},
+                {"idleContent", RespField::Str},   {"separator", RespField::Str},
+                {"connectedContent", RespField::Str}, {"disconnectedContent", RespField::Str}};
+            for (const char *respSection : respSections) {
+                const QString respKey = QString::fromLatin1(respSection);
+                const QJsonValue respValue = respCfg.value(respKey);
+                if (respValue.isUndefined())
+                    continue;
+                if (!respValue.isObject()) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：responseConfig.%1 不是对象，已拒绝应用并回滚")
+                            .arg(respKey));
+                    return false;
+                }
+                const QJsonObject respObj = respValue.toObject();
+                for (const RespField &field : respFields) {
+                    const QString key = QString::fromLatin1(field.key);
+                    if (!respObj.contains(key))
+                        continue;
+                    const QJsonValue value = respObj.value(key);
+                    const bool ok = field.kind == RespField::Str  ? value.isString()
+                                  : field.kind == RespField::Bool ? value.isBool()
+                                                                 : value.isDouble();
+                    if (!ok) {
+                        reportLoadNote(
+                            QStringLiteral("方案载入失败：responseConfig.%1.%2 类型不符，已拒绝应用并回滚")
+                                .arg(respKey, key));
+                        return false;
+                    }
+                }
+            }
         }
     }
     // 恢复全局配置（兼容旧项目文件：缺失字段时跳过）

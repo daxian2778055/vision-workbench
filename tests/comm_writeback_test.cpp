@@ -3279,7 +3279,9 @@ void CommWritebackTest::testModbusWriteReadByteOrderRoundTrip()
     cliCfg[QStringLiteral("moduleStatus")] = QStringLiteral("hijacked");
     cliCfg[QStringLiteral("lastSent")] = QStringLiteral("hijacked");
     cliCfg[QStringLiteral("lastError")] = QStringLiteral("hijacked");
-    cliCfg[QStringLiteral("registers")] = QStringLiteral("hijacked");
+    cliCfg[QStringLiteral("registers")] =
+        QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                               {QStringLiteral("dataType"), QStringLiteral("int16")}}};
     QVERIFY2(cm->addDevice(QStringLiteral("RTT_CLI"), QStringLiteral("Modbus"), cliCfg),
              "addDevice(客户端) 失败");
     auto *cli = qobject_cast<ModbusNode *>(cm->deviceNode(QStringLiteral("RTT_CLI")));
@@ -7903,6 +7905,17 @@ void CommWritebackTest::addDeviceRejectsWrongConfigTypes()
     QVERIFY2(!comm->addDevice(name, QStringLiteral("TCP"),
                               QJsonObject{{QStringLiteral("port"), 1.5}}),
              "非整数端口仍被接受");
+    QVERIFY2(!comm->hasDevice(name), "被拒绝的设备不得登记");
+    QVERIFY2(!comm->addDevice(name, QStringLiteral("Modbus"),
+                              QJsonObject{{QStringLiteral("registers"),
+                                           QJsonArray{QJsonObject{{QStringLiteral("address"),
+                                                                   QStringLiteral("100")}}}}}),
+             "寄存器 address 为字符串仍被接受");
+    QVERIFY2(!comm->hasDevice(name), "被拒绝的设备不得登记");
+    QVERIFY2(!comm->addDevice(name, QStringLiteral("Modbus"),
+                              QJsonObject{{QStringLiteral("registers"),
+                                           QJsonArray{QJsonObject{}}}}),
+             "缺少 address 的寄存器条目仍被接受");
     QVERIFY2(!comm->hasDevice(name), "被拒绝的设备不得登记");
 
     const QJsonObject good{{QStringLiteral("serverIp"), QStringLiteral("127.0.0.1")},
