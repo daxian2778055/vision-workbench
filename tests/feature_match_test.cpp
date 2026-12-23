@@ -26,7 +26,6 @@
 #include "OpencvTemplateMatchNode.h"
 
 #include <algorithm>
-#include "TemplateMatchNode.h"
 #include "OpencvUtil.h"
 #include "DataObject.h"
 #include "FlowScene.h"
@@ -37,7 +36,6 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/features2d.hpp>
-#include <HalconCpp.h>
 #include <cmath>
 #include <tuple>
 #include <vector>
@@ -224,7 +222,7 @@ struct Outcome
 
 Outcome runNode(OpencvFeatureMatchNode &node, const cv::Mat &img)
 {
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     // 与 HalconNode::process() 的"成功默认值"契约对齐：process() 每轮先把 moduleStatus 预置为
     // true，失败必须由 run() 显式写 false。本函数直接调 run() 绕过了 process()，若不预置这一位，
     // "忘了判红"这类坏改在本套件里永远照不到（改坏自证 B3 实测到的正是这条盲区）。
@@ -289,7 +287,7 @@ QByteArray fileBytes(const QString &path)
 
 Outcome runOpenCVTemplate(OpencvTemplateMatchNode &node, const cv::Mat &img)
 {
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.setParam(QStringLiteral("moduleStatus"), true);
     node.run();
     Outcome o;
@@ -298,16 +296,6 @@ Outcome runOpenCVTemplate(OpencvTemplateMatchNode &node, const cv::Mat &img)
     return o;
 }
 
-Outcome runHalconTemplate(TemplateMatchNode &node, const cv::Mat &img)
-{
-    node.setInputImage(OpencvUtil::matToHimage(img));
-    node.setParam(QStringLiteral("moduleStatus"), true);
-    node.run();
-    Outcome o;
-    o.status = node.getParam(QStringLiteral("moduleStatus")).toBool();
-    o.trainStatus = node.getParam(QStringLiteral("trainStatus")).toString();
-    return o;
-}
 
 } // namespace
 
@@ -349,8 +337,8 @@ void FeatureMatchTest::smokeGatePartHasNoFeaturesByDesign()
              qPrintable(QStringLiteral("无特征却报出对应点：候选=%1 内点=%2").arg(o.candidates).arg(o.inliers)));
     QVERIFY(!(o.hasMeasure && o.measureValid));
 
-    // 桥接自证：himageToMat 坏掉（空/换型）同样会报"特征点不足" ⇒ 两回事必须分开断言
-    const cv::Mat back = OpencvUtil::himageToMat(OpencvUtil::matToHimage(img));
+    // 桥接自证：imageToMat 坏掉（空/换型）同样会报"特征点不足" ⇒ 两回事必须分开断言
+    const cv::Mat back = OpencvUtil::imageToMat(OpencvUtil::matToImage(img));
     QVERIFY2(back.cols == 64 && back.rows == 64 && back.channels() == 1
              && back.type() == CV_8UC1 && !back.empty(),
              qPrintable(QStringLiteral("HALCON↔OpenCV 往返已不是那张图：%1x%2 ch=%3 type=%4")
@@ -591,10 +579,6 @@ void FeatureMatchTest::teachingDefaultsAreMatchMode()
     tmpl.init();
     if (tmpl.getParam(QStringLiteral("trainFromImage")).toBool())
         bad << QStringLiteral("OpencvTemplateMatchNode");
-    TemplateMatchNode halconTmpl;
-    halconTmpl.init();
-    if (halconTmpl.getParam(QStringLiteral("trainFromImage")).toBool())
-        bad << QStringLiteral("TemplateMatchNode");
     QVERIFY2(bad.isEmpty(),
              qPrintable(QStringLiteral("trainFromImage 默认仍是 true（每轮重教并覆写模板）：")
                         + bad.join(QStringLiteral(", "))));
@@ -729,13 +713,6 @@ void FeatureMatchTest::matchModeWithoutFileFailsAcrossFamily()
         else if (!o.trainStatus.contains(needle)) noReason << QStringLiteral("OpencvTemplateMatchNode");
     }
     {
-        TemplateMatchNode node;
-        node.init();
-        const Outcome o = runHalconTemplate(node, scene);
-        if (o.status) wronglyGreen << QStringLiteral("TemplateMatchNode");
-        else if (!o.trainStatus.contains(needle)) noReason << QStringLiteral("TemplateMatchNode");
-    }
-    {
         OpencvFeatureMatchNode node;
         node.init();
         const Outcome o = runNode(node, scene);
@@ -761,7 +738,7 @@ void FeatureMatchTest::templateMatchSearchIsFastEnough()
     rng.fill(big, cv::RNG::UNIFORM, 40, 210);
     cv::Mat color;
     cv::cvtColor(big, color, cv::COLOR_GRAY2BGR);
-    const HObject img = OpencvUtil::matToHimage(color);
+    const ImageFrame img = OpencvUtil::matToImage(color);
 
     OpencvTemplateMatchNode node;
     node.init();
@@ -842,7 +819,7 @@ void FeatureMatchTest::templateMatchFindsMultipleInstances()
     node.setParam(QStringLiteral("trainFromImage"), true);
     node.setParam(QStringLiteral("minScore"), 0.5);
     node.setParam(QStringLiteral("maxMatches"), 3);
-    node.setInputImage(OpencvUtil::matToHimage(big));
+    node.setInputImage(OpencvUtil::matToImage(big));
     node.run(false);
 
     const int count = node.getParam(QStringLiteral("matchCount")).toInt();
@@ -940,7 +917,7 @@ void FeatureMatchTest::templateResultDisplaySpec()
     node.setParam(QStringLiteral("trainFromImage"), true);
     node.setParam(QStringLiteral("minScore"), 0.5);
     node.setParam(QStringLiteral("maxMatches"), 1);
-    node.setInputImage(OpencvUtil::matToHimage(big));
+    node.setInputImage(OpencvUtil::matToImage(big));
     node.run(false);
 
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(), "单目标匹配执行失败");
@@ -1049,7 +1026,7 @@ void FeatureMatchTest::templateMatchOnRealImage()
     gray = gray.clone();
     cv::Mat color;
     cv::cvtColor(gray, color, cv::COLOR_GRAY2BGR);
-    const HObject img = OpencvUtil::matToHimage(color);
+    const ImageFrame img = OpencvUtil::matToImage(color);
     qInfo("real-image [%s]: %d x %d", qPrintable(name), gray.cols, gray.rows);
 
     // 模板区自动选"纹理最强"的窗口：低纹理区（如工件平面）自匹配会假性失配
@@ -1167,7 +1144,7 @@ void FeatureMatchTest::templateMatchSurvivesPartialOcclusion()
         trainer.setParam(QStringLiteral("angleStep"), 2.0);
         trainer.setParam(QStringLiteral("trainFromImage"), true);
         trainer.setParam(QStringLiteral("minScore"), 0.3);
-        trainer.setInputImage(OpencvUtil::matToHimage(clean));
+        trainer.setInputImage(OpencvUtil::matToImage(clean));
         trainer.run(false);
         QVERIFY2(QFileInfo::exists(path), "模板没落盘");
 
@@ -1181,7 +1158,7 @@ void FeatureMatchTest::templateMatchSurvivesPartialOcclusion()
         node.setParam(QStringLiteral("angleStep"), 2.0);
         node.setParam(QStringLiteral("trainFromImage"), false);
         node.setParam(QStringLiteral("minScore"), 0.3);
-        node.setInputImage(OpencvUtil::matToHimage(occluded));
+        node.setInputImage(OpencvUtil::matToImage(occluded));
         QElapsedTimer timer;
         timer.start();
         node.run(false);
@@ -1266,7 +1243,7 @@ void FeatureMatchTest::templateMatchAcrossFrames()
             trainer.setParam(QStringLiteral("minScore"), 0.3);
             cv::Mat color;
             cv::cvtColor(gray0, color, cv::COLOR_GRAY2BGR);
-            trainer.setInputImage(OpencvUtil::matToHimage(color));
+            trainer.setInputImage(OpencvUtil::matToImage(color));
             trainer.run(false);
             QVERIFY2(QFileInfo::exists(tmplPath), "模板没落盘");
         }
@@ -1291,7 +1268,7 @@ void FeatureMatchTest::templateMatchAcrossFrames()
             node.setParam(QStringLiteral("angleStep"), 2.0);
             node.setParam(QStringLiteral("trainFromImage"), false);
             node.setParam(QStringLiteral("minScore"), 0.3);
-            node.setInputImage(OpencvUtil::matToHimage(color));
+            node.setInputImage(OpencvUtil::matToImage(color));
             QElapsedTimer timer;
             timer.start();
             node.run(false);
@@ -1347,7 +1324,7 @@ void FeatureMatchTest::templateMatchMaskMovesBestHit()
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
     node.setParam(QStringLiteral("trainFromImage"), true);   // 直接按 ROI 取模板，不落盘
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     // ① 无掩膜：两个工件都要命中（各 1.000）
     node.run(false);
@@ -1426,7 +1403,7 @@ void FeatureMatchTest::templateMatchFeaturePointsFollowRoi()
     node.setParam(QStringLiteral("roiWidth"), double(kTemplateSize));
     node.setParam(QStringLiteral("roiHeight"), double(kTemplateSize));
     node.setParam(QStringLiteral("roiAngle"), 0.0);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     const QVector<QPointF> pts0 = node.editorFeaturePoints();
     qInfo("feature-points: left=%d", int(pts0.size()));
@@ -1516,7 +1493,7 @@ void FeatureMatchTest::templateMatchEdgeThresholdTakesEffect()
     node.setParam(QStringLiteral("roiWidth"), 64.0);
     node.setParam(QStringLiteral("roiHeight"), 64.0);
     node.setParam(QStringLiteral("roiAngle"), 0.0);
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
 
     // 对比度阈值 = 特征点与背景的灰度差（VM 1~255）。这条低对比边灰度差 ≈ 10，
     // Sobel 响应 ≈ 40；阈值 5（Sobel 20）应保留、20（Sobel 80）应淘汰。
@@ -1621,7 +1598,7 @@ void FeatureMatchTest::templateMatchUsesActiveTemplateFromList()
     node.setParam(QStringLiteral("searchRegionRow"), 0);
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry ea;
     ea.name = QStringLiteral("A");
@@ -1694,7 +1671,7 @@ void FeatureMatchTest::templateMatchAllTemplatesPicksBest()
     node.setParam(QStringLiteral("searchRegionRow"), 0);
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry ea;
     ea.name = QStringLiteral("A");
@@ -1790,7 +1767,7 @@ void FeatureMatchTest::templateAllTemplatesMergesPerTarget()
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
     node.setParam(QStringLiteral("matchAllTemplates"), true);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry ea;
     ea.name = QStringLiteral("A");
@@ -1844,7 +1821,7 @@ void FeatureMatchTest::templateAllTemplatesMergesPerTarget()
     ec.imagePath = pathC;
     node.setTemplates({ea, ec});
     node.setActiveTemplateIndex(0);
-    node.setInputImage(OpencvUtil::matToHimage(sameCanvas));
+    node.setInputImage(OpencvUtil::matToImage(sameCanvas));
 
     node.setParam(QStringLiteral("multiTemplateOverlap"), 50);
     node.run(false);
@@ -1901,7 +1878,7 @@ void FeatureMatchTest::templateSingleOverlapUsesIou()
     node.setParam(QStringLiteral("templatePath"), path);
     node.setParam(QStringLiteral("maxMatches"), 2);
     node.setParam(QStringLiteral("sortType"), 2);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     node.setParam(QStringLiteral("maxOverlap"), 100);
     node.run(false);
     QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
@@ -1978,7 +1955,7 @@ void FeatureMatchTest::templateMultiOverlapUsesIou()
     b.imagePath = pathB;
     node.setTemplates({a, b});
     node.setActiveTemplateIndex(0);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     node.setParam(QStringLiteral("multiTemplateOverlap"), 100);
     node.run(false);
     QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
@@ -2044,7 +2021,7 @@ void FeatureMatchTest::templateCheckedTemplatesControlSearch()
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
     node.setParam(QStringLiteral("matchAllTemplates"), false);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry ea;
     ea.name = QStringLiteral("A");
@@ -2189,7 +2166,7 @@ void FeatureMatchTest::templateNoiseConsiderationLowersScore()
 
     auto runOnce = [&](const cv::Mat &img, bool considerNoise) {
         node.setParam(QStringLiteral("considerNoise"), considerNoise);
-        node.setInputImage(OpencvUtil::matToHimage(img));
+        node.setInputImage(OpencvUtil::matToImage(img));
         node.run(false);
         return QPair<double, double>(node.getParam(QStringLiteral("matchScore")).toDouble(),
                                      node.getParam(QStringLiteral("matchCol")).toDouble());
@@ -2257,7 +2234,7 @@ void FeatureMatchTest::templateResultJudgmentHonorsVmConditions()
     e.imagePath = tplPath;
     node.setTemplates({e});
     node.setActiveTemplateIndex(0);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     auto runAndRead = [&]() {
         node.run(false);
@@ -2355,7 +2332,7 @@ void FeatureMatchTest::templateEnhanceMatchTightensFlaggedMask()
     node.setParam(QStringLiteral("scaleMax"), 1.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tplPath);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry e;
     e.name = QStringLiteral("two-masks");
@@ -2492,7 +2469,7 @@ void FeatureMatchTest::templateMinVisibleRatioControlsOcclusion()
     node.setParam(QStringLiteral("searchRegionRow"), 0);
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     auto maskWidth = [&](int covered) {
         QImage mask(canvas.cols, canvas.rows, QImage::Format_Grayscale8);
@@ -2584,13 +2561,13 @@ void FeatureMatchTest::templateImageTypeRoiLimitsCandidates()
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
     node.setParam(QStringLiteral("roiType"), 1);      // 图像类型
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     // 掩膜：只在右侧工件处为白，其余全黑
     cv::Mat maskMat(canvas.rows, canvas.cols, CV_8UC1, cv::Scalar(0));
     cv::rectangle(maskMat, right, cv::Scalar(255), cv::FILLED);
     auto maskObj = QSharedPointer<DataObject>::create();
-    maskObj->setHImage(OpencvUtil::matToHimage(maskMat));
+    maskObj->setImage(OpencvUtil::matToImage(maskMat));
     node.setInputData(1, maskObj);
 
     node.run(false);
@@ -2638,7 +2615,7 @@ void FeatureMatchTest::templateOutputsSearchMask()
     node.setParam(QStringLiteral("roiHeight"), 128.0);
     node.setParam(QStringLiteral("roiAngle"), 0.0);
     node.setParam(QStringLiteral("outputSearchMask"), true);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     node.run(false);
 
     auto attached = [](const QSharedPointer<DataObject> &obj, const QString &name) {
@@ -2655,9 +2632,9 @@ void FeatureMatchTest::templateOutputsSearchMask()
     const auto resData = node.getOutputData(1);
     QVERIFY2(resData, "匹配结果对象缺失");
     const auto searchMaskObj = attached(resData, QStringLiteral("检测区域掩膜"));
-    QVERIFY2(searchMaskObj && searchMaskObj->getHImage().IsInitialized(),
+    QVERIFY2(searchMaskObj && searchMaskObj->getImage().IsInitialized(),
              "检测区域输出掩膜打开后，结果对象上应有「检测区域掩膜」子结果");
-    const cv::Mat searchMask = OpencvUtil::himageToMat(HImage(searchMaskObj->getHImage()));
+    const cv::Mat searchMask = OpencvUtil::imageToMat(ImageFrame(searchMaskObj->getImage()));
     QCOMPARE(searchMask.cols, canvas.cols);
     QCOMPARE(searchMask.rows, canvas.rows);
     QVERIFY2(searchMask.at<uchar>(150, 150) != 0, "检测区域内部应为白");
@@ -2679,9 +2656,9 @@ void FeatureMatchTest::templateOutputsSearchMask()
     node.run(false);
     const auto resRoi = node.getOutputData(1);
     const auto roiMaskObj = attached(resRoi, QStringLiteral("掩膜"));
-    QVERIFY2(roiMaskObj && roiMaskObj->getHImage().IsInitialized(),
+    QVERIFY2(roiMaskObj && roiMaskObj->getImage().IsInitialized(),
              "ROI 输出掩膜打开后，结果对象上应有「掩膜」子结果");
-    const cv::Mat roiMask = OpencvUtil::himageToMat(HImage(roiMaskObj->getHImage()));
+    const cv::Mat roiMask = OpencvUtil::imageToMat(ImageFrame(roiMaskObj->getImage()));
     QVERIFY2(roiMask.at<uchar>(194, 244) != 0, "模板 ROI 内部应为白");
     QVERIFY2(roiMask.at<uchar>(80, 350) == 0, "模板 ROI 外（仍在检测区域内）应为黑");
     node.setParam(QStringLiteral("outputMask"), false);
@@ -2724,7 +2701,7 @@ void FeatureMatchTest::templateMaskPolygonAndOutputMaskResults()
     // 屏蔽区多边形（图像坐标，x,y）：右下角一块，不盖住模板中心 (244,194)
     node.setParam(QStringLiteral("maskRegionPolygon"),
                   QStringLiteral("300,250 420,250 420,350 300,350"));
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     node.run(false);
 
     auto attached = [](const QSharedPointer<DataObject> &obj, const QString &name) {
@@ -2762,8 +2739,8 @@ void FeatureMatchTest::templateMaskPolygonAndOutputMaskResults()
     QCOMPARE(node.getParam(QStringLiteral("outMaskHeight")).toInt(), canvas.rows);
     QCOMPARE(node.getParam(QStringLiteral("outMaskPixelFormat")).toInt(), 17301505);
     const auto maskObj = attached(node.getOutputData(1), QStringLiteral("检测区域掩膜"));
-    QVERIFY2(maskObj && maskObj->getHImage().IsInitialized(), "输出掩膜子结果缺失");
-    const cv::Mat mask = OpencvUtil::himageToMat(HImage(maskObj->getHImage()));
+    QVERIFY2(maskObj && maskObj->getImage().IsInitialized(), "输出掩膜子结果缺失");
+    const cv::Mat mask = OpencvUtil::imageToMat(ImageFrame(maskObj->getImage()));
     QCOMPARE(mask.at<uchar>(150, 150), uchar(255));   // 检测区域内、屏蔽区外
     QCOMPARE(mask.at<uchar>(280, 360), uchar(0));     // 检测区域内、屏蔽区内
     QCOMPARE(mask.at<uchar>(10, 10), uchar(0));       // 检测区域外
@@ -2776,7 +2753,7 @@ void FeatureMatchTest::templateMaskPolygonAndOutputMaskResults()
     const auto maskClearObj = attached(node.getOutputData(1), QStringLiteral("检测区域掩膜"));
     QVERIFY2(maskClearObj, "清空屏蔽区后输出掩膜子结果不应消失");
     const cv::Mat maskClear =
-        OpencvUtil::himageToMat(HImage(maskClearObj->getHImage()));
+        OpencvUtil::imageToMat(ImageFrame(maskClearObj->getImage()));
     QCOMPARE(maskClear.at<uchar>(280, 360), uchar(255));
 
     // ③ 继承屏蔽区：多边形点数保持 0（官方字段描述的是「绘制的屏蔽区多边形」），
@@ -2784,7 +2761,7 @@ void FeatureMatchTest::templateMaskPolygonAndOutputMaskResults()
     cv::Mat inherited(canvas.rows, canvas.cols, CV_8UC1, cv::Scalar(0));
     cv::rectangle(inherited, cv::Rect(250, 120, 150, 120), cv::Scalar(255), cv::FILLED);
     auto maskData = QSharedPointer<DataObject>::create();
-    maskData->setHImage(OpencvUtil::matToHimage(inherited));
+    maskData->setImage(OpencvUtil::matToImage(inherited));
     node.setParam(QStringLiteral("maskSource"), 1);
     node.setInputData(2, maskData);
     node.run(false);
@@ -2794,7 +2771,7 @@ void FeatureMatchTest::templateMaskPolygonAndOutputMaskResults()
     const auto maskInheritObj = attached(node.getOutputData(1), QStringLiteral("检测区域掩膜"));
     QVERIFY2(maskInheritObj, "继承屏蔽区时输出掩膜子结果缺失");
     const cv::Mat maskInherit =
-        OpencvUtil::himageToMat(HImage(maskInheritObj->getHImage()));
+        OpencvUtil::imageToMat(ImageFrame(maskInheritObj->getImage()));
     QCOMPARE(maskInherit.at<uchar>(150, 150), uchar(255));  // 检测区域内、继承屏蔽区外
     QCOMPARE(maskInherit.at<uchar>(200, 300), uchar(0));    // 检测区域内、继承屏蔽区内
 }
@@ -2823,7 +2800,7 @@ void FeatureMatchTest::templateContourTogglesFollowVm()
     node.setParam(QStringLiteral("angleStep"), 2.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     auto contourResult = [](const QSharedPointer<DataObject> &obj) {
         if (!obj)
@@ -2995,7 +2972,7 @@ void FeatureMatchTest::templateMatchAnchorOffsetsMatchPoint()
     node.setParam(QStringLiteral("angleStep"), 2.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry e;
     e.name = QStringLiteral("A");
@@ -3054,7 +3031,7 @@ void FeatureMatchTest::templateMatchPointFollowsAnchorAtAngle()
     node.setParam(QStringLiteral("angleStep"), 2.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry e;
     e.name = QStringLiteral("A");
@@ -3110,7 +3087,7 @@ void FeatureMatchTest::templatePolarityZeroMatchesInvertedContrast()
     node.setParam(QStringLiteral("scaleMax"), 1.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry e;
     e.name = QStringLiteral("A");
@@ -3173,7 +3150,7 @@ void FeatureMatchTest::templateMaskEditInvalidatesWarpCache()
         node.setParam(QStringLiteral("angleStep"), 2.0);
         node.setParam(QStringLiteral("trainFromImage"), false);
         node.setParam(QStringLiteral("templatePath"), tpl);
-        node.setInputImage(OpencvUtil::matToHimage(canvas));
+        node.setInputImage(OpencvUtil::matToImage(canvas));
 
         RoiShape keep;
         keep.type = RoiType::Rect;
@@ -3291,7 +3268,7 @@ void FeatureMatchTest::templateInheritsUpstreamBoxAsSearchRegion()
     node.setParam(QStringLiteral("angleStep"), 2.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     // 上游结果：图像 + 一个指向左侧工件的 template 命中框
     MeasureResult mr;
@@ -3302,7 +3279,7 @@ void FeatureMatchTest::templateInheritsUpstreamBoxAsSearchRegion()
     mr.extraValues = QVector<double>({leftCy, leftCx, 0.9, 0.0, 1.0,
                                       double(kTemplateSize), double(kTemplateSize)});
     auto upstream = QSharedPointer<DataObject>::create();
-    upstream->setHImage(OpencvUtil::matToHimage(canvas));
+    upstream->setImage(OpencvUtil::matToImage(canvas));
     upstream->setMeasureResult(mr);
     node.setInputData(0, upstream);
 
@@ -3468,7 +3445,7 @@ void FeatureMatchTest::templateScaleRangeFindsScaledInstance()
     node.setParam(QStringLiteral("scaleStep"), 0.05);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     // 尺度范围=1.0：只能按原尺寸找，分数明显低
     node.run(false);
@@ -3549,7 +3526,7 @@ void FeatureMatchTest::templateScaleModeControlsSpeedScaleOnly()
     autoNode.setParam(QStringLiteral("angleStep"), 2.0);
     autoNode.setParam(QStringLiteral("scaleMin"), 1.0);
     autoNode.setParam(QStringLiteral("scaleMax"), 1.0);
-    autoNode.setInputImage(OpencvUtil::matToHimage(canvas));
+    autoNode.setInputImage(OpencvUtil::matToImage(canvas));
     autoNode.setTemplates({autoEntry});
     autoNode.setActiveTemplateIndex(0);
     autoNode.run(false);
@@ -3581,7 +3558,7 @@ void FeatureMatchTest::templateScaleModeControlsSpeedScaleOnly()
     legacy.setParam(QStringLiteral("speedScale"), 10);
     legacy.setParam(QStringLiteral("scaleMode"), 0);          // 手动
     legacy.setParam(QStringLiteral("templatePath"), tpl);
-    legacy.setInputImage(OpencvUtil::matToHimage(canvas));
+    legacy.setInputImage(OpencvUtil::matToImage(canvas));
     legacy.run(false);
     const int legacyManual = legacy.getParam(QStringLiteral("matchSpeedScale")).toInt();
     legacy.setParam(QStringLiteral("scaleMode"), 1);          // 自动
@@ -3629,7 +3606,7 @@ void FeatureMatchTest::templateRoiInheritByParamsControlsSearchRegion()
     node.setParam(QStringLiteral("scaleMax"), 1.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     node.setParam(QStringLiteral("roiSource"), 1);        // ROI创建=继承
     node.setParam(QStringLiteral("roiInheritMode"), 1);   // 继承方式=按参数
     node.setParam(QStringLiteral("roiInheritX"), right.x + kTemplateSize / 2.0);
@@ -3692,7 +3669,7 @@ void FeatureMatchTest::templateMaskRegionExcludesCandidates()
     node.setParam(QStringLiteral("maxMatches"), 2);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     node.run(false);
     const int baseCount = node.getParam(QStringLiteral("matchCount")).toInt();
@@ -3723,7 +3700,7 @@ void FeatureMatchTest::templateMaskRegionExcludesCandidates()
                   cv::Rect(right.x - 20, right.y - 20, right.width + 40, right.height + 40),
                   cv::Scalar(255), cv::FILLED);
     auto maskObj = QSharedPointer<DataObject>::create();
-    maskObj->setHImage(OpencvUtil::matToHimage(maskMat));
+    maskObj->setImage(OpencvUtil::matToImage(maskMat));
     node.setInputData(2, maskObj);
     node.run(false);
     const int inheritCount = node.getParam(QStringLiteral("matchCount")).toInt();
@@ -3763,7 +3740,7 @@ void FeatureMatchTest::templatePositionCorrectionMovesSearchRegion()
     node.setParam(QStringLiteral("scaleMax"), 1.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     // 基准点 = 模板 ROI 中心（教学位置）
     node.setParam(QStringLiteral("roiCenterCol"), 150.0);
     node.setParam(QStringLiteral("roiCenterRow"), 150.0);
@@ -3944,7 +3921,7 @@ void FeatureMatchTest::templateSortTypeOrdersMatchList()
     node.setParam(QStringLiteral("searchRegionRow"), 0);
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     node.setParam(QStringLiteral("sortType"), 3);        // 按Y由小到大
     node.run(false);
@@ -4066,7 +4043,7 @@ void FeatureMatchTest::templateSequentialMatchStopsAtFirstHit()
     node.setParam(QStringLiteral("searchRegionRow"), 0);
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry ea;
     ea.name = QStringLiteral("A");
@@ -4124,7 +4101,7 @@ void FeatureMatchTest::templateScaleRangeXYFindsAnisotropicInstance()
     node.setParam(QStringLiteral("angleStep"), 2.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     // 整体尺度范围：scaleX=scaleY，找不到非均匀实例
     node.setParam(QStringLiteral("scaleRangeType"), 0);
@@ -4234,7 +4211,7 @@ void FeatureMatchTest::templateCrossAngleSearchesSkew()
     node.setParam(QStringLiteral("scaleMaxY"), 1.0);
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     // ① 不搜横切：正的模板对剪切目标，分数应明显更低
     node.setParam(QStringLiteral("crossAngleMin"), 0.0);
@@ -4390,7 +4367,7 @@ void FeatureMatchTest::templateTimeoutReturnsNoResults()
         node.setParam(QStringLiteral("timeoutMs"), timeoutMs);
         node.setParam(QStringLiteral("trainFromImage"), false);
         node.setParam(QStringLiteral("templatePath"), tpl);
-        node.setInputImage(OpencvUtil::matToHimage(canvas));
+        node.setInputImage(OpencvUtil::matToImage(canvas));
         TemplateEntry e;
         e.name = QStringLiteral("A");
         e.imagePath = tpl;
@@ -4467,7 +4444,7 @@ void FeatureMatchTest::templateMaxMatchesAllowsVmRange()
     node.setParam(QStringLiteral("maxMatches"), 30);   // 旧实现运行时钳到 16
     node.setParam(QStringLiteral("trainFromImage"), false);
     node.setParam(QStringLiteral("templatePath"), tpl);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     TemplateEntry e;
     e.name = QStringLiteral("A");
     e.imagePath = tpl;
@@ -4587,7 +4564,7 @@ void FeatureMatchTest::matchCountMatchesFilteredList()
     node.setParam(QStringLiteral("maxMatches"), 10);   // 允许多目标（注册键名是 maxMatches，
                                                         // 不是 matchCount；matchCount 是输出字段）
     node.setParam(QStringLiteral("maxOverlap"), 0);    // 任何重叠都丢低分者
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
 
     TemplateEntry e;
     e.name = QStringLiteral("A");
@@ -4673,7 +4650,7 @@ void FeatureMatchTest::templateCurrentResultFollowsSortType()
     node.setParam(QStringLiteral("searchRegionRow"), 0);
     node.setParam(QStringLiteral("searchRegionWidth"), canvas.cols);
     node.setParam(QStringLiteral("searchRegionHeight"), canvas.rows);
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     node.run(false);
 
     const QStringList rows = node.getParam(QStringLiteral("matchList"))

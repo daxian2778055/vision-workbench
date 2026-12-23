@@ -4,8 +4,6 @@
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
 
-using namespace HalconCpp;
-
 ImageSubNode::ImageSubNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("图像减法"));
@@ -36,7 +34,7 @@ void ImageSubNode::run(bool)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat a = OpencvUtil::himageToMat(HImage(m_inputImage));
+        cv::Mat a = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
         if (a.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像减法：输入图像无法转换为 OpenCV 矩阵");
@@ -45,8 +43,8 @@ void ImageSubNode::run(bool)
             return;
         }
         cv::Mat dst;
-        if (m_inputData.contains(1) && m_inputData[1] && m_inputData[1]->getHImage().IsInitialized()) {
-            cv::Mat b = OpencvUtil::himageToMat(m_inputData[1]->getHImage());
+        if (m_inputData.contains(1) && m_inputData[1] && m_inputData[1]->getImage().IsInitialized()) {
+            cv::Mat b = OpencvUtil::imageToMat(m_inputData[1]->getImage());
             if (b.empty()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("图像减法：图像2 无法转换为 OpenCV 矩阵");
@@ -69,7 +67,7 @@ void ImageSubNode::run(bool)
             const double v = m_params.value(QStringLiteral("value"), 0.0).toDouble();
             cv::subtract(a, cv::Scalar::all(v), dst);
         }
-        m_outputImage = OpencvUtil::matToHimage(dst);
+        m_outputImage = OpencvUtil::matToImage(dst);
         m_params[QStringLiteral("moduleStatus")] = true;
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =

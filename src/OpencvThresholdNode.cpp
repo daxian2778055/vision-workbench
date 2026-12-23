@@ -151,7 +151,7 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
     m_params[QStringLiteral("roiAngle")] = 0.0;
     m_params[QStringLiteral("lastError")] = QString();
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("二值化：未收到输入图像");
@@ -159,7 +159,7 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("elapsedMs")] = static_cast<double>(runTimer.elapsed());
             return;
         }
-        cv::Mat mat = OpencvUtil::himageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("二值化：输入图像无法转换为 OpenCV 矩阵");
@@ -186,7 +186,7 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
         cv::Mat bin;
         switch (binaryType) {
         case 0: {   // 硬阈值：低<高 → 区间内置 255；低>高 → 区间外置 255
-            // OP-021：纯算子层只做像素判定，ROI/掩膜仍由节点按 HImage 总线适配。
+            // OP-021：纯算子层只做像素判定，ROI/掩膜仍由节点按 ImageFrame 总线适配。
             const auto result = vfp::operators::thresholdHard(mat, low, high, cv::Mat());
             if (!result.ok)
                 throw std::runtime_error(result.error.toStdString());
@@ -301,9 +301,9 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("roiAngle")] = 0.0;
 
         // 输出：主图=最终二值图（ROI 外按设置），子结果保留同图 + 前景像素数。
-        m_outputImage = OpencvUtil::matToHimage(output);
+        m_outputImage = OpencvUtil::matToImage(output);
         auto binObj = QSharedPointer<DataObject>::create();
-        binObj->setHImage(m_outputImage);
+        binObj->setImage(m_outputImage);
         setOutputData(1, binObj);
         auto numObj = QSharedPointer<DataObject>::create();
         numObj->setValue(double(fg));

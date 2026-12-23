@@ -383,9 +383,8 @@ void CommunicationNodeBase::run(bool /*autoSwitch*/)
     m_outputImage = m_inputImage;
 
     if (m_outputImage.IsInitialized()) {
-        HalconCpp::HImage output(m_outputImage);
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(output);
+        outObj->setImage(m_outputImage);
         setOutputData(0, outObj);
     }
     // 直接 run() 不走基类轮首清场：先作废旧原因，再按本轮连接态写状态；

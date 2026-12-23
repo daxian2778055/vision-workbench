@@ -83,6 +83,10 @@ bool ReportAutoExport::saveConfig(const Config &c, QSettings *settings)
     s.setValue(kKeyPrefix + QStringLiteral("Csv"), c.csv);
     s.setValue(kKeyPrefix + QStringLiteral("Html"), c.html);
     s.sync();
+    if (s.status() != QSettings::NoError) {
+        VFP_DEBUG << "定时导出配置写入失败（QSettings 状态异常）";
+        return false;
+    }
     return true;
 }
 
@@ -104,6 +108,10 @@ bool ReportAutoExport::saveYieldTargetPercent(double percent, QSettings *setting
     QSettings &s = settings ? *settings : local;
     s.setValue(kYieldTargetKey, valid);
     s.sync();
+    if (s.status() != QSettings::NoError) {
+        VFP_DEBUG << "良率目标配置写入失败（QSettings 状态异常）";
+        return false;
+    }
     return true;
 }
 

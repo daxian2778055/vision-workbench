@@ -4,12 +4,11 @@
 
 #include <QVector>
 
-#include <halconcpp/HalconCpp.h>
-
 #include <opencv2/core.hpp>
+#include "ImageFrame.h"
 
 /// OP-021：代表算子的纯执行层。签名只收值/OpenCV 矩阵，不收 NodeBase/QWidget/FlowScene。
-/// 节点保留 HImage/DataObject 适配、参数快照与结果/状态写回；这里只做数值与像素计算。
+/// 节点保留 ImageFrame/DataObject 适配、参数快照与结果/状态写回；这里只做数值与像素计算。
 namespace vfp::operators {
 
 struct ThresholdResult {
@@ -65,12 +64,12 @@ struct BlobSummary {
 BlobSummary summarizeBlobs(const QVector<BlobCandidateView> &candidates);
 
 struct LocalImageResult {
-    HalconCpp::HImage image;
+    ImageFrame image;
     bool ok = false;
     QString error;
 };
 
-/// 路径 → HImage（含 mono8 转换）的纯读取边界；清单/索引/信号仍留在节点。
+/// 路径 → ImageFrame（OpenCV 解码、Unicode 路径安全、可选 mono8 转换）的纯读取边界。
 LocalImageResult readLocalImage(const QString &path, bool mono8);
 
 }   // namespace vfp::operators

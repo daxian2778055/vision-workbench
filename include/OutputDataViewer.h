@@ -46,7 +46,6 @@ private:
     void setupUi();
     void updatePortData(int portIndex, QSharedPointer<DataObject> data);
     void displayImageData(int portIndex, QSharedPointer<DataObject> data);
-    void displayRegionData(int portIndex, QSharedPointer<DataObject> data);
     void displayNumberData(int portIndex, QSharedPointer<DataObject> data);
     void displayStringData(int portIndex, QSharedPointer<DataObject> data);
 

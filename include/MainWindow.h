@@ -30,8 +30,8 @@ class QComboBox;
 class QSystemTrayIcon;
 class QTabWidget;
 
-#include <halconcpp/HalconCpp.h>
 #include "HalconWindow.h"
+#include "ImageFrame.h"
 #include "NodeBase.h"
 #include "RoundResult.h"
 #include "RecoveryStore.h"   // 自动保存/崩溃恢复（值成员，需要完整类型）
@@ -41,7 +41,6 @@ class QTabWidget;
 #include "ModuleEditorRegistry.h"   // 模块编辑器登记簿（值成员，需要完整类型）
 #include "UITranslator.h"   // UI 文本表应用器（值成员，需要完整类型）
 
-using namespace HalconCpp;
 
 namespace Ui {
 class MainWindow;

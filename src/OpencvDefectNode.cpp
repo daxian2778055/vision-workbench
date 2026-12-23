@@ -111,14 +111,14 @@ void OpencvDefectNode::run(bool)
     m_outputImage.Clear();
     setOutputData(1, QSharedPointer<DataObject>());
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("缺陷检测：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat gray = OpencvUtil::himageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMat(input);
         if (gray.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "缺陷检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -250,7 +250,7 @@ void OpencvDefectNode::run(bool)
                      .arg(m_params.value(QStringLiteral("ngArea"), 50.0).toDouble())
                : QString();
         setResultNg(ng);
-        m_outputImage = OpencvUtil::matToHimage(color);
+        m_outputImage = OpencvUtil::matToImage(color);
 
         MeasureResult res;
         res.type = QStringLiteral("defect");

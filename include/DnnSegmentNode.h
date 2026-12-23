@@ -30,7 +30,7 @@
 /// 为什么**不输出 HALCON 区域（Region）端口**（重要，勿按"惯例"补）：
 ///   本仓对替换版环境的既有实证是**区域算子跨进程反转**（`ThresholdNode` 与形态学 6 节点因此被移出
 ///   注册，见 NodeRegistry.cpp 注释）；故所有 OpenCV 替代节点（OpencvBlob / OpencvMorph / OpencvThreshold …）
-///   一律**不构造 HRegion**，只走图像域 + 数值端口。本节点沿用该纪律：掩膜以**图像**形式输出
+///   一律**不构造区域对象**，只走图像域 + 数值端口。本节点沿用该纪律：掩膜以**图像**形式输出
 ///   （8U 0/255、原图尺寸），下游可接 OpencvMorph（去噪）/ OpencvBlob（连通域与面积统计）等图像域节点，
 ///   链路完整且不引入跨进程风险。
 class DnnSegmentNode : public HalconNode

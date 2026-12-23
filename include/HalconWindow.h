@@ -12,9 +12,7 @@
 #include <cmath>
 #include <QtMath>
 #include "RoiShape.h"   // ROI 三型与两个内联助手（切片 B 图元族首抽自此头拆出）
-#include <HalconCpp.h>
-
-using namespace HalconCpp;
+#include "ImageFrame.h"
 
 /// 结果叠加图元（图像坐标系，绘制在图像上方）
 struct OverlayShape {
@@ -47,32 +45,29 @@ public:
     ~HalconWindow();
 
     // 设置图像
-    void setImage(const HImage &image);
-    void setImage(const HImage &image, const QString &caption);
+    void setImage(const ImageFrame &image);
+    void setImage(const ImageFrame &image, const QString &caption);
 
     /// S6：合并式推送——只保留"最新一帧"，在同一轮事件循环内合并同一控件的多次推送后再转换/显示。
     /// 运行界面控件用它替代 setImage：高频轮次（尤其 imageAvailable 会按节点推送）下避免 UI 线程积压，
     /// 积压会表现为"显示旧帧 + 界面卡"。语义不变：最终显示的仍是最后一帧（与逐帧推送的末帧一致），
-    /// 只是省掉被合并掉的中间帧的 HImage→QImage 深拷贝开销。
-    void requestImage(const HImage &image, const QString &caption);
+    /// 只是省掉被合并掉的中间帧的 ImageFrame→QImage 深拷贝开销。
+    void requestImage(const ImageFrame &image, const QString &caption);
 
     /// 设置结果叠加图元（替换式；图像坐标系）
     void setOverlay(const QVector<OverlayShape> &shapes);
     /// 清空叠加
     void clearOverlay();
     /// 实装 4.4：多选图像叠加（在 base 图上以 50% 透明度叠画，尺寸不同时拉伸到 base 区域）
-    void setHImageOverlays(const QVector<HImage> &images);
-    void clearHImageOverlays();
-    int hImageOverlayCount() const { return m_imageOverlays.size(); }
+    void setImageOverlays(const QVector<ImageFrame> &images);
+    void clearImageOverlays();
+    int imageOverlayCount() const { return m_imageOverlays.size(); }
     /// 叠加透明度（0~100），默认 50
-    void setHImageOverlayOpacity(int percent);
-    int hImageOverlayOpacity() const { return m_imageOverlayOpacity; }
+    void setImageOverlayOpacity(int percent);
+    int imageOverlayOpacity() const { return m_imageOverlayOpacity; }
     
     // 清除图像
     void clear();
-    
-    // 获取Halcon窗口
-    HWindow getHWindow() const;
     
     // 设置字幕
     void setCaption(const QString &caption);
@@ -176,7 +171,7 @@ private slots:
 
 private:
     // 内部方法
-    QImage convertHImageToQImage(const HImage &image);
+    QImage convertImageToQImage(const ImageFrame &image);
     /// S6：兑现待显示帧（合并推送的落地动作，由 requestImage 排入事件队列）
     void flushPendingImage();
     void updateScaleFactor(double delta, QPoint zoomCenter = QPoint(-1, -1));
@@ -203,7 +198,6 @@ private:
     void normalizeCrosshairPositions();
 
     // 成员变量
-    HWindow m_hWindow;
     QImage *m_qImage;
     double m_scaleFactor;
     bool m_fitToWindow;
@@ -215,8 +209,8 @@ private:
     QLabel *m_pixelInfoLabel;
     QLabel *m_captionLabel;
     QLabel *m_zoomLabel;
-    // S6：合并推送的待显示帧（HImage 按值持有 = HALCON 引用计数保活；flush 后立即释放引用）
-    HImage m_pendingImage;
+    // S6：合并推送的待显示帧（ImageFrame 持有 cv::Mat 引用计数，flush 后释放）
+    ImageFrame m_pendingImage;
     QString m_pendingCaption;
     bool m_pendingValid = false;
     int m_imageOffsetX;

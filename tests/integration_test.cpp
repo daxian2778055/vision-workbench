@@ -1,6 +1,8 @@
 // 集成测试 - 测试多算子组合的流程执行
 // 测试场景：图像读取 → 阈值分割 → 形态学 → 连通域 → 结果输出
 #include <QtTest/QtTest>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/core.hpp>
 #include <QObject>
 #include <QSignalSpy>
 #include <QThread>
@@ -3358,15 +3360,12 @@ void IntegrationTest::testEndToEndPipelineSmoke()
     const int sqSize = 60;
     const int expectedWhite = sqSize * sqSize;
     {
-        HObject blank;
-        HObject rect;
-        HObject painted;
-        GenImageConst(&blank, "byte", imgW, imgH);
+        cv::Mat painted = cv::Mat::zeros(imgH, imgW, CV_8UC1);
         const int r1 = (imgH - sqSize) / 2;
         const int c1 = (imgW - sqSize) / 2;
-        GenRectangle1(&rect, r1, c1, r1 + sqSize - 1, c1 + sqSize - 1);
-        PaintRegion(rect, blank, &painted, 255, "fill");
-        WriteImage(painted, "png", 0, imagePath.toStdString().c_str());
+        painted(cv::Rect(c1, r1, sqSize, sqSize)).setTo(255);
+        QVERIFY2(OpencvUtil::imageToQImage(ImageFrame(painted)).save(imagePath, "PNG"),
+                 "测试图像写出失败");
     }
     QVERIFY2(QFile::exists(imagePath), "测试图像未生成");
 
@@ -3435,12 +3434,14 @@ void IntegrationTest::testEndToEndPipelineSmoke()
     // 从二值图输出独立复核白像素数（不依赖节点内部计数）
     int measuredWhite = -1;
     QSharedPointer<DataObject> binObj = threshold->getOutputData(1);
-    if (binObj && binObj->getHImage().IsInitialized()) {
-        HObject region;
-        HTuple area, row, col;
-        Threshold(binObj->getHImage(), &region, 128, 255);
-        AreaCenter(region, &area, &row, &col);
-        measuredWhite = area.I();
+    if (binObj && binObj->getImage().IsInitialized()) {
+        // 独立复核：不依赖节点内部计数，用 OpenCV 对输出二值图重新数白像素。
+        cv::Mat gray = OpencvUtil::imageToMat(binObj->getImage());
+        if (gray.channels() == 3)
+            cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
+        cv::Mat white;
+        cv::threshold(gray, white, 127, 255, cv::THRESH_BINARY);
+        measuredWhite = cv::countNonZero(white);
     }
 
     exec.setFlowScene(nullptr);
@@ -3477,14 +3478,10 @@ void IntegrationTest::testRecomputeDownstreamOnly()
     const int sizeB = 120;
     const int squareB = 50;   // 期望白像素 2500
     auto makeImage = [](const QString &path, int size, int square) {
-        HObject blank;
-        HObject rect;
-        HObject painted;
-        GenImageConst(&blank, "byte", size, size);
+        cv::Mat painted = cv::Mat::zeros(size, size, CV_8UC1);
         const int r1 = (size - square) / 2;
-        GenRectangle1(&rect, r1, r1, r1 + square - 1, r1 + square - 1);
-        PaintRegion(rect, blank, &painted, 255, "fill");
-        WriteImage(painted, "png", 0, path.toStdString().c_str());
+        painted(cv::Rect(r1, r1, square, square)).setTo(255);
+        OpencvUtil::imageToQImage(ImageFrame(painted)).save(path, "PNG");
     };
     makeImage(imageA, sizeA, squareA);
     makeImage(imageB, sizeB, squareB);
@@ -5644,9 +5641,8 @@ struct ReasonFlow
         }
         imagePath = tmp.filePath(QStringLiteral("u18_input.png"));
         {
-            HObject blank;
-            GenImageConst(&blank, "byte", 64, 64);
-            WriteImage(blank, "png", 0, imagePath.toStdString().c_str());
+            const cv::Mat blank = cv::Mat::zeros(64, 64, CV_8UC1);
+            OpencvUtil::imageToQImage(ImageFrame(blank)).save(imagePath, "PNG");
         }
         if (!QFile::exists(imagePath)) {
             setupError = QStringLiteral("测试图像未生成");
@@ -7495,7 +7491,7 @@ void IntegrationTest::testResultNgRoundPublishesFreshImage()
     cv::Mat img(60, 60, CV_8UC1, cv::Scalar(0));
     img(cv::Rect(20, 20, 20, 20)).setTo(cv::Scalar(255));
     auto inputObj = QSharedPointer<DataObject>::create();
-    inputObj->setHImage(OpencvUtil::matToHimage(img));
+    inputObj->setImage(OpencvUtil::matToImage(img));
     blob->setInputData(0, inputObj);
 
     exec.setFlowScene(&scene);
@@ -7592,7 +7588,7 @@ void IntegrationTest::testResultNgRoundRefreshesDownstream()
         if (withBlob)
             m(cv::Rect(20, 20, 20, 20)).setTo(cv::Scalar(255));
         auto o = QSharedPointer<DataObject>::create();
-        o->setHImage(OpencvUtil::matToHimage(m));
+        o->setImage(OpencvUtil::matToImage(m));
         return o;
     };
     src->setInputData(0, makeInput(false));

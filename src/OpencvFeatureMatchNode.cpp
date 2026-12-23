@@ -221,16 +221,16 @@ void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
     };
 
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             // 缺图必须判红并写原因：原来只清输出就返回，直接 run() 时是静默绿灯。
             fail(QStringLiteral("特征匹配：缺少输入图像"));
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::himageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMat(input);
         if (gray.empty()) {
-            fail(QStringLiteral("图像桥接失败（himageToMat 返回空）"));
+            fail(QStringLiteral("图像桥接失败（imageToMat 返回空）"));
             return;
         }
         if (gray.channels() == 3)

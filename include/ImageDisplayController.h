@@ -7,7 +7,7 @@
 #include <QVariant>
 #include <functional>
 
-#include <halconcpp/HalconCpp.h>
+#include "ImageFrame.h"
 #include "HalconWindow.h"   // OverlayShape / RoiShape / RoiType
 
 class QLabel;
@@ -52,7 +52,7 @@ public:
     bool displayNodeOutput(NodeBase *node);
 
     /// 低层显示：图像 +（可选）叠加图元 + 来源标签；overlaySource 为空则不动叠加
-    void showImage(const HalconCpp::HImage &image, const QString &sourceName,
+    void showImage(const ImageFrame &image, const QString &sourceName,
                    NodeBase *overlaySource = nullptr);
 
     /// 测量结果 → 叠加图元（供 HalconWindow 绘制）

@@ -3,7 +3,6 @@
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include "AppLog.h"
-#include <halconcpp/HalconCpp.h>
 #include <opencv2/imgproc.hpp>
 #include <QWidget>
 #include <QVBoxLayout>
@@ -15,7 +14,6 @@
 #include <QPointer>
 #include <QTimer>
 
-using namespace HalconCpp;
 
 ChannelSplitNode::ChannelSplitNode(QObject *parent)
     : HalconNode(parent)
@@ -53,99 +51,72 @@ bool ChannelSplitNode::process()
     // 避免本轮失败时下游仍读到上一轮通道数据。
     m_outputImage.Clear();
     clearAllOutputData();
-    // 自定义 process() 绕过了基类清场：原因字段也必须每轮作废。
     invalidateRoundReasonFields();
+    const auto fail = [this](const QString &why) {
+        m_params[QStringLiteral("lastError")] = why;
+        m_params[QStringLiteral("moduleStatus")] = false;
+        return false;
+    };
     try {
-        HImage inputImage;
-        bool valid = false;
-
-        if (m_inputData.contains(0) && m_inputData[0]) {
-            inputImage = m_inputData[0]->getHImage();
-            valid = inputImage.IsInitialized();
-        }
-        if (!valid) {
+        ImageFrame inputImage;
+        if (m_inputData.contains(0) && m_inputData[0])
+            inputImage = m_inputData[0]->getImage();
+        if (!inputImage.IsInitialized()) {
             VFP_DEBUG << "ChannelSplitNode: no valid input image";
-            m_params[QStringLiteral("lastError")] = QStringLiteral("通道拆分失败：无有效输入图像");
-            return false;
+            return fail(QStringLiteral("通道拆分失败：无有效输入图像"));
         }
 
-        HTuple chTuple;
-        CountChannels(inputImage, &chTuple);
-        const int ch = chTuple.I();
-
+        const cv::Mat &src = inputImage.mat();
+        const int ch = src.channels();
+        if (src.empty() || ch <= 0) {
+            return fail(QStringLiteral("通道拆分失败：输入图像为空"));
+        }
         const int colorSpace = getParam(QStringLiteral("colorSpace")).toInt();
 
-        // HSV 需要恰好 3 通道，且 OpencvUtil::himageToMat 只支持 1/3 通道
-        // （2026-11-12 审核）。旧条件 `ch >= 3` 会把 4 通道也放进转换分支，
-        // himageToMat 返回空 Mat 后 workImage 保持原图 —— 参数说 HSV、实际输出
-        // RGB，且完全不报错。超过 kMaxChannels 也不能静默截断。
+        // HSV 需要恰好 3 通道；超过上限也不能静默截断。
         if (colorSpace == 1 && ch != 3) {
             VFP_DEBUG << "ChannelSplitNode: HSV requires exactly 3 channels, got" << ch;
+            const QString why = QStringLiteral("通道拆分失败：HSV 需要恰好 3 通道，实际 %1").arg(ch);
+            m_params[QStringLiteral("lastError")] = why;
             m_params[QStringLiteral("moduleStatus")] = false;
-            m_params[QStringLiteral("lastError")] =
-                QStringLiteral("通道拆分失败：HSV 需要恰好 3 通道，实际 %1").arg(ch);
             return false;
         }
         if (ch > kMaxChannels) {
             VFP_DEBUG << "ChannelSplitNode: too many channels:" << ch;
-            m_params[QStringLiteral("moduleStatus")] = false;
-            m_params[QStringLiteral("lastError")] =
+            const QString why =
                 QStringLiteral("通道拆分失败：通道数 %1 超过上限 %2").arg(ch).arg(kMaxChannels);
+            m_params[QStringLiteral("lastError")] = why;
+            m_params[QStringLiteral("moduleStatus")] = false;
             return false;
         }
 
-        // HSV 模式用 OpenCV（HALCON TransFromRgb 的 H 通道有已知计算偏差）
-        HImage workImage = inputImage;
+        // 内部 ImageFrame 为 BGR 约定；对外通道命名沿用「RGB（红/绿/蓝）」：
+        // 3 通道按 R/G/B 输出（split 顺序 B/G/R 反转）；HSV 直接按 H/S/V 输出。
+        cv::Mat work;
         if (colorSpace == 1) {
-            cv::Mat src = OpencvUtil::himageToMat(inputImage);
-            if (src.empty()) {
-                m_params[QStringLiteral("moduleStatus")] = false;
-                m_params[QStringLiteral("lastError")] =
-                    QStringLiteral("通道拆分失败：HSV 转换无法读取输入图像");
-                return false;
-            }
-            cv::Mat hsv;
-            cv::cvtColor(src, hsv, cv::COLOR_BGR2HSV_FULL);
-            workImage = OpencvUtil::matToHimage(hsv);
-            if (!workImage.IsInitialized()) {
-                m_params[QStringLiteral("moduleStatus")] = false;
-                m_params[QStringLiteral("lastError")] =
-                    QStringLiteral("通道拆分失败：HSV 转换结果无法写回图像");
-                return false;
-            }
+            cv::cvtColor(src, work, cv::COLOR_BGR2HSV_FULL);
+        } else {
+            work = src;
         }
-
-        // 逐通道提取（HALCON AccessChannel 为 1-based）
+        std::vector<cv::Mat> planes;
+        cv::split(work, planes);
+        const bool reverseRgb = (colorSpace != 1 && ch == 3);
         for (int i = 0; i < ch && i < kMaxChannels; ++i) {
-            HImage channel = workImage.AccessChannel(i + 1);
-            auto obj = QSharedPointer<DataObject>(new DataObject());
-            obj->setHImage(channel);
+            const int planeIndex = reverseRgb ? (2 - i) : i;
+            auto obj = QSharedPointer<DataObject>::create();
+            obj->setImage(ImageFrame(planes.at(static_cast<size_t>(planeIndex)).clone()));
             m_outputData[i] = obj;
         }
-
-        // 清空未使用端口
-        for (int i = ch; i < kMaxChannels; ++i) {
+        for (int i = ch; i < kMaxChannels; ++i)
             m_outputData.remove(i);
-        }
 
-        m_params["moduleStatus"] = true;
+        m_params[QStringLiteral("moduleStatus")] = true;
         return true;
-    } catch (HOperatorException &e) {
-        VFP_DEBUG << "ChannelSplitNode HALCON error:" << e.ErrorMessage().Text();
-        m_params["moduleStatus"] = false;
-        m_params["lastError"] = QStringLiteral("通道拆分失败：%1")
-                                    .arg(QString::fromStdString(e.ErrorMessage().Text()));
-        return false;
-    } catch (std::exception &e) {
+    } catch (const std::exception &e) {
         VFP_DEBUG << "ChannelSplitNode error:" << e.what();
-        m_params["moduleStatus"] = false;
-        m_params["lastError"] = QStringLiteral("通道拆分失败：%1")
-                                    .arg(QString::fromUtf8(e.what()));
-        return false;
+        return fail(QStringLiteral("通道拆分失败：%1").arg(QString::fromUtf8(e.what())));
     } catch (...) {
-        m_params["moduleStatus"] = false;
-        m_params["lastError"] = QStringLiteral("通道拆分失败：未知异常");
-        return false;
+        return fail(QStringLiteral("通道拆分失败：未知异常"));
     }
 }
 

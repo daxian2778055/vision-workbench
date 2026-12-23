@@ -14,8 +14,6 @@
 #include <QFileDialog>
 #include <QSignalBlocker>
 
-using namespace HalconCpp;
-
 WriteFileNode::WriteFileNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("\u5199\u5165\u6587\u4EF6"));
@@ -40,14 +38,14 @@ void WriteFileNode::run(bool /*autoSwitch*/)
     invalidateRoundReasonFields();
     m_params[QStringLiteral("lastSavedPath")] = QString();
     try {
-        HImage input(m_inputImage);
+        const ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("写入文件：缺少输入图像");
             m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::himageToMat(input);
+        cv::Mat src = OpencvUtil::imageToMat(input);
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("写入文件：输入图像无法转换为 OpenCV 矩阵");

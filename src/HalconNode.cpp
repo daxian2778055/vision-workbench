@@ -193,7 +193,7 @@ bool HalconNode::inputDataPresent(int portIndex) const
     const QSharedPointer<DataObject> data = getInputData(portIndex);
     if (!data)
         return false;
-    // 只认"带值"的对象：setHImage() 不写 m_data（见 DataObject.cpp 的注释），
+    // 只认"带值"的对象：setImage() 不写 m_data（见 DataObject.cpp 的注释），
     // 所以误接到数据端口上的图像对象在这里就是无值 ⇒ 不算有效输入。
     const QVariant var = data->getData();
     return var.isValid() && !var.isNull();
@@ -451,7 +451,7 @@ void HalconNode::executePreview()
         for (int slot = 0; slot < inputSlotCount; ++slot) {
             const QSharedPointer<DataObject> input = getInputData(slot);
             // r19 P2：判据取反了（原写 !IsInitialized()，会把"没有图"当成有输入）
-            if (input && input->getHImage().IsInitialized()) {
+            if (input && input->getImage().IsInitialized()) {
                 hasInput = true;
                 break;
             }
@@ -463,9 +463,6 @@ void HalconNode::executePreview()
                 displayImage();
             }
         }
-    } catch (const HalconCpp::HException &e) {
-        VFP_DEBUG << "Preview HALCON error:" << e.ErrorMessage();
-        success = false;
     } catch (const std::exception &e) {
         VFP_DEBUG << "Preview error:" << e.what();
         success = false;
@@ -656,27 +653,26 @@ void HalconNode::fromJson(const QJsonObject &json)
     }
 }
 
-HObject HalconNode::getInputImage() const
+ImageFrame HalconNode::getInputImage() const
 {
-    // GUI 不得等待不可协作的 worker/SDK。锁可用时复制当前句柄；忙时返回
+    // GUI 不得等待不可协作的 worker/SDK。锁可用时复制当前帧句柄；忙时返回
     // 最近一次已发布的输入数据对象，绝不读取正在改写的 m_inputImage。
     if (m_executionMutex.tryLock()) {
-        // RAII：HObject 拷贝若抛异常也必须解锁，否则执行锁永久泄漏。
         const auto unlock = qScopeGuard([this] { m_executionMutex.unlock(); });
         return m_inputImage;
     }
     if (const QSharedPointer<DataObject> input = getInputData(0))
-        return input->getHImage();
-    return HObject();
+        return input->getImage();
+    return ImageFrame();
 }
 
-void HalconNode::setInputImage(const HObject &image)
+void HalconNode::setInputImage(const ImageFrame &image)
 {
     QMutexLocker executionLocker(&m_executionMutex);
     m_inputImage = image;
 }
 
-HObject HalconNode::getOutputImage() const
+ImageFrame HalconNode::getOutputImage() const
 {
     // 与输入同侧：忙时读最近一次完整输出端口快照，避免等待长推理。
     if (m_executionMutex.tryLock()) {
@@ -684,8 +680,8 @@ HObject HalconNode::getOutputImage() const
         return m_outputImage;
     }
     if (const QSharedPointer<DataObject> output = getOutputData(0))
-        return output->getHImage();
-    return HObject();
+        return output->getImage();
+    return ImageFrame();
 }
 
 QVariantMap HalconNode::commonResultFields(qint64 elapsedMs) const
@@ -759,10 +755,10 @@ bool HalconNode::process()
         // 于是「本轮判红但没人写原因」时面板显示的还是上一轮的原因（闸 B 实测到这一形态）。
         invalidateReasonFields(m_params);
 
-        // 与 FlowExecutor::propagateData 对齐：连线上的图像进入 m_inputData，此处同步到 Halcon HObject
+        // 与 FlowExecutor::propagateData 对齐：连线上的图像进入 m_inputData，此处同步到 m_inputImage
         if (!m_inputPorts.isEmpty()) {
-            if (m_inputData.contains(0) && m_inputData[0] && m_inputData[0]->getHImage().IsInitialized()) {
-                m_inputImage = m_inputData[0]->getHImage();
+            if (m_inputData.contains(0) && m_inputData[0] && m_inputData[0]->getImage().IsInitialized()) {
+                m_inputImage = m_inputData[0]->getImage();
             } else {
                 m_inputImage.Clear();  // 输入变空/失效时清空旧图，避免保留上一轮图像（P2）
             }
@@ -802,7 +798,7 @@ bool HalconNode::process()
             return false;
         }
 
-        HalconCpp::HImage output(m_outputImage);
+        ImageFrame output(m_outputImage);
         // B1：聚合节点还要看逻辑输出里的图（二值图/带框图/旋转图…），后写的（处理更深的）优先
         if (aggregatesOutputPorts()) {
             QMap<int, QSharedPointer<DataObject>> outputs;
@@ -813,7 +809,7 @@ bool HalconNode::process()
             for (auto it = outputs.constBegin(); it != outputs.constEnd(); ++it) {
                 if (!it.value())
                     continue;
-                const HalconCpp::HImage img = it.value()->getHImage();
+                const ImageFrame img = it.value()->getImage();
                 if (img.IsInitialized())
                     output = img;
             }
@@ -852,7 +848,7 @@ bool HalconNode::process()
             publishAggregatedOutputs();
         } else if (output.IsInitialized()) {
             auto outObj = QSharedPointer<DataObject>::create();
-            outObj->setHImage(output);
+            outObj->setImage(output);
             setOutputData(0, outObj);
         } else if (!m_outputPorts.isEmpty()) {
             setOutputData(0, QSharedPointer<DataObject>());
@@ -892,7 +888,7 @@ void HalconNode::publishAggregatedOutputs()
         outputs = m_outputData;
     }
 
-    HalconCpp::HImage image(m_outputImage);
+    ImageFrame image(m_outputImage);
     QSharedPointer<DataObject> primary;
     int primaryKey = -1;
     QVector<QPair<int, QSharedPointer<DataObject>>> extras;
@@ -901,7 +897,7 @@ void HalconNode::publishAggregatedOutputs()
         const QSharedPointer<DataObject> &obj = it.value();
         if (!obj)
             continue;
-        const HalconCpp::HImage img = obj->getHImage();
+        const ImageFrame img = obj->getImage();
         if (img.IsInitialized())
             image = img;         // 后写的（处理更深的）图像优先
         // 纯图像对象只贡献图像；带主值/测量结果的对象（含透传的聚合对象）进主结果候选
@@ -919,15 +915,11 @@ void HalconNode::publishAggregatedOutputs()
 
     auto merged = QSharedPointer<DataObject>::create();
     if (image.IsInitialized())
-        merged->setHImage(image);
+        merged->setImage(image);
 
     if (primary) {
-        // 主结果是 XLD/Region 时，图标数据在 m_hObject 而不是 m_data —— 聚合对象必须
-        // 一并带上，否则端口 0 上只有类型声明、取不到轮廓/区域：下游连线与「输入订阅」
-        // 读的都是端口 0，会拿到一个空对象。
-        const HalconCpp::HObject iconic = primary->getHObject();
-        if (iconic.IsInitialized())
-            merged->setHObject(iconic);
+        // 历史 XLD/Region 图标字段已随 HALCON 退役（ADR-20261223）；
+        // 主结果仍保留类型/主值/测量结果与具名子结果。
         // 主结果：保留原类型/原值 —— 老的 getData()/getType() 读取者行为不变
         merged->setData(primary->getData());
         merged->setType(primary->getType());
@@ -1186,7 +1178,7 @@ QWidget *HalconNode::createParamPanel()
                                     // 将枚举类型转换为整数输出
                                     VFP_DEBUG << "  Data type:" << static_cast<int>(outputData->getType());
                                     // 检查输出对象是否带图像（B1：聚合端口的主类型可能是 Measure/Number）
-                                    if (outputData->getHImage().IsInitialized()) {
+                                    if (outputData->getImage().IsInitialized()) {
                                         QString itemText = QString("%1 [%2] - %3").arg(node->name()).arg(node->moduleId()).arg(outputPort->name());
                                         inputImageCombo->addItem(itemText, QVariant::fromValue(QPair<NodeBase*, int>(node, i)));
                                         VFP_DEBUG << "  Added item:" << itemText;
@@ -1261,7 +1253,7 @@ void HalconNode::displayImage()
     // Default implementation - do nothing
     QSharedPointer<DataObject> outputData = getOutputData(0);
     if (outputData) {
-        HalconCpp::HImage image = outputData->getHImage();
+        ImageFrame image = outputData->getImage();
         if (image.IsInitialized()) {
             // 这里可以添加默认的图像显示逻辑
             VFP_DEBUG << "Displaying image from HalconNode";

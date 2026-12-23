@@ -10,7 +10,8 @@
 
   A 覆盖：模板里的每个 @TOKEN@ 都必须出现在刷新脚本的 string(REPLACE ...) 里；
   B 赋值：刷新脚本跑出来的一份，其 版本号/哈希/日期 必须分别等于
-          已知输入（常量版本号 / git rev-parse --short HEAD / 当天）——
+          已知输入（常量版本号 / git rev-parse --short HEAD / HEAD 提交日期，
+          SOURCE_DATE_EPOCH 覆盖时为该 epoch 的 UTC 日期）——
           **不能**"从 A 的产出解析值再喂给 B"，那会让 A 内部把值替错位时等价恒成立
           （2026-10-24 复审臂3：把 @PROJECT_VERSION@ 与 @VFP_GIT_HASH@ 的替换值写反，
             覆盖检查过、字节比对也过，但生产里 configure 期得到正确头、构建期覆写成错位头，
@@ -87,6 +88,26 @@ def git_short(repo):
     return p.stdout.decode("utf-8", "replace").strip() or None
 
 
+def expected_build_date(repo):
+    """与 CMake/RefreshVersionHeader 同口径：SOURCE_DATE_EPOCH 优先（UTC），否则 HEAD 提交日期。"""
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if epoch:
+        try:
+            return datetime.datetime.fromtimestamp(
+                int(epoch), datetime.timezone.utc).date().isoformat()
+        except ValueError:
+            pass
+    try:
+        p = subprocess.run([GIT_BIN, "-C", repo, "show", "-s", "--format=%cs", "HEAD"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        return None
+    if p.returncode != 0:
+        return None
+    value = p.stdout.decode("utf-8", "replace").strip()
+    return value if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) else None
+
+
 def run_cmake(args):
     return subprocess.run(["cmake"] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -112,7 +133,11 @@ def check(repo, template, refresh_script):
         finding(findings, "git_hash_unreadable",
                 "git rev-parse --short HEAD 失败：不能用 unknown 哨兵继续断言（会恒真）")
         return findings
-    expected_date = datetime.date.today().isoformat()
+    expected_date = expected_build_date(repo)
+    if not expected_date:
+        finding(findings, "git_date_unreadable",
+                "git show -s --format=%cs HEAD 失败：不能用当天日期继续断言（会掩盖不可复现）")
+        return findings
     out("[VHC] known_inputs version=%s hash=%s date=%s" % (VERSION_CONST, expected_hash, expected_date))
 
     with tempfile.TemporaryDirectory(prefix="vfp_vhc_") as tmp:
@@ -139,9 +164,8 @@ def check(repo, template, refresh_script):
         out("[VHC] generator_a version=%s hash=%s date=%s" % (v, h, d))
 
         # B 赋值断言：刷新脚本必须把"哪个值"放进"哪个字段"（防值替错位）。
-        # 三个字段各有判据：版本/哈希是硬相等，日期是"形如 YYYY-MM-DD 且接近当天"
-        # （±1 天容差只给跨零点，不给"写死某天"留口子——2026-10-24 复审臂6/臂7：
-        #   日期写死 2020-01-01、日期位塞版本号，都曾因"只 note 不判红"而整闸读绿）。
+        # 版本/哈希/日期均为硬相等：日期必须等于 HEAD 提交日期（SOURCE_DATE_EPOCH 覆盖时为其 UTC 日期），
+        # 写死某天或塞版本号都会判红（2026-10-24 复审臂6/臂7；OP-080 改可复现日期后同口径）。
         if v != VERSION_CONST:
             finding(findings, "version_misassigned",
                     "版本字段实际是 %r（应为 %r）——刷新脚本把别的值塞进了版本位" % (v, VERSION_CONST))
@@ -155,9 +179,9 @@ def check(repo, template, refresh_script):
             finding(findings, "date_malformed",
                     "日期字段实际是 %r，不是 YYYY-MM-DD——刷新脚本把别的值塞进了日期位" % d)
         else:
-            if abs((parsed_date - datetime.date.today()).days) > 1:
+            if parsed_date.isoformat() != expected_date:
                 finding(findings, "date_misassigned",
-                        "日期字段实际是 %s，应接近当天 %s（±1 天仅容跨零点）" % (d, expected_date))
+                        "日期字段实际是 %s，应为可复现构建日期 %s" % (d, expected_date))
 
         # C 等价：B 用同一组已知输入（日期取 A 的，避免跨零点误红）
         script_b = os.path.join(tmp, "b.cmake")

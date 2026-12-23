@@ -40,13 +40,13 @@ void OpencvPixelStatsNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("minGray")] = 0.0;
         m_params[QStringLiteral("maxGray")] = 0.0;
         m_params[QStringLiteral("meanGray")] = 0.0;
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("灰度统计：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::himageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("灰度统计：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

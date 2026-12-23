@@ -28,7 +28,7 @@ public:
 
     using HalconNode::executePreview;
 
-    void setMemberOutputImageForTest(const HObject &image)
+    void setMemberOutputImageForTest(const ImageFrame &image)
     {
         m_outputImage = image;
     }
@@ -140,7 +140,7 @@ void NodeRunContextTest::testPreviewSkipsWhileNodeExecutionIsActive()
     node.setAutoPreviewEnabled(true);
     const cv::Mat image(32, 32, CV_8UC1, cv::Scalar(96));
     auto input = QSharedPointer<DataObject>::create();
-    input->setHImage(OpencvUtil::matToHimage(image));
+    input->setImage(OpencvUtil::matToImage(image));
     node.setInputData(0, input);
 
     std::thread worker([&] { node.execute(); });
@@ -205,17 +205,17 @@ void NodeRunContextTest::testImageGettersUseSnapshotsWhileExecutionIsBusy()
     PreviewGateNode node;
     node.init();
     const cv::Mat inputMat(24, 32, CV_8UC1, cv::Scalar(70));
-    const HImage inputImage = OpencvUtil::matToHimage(inputMat);
+    const ImageFrame inputImage = OpencvUtil::matToImage(inputMat);
     node.setInputImage(inputImage);
 
     auto inputData = QSharedPointer<DataObject>::create();
-    inputData->setHImage(inputImage);
+    inputData->setImage(inputImage);
     node.setInputData(0, inputData);
 
     const cv::Mat outputMat(12, 16, CV_8UC1, cv::Scalar(190));
-    const HImage outputImage = OpencvUtil::matToHimage(outputMat);
+    const ImageFrame outputImage = OpencvUtil::matToImage(outputMat);
     auto outputData = QSharedPointer<DataObject>::create();
-    outputData->setHImage(outputImage);
+    outputData->setImage(outputImage);
     node.setOutputData(0, outputData);
     node.setMemberOutputImageForTest(outputImage);
 
@@ -229,8 +229,8 @@ void NodeRunContextTest::testImageGettersUseSnapshotsWhileExecutionIsBusy()
     // 模拟旧 worker 正在执行：getter 不得阻塞等待执行锁，也不得读取未保护成员。
     QElapsedTimer timer;
     timer.start();
-    const HObject busyInput = node.getInputImage();
-    const HObject busyOutput = node.getOutputImage();
+    const ImageFrame busyInput = node.getInputImage();
+    const ImageFrame busyOutput = node.getOutputImage();
     QVERIFY(timer.elapsed() < 1000);
     QVERIFY(busyInput.IsInitialized());
     QVERIFY(busyOutput.IsInitialized());
@@ -238,8 +238,8 @@ void NodeRunContextTest::testImageGettersUseSnapshotsWhileExecutionIsBusy()
     node.endExecutionActivity();
     node.executionMutex().unlock();
 
-    const cv::Mat inputSnapshot = OpencvUtil::himageToMat(HImage(busyInput));
-    const cv::Mat outputSnapshot = OpencvUtil::himageToMat(HImage(busyOutput));
+    const cv::Mat inputSnapshot = OpencvUtil::imageToMat(ImageFrame(busyInput));
+    const cv::Mat outputSnapshot = OpencvUtil::imageToMat(ImageFrame(busyOutput));
     QCOMPARE(inputSnapshot.size(), inputMat.size());
     QCOMPARE(outputSnapshot.size(), outputMat.size());
     QCOMPARE(inputSnapshot.at<uchar>(0, 0), 70);
@@ -257,8 +257,8 @@ void NodeRunContextTest::testImageGettersUseSnapshotsWhileExecutionIsBusy()
     });
     std::thread reader([&] {
         while (!stop.load(std::memory_order_acquire)) {
-            const HObject input = node.getInputImage();
-            const HObject output = node.getOutputImage();
+            const ImageFrame input = node.getInputImage();
+            const ImageFrame output = node.getOutputImage();
             if (!input.IsInitialized() || !output.IsInitialized())
                 ++readFailures;
         }

@@ -20,44 +20,6 @@
 
 namespace {
 
-/// HImage → QImage（仅 byte 单/三通道；与 OutputDataViewer::displayImageData 同一取指针口径）。
-/// 用于模块参数面板内的掩膜缩略图：HALCON 指针指向内部缓冲，必须 .copy() 后才能交给 UI。
-static QImage hImageToPreview(const HalconCpp::HImage &image)
-{
-    QImage preview;
-    try {
-        if (!image.IsInitialized()) return preview;
-        if (image.CountChannels().I() == 1) {
-            HalconCpp::HTuple ptr, type, w, h;
-            HalconCpp::GetImagePointer1(image, &ptr, &type, &w, &h);
-            if (QString::fromLatin1(type.S().Text()) == QLatin1String("byte") && w.I() > 0 && h.I() > 0) {
-                preview = QImage(reinterpret_cast<const uchar *>(ptr.L()), w.I(), h.I(),
-                                 w.I(), QImage::Format_Grayscale8).copy();
-            }
-        } else if (image.CountChannels().I() == 3) {
-            HalconCpp::HTuple pr, pg, pb, type, w, h;
-            HalconCpp::GetImagePointer3(image, &pr, &pg, &pb, &type, &w, &h);
-            if (QString::fromLatin1(type.S().Text()) == QLatin1String("byte") && w.I() > 0 && h.I() > 0) {
-                const int iw = w.I(), ih = h.I();
-                preview = QImage(iw, ih, QImage::Format_RGB888);
-                const uchar *r = reinterpret_cast<const uchar *>(pr.L());
-                const uchar *g = reinterpret_cast<const uchar *>(pg.L());
-                const uchar *b = reinterpret_cast<const uchar *>(pb.L());
-                for (int y = 0; y < ih; ++y) {
-                    uchar *out = preview.scanLine(y);
-                    for (int x = 0; x < iw; ++x) {
-                        out[x * 3 + 0] = r[y * iw + x];
-                        out[x * 3 + 1] = g[y * iw + x];
-                        out[x * 3 + 2] = b[y * iw + x];
-                    }
-                }
-            }
-        }
-    } catch (const HalconCpp::HException &) {
-    }
-    return preview;
-}
-
 /// 把"网络输入空间"的掩膜逆映射回原图尺寸。
 /// keepRatio（letterbox）时必须**先裁掉灰边**再缩放：预处理把原图按 s = min(W/w, H/h) 缩放后
 /// 居中贴在 (W-nw)/2, (H-nh)/2，此处严格按同一公式反算，否则掩膜会整体错位。
@@ -495,7 +457,7 @@ void DnnSegmentNode::run(bool /*autoSwitch*/)
             fail(QStringLiteral("请设置 ONNX 模型路径"));
             return;
         }
-        HImage input(m_inputImage);
+        const ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             // 无输入图像：不算失败（上游未产出图像），只清输出，与 DnnDetectNode 同口径
             m_outputImage.Clear();
@@ -510,7 +472,7 @@ void DnnSegmentNode::run(bool /*autoSwitch*/)
             return;
         }
 
-        cv::Mat img = OpencvUtil::himageToMat(input);
+        cv::Mat img = OpencvUtil::imageToMat(input);
         if (img.empty()) {
             fail(QStringLiteral("输入图像读取失败"));
             return;
@@ -706,11 +668,11 @@ void DnnSegmentNode::run(bool /*autoSwitch*/)
             cv::drawContours(vis, contours, -1, cv::Scalar(0, 220, 0), 2);
         }
         auto visObj = QSharedPointer<DataObject>::create();
-        visObj->setHImage(OpencvUtil::matToHimage(vis));
+        visObj->setImage(OpencvUtil::matToImage(vis));
         setOutputData(4, visObj);
 
         // 端口 0（基类输出图）：掩膜图像
-        m_outputImage = OpencvUtil::matToHimage(maskOrig);
+        m_outputImage = OpencvUtil::matToImage(maskOrig);
 
         m_params[QStringLiteral("segmentCount")] = outCount;
         m_params[QStringLiteral("maskArea")] = maskArea;
@@ -751,12 +713,12 @@ void DnnSegmentNode::updateParamPanel(QWidget *panel)
     try {
         auto overlay = getOutputData(4);
         if (overlay)
-            img = hImageToPreview(overlay->getHImage());
+            img = OpencvUtil::imageToQImage(overlay->getImage());
         if (img.isNull()) {
-            HalconCpp::HImage mask(getOutputImage());
-            img = hImageToPreview(mask);
+            ImageFrame mask(getOutputImage());
+            img = OpencvUtil::imageToQImage(mask);
         }
-    } catch (const HalconCpp::HException &) {
+    } catch (const std::exception &) {
     }
     if (img.isNull()) {
         preview->setText(QStringLiteral("运行节点后显示分割预览"));

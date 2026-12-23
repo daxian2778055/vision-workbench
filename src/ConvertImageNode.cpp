@@ -4,8 +4,6 @@
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
 
-using namespace HalconCpp;
-
 ConvertImageNode::ConvertImageNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("类型转换"));
@@ -36,7 +34,7 @@ void ConvertImageNode::run(bool)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
+        cv::Mat src = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("类型转换：输入图像无法转换为 OpenCV 矩阵");
@@ -56,7 +54,7 @@ void ConvertImageNode::run(bool)
         }
         cv::Mat conv;
         src.convertTo(conv, dtype);
-        m_outputImage = OpencvUtil::matToHimage(conv);
+        m_outputImage = OpencvUtil::matToImage(conv);
         m_params[QStringLiteral("moduleStatus")] = true;
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =

@@ -8,8 +8,6 @@
 #include <QSignalBlocker>
 #include <cmath>
 
-using namespace HalconCpp;
-
 DistanceNode::DistanceNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("\u8DDD\u79BB"));
@@ -49,7 +47,7 @@ void DistanceNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("moduleStatus")] = false;
             return;
         }
-        cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
+        cv::Mat src = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "距离节点：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

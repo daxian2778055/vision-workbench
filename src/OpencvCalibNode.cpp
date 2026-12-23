@@ -103,7 +103,7 @@ void OpencvCalibNode::run(bool /*autoSwitch*/)
     clearAllOutputData();
     try {
         clearReadings();
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             const QString why = QStringLiteral("相机标定：缺少输入图像");
             m_params[QStringLiteral("calibNote")] = why;
@@ -111,7 +111,7 @@ void OpencvCalibNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::himageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMat(input);
         if (gray.empty()) {
             // X3：与其余失败路径同口径——判红必须留下可读原因，不能只写一个 false
             m_params[QStringLiteral("calibNote")] =

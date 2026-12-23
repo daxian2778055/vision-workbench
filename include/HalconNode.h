@@ -3,16 +3,14 @@
 #include <QMutex>
 #include <QMutexLocker>
 
-// HImage 图容器基类；日常算法由派生类用 OpenCV 实现，HALCON 算法仅 DeepOCR。见 VisionIntegrationPolicy.h
+// 历史命名的图容器基类（ADR-20261223 后纯 ImageFrame/OpenCV，不依赖 HALCON 运行库）。见 VisionIntegrationPolicy.h
 #include "VisionIntegrationPolicy.h"
 #include "NodeBase.h"
 #include "ParamSpec.h"
 #include "HalconWindow.h"
+#include "ImageFrame.h"
 #include <QImage>
-#include <halconcpp/HalconCpp.h>
 #include "ThreadSafeParams.h"
-
-using namespace HalconCpp;
 
 class QFormLayout;
 class QLineEdit;
@@ -88,9 +86,9 @@ public:
     int restoreDefaultParams();
     virtual void displayImage() override;
 
-    HObject getInputImage() const;
-    void setInputImage(const HObject &image);
-    HObject getOutputImage() const;
+    ImageFrame getInputImage() const;
+    void setInputImage(const ImageFrame &image);
+    ImageFrame getOutputImage() const;
 
     // ---- 声明式参数系统 ----
     /// 注册单个参数描述（默认值会自动写入 m_params）
@@ -164,8 +162,8 @@ protected:
     /// **不吃图像**——把图像连线接到 Number/String 端口上不算有效输入。
     bool inputDataPresent(int portIndex) const;
 
-    HObject m_inputImage;
-    HObject m_outputImage;
+    ImageFrame m_inputImage;
+    ImageFrame m_outputImage;
     /// B1：本算子声明过的逻辑输出（第 2..N 个），只保留名称/类型，不再造 Port
     QVector<QPair<QString, PortDataType>> m_logicalOutputs;
     /// 主端口在子类 init() 里声明的类型（Image=承诺吐图；Number/Measure=只出数据）

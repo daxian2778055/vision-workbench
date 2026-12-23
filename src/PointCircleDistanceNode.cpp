@@ -4,8 +4,6 @@
 #include "Port.h"
 #include <cmath>
 
-using namespace HalconCpp;
-
 PointCircleDistanceNode::PointCircleDistanceNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("点圆距离"));

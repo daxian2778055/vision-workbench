@@ -1675,11 +1675,10 @@ void MainWindowPlanUiTest::queuedImageSignalsAfterNodeDestructionCannotTouchNode
     const quint64 generation = executor->executionGeneration();
     QVERIFY(generation > 0);
 
-    HalconCpp::HImage validImage;
-    HalconCpp::GenImageConst(&validImage, "byte", 80, 24);
+    const ImageFrame validImage(cv::Mat(24, 80, CV_8UC1, cv::Scalar(0)));
     QVERIFY(QMetaObject::invokeMethod(
         executor, "imageReady", Qt::QueuedConnection,
-        Q_ARG(QPointer<NodeBase>, liveGuard), Q_ARG(HalconCpp::HImage, validImage),
+        Q_ARG(QPointer<NodeBase>, liveGuard), Q_ARG(ImageFrame, validImage),
         Q_ARG(quint64, generation)));
     QCoreApplication::processEvents();
     QTRY_VERIFY_WITH_TIMEOUT(m_window->m_imageView
@@ -1689,12 +1688,11 @@ void MainWindowPlanUiTest::queuedImageSignalsAfterNodeDestructionCannotTouchNode
     // QPointer 在信号派发时应为空，且节点已不属于执行器场景。连接必须先验活，
     // 不能进入 fullName()/叠加图元/运行界面广播等解引用路径。
     const quint64 staleDropsBefore = m_window->staleImageDroppedForDiagnostics();
-    HalconCpp::HImage lateImage;
-    HalconCpp::GenImageConst(&lateImage, "byte", 200, 24);
+    const ImageFrame lateImage(cv::Mat(24, 200, CV_8UC1, cv::Scalar(0)));
     for (const char *signal : {"imageReady", "imageAvailable"}) {
         QVERIFY(QMetaObject::invokeMethod(
             executor, signal, Qt::QueuedConnection,
-            Q_ARG(QPointer<NodeBase>, removedGuard), Q_ARG(HalconCpp::HImage, lateImage),
+            Q_ARG(QPointer<NodeBase>, removedGuard), Q_ARG(ImageFrame, lateImage),
             Q_ARG(quint64, generation)));
     }
     scene->removeNode(removedNode);
@@ -1707,7 +1705,7 @@ void MainWindowPlanUiTest::queuedImageSignalsAfterNodeDestructionCannotTouchNode
     for (const char *signal : {"imageReady", "imageAvailable"}) {
         QVERIFY(QMetaObject::invokeMethod(
             executor, signal, Qt::QueuedConnection,
-            Q_ARG(QPointer<NodeBase>, retiredGuard), Q_ARG(HalconCpp::HImage, lateImage),
+            Q_ARG(QPointer<NodeBase>, retiredGuard), Q_ARG(ImageFrame, lateImage),
             Q_ARG(quint64, generation)));
     }
     scene->removeNode(retiredNode);
@@ -1812,12 +1810,11 @@ void MainWindowPlanUiTest::concurrentOutOfOrderImageGenerationsAreFiltered()
                 const quint64 generation = (frame % 3 == 0)
                     ? staleGeneration : currentGeneration;
                 const int width = generation == currentGeneration ? 120 : 60;
-                HalconCpp::HImage image;
-                HalconCpp::GenImageConst(&image, "byte", width, 24);
+                const ImageFrame image(cv::Mat(24, width, CV_8UC1, cv::Scalar(0)));
                 if (!QMetaObject::invokeMethod(
                         executor, "imageReady", Qt::QueuedConnection,
                         Q_ARG(QPointer<NodeBase>, QPointer<NodeBase>(node)),
-                        Q_ARG(HalconCpp::HImage, image),
+                        Q_ARG(ImageFrame, image),
                         Q_ARG(quint64, generation))) {
                     invokeFailures.fetch_add(1, std::memory_order_relaxed);
                 }

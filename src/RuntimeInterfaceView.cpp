@@ -425,7 +425,7 @@ void RuntimeInterfaceView::broadcastNodePortMap(const QString &nodeFullName,
 }
 
 void RuntimeInterfaceView::broadcastImage(const QString &nodeFullName,
-                                          const HalconCpp::HImage &image)
+                                          const ImageFrame &image)
 {
     for (RuntimeInterfaceView *v : liveViews())
         if (v) v->pushImage(nodeFullName, image);
@@ -1779,7 +1779,7 @@ void RuntimeInterfaceView::commitTableRows()
     }
 }
 
-void RuntimeInterfaceView::pushImage(const QString &nodeFullName, const HalconCpp::HImage &image)
+void RuntimeInterfaceView::pushImage(const QString &nodeFullName, const ImageFrame &image)
 {
     if (!image.IsInitialized()) return;
     const auto it = m_nodeImageMap.constFind(nodeFullName);

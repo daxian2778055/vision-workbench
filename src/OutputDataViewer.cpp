@@ -1,4 +1,5 @@
 #include "OutputDataViewer.h"
+#include "OpencvUtil.h"
 #include "NodeBase.h"
 #include "Port.h"
 #include "DataObject.h"
@@ -11,7 +12,6 @@
 #include <QMessageBox>
 #include <QImage>
 #include <QPixmap>
-#include <HalconCpp.h>
 
 OutputDataViewer::OutputDataViewer(QWidget *parent)
     : QWidget(parent)
@@ -170,7 +170,7 @@ void OutputDataViewer::updatePortData(int portIndex, QSharedPointer<DataObject> 
     }
 
     // 带图像就先显示图像（B1：主类型可能是 Measure/Number，图像在同一对象里）
-    if (data->getHImage().IsInitialized()) {
+    if (data->getImage().IsInitialized()) {
         // 图像之外的主结果也报一行，否则唯一端口只剩画面、分数/计数看不见
         QStringList parts;
         const QString name = data->primaryName();
@@ -196,8 +196,12 @@ void OutputDataViewer::updatePortData(int portIndex, QSharedPointer<DataObject> 
         displayImageData(portIndex, data);
         break;
     case DataObject::DataType::Region:
-        displayRegionData(portIndex, data);
+    {
+        auto *label = new QLabel(QStringLiteral("区域数据已随旧 HALCON 链路退役（无预览）"));
+        label->setStyleSheet(QStringLiteral("color: #888;"));
+        portWidget->layout()->addWidget(label);
         break;
+    }
     case DataObject::DataType::Number:
         displayNumberData(portIndex, data);
         break;
@@ -224,7 +228,7 @@ void OutputDataViewer::displayImageData(int portIndex, QSharedPointer<DataObject
     if (!layout) return;
 
     try {
-        HalconCpp::HImage image = data->getHImage();
+        const ImageFrame image = data->getImage();
         if (!image.IsInitialized()) {
             auto *noImageLabel = new QLabel(QStringLiteral("图像未初始化"));
             noImageLabel->setAlignment(Qt::AlignCenter);
@@ -232,55 +236,15 @@ void OutputDataViewer::displayImageData(int portIndex, QSharedPointer<DataObject
             return;
         }
 
-        // 获取图像信息
-        HalconCpp::HTuple width, height;
-        image.GetImageSize(&width, &height);
-        HalconCpp::HTuple channels = image.CountChannels();
-
-        // 图像信息
         auto *infoLabel = new QLabel(
             QStringLiteral("尺寸: %1 x %2\n通道: %3")
-                .arg(width.I())
-                .arg(height.I())
-                .arg(channels.I()));
+                .arg(image.Width())
+                .arg(image.Height())
+                .arg(image.CountChannels()));
         infoLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #666;"));
         layout->addWidget(infoLabel);
 
-        QImage preview;
-        try {
-            HalconCpp::HTuple pointer, type, wPtr, hPtr;
-            if (channels.I() == 1) {
-                HalconCpp::GetImagePointer1(image, &pointer, &type, &wPtr, &hPtr);
-                if (QString::fromLatin1(type.S().Text()) == QLatin1String("byte")) {
-                    preview = QImage(reinterpret_cast<uchar *>(pointer.L()),
-                                     wPtr.I(), hPtr.I(), wPtr.I(), QImage::Format_Grayscale8).copy();
-                }
-            } else if (channels.I() == 3) {
-                HalconCpp::HTuple pr, pg, pb, type3, w3, h3;
-                HalconCpp::GetImagePointer3(image, &pr, &pg, &pb, &type3, &w3, &h3);
-                if (QString::fromLatin1(type3.S().Text()) == QLatin1String("byte")) {
-                    const int w = w3.I();
-                    const int h = h3.I();
-                    preview = QImage(w, h, QImage::Format_RGB888);
-                    const uchar *r = reinterpret_cast<const uchar *>(pr.L());
-                    const uchar *g = reinterpret_cast<const uchar *>(pg.L());
-                    const uchar *b = reinterpret_cast<const uchar *>(pb.L());
-                    for (int y = 0; y < h; ++y) {
-                        uchar *out = preview.scanLine(y);
-                        const uchar *rr = r + y * w;
-                        const uchar *gg = g + y * w;
-                        const uchar *bb = b + y * w;
-                        for (int x = 0; x < w; ++x) {
-                            out[x * 3 + 0] = rr[x];
-                            out[x * 3 + 1] = gg[x];
-                            out[x * 3 + 2] = bb[x];
-                        }
-                    }
-                }
-            }
-        } catch (const HalconCpp::HException &) {
-        }
-
+        const QImage preview = OpencvUtil::imageToQImage(image);
         auto *imageLabel = new QLabel;
         imageLabel->setAlignment(Qt::AlignCenter);
         imageLabel->setMinimumSize(200, 150);
@@ -293,69 +257,15 @@ void OutputDataViewer::displayImageData(int portIndex, QSharedPointer<DataObject
         }
         layout->addWidget(imageLabel);
 
-        // 放大按钮
         auto *zoomBtn = new QPushButton(QStringLiteral("放大查看"));
         zoomBtn->setFixedWidth(80);
         connect(zoomBtn, &QPushButton::clicked, this, [this, portIndex]() {
             emit imageClicked(m_currentNode, portIndex);
         });
         layout->addWidget(zoomBtn);
-
-    } catch (const HalconCpp::HException &e) {
+    } catch (const std::exception &e) {
         auto *errorLabel = new QLabel(
-            QStringLiteral("图像读取错误: %1").arg(QString::fromStdString(e.ErrorMessage().Text())));
-        errorLabel->setStyleSheet(QStringLiteral("color: red;"));
-        layout->addWidget(errorLabel);
-    }
-}
-
-void OutputDataViewer::displayRegionData(int portIndex, QSharedPointer<DataObject> data)
-{
-    if (!data || !m_portWidgets.contains(portIndex)) return;
-
-    QWidget *portWidget = m_portWidgets[portIndex];
-    QLayout *layout = portWidget->layout();
-    if (!layout) return;
-
-    try {
-        HalconCpp::HRegion region = data->getHRegion();
-        if (!region.IsInitialized()) {
-            auto *noRegionLabel = new QLabel(QStringLiteral("区域未初始化"));
-            noRegionLabel->setAlignment(Qt::AlignCenter);
-            layout->addWidget(noRegionLabel);
-            return;
-        }
-
-        // 获取区域信息
-        HalconCpp::HTuple area, row, column;
-        HalconCpp::AreaCenter(region, &area, &row, &column);
-
-        HalconCpp::HTuple row1, col1, row2, col2;
-        HalconCpp::SmallestRectangle1(region, &row1, &col1, &row2, &col2);
-
-        // 区域信息
-        auto *infoLabel = new QLabel(
-            QStringLiteral("面积: %1, 中心: (%2, %3)\n外接矩形: (%4, %5) - (%6, %7)")
-                .arg(area.I())
-                .arg(row.D(), 0, 'f', 1)
-                .arg(column.D(), 0, 'f', 1)
-                .arg(row1.D(), 0, 'f', 1)
-                .arg(col1.D(), 0, 'f', 1)
-                .arg(row2.D(), 0, 'f', 1)
-                .arg(col2.D(), 0, 'f', 1));
-        infoLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #666;"));
-        layout->addWidget(infoLabel);
-
-        // TODO: 区域可视化显示
-        auto *regionLabel = new QLabel(QStringLiteral("区域可视化\n(待实现)"));
-        regionLabel->setAlignment(Qt::AlignCenter);
-        regionLabel->setMinimumSize(200, 150);
-        regionLabel->setStyleSheet(QStringLiteral("border: 1px solid #ccc; background-color: #f0f0f0;"));
-        layout->addWidget(regionLabel);
-
-    } catch (const HalconCpp::HException &e) {
-        auto *errorLabel = new QLabel(
-            QStringLiteral("区域读取错误: %1").arg(QString::fromStdString(e.ErrorMessage().Text())));
+            QStringLiteral("图像读取错误: %1").arg(QString::fromUtf8(e.what())));
         errorLabel->setStyleSheet(QStringLiteral("color: red;"));
         layout->addWidget(errorLabel);
     }

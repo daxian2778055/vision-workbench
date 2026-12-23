@@ -2,7 +2,7 @@
 #include "Port.h"
 #include "DataObject.h"
 #include "AppLog.h"
-#include <halconcpp/HalconCpp.h>
+#include <opencv2/core.hpp>
 #include <QWidget>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -11,7 +11,6 @@
 #include <QJsonObject>
 #include <QSignalBlocker>
 
-using namespace HalconCpp;
 
 ChannelMergeNode::ChannelMergeNode(QObject *parent)
     : HalconNode(parent)
@@ -43,64 +42,73 @@ bool ChannelMergeNode::process()
     // 避免本轮失败（不足 2 通道等）时下游仍读到上一轮合并图。
     m_outputImage.Clear();
     clearAllOutputData();
+    invalidateRoundReasonFields();
+    const auto fail = [this](const QString &why) {
+        m_params[QStringLiteral("lastError")] = why;
+        m_params[QStringLiteral("moduleStatus")] = false;
+        return false;
+    };
     try {
-        // 收集有效输入通道
-        QVector<HImage> channels;
+        QVector<ImageFrame> channels;
         for (int i = 0; i < kMaxChannels; ++i) {
             if (m_inputData.contains(i) && m_inputData[i]) {
-                HImage img = m_inputData[i]->getHImage();
-                if (img.IsInitialized()) {
+                const ImageFrame img = m_inputData[i]->getImage();
+                if (img.IsInitialized())
                     channels.append(img);
-                }
             }
         }
-
         if (channels.size() < 2) {
             VFP_DEBUG << "ChannelMergeNode: need at least 2 channels, got" << channels.size();
-            m_params["lastError"] = QStringLiteral("通道合并失败：至少需要 2 个通道，实际 %1").arg(channels.size());
+            const QString why =
+                QStringLiteral("通道合并失败：至少需要 2 个通道，实际 %1").arg(channels.size());
+            m_params[QStringLiteral("lastError")] = why;
+            m_params[QStringLiteral("moduleStatus")] = false;
+            return false;
+        }
+        if (channels.size() > kMaxChannels) {
+            const QString why =
+                QStringLiteral("通道合并失败：通道数 %1 超出支持范围").arg(channels.size());
+            m_params[QStringLiteral("lastError")] = why;
+            m_params[QStringLiteral("moduleStatus")] = false;
             return false;
         }
 
-        // HALCON 24.11：ComposeN 是 HImage 成员函数，`this` 即第 1 通道
-        HImage merged;
-        switch (channels.size()) {
-        case 2:
-            merged = channels[0].Compose2(channels[1]);
-            break;
-        case 3:
-            merged = channels[0].Compose3(channels[1], channels[2]);
-            break;
-        case 4:
-            merged = channels[0].Compose4(channels[1], channels[2], channels[3]);
-            break;
-        default:
-            m_params["lastError"] = QStringLiteral("通道合并失败：通道数 %1 超出支持范围").arg(channels.size());
-            return false;
+        const cv::Mat &first = channels[0].mat();
+        for (const ImageFrame &frame : channels) {
+            const cv::Mat &m = frame.mat();
+            if (m.size() != first.size() || m.depth() != first.depth() || m.channels() != 1) {
+                return fail(QStringLiteral("通道合并失败：输入通道必须同尺寸、同深度且为单通道"));
+            }
         }
+        // 内部 BGR 约定：3 通道输入按 R/G/B 顺序还原为 BGR；2/4 通道按输入顺序。
+        std::vector<cv::Mat> planes;
+        planes.reserve(static_cast<size_t>(channels.size()));
+        if (channels.size() == 3) {
+            planes.push_back(channels[2].mat());
+            planes.push_back(channels[1].mat());
+            planes.push_back(channels[0].mat());
+        } else {
+            for (const ImageFrame &frame : channels)
+                planes.push_back(frame.mat());
+        }
+        cv::Mat merged;
+        cv::merge(planes, merged);
+        if (merged.empty())
+            return fail(QStringLiteral("通道合并失败：输出图像为空"));
 
-        auto outObj = QSharedPointer<DataObject>(new DataObject());
-        outObj->setHImage(merged);
+        const ImageFrame outFrame(merged);
+        auto outObj = QSharedPointer<DataObject>::create();
+        outObj->setImage(outFrame);
         m_outputData[0] = outObj;
-        m_outputImage = (HObject)merged;
+        m_outputImage = outFrame;
 
-        m_params["moduleStatus"] = true;
+        m_params[QStringLiteral("moduleStatus")] = true;
         return true;
-    } catch (HOperatorException &e) {
-        VFP_DEBUG << "ChannelMergeNode HALCON error:" << e.ErrorMessage().Text();
-        m_params["moduleStatus"] = false;
-        m_params["lastError"] = QStringLiteral("通道合并失败：%1")
-                                    .arg(QString::fromStdString(e.ErrorMessage().Text()));
-        return false;
-    } catch (std::exception &e) {
+    } catch (const std::exception &e) {
         VFP_DEBUG << "ChannelMergeNode error:" << e.what();
-        m_params["moduleStatus"] = false;
-        m_params["lastError"] = QStringLiteral("通道合并失败：%1")
-                                    .arg(QString::fromUtf8(e.what()));
-        return false;
+        return fail(QStringLiteral("通道合并失败：%1").arg(QString::fromUtf8(e.what())));
     } catch (...) {
-        m_params["moduleStatus"] = false;
-        m_params["lastError"] = QStringLiteral("通道合并失败：未知异常");
-        return false;
+        return fail(QStringLiteral("通道合并失败：未知异常"));
     }
 }
 

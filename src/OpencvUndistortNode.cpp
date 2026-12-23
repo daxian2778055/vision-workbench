@@ -158,7 +158,7 @@ void OpencvUndistortNode::run(bool)
             return;
         }
 
-        const cv::Mat src = OpencvUtil::himageToMat(m_inputImage);
+        const cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
         if (src.empty()) {
             fail(QStringLiteral("输入图像为空矩阵"));
             return;
@@ -180,12 +180,12 @@ void OpencvUndistortNode::run(bool)
         cv::initUndistortRectifyMap(K, D, cv::Mat(), K, src.size(), CV_32FC1, map1, map2);
         cv::remap(src, dst, map1, map2, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
 
-        const HImage out = OpencvUtil::matToHimage(dst);
+        const ImageFrame out = OpencvUtil::matToImage(dst);
         if (!out.IsInitialized()) {
             fail(QStringLiteral("去畸变结果无法转为图像"));
             return;
         }
-        m_outputImage = (HObject)out;
+        m_outputImage = out;
 
         auto strObj = QSharedPointer<DataObject>::create();
         strObj->setType(DataObject::DataType::String);
@@ -204,15 +204,6 @@ void OpencvUndistortNode::run(bool)
         setOutputData(1, QSharedPointer<DataObject>());
         m_params[QStringLiteral("calibNote")] = QStringLiteral("畸变校正失败(cv::Exception): %1")
                                                      .arg(QString::fromUtf8(e.what()));
-        m_params["moduleStatus"] = false;
-    } catch (const HException &e) {
-        // HALCON 异常没有 what()，用 ErrorMessage().Text()（2026-10-26）
-        m_params[QStringLiteral("lastError")] =
-            QString::fromUtf8(e.ErrorMessage().Text());
-        m_outputImage.Clear();
-        setOutputData(1, QSharedPointer<DataObject>());
-        m_params[QStringLiteral("calibNote")] = QStringLiteral("畸变校正失败(HException): %1")
-                                                     .arg(QString::fromUtf8(e.ErrorMessage().Text()));
         m_params["moduleStatus"] = false;
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =

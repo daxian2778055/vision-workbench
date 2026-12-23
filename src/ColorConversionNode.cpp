@@ -6,6 +6,7 @@
 #include "FlowScene.h"
 #include "OpencvUtil.h"
 #include <opencv2/imgproc.hpp>
+#include "ImageFrame.h"
 #include <QDebug>
 #include <QVBoxLayout>
 #include <QLabel>
@@ -16,7 +17,6 @@
 #include <QSignalBlocker>
 #include "AppLog.h"
 
-using namespace HalconCpp;
 
 ColorConversionNode::ColorConversionNode(QObject *parent)
     : HalconNode(parent)
@@ -57,208 +57,99 @@ bool ColorConversionNode::process()
     // 避免本轮失败（空输入/非法通道等）时下游仍读到上一轮图像。
     m_outputImage.Clear();
     clearAllOutputData();
+    const auto fail = [this](const QString &why) {
+        m_params[QStringLiteral("lastError")] = why;
+        m_params[QStringLiteral("moduleStatus")] = false;
+        return false;
+    };
     try {
-        // Y2：所有早退出口统一写 lastError——process() 返回 false 时基类只写 moduleStatus，
-        // 原因栏会空白（结果表对空原因直接跳过，现场无从判断）。
-        const auto fail = [this](const QString &why) {
-            m_params[QStringLiteral("lastError")] = why;
-            m_params["moduleStatus"] = false;
-            return false;
-        };
-        // 检查输入数据
-        VFP_DEBUG << "ColorConversionNode::process() called";
-        
-        // 尝试从参数中获取输入图像来源
-        HImage inputImage;
-        bool inputImageValid = false;
-        
-        // 首先检查是否有用户选择的输入图像来源
-        if (m_params.contains("inputImageSource")) {
-            QVariant sourceData = m_params["inputImageSource"];
-            if (sourceData.canConvert<QPair<NodeBase*, int>>()) {
-                QPair<NodeBase*, int> pair = sourceData.value<QPair<NodeBase*, int>>();
-                NodeBase *sourceNode = pair.first;
-                int portIndex = pair.second;
-                
-                VFP_DEBUG << "Using user selected input image source:" << sourceNode->name() << "port" << portIndex;
-                
-                QSharedPointer<DataObject> inputData = sourceNode->getOutputData(portIndex);
-                if (inputData) {
-                    inputImage = inputData->getHImage();
-                    inputImageValid = inputImage.IsInitialized();
-                    VFP_DEBUG << "Input image from user selection initialized:" << inputImageValid;
-                    if (inputImageValid) {
-                        HTuple width, height;
-                        GetImageSize(inputImage, &width, &height);
-                        VFP_DEBUG << "Input image size:" << width.I() << "x" << height.I();
-                        HTuple channels;
-                        CountChannels(inputImage, &channels);
-                        VFP_DEBUG << "Input image channels:" << channels.I();
-                    }
+        // 输入来源：优先参数里用户指定的节点输出（兼容旧面板），否则端口 0。
+        ImageFrame inputImage;
+        if (m_params.contains(QStringLiteral("inputImageSource"))) {
+            const QVariant sourceData = m_params[QStringLiteral("inputImageSource")];
+            if (sourceData.canConvert<QPair<NodeBase *, int>>()) {
+                const auto pair = sourceData.value<QPair<NodeBase *, int>>();
+                if (pair.first && pair.second >= 0) {
+                    if (const QSharedPointer<DataObject> data = pair.first->getOutputData(pair.second))
+                        inputImage = data->getImage();
                 }
             }
         }
-        
-        // 如果用户没有选择输入图像来源，使用默认的输入端口
-        if (!inputImageValid) {
-            VFP_DEBUG << "Using input port 0";
-            VFP_DEBUG << "Input data size:" << m_inputData.size();
-            VFP_DEBUG << "Input data contains 0:" << m_inputData.contains(0);
-            if (m_inputData.contains(0)) {
-                VFP_DEBUG << "Input data[0] is null:" << (m_inputData[0] == nullptr);
-            }
-            
-            if (!m_inputData.contains(0) || !m_inputData[0]) {
-                VFP_DEBUG << "No input image provided";
+        if (!inputImage.IsInitialized()) {
+            if (!m_inputData.contains(0) || !m_inputData[0])
                 return fail(QStringLiteral("颜色转换：未提供输入图像"));
-            }
-
-            // 获取输入图像
-            QSharedPointer<DataObject> inputData = m_inputData[0];
-            inputImage = inputData->getHImage();
-            inputImageValid = inputImage.IsInitialized();
-            VFP_DEBUG << "Input image from port initialized:" << inputImageValid;
-            if (inputImageValid) {
-                HTuple width, height;
-                GetImageSize(inputImage, &width, &height);
-                VFP_DEBUG << "Input image size:" << width.I() << "x" << height.I();
-                HTuple channels;
-                CountChannels(inputImage, &channels);
-                VFP_DEBUG << "Input image channels:" << channels.I();
-            }
+            inputImage = m_inputData[0]->getImage();
         }
-        
-        if (!inputImageValid) {
-            VFP_DEBUG << "Input image is not initialized";
+        if (!inputImage.IsInitialized())
             return fail(QStringLiteral("颜色转换：输入图像未初始化"));
-        }
 
-        // 检查输入图像通道数
-        HTuple channels;
-        CountChannels(inputImage, &channels);
-        int channelCount = channels.I();
-        
-        // 参数唯一来源：本轮取一次（局部快照）——避免逐次加锁，并保证同一轮用同一份转换类型
+        const cv::Mat &src = inputImage.mat();
+        const int channelCount = src.channels();
+        if (channelCount != 1 && channelCount != 3) {
+            return fail(QStringLiteral("颜色转换：仅支持单通道或三通道图像（当前 %1 通道）")
+                            .arg(channelCount));
+        }
         const ConversionType conversionType =
             static_cast<ConversionType>(getParam(QStringLiteral("conversionType")).toInt());
 
-        // 执行颜色转换
-        HImage outputImage;
+        cv::Mat dst;
         switch (conversionType) {
         case RGB_TO_GRAY: {
-            VFP_DEBUG << "Performing RGB to Gray conversion";
-            if (channelCount == 1) {
-                VFP_DEBUG << "Error: Input image is already grayscale, no need for conversion";
+            if (channelCount == 1)
                 return fail(QStringLiteral("颜色转换：RGB→灰度要求多通道输入，当前已是单通道"));
-            }
-            cv::Mat src = OpencvUtil::himageToMat(inputImage);
-            if (src.empty())
-                return fail(QStringLiteral("颜色转换：输入图像无法转换为 OpenCV 矩阵"));
-            cv::Mat gray;
-            if (src.channels() == 3)
-                cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+            if (channelCount == 3)
+                cv::cvtColor(src, dst, cv::COLOR_BGR2GRAY);
             else
-                gray = src;
-            outputImage = OpencvUtil::matToHimage(gray);
-            VFP_DEBUG << "RGB to Gray conversion completed";
+                return fail(QStringLiteral("颜色转换：RGB→灰度不支持 %1 通道输入").arg(channelCount));
             break;
         }
         case RGB_TO_HSV:
         case RGB_TO_HSL: {
-            // OpenCV 实现（替换版环境 HALCON TransFromRgb H 通道计算错误，实测 H=85 vs 期望 120）
-            cv::Mat src = OpencvUtil::himageToMat(inputImage);
-            if (src.empty())
-                return fail(QStringLiteral("颜色转换：输入图像无法转换为 OpenCV 矩阵"));
-            cv::Mat out;
-            if (conversionType == RGB_TO_HSV)
-                cv::cvtColor(src, out, cv::COLOR_BGR2HSV_FULL);
-            else
-                cv::cvtColor(src, out, cv::COLOR_BGR2HLS_FULL);
-            outputImage = OpencvUtil::matToHimage(out);
+            if (channelCount != 3)
+                return fail(QStringLiteral("颜色转换：RGB→HSV/HSL 要求 3 通道输入，当前 %1 通道")
+                                .arg(channelCount));
+            cv::cvtColor(src, dst, conversionType == RGB_TO_HSV
+                                      ? cv::COLOR_BGR2HSV_FULL
+                                      : cv::COLOR_BGR2HLS_FULL);
             break;
         }
         case GRAY_TO_RGB: {
-            VFP_DEBUG << "Performing Gray to RGB conversion";
-            cv::Mat src = OpencvUtil::himageToMat(inputImage);
-            if (src.empty())
-                return fail(QStringLiteral("颜色转换：输入图像无法转换为 OpenCV 矩阵"));
-            cv::Mat rgb;
-            if (src.channels() == 1)
-                cv::cvtColor(src, rgb, cv::COLOR_GRAY2BGR);
+            if (channelCount == 1)
+                cv::cvtColor(src, dst, cv::COLOR_GRAY2BGR);
             else
-                rgb = src;
-            outputImage = OpencvUtil::matToHimage(rgb);
+                dst = src.clone();
             break;
         }
         case HSV_TO_RGB:
         case HSL_TO_RGB: {
-            // OpenCV 实现（与 TransFromRgb 同源缺陷，TransToRgb 一并改用 OpenCV）
-            cv::Mat src = OpencvUtil::himageToMat(inputImage);
-            if (src.empty())
-                return fail(QStringLiteral("颜色转换：输入图像无法转换为 OpenCV 矩阵"));
-            cv::Mat out;
-            if (conversionType == HSV_TO_RGB)
-                cv::cvtColor(src, out, cv::COLOR_HSV2BGR_FULL);
-            else
-                cv::cvtColor(src, out, cv::COLOR_HLS2BGR_FULL);
-            outputImage = OpencvUtil::matToHimage(out);
+            if (channelCount != 3)
+                return fail(QStringLiteral("颜色转换：HSV/HSL→RGB 要求 3 通道输入，当前 %1 通道")
+                                .arg(channelCount));
+            cv::cvtColor(src, dst, conversionType == HSV_TO_RGB
+                                      ? cv::COLOR_HSV2BGR_FULL
+                                      : cv::COLOR_HLS2BGR_FULL);
             break;
         }
         default:
-            VFP_DEBUG << "Unknown conversion type";
             return fail(QStringLiteral("颜色转换：未知的转换类型"));
         }
+        if (dst.empty())
+            return fail(QStringLiteral("颜色转换：输出图像为空"));
 
-        // 检查输出图像
-        VFP_DEBUG << "Output image initialized:" << outputImage.IsInitialized();
-        if (outputImage.IsInitialized()) {
-            HTuple width, height;
-            GetImageSize(outputImage, &width, &height);
-            VFP_DEBUG << "Output image size:" << width.I() << "x" << height.I();
-            HTuple channels;
-            CountChannels(outputImage, &channels);
-            VFP_DEBUG << "Output image channels:" << channels.I();
-        }
-
-        // 存储输出图像
-        m_outputImage = (HObject)outputImage;
-
-        // 创建输出数据对象
-        QSharedPointer<DataObject> outputData = QSharedPointer<DataObject>(new DataObject());
-        outputData->setHImage(outputImage);
-
-        // 输出数据到端口0（图像）
+        const ImageFrame outputImage(dst);
+        m_outputImage = outputImage;
+        auto outputData = QSharedPointer<DataObject>::create();
+        outputData->setImage(outputImage);
         m_outputData[0] = outputData;
-        VFP_DEBUG << "Output data set to port 0";
-        
-        // 更新模块状态参数
-        m_params["moduleStatus"] = true; // 执行成功
-        VFP_DEBUG << "Module status set to true";
-        
-        // 发射图像转换完成信号
+        m_params[QStringLiteral("moduleStatus")] = true;
         emit imageConverted(outputImage);
-
         return true;
-    }
-    catch (HOperatorException &e) {
-        VFP_DEBUG << "Halcon exception in ColorConversionNode::process():" << e.ErrorMessage().Text();
-        m_params[QStringLiteral("lastError")] =
-            QStringLiteral("颜色转换失败: %1").arg(QString::fromStdString(e.ErrorMessage().Text()));
-        m_params["moduleStatus"] = false;
-        return false;
-    }
-    catch (std::exception &e) {
+    } catch (const std::exception &e) {
         VFP_DEBUG << "Exception in ColorConversionNode::process():" << e.what();
-        m_params[QStringLiteral("lastError")] =
-            QStringLiteral("颜色转换失败: %1").arg(QString::fromUtf8(e.what()));
-        m_params["moduleStatus"] = false;
-        return false;
-    }
-    catch (...) {
+        return fail(QStringLiteral("颜色转换失败: %1").arg(QString::fromUtf8(e.what())));
+    } catch (...) {
         VFP_DEBUG << "Unknown exception in ColorConversionNode::process()";
-        m_params[QStringLiteral("lastError")] = unknownExceptionReason();
-        m_params["moduleStatus"] = false;
-        return false;
+        return fail(unknownExceptionReason());
     }
 }
 
@@ -407,7 +298,7 @@ QWidget *ColorConversionNode::createParamPanel()
                                     // 将枚举类型转换为整数输出
                                     VFP_DEBUG << "  Data type:" << static_cast<int>(outputData->getType());
                                     // 检查输出对象是否带图像（B1：聚合端口的主类型可能是 Measure/Number）
-                                    if (outputData->getHImage().IsInitialized()) {
+                                    if (outputData->getImage().IsInitialized()) {
                                         QString itemText = QString("%1 [%2] - %3").arg(node->name()).arg(node->moduleId()).arg(outputPort->name());
                                         inputImageCombo->addItem(itemText, QVariant::fromValue(QPair<NodeBase*, int>(node, j)));
                                         VFP_DEBUG << "  Added item:" << itemText;
@@ -475,7 +366,7 @@ void ColorConversionNode::displayImage()
         // 显示输出图像
         QSharedPointer<DataObject> outputData = getOutputData(0);
         if (outputData) {
-            HImage image = outputData->getHImage();
+            ImageFrame image = outputData->getImage();
             if (image.IsInitialized()) {
                 // 这里可以添加图像显示逻辑
                 VFP_DEBUG << "Displaying image from ColorConversionNode";

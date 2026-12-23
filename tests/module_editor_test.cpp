@@ -274,7 +274,7 @@ void ModuleEditorTest::testTeachingButtonLeavesMatchMode()
 
     OpencvTemplateMatchNode node;
     node.init();
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     node.setParam(QStringLiteral("roiCenterCol"), 200.0);
     node.setParam(QStringLiteral("roiCenterRow"), 200.0);
     node.setParam(QStringLiteral("roiWidth"), 128.0);
@@ -975,7 +975,7 @@ void ModuleEditorTest::testTemplateConfigEnhanceCheckboxWritesEntry()
 
     OpencvTemplateMatchNode node;
     node.init();
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     TemplateEntry e;
     e.name = QStringLiteral("ui-enh");
     e.imagePath = tplPath;
@@ -1033,7 +1033,7 @@ void ModuleEditorTest::testTemplateConfigScaleModeWritesEntry()
 
     OpencvTemplateMatchNode node;
     node.init();
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     TemplateEntry e;
     e.name = QStringLiteral("ui-scale");
     e.imagePath = tplPath;
@@ -1093,7 +1093,7 @@ void ModuleEditorTest::testTemplateEraserRadiusSliderWritesEraseCircle()
 
     OpencvTemplateMatchNode node;
     node.init();
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     TemplateEntry e;
     e.name = QStringLiteral("ui-erase");
     e.imagePath = tplPath;
@@ -1160,7 +1160,7 @@ void ModuleEditorTest::testTemplateConfigCopyMaskDuplicatesShape()
 
     OpencvTemplateMatchNode node;
     node.init();
-    node.setInputImage(OpencvUtil::matToHimage(canvas));
+    node.setInputImage(OpencvUtil::matToImage(canvas));
     TemplateEntry e;
     e.name = QStringLiteral("ui-copy");
     e.imagePath = tplPath;

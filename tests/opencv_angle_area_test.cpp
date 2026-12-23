@@ -14,10 +14,6 @@
 #include "OpencvCaliperNode.h"
 #include "DataObject.h"
 #include "Port.h"
-#include <halconcpp/HalconCpp.h>
-
-using namespace HalconCpp;
-
 class OpencvAngleAreaTest : public QObject
 {
     Q_OBJECT
@@ -123,8 +119,8 @@ void OpencvAngleAreaTest::testBlobAreaPort()
     const int w = 60, h = 40;
     // 全白图：二值化后整图为一个 Blob，面积 = W*H
     QVector<unsigned char> buf(static_cast<size_t>(w) * h, 255);
-    HImage img;
-    GenImage1(&img, "byte", w, h, (Hlong)buf.data());   // 缓冲 buf 必须存活至 run() 用完
+    const cv::Mat mat(h, w, CV_8UC1, buf.data());
+    const ImageFrame img(mat.clone());
     node.setInputImage(img);
     node.run();
     const double area = node.getOutputData(3)
@@ -135,8 +131,8 @@ void OpencvAngleAreaTest::testBlobAreaPort()
 
     // 全黑图：无 Blob，面积 = 0
     QVector<unsigned char> buf0(static_cast<size_t>(w) * h, 0);
-    HImage img0;
-    GenImage1(&img0, "byte", w, h, (Hlong)buf0.data());
+    const cv::Mat mat0(h, w, CV_8UC1, buf0.data());
+    const ImageFrame img0(mat0.clone());
     node.setInputImage(img0);
     node.run();
     const double area0 = node.getOutputData(3)
@@ -160,8 +156,8 @@ void OpencvAngleAreaTest::testBlobResultDepth()
     };
     fillRect(5, 5, 10, 10);    // 面积 100
     fillRect(30, 10, 20, 20);  // 面积 400（最大）
-    HImage img;
-    GenImage1(&img, "byte", w, h, (Hlong)buf.data());   // 缓冲必须存活至 run() 用完
+    const cv::Mat mat(h, w, CV_8UC1, buf.data());
+    const ImageFrame img(mat.clone());
     node.setInputImage(img);
 
     // 按面积降序、只保留 1 个 ⇒ 应留下 20x20 那个
@@ -208,8 +204,8 @@ void OpencvAngleAreaTest::testCaliperPairMode()
     for (int y = 40; y < 60; ++y)
         for (int x = 0; x < w; ++x)
             buf[y * w + x] = 255;   // 横向白色带：上下各一条水平边缘，间距 20px
-    HImage img;
-    GenImage1(&img, "byte", w, h, (Hlong)buf.data());
+    const cv::Mat mat(h, w, CV_8UC1, buf.data());
+    const ImageFrame img(mat.clone());
     node.setInputImage(img);
 
     node.setParam(QStringLiteral("row1"), 50.0);

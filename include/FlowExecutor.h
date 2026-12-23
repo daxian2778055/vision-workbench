@@ -23,7 +23,7 @@
 #include <functional>
 #include <algorithm>
 #include <memory>
-#include <halconcpp/HalconCpp.h>
+#include "ImageFrame.h"
 #include "FlowExecutionEnums.h"   // 执行状态与运行模式（切片 C 立项书 P2a 期：自此头拆出的轻头件）
 #include "FlowRunContext.h"       // 运行上下文块（切片 C 立项书 P2a 期新增件，P2b 期起承载状态与模式）
 #include "FlowSceneAliveBlock.h"   // 切片 C 段二：场景存活控制块（executor 借当值场景自代的块，shared_ptr 持有）
@@ -326,10 +326,10 @@ signals:
     /// 每轮完成（含连续模式）；sessionGeneration 标识所属启动会话，0 为兼容旧手工信号。
     void executionFinished(quint64 sessionGeneration = 0);
     void roundFinished(const FlowRoundSnapshot &snapshot);
-    void imageReady(QPointer<NodeBase> node, const HalconCpp::HImage &image,
+    void imageReady(QPointer<NodeBase> node, const ImageFrame &image,
                     quint64 executionGeneration);
     /// 任意节点有图像输出时发出（供运行界面按节点名推送；imageReady 仍保持末端语义）
-    void imageAvailable(QPointer<NodeBase> node, const HalconCpp::HImage &image,
+    void imageAvailable(QPointer<NodeBase> node, const ImageFrame &image,
                         quint64 executionGeneration);
     /// 流程运行模式变更（int 避免 Qt MOC 对 enum class 推导问题）
     void flowModeChanged(int mode);

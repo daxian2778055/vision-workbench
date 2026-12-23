@@ -39,14 +39,14 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
     m_outputImage.Clear();
     setOutputData(1, QSharedPointer<DataObject>());
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像运算：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat a = OpencvUtil::himageToMat(input);
+        cv::Mat a = OpencvUtil::imageToMat(input);
         if (a.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "图像运算：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -69,13 +69,13 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
         if (operandType == 1) {
             // 图像运算对象：取端口 1（第二输入图像）
             if (!m_inputData.contains(1) || !m_inputData[1]
-                || !m_inputData[1]->getHImage().IsInitialized()) {
+                || !m_inputData[1]->getImage().IsInitialized()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("图像运算：缺少第二图像输入（逻辑槽「图像2」未连接）");
                 m_params["moduleStatus"] = false;
                 return;
             }
-            b = OpencvUtil::himageToMat(m_inputData[1]->getHImage());
+            b = OpencvUtil::imageToMat(m_inputData[1]->getImage());
             if (b.empty()) {
                 m_params[QStringLiteral("lastError")] = QStringLiteral(
                     "图像运算：第二图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -145,7 +145,7 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
         m_params["moduleStatus"] = true;
         m_outputImage = m_inputImage;
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(OpencvUtil::matToHimage(out));
+        outObj->setImage(OpencvUtil::matToImage(out));
         setOutputData(1, outObj);
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =

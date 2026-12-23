@@ -9,8 +9,8 @@ enum class HalconEnvStatus {
     Fatal,           /// 图像层基础调用失败（DLL 缺失/损坏等）
 };
 
-/// 帮助菜单：检测 HALCON 图像层（GenImageConst / GetImageSize / GetImagePointer1）。
-/// 通过只说明读图与 DeepOCR 可用图像层；日常算法走 OpenCV，不依赖本检测。
+/// 帮助菜单：只检查 DeepOCR 可选插件文件是否部署（不加载 HALCON 运行库）。
+/// 非 OCR 路径不触碰 HALCON；插件运行时错误由 DeepOCR 节点执行时显式报告。
 HalconEnvStatus halconEnvironmentCheck(QString *detail = nullptr);
 
 /// 与 halconEnvironmentCheck 相同（单遍），供内部诊断；节点执行不再据此拦截。

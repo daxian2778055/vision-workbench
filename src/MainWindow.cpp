@@ -37,12 +37,8 @@
 #include "CalibrationBoard.h"     // P2 工具菜单：标定板图案渲染与保存（纯数据面）
 #include "DiagnosticsCollector.h" // P2 工具菜单：异常信息收集报告生成与导出（纯数据面）
 #include "UpstreamWalk.h"         // 切片 B 图谱族首抽：输入端口上游闭包游走（判据见头件）
-#include "FindLineNode.h"
-#include "FindCircleNode.h"
-#include "CaliperMeasureNode.h"
 #include "MvsImageSourceNode.h"
 #include "GraphDocument.h"   // OP-032：工程加载期的引用缺失统一预诊断
-#include "HalconImageSourceNode.h"
 #include "DeepOcrNode.h"
 #include "ColorConversionNode.h"
 #include "DataObject.h"
@@ -115,7 +111,6 @@
 #include "NodeSearchWidget.h"
 #include "HelpViewer.h"
 #include "ModuleEditorDialog.h"
-#include <HalconCpp.h>
 #include <QFileDialog>
 #include <QDir>
 #include <QFile>
@@ -170,7 +165,6 @@
 #include "NodeRegistry.h"
 #include "WelcomeDialog.h"
 
-using namespace HalconCpp;
 #include <QCheckBox>
 #include <QLineEdit>
 #include <QLabel>
@@ -949,14 +943,14 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                 const int opacity = qBound(
                     0, opacitySettings.value(QStringLiteral("display/imageOverlayOpacity"), 50).toInt(), 100);
                 m_overlayOpacitySpin->setValue(opacity);
-                m_imageView->setHImageOverlayOpacity(opacity);
+                m_imageView->setImageOverlayOpacity(opacity);
                 imgBarLay->addWidget(opacityLabel);
                 imgBarLay->addWidget(m_overlayOpacitySpin);
                 connect(m_overlayOpacitySpin, QOverload<int>::of(&QSpinBox::valueChanged),
                         this, [this](int value) {
-                            m_imageView->setHImageOverlayOpacity(value);
+                            m_imageView->setImageOverlayOpacity(value);
                             if (m_imageView2)
-                                m_imageView2->setHImageOverlayOpacity(value);
+                                m_imageView2->setImageOverlayOpacity(value);
                             QSettings settings;
                             settings.setValue(QStringLiteral("display/imageOverlayOpacity"), value);
                         });
@@ -978,7 +972,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                 m_imageView2->setVisible(false);
                 layout->insertWidget(layout->indexOf(m_imageView) + 1, m_imageView2, 1);
                 if (m_overlayOpacitySpin)
-                    m_imageView2->setHImageOverlayOpacity(m_overlayOpacitySpin->value());
+                    m_imageView2->setImageOverlayOpacity(m_overlayOpacitySpin->value());
                 // 双画面语义：左=当前模块输入源，右=完整结果（由显示控制器统一分流）
                 if (m_imageDisplay)
                     m_imageDisplay->setSecondaryView(m_imageView2);
@@ -2515,7 +2509,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
 
     // ── 全局 UI：末端图像 → 运行界面 + 图像显示 ──
     connect(ex, &FlowExecutor::imageReady, this,
-            [this, exGuard, imageGate](NodeBase *node, const HalconCpp::HImage &image,
+            [this, exGuard, imageGate](NodeBase *node, const ImageFrame &image,
                                        quint64 generation) {
         if (!exGuard) return;
         UiEventScope uiEventScope(exGuard.data(), UiEventKinds::ImageReady);
@@ -2539,7 +2533,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
 
     // ── 全局 UI：任意节点图像 → 运行界面按节点名推送（绑定中间节点控件可实时显示） ──
     connect(ex, &FlowExecutor::imageAvailable, this,
-            [this, exGuard, imageGate](NodeBase *node, const HalconCpp::HImage &image,
+            [this, exGuard, imageGate](NodeBase *node, const ImageFrame &image,
                                        quint64 generation) {
         if (!exGuard) return;
         UiEventScope uiEventScope(exGuard.data(), UiEventKinds::ImageAvailable);
@@ -2603,7 +2597,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
         if (targetDisplayNode && m_imageView) {
             QSharedPointer<DataObject> outputData = targetDisplayNode->getOutputData(0);
             if (outputData) {
-                const HImage image = outputData->getHImage();
+                const ImageFrame image = outputData->getImage();
                 if (image.IsInitialized()) {
                     m_imageView->requestImage(image, targetDisplayNode->fullName());
                     if (m_imageSourceLabel) {
@@ -3373,16 +3367,8 @@ void MainWindow::onNodeSelected(NodeBase *node)
                 QObject::disconnect(m_roiPickConn);
                 m_roiPickConn = QMetaObject::Connection();
             }
-            if (auto *fl = qobject_cast<FindLineNode *>(node)) {
-                m_roiPickConn = connect(fl, &FindLineNode::roiPickRequested, this,
-                                        [this, fl]() { startRoiPick(fl); });
-            } else if (auto *fc = qobject_cast<FindCircleNode *>(node)) {
-                m_roiPickConn = connect(fc, &FindCircleNode::roiPickRequested, this,
-                                        [this, fc]() { startRoiPick(fc); });
-            } else if (auto *cc = qobject_cast<CaliperMeasureNode *>(node)) {
-                m_roiPickConn = connect(cc, &CaliperMeasureNode::roiPickRequested, this,
-                                        [this, cc]() { startRoiPick(cc); });
-            }
+            // 旧 FindLine/FindCircle/CaliperMeasure 取点信号已随 HALCON 旧链路退役；
+            // 现役测量节点统一走几何 ROI 编辑入口。
 
             // 延迟创建参数面板，避免阻塞主线程。QPointer 守卫：节点可能在 50ms 内被删除，
             // 裸指针捕获会让定时器回调直接踩已析构对象。
@@ -3405,7 +3391,7 @@ void MainWindow::onNodeSelected(NodeBase *node)
                     if (!target)
                         return;
                     if (auto outputData = target->getOutputData(0)) {
-                        const HImage image = outputData->getHImage();
+                        const ImageFrame image = outputData->getImage();
                         // 与原实现一致：此路径只换图像与来源标签，不动叠加图元
                         m_imageDisplay->showImage(image, target->fullName());
                     }
@@ -3592,7 +3578,7 @@ void MainWindow::showNodeParameters(NodeBase *node)
         if (idx >= 0 && idx < m_flowScenes.size())
             m_imageDisplay->setSelectedOutputNode(m_flowScenes[idx], selected);
         if (auto outputData = selected->getOutputData(0)) {
-            const HImage image = outputData->getHImage();
+            const ImageFrame image = outputData->getImage();
             // 与原实现一致：此路径只换图像与来源标签，不动叠加图元
             m_imageDisplay->showImage(image, selected->fullName());
         }
@@ -4087,19 +4073,10 @@ void MainWindow::onNodeAdded(NodeBase *node)
         VFP_DEBUG << "Connected MvsImageSourceNode signal";
     }
     
-    // 连接HalconImageSourceNode的imageAcquired信号 - 只用于调试，不自动更新显示
-    HalconImageSourceNode *halconImageSourceNode = dynamic_cast<HalconImageSourceNode*>(node);
-    if (halconImageSourceNode) {
-        connect(halconImageSourceNode, &HalconImageSourceNode::imageAcquired, this, [this](const HalconCpp::HImage &image) {
-            VFP_DEBUG << "HalconImageSourceNode emitted imageAcquired signal";
-        });
-        VFP_DEBUG << "Connected HalconImageSourceNode signal";
-    }
-    
     // 连接ColorConversionNode的图像显示 - 只用于调试，不自动更新显示
     ColorConversionNode *colorConversionNode = dynamic_cast<ColorConversionNode*>(node);
     if (colorConversionNode) {
-        connect(colorConversionNode, &ColorConversionNode::imageConverted, this, [this, colorConversionNode](const HalconCpp::HImage &image) {
+        connect(colorConversionNode, &ColorConversionNode::imageConverted, this, [this, colorConversionNode](const ImageFrame &image) {
             VFP_DEBUG << "ColorConversionNode emitted imageConverted signal";
         });
         VFP_DEBUG << "Connected ColorConversionNode signal";
@@ -5215,17 +5192,17 @@ void MainWindow::injectQueuedImageForUiSmoke(quint64 generation, int imageWidth,
         : nodes.first();
     if (!node)
         return;
-    HalconCpp::HImage image;
-    HalconCpp::GenImageConst(&image, "byte", qMax(8, imageWidth), 24);
+    // 仅 UI 冒烟投递用：直接构造 24 行单通道黑图（不触碰 HALCON）。
+    ImageFrame image(cv::Mat(24, qMax(8, imageWidth), CV_8UC1, cv::Scalar(0)));
     if (readySignal) {
         QMetaObject::invokeMethod(m_executor, "imageReady", Qt::QueuedConnection,
                                   Q_ARG(QPointer<NodeBase>, QPointer<NodeBase>(node)),
-                                  Q_ARG(HalconCpp::HImage, image),
+                                  Q_ARG(ImageFrame, image),
                                   Q_ARG(quint64, generation));
     } else {
         QMetaObject::invokeMethod(m_executor, "imageAvailable", Qt::QueuedConnection,
                                   Q_ARG(QPointer<NodeBase>, QPointer<NodeBase>(node)),
-                                  Q_ARG(HalconCpp::HImage, image),
+                                  Q_ARG(ImageFrame, image),
                                   Q_ARG(quint64, generation));
     }
 }
@@ -5719,8 +5696,7 @@ void MainWindow::checkHalconNodesHint()
     for (FlowScene *scene : m_flowScenes) {
         const QList<NodeBase *> nodes = scene->nodes();
         for (NodeBase *node : nodes) {
-            if (qobject_cast<DeepOcrNode *>(node)
-                || qobject_cast<HalconImageSourceNode *>(node)) {
+            if (qobject_cast<DeepOcrNode *>(node)) {
                 if (names.size() < 8)
                     names << node->name();
             }
@@ -5731,10 +5707,10 @@ void MainWindow::checkHalconNodesHint()
 
     QMessageBox box(QMessageBox::Information,
                     QStringLiteral("HALCON 运行时"),
-                    QStringLiteral("本方案使用 HALCON 运行时：%1。\n\n"
-                                   "日常算法（二值化、匹配、卡尺、缺陷等）走 OpenCV，"
-                                   "不依赖 HALCON 区域/测量。\n"
-                                   "请确认本机 HALCON 可用于读图与 DeepOCR。")
+                    QStringLiteral("本方案包含 DeepOCR 节点：%1。\n\n"
+                                   "非 OCR 路径（读图/显示/二值化/匹配/卡尺/缺陷等）完全不加载 HALCON；"
+                                   "仅执行 DeepOCR 时按需加载 DeepOCR 插件与 HALCON 运行库。\n"
+                                   "请确认已部署 vfp_deepocr_halcon 插件及 HALCON DL 模型。")
                         .arg(names.join(QStringLiteral("、"))),
                     QMessageBox::Ok);
     QCheckBox *rememberBox = new QCheckBox(QStringLiteral("不再提示"));
@@ -7001,14 +6977,8 @@ void MainWindow::openExceptionInfoDialog()
     // 日志栏最多保留 2000 块：取末尾 200 行 / 2 万字符，足够定位又不至于让报告过大
     input.logTail = DiagnosticsCollector::tailLines(ui->logTextEdit->toPlainText(), 200, 20000);
 
-    // HALCON 版本（运行时不可用时不阻断收集，报告标「未获取」）
-    try {
-        HTuple version;
-        GetSystem("version", &version);
-        if (version.Length() > 0)
-            input.halconVersion = QString::fromStdString(version[0].S().Text());
-    } catch (const HException &) {
-    }
+    // ADR-20261223：非 OCR 主程序不加载 HALCON 运行库，诊断不再探测 HALCON 版本；
+    // 该字段留空由报告标「未获取」。
 
     const QString schemePath = m_projectManager ? m_projectManager->lastFilePath() : QString();
     const QString volumePath =
@@ -7125,8 +7095,8 @@ void MainWindow::onNodeExecuted(NodeBase *executedNode, bool success)
         // Get output data from the node (use port index 0)
         QSharedPointer<DataObject> outputData = executedNode->getOutputData(0);
         // B1：统一输出端口的主类型可能是 Measure/Number，图像在同一个对象里
-        if (outputData && outputData->getHImage().IsInitialized()) {
-            const HImage image = outputData->getHImage();
+        if (outputData && outputData->getImage().IsInitialized()) {
+            const ImageFrame image = outputData->getImage();
             if (image.IsInitialized()) {
                 // 经 ImageDisplayController 显示：刷新图像**并**叠加图元（连续运行下叠加必须
                 // 每节点更新，否则停留在上一个节点）。原内联实现只 setImage 不刷叠加，是半成品。
@@ -7362,9 +7332,9 @@ bool MainWindow::prepareCanvasPick(NodeBase *node)
     if (!m_imageDisplay->displayNodeOutput(node)) {
         // 还没执行过 ⇒ 没有输出图：退回输入图，保证框选时有画面可点
         if (HalconNode *hn = qobject_cast<HalconNode *>(node)) {
-            HImage img(hn->getInputImage());
+            ImageFrame img(hn->getInputImage());
             if (!img.IsInitialized())
-                img = HImage(hn->getOutputImage());
+                img = ImageFrame(hn->getOutputImage());
             if (img.IsInitialized())
                 m_imageDisplay->showImage(img, node->fullName(), node);
         }
@@ -7572,13 +7542,13 @@ void MainWindow::onCurrentTabChanged(int index)
     // 用户点了一下切不动，叠加/选中/参数却全没了（2026-11-19 P1 现场审查）。
     m_overlayNodes.clear();
     if (m_imageView)
-        m_imageView->clearHImageOverlays();
+        m_imageView->clearImageOverlays();
     // U1 复核：流程变量/配方/参数搜索/代码导出等非模态窗按 key 缓存复用，内部持有
     // 旧流程的场景快照；切页后必须真销毁，避免误写/误导出上一个流程。
     if (m_auxPanels)
         m_auxPanels->closeAllDialogs();
     if (m_imageView2)
-        m_imageView2->clearHImageOverlays();
+        m_imageView2->clearImageOverlays();
     // 图像源下拉按当前场景重置（等新场景选中节点后再填充）
     refreshImageSourceCombo(nullptr);
 
@@ -9898,7 +9868,7 @@ void MainWindow::applyExtraOverlays(NodeBase *displayNode)
     if (!m_imageView)
         return;
     // 实装 4.4：叠加的是"图像"而非 ROI/测量图元——把勾选模块的输出图以 50% 透明叠画
-    QVector<HalconCpp::HImage> images;
+    QVector<ImageFrame> images;
     FlowScene *scene = currentFlowScene();
     for (NodeBase *node : m_overlayNodes) {
         if (!node || !scene || !scene->nodes().contains(node))
@@ -9906,13 +9876,13 @@ void MainWindow::applyExtraOverlays(NodeBase *displayNode)
         auto data = node->getOutputData(0);
         if (!data)
             continue;
-        const HalconCpp::HImage image = data->getHImage();
+        const ImageFrame image = data->getImage();
         if (image.IsInitialized())
             images.append(image);
     }
-    m_imageView->setHImageOverlays(images);
+    m_imageView->setImageOverlays(images);
     if (m_imageView2)
-        m_imageView2->setHImageOverlays(images);
+        m_imageView2->setImageOverlays(images);
 }
 
 void MainWindow::refreshLocalImagePanel(NodeBase *node)

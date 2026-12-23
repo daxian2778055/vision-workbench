@@ -1,15 +1,12 @@
 #include "FitPointSource.h"
 #include "DataObject.h"
 
-#include <halconcpp/HalconCpp.h>
-
 #include <algorithm>
 #include <cmath>
 #include <exception>
 #include <QRegularExpression>
 #include <QStringList>
 
-using namespace HalconCpp;
 
 namespace {
 
@@ -20,44 +17,6 @@ void setReason(QString *reason, const QString &text)
 {
     if (reason)
         *reason = text;
-}
-
-/// 把一个 XLD 对象 tuple 拆成"每条轮廓一组"。多边形（XLD polygon）不是 contour，
-/// get_contour_xld 会抛，按顶点取即可——两种对象对拟合都只是一批点。
-void appendXldGroups(const HObject &objects, QVector<QVector<QPointF>> *groups)
-{
-    HTuple count;
-    CountObj(objects, &count);
-    const int objectCount = static_cast<int>(count.I());
-    for (int i = 1; i <= objectCount; ++i) {
-        HObject single;
-        SelectObj(objects, &single, HTuple(i));
-
-        HTuple rows, cols;
-        bool extracted = true;
-        try {
-            HXLDCont contour(single);
-            contour.GetContourXld(&rows, &cols);
-        } catch (const HException &) {
-            try {
-                HXLDPoly polygon(single);
-                HTuple lengths, phis;
-                polygon.GetPolygonXld(&rows, &cols, &lengths, &phis);
-            } catch (const HException &) {
-                extracted = false;   // 既不是轮廓也不是多边形：跳过该对象
-            }
-        }
-        if (!extracted)
-            continue;
-
-        QVector<QPointF> group;
-        const int pointCount = static_cast<int>(rows.Length());
-        group.reserve(pointCount);
-        for (int k = 0; k < pointCount; ++k)
-            group.append(QPointF(cols[k].D(), rows[k].D()));   // HALCON 是 (Row, Col)
-        if (!group.isEmpty())
-            groups->append(group);
-    }
 }
 
 /// 卡尺点集约定：extraValues = [col0,row0,col1,row1,...]（见 OpencvCaliperNode 输出注释）
@@ -100,21 +59,6 @@ bool collectFromObject(const QSharedPointer<DataObject> &data,
 
     try {
         switch (data->getType()) {
-        case DataObject::DataType::XLD: {
-            recognized = true;
-            const HObject objects = data->getHObject();
-            if (objects.IsInitialized())
-                appendXldGroups(objects, groups);
-            break;
-        }
-        case DataObject::DataType::Region: {
-            recognized = true;
-            HObject contours;
-            GenContourRegionXld(data->getHRegion(), &contours, "border");
-            if (contours.IsInitialized())
-                appendXldGroups(contours, groups);
-            break;
-        }
         case DataObject::DataType::Point: {
             recognized = true;
             const QPointF point = data->getPoint();
@@ -144,17 +88,13 @@ bool collectFromObject(const QSharedPointer<DataObject> &data,
                     return true;
             }
         }
-    } catch (const HException &e) {
-        setReason(reason, QStringLiteral("订阅点集读取失败（HALCON：%1）")
-                              .arg(QString::fromLocal8Bit(e.ErrorMessage().TextA())));
-        return false;
     } catch (const std::exception &e) {
         setReason(reason, QStringLiteral("订阅点集读取失败（%1）").arg(QString::fromUtf8(e.what())));
         return false;
     }
 
     if (!recognized)
-        setReason(reason, QStringLiteral("订阅数据类型不支持点集（需要 XLD / Region / Point / 卡尺边缘点）"));
+        setReason(reason, QStringLiteral("订阅数据类型不支持点集（需要 Point / 卡尺边缘点；XLD/Region 已随 HALCON 旧链路退役）"));
     else if (!reason || reason->isEmpty())
         setReason(reason, QStringLiteral("订阅数据里没有可用的点（点集为空）"));
     return false;

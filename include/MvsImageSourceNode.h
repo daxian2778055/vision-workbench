@@ -5,6 +5,7 @@
 #include <vector>
 #include "VisionIntegrationPolicy.h"
 #include "HalconNode.h"
+#include "ImageFrame.h"
 #include <QStringList>
 #include <QMutex>
 #include <QRecursiveMutex>
@@ -171,7 +172,7 @@ private:
     // 图像信息
     int m_imageWidth; // 图像宽度（输入参数）
     int m_imageHeight; // 图像高度（输入参数）
-    HalconCpp::HImage m_outputImage;
+    ImageFrame m_outputImage;
     
     // 输出参数
     int m_outputImageWidth; // 输出图像宽度

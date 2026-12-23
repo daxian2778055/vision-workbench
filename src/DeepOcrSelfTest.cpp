@@ -2,6 +2,7 @@
 
 #include "DeepOcrNode.h"
 #include "OpencvUtil.h"
+#include "PureOperators.h"
 #include "CsvEscape.h"
 
 #include <QDir>
@@ -9,8 +10,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QTextStream>
-
-#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 namespace DeepOcrSelfTest {
 
@@ -52,18 +52,27 @@ ImageResult runOne(const QString &imagePath, int mode, double minConfidence)
     r.path = imagePath;
     r.mode = mode;
 
-    // 按原图读取（不强制灰度）：DeepOCR 支持彩色输入，强制转灰度会丢信息
-    const cv::Mat mat = cv::imread(imagePath.toStdString(), cv::IMREAD_COLOR);
-    if (mat.empty()) {
+    // 按原图读取（不强制灰度、支持中文/Unicode 路径）：DeepOCR 支持彩色输入。
+    const auto loaded = vfp::operators::readLocalImage(imagePath, false);
+    if (!loaded.ok) {
         r.error = QStringLiteral("图片无法读取（路径或格式不支持）");
         return r;
+    }
+
+    // 带 alpha 的 PNG（System.Drawing 等常见导出）按旧自检口径丢弃 alpha 转 BGR；
+    // 其余多通道/0 通道保持原样交给节点边界显式判红。
+    ImageFrame inputImage = loaded.image;
+    if (inputImage.IsInitialized() && inputImage.channels() == 4) {
+        cv::Mat bgr;
+        cv::cvtColor(inputImage.mat(), bgr, cv::COLOR_BGRA2BGR);
+        inputImage = ImageFrame(bgr);
     }
 
     DeepOcrNode node;
     node.init();
     node.setParam(QStringLiteral("mode"), mode);
     node.setParam(QStringLiteral("minConfidence"), minConfidence);
-    node.setInputImage(OpencvUtil::matToHimage(mat));
+    node.setInputImage(inputImage);
 
     QElapsedTimer timer;
     timer.start();

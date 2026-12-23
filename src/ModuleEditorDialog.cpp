@@ -56,7 +56,6 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
-using namespace HalconCpp;
 
 namespace {
 /// 窗口几何持久化文件（应用目录，随包走）。
@@ -663,15 +662,15 @@ void ModuleEditorDialog::loadImage()
 {
     if (!m_node || !m_view)
         return;
-    HImage img;
+    ImageFrame img;
     if (auto *hn = halconNode()) {
-        img = HImage(hn->getInputImage());
+        img = hn->getInputImage();
         if (!img.IsInitialized())
-            img = HImage(hn->getOutputImage());
+            img = hn->getOutputImage();
     }
     if (!img.IsInitialized()) {
         if (auto data = m_node->getOutputData(0))
-            img = data->getHImage();
+            img = data->getImage();
     }
     if (img.IsInitialized())
         m_view->setImage(img, m_node->fullName());
@@ -2957,10 +2956,10 @@ void ModuleEditorDialog::onSaveTemplate()
     HalconNode *hn = halconNode();
     if (!tmplNode || !hn)
         return;
-    HImage input(hn->getInputImage());
+    ImageFrame input(hn->getInputImage());
     if (!input.IsInitialized())
         return;
-    cv::Mat gray = OpencvUtil::himageToMat(input);
+    cv::Mat gray = OpencvUtil::imageToMat(input);
     if (gray.empty())
         return;
     if (gray.channels() == 3)
@@ -3064,7 +3063,7 @@ void ModuleEditorDialog::refreshResultTable()
             if (entry.second) {
                 status = QStringLiteral("有数据");
                 type = entry.second->getTypeString();
-                if (entry.second->getHImage().IsInitialized()) {
+                if (entry.second->getImage().IsInitialized()) {
                     value = QStringLiteral("图像");
                 } else {
                     const QVariant primary = entry.second->primaryValue();
@@ -3368,9 +3367,9 @@ void ModuleEditorDialog::refreshTemplatePreview()
     if (!path.isEmpty() && QFileInfo::exists(path)) {
         preview.load(path);
     } else if (HalconNode *hn = halconNode()) {
-        HImage input(hn->getInputImage());
+        ImageFrame input(hn->getInputImage());
         if (input.IsInitialized()) {
-            cv::Mat gray = OpencvUtil::himageToMat(input);
+            cv::Mat gray = OpencvUtil::imageToMat(input);
             if (!gray.empty()) {
                 if (gray.channels() == 3)
                     cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);

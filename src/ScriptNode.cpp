@@ -137,7 +137,7 @@ void ScriptNode::run(bool /*autoSwitch*/)
     QTemporaryDir imageIoDir;
     QString imageInPath, imageOutPath;
     if (m_inputImage.IsInitialized() && imageIoDir.isValid()) {
-        const cv::Mat inMat = OpencvUtil::himageToMat(HImage(m_inputImage));
+        const cv::Mat inMat = OpencvUtil::imageToMat(m_inputImage);
         if (!inMat.empty()) {
             imageInPath = imageIoDir.path() + QStringLiteral("/vfp_input.png");
             imageOutPath = imageIoDir.path() + QStringLiteral("/vfp_output.png");
@@ -156,7 +156,7 @@ void ScriptNode::run(bool /*autoSwitch*/)
                     m_outputImage = m_inputImage;
                     if (m_outputImage.IsInitialized()) {
                         auto outObj = QSharedPointer<DataObject>::create();
-                        outObj->setHImage(m_outputImage);
+                        outObj->setImage(m_outputImage);
                         setOutputData(0, outObj);
                     }
                     return;
@@ -214,7 +214,7 @@ void ScriptNode::run(bool /*autoSwitch*/)
     if (!imageOutPath.isEmpty()) {
         const cv::Mat outMat = cv::imread(imageOutPath.toStdString(), cv::IMREAD_UNCHANGED);
         if (!outMat.empty()) {
-            HImage out = OpencvUtil::matToHimage(outMat);
+            ImageFrame out = OpencvUtil::matToImage(outMat);
             if (out.IsInitialized()) {
                 m_outputImage = out;
                 produced = true;
@@ -226,7 +226,7 @@ void ScriptNode::run(bool /*autoSwitch*/)
 
     if (m_outputImage.IsInitialized()) {
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(m_outputImage);
+        outObj->setImage(m_outputImage);
         setOutputData(0, outObj);
     }
 

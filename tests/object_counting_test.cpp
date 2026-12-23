@@ -144,7 +144,7 @@ void ObjectCountingTest::nodeReportsMissingModel()
     ObjectCountingNode node;
     node.init();
     cv::Mat img(120, 160, CV_8UC1, cv::Scalar(128));
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run(false);
     QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "没配模型却判绿");
     QVERIFY2(!node.getParam(QStringLiteral("lastError")).toString().isEmpty(),
@@ -161,7 +161,7 @@ void ObjectCountingTest::nodeReportsDegenerateLine()
     node.setParam(QStringLiteral("lineB_x"), 100);
     node.setParam(QStringLiteral("lineB_y"), 100);
     cv::Mat img(120, 160, CV_8UC1, cv::Scalar(128));
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run(false);
     QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "退化线却判绿");
     QVERIFY2(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("计数线")),
@@ -217,7 +217,7 @@ void ObjectCountingTest::nodeResetsCounterOnRequest()
     node.setParam(QStringLiteral("resetCounter"), true);
     node.setParam(QStringLiteral("modelPath"), QString());
     cv::Mat img(60, 60, CV_8UC1, cv::Scalar(0));
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run(false);
     QVERIFY2(!node.getParam(QStringLiteral("resetCounter")).toBool(),
              "resetCounter 用完没有复位（下次运行会再次清零）");
@@ -230,7 +230,7 @@ void ObjectCountingTest::concurrentRunAndResetCountingAreSerialized()
     node.setParam(QStringLiteral("modelPath"), QString());
     node.setParam(QStringLiteral("resetOnStart"), false);
     cv::Mat img(60, 60, CV_8UC1, cv::Scalar(0));
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
 
     std::atomic<bool> start{false};
     std::atomic<int> failures{0};

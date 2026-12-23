@@ -4,8 +4,6 @@
 #include "OpencvUtil.h"
 #include <opencv2/imgproc.hpp>
 
-using namespace HalconCpp;
-
 CornerNode::CornerNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("角点检测"));
@@ -33,7 +31,7 @@ void CornerNode::run(bool)
 {
     try {
         if (!m_inputImage.IsInitialized()) return;
-        cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
+        cv::Mat src = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("角点检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -90,7 +88,7 @@ void CornerNode::run(bool)
         strObj->setData(QStringLiteral("角点数: %1\n%2").arg(corners.size()).arg(coords.join(QLatin1Char(' '))));
         setOutputData(2, strObj);
         setOutputData(1, QSharedPointer<DataObject>());
-        m_outputImage = OpencvUtil::matToHimage(vis);
+        m_outputImage = OpencvUtil::matToImage(vis);
     } catch (const std::exception &e) {
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());

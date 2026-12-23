@@ -1,6 +1,6 @@
 #include "HalconWindow.h"
 #include "RoiGeometry.h"   // 切片 B 图元族首抽：ROI 手柄命中与拖拽判定（判据见头件）
-#include "halconcpp/HalconCpp.h"
+#include "OpencvUtil.h"
 #include <QResizeEvent>
 #include <QDebug>
 #include <QPainter>
@@ -18,11 +18,9 @@
 #include <QSizePolicy>
 #include "AppLog.h"
 
-using namespace HalconCpp;
 
 HalconWindow::HalconWindow(QWidget *parent)
     : QWidget(parent)
-    , m_hWindow(0)
     , m_qImage(nullptr)
     , m_scaleFactor(1.0)
     , m_fitToWindow(true)
@@ -132,15 +130,6 @@ HalconWindow::HalconWindow(QWidget *parent)
 
 HalconWindow::~HalconWindow()
 {
-    if (m_hWindow.IsInitialized()) {
-        try {
-            m_hWindow.ClearWindow();
-            VFP_DEBUG << "Halcon window cleared";
-        } catch (HException &e) {
-            VFP_DEBUG << "Exception during window destruction:" << e.ErrorMessage().Text();
-        }
-    }
-
     if (m_qImage) {
         delete m_qImage;
         m_qImage = nullptr;
@@ -157,97 +146,16 @@ HalconWindow::~HalconWindow()
     }
 }
 
-QImage HalconWindow::convertHImageToQImage(const HImage &image)
+QImage HalconWindow::convertImageToQImage(const ImageFrame &image)
 {
     if (!image.IsInitialized()) {
         VFP_DEBUG << "Error: Image is not initialized";
         return QImage();
     }
-
-    try {
-        HTuple width, height;
-        GetImageSize(image, &width, &height);
-        int w = width.I();
-        int h = height.I();
-
-        HTuple channels;
-        CountChannels(image, &channels);
-        int channelCount = channels.I();
-
-        if (channelCount == 1) {
-            HTuple pointer, type, widthByte, heightPixel;
-            GetImagePointer1(image, &pointer, &type, &widthByte, &heightPixel);
-            std::string typeStr = type.S().Text();
-
-            if (typeStr == "byte") {
-                // 灰度8位：按 HALCON 的**实际行距**包装，再 copy() 成 Qt 自有内存（一次深拷贝）。
-                // 注意：HALCON 行是 4 字节对齐的，widthByte 可能大于 w——此前写死 w，
-                // 宽度不是 4 的倍数时会错行（显示为斜纹）。
-                const int stride = widthByte.I();
-                QImage qImage((uchar*)pointer.L(), w, h, stride, QImage::Format_Grayscale8);
-                return qImage.copy();
-            }
-            if (typeStr == "uint2") {
-                // 16位无符号：归一化到8位显示（保留高8位）。
-                // 同样必须按行距逐行处理：uint2 的行距也按 4 字节对齐（宽度为奇数时多 2 字节填充），
-                // 而且 Qt 侧的 bytesPerLine 也可能有对齐填充，两端都不能按 w*h 线性访问。
-                const int srcStrideShorts = widthByte.I() / 2;
-                const ushort *src = (const ushort *)pointer.L();
-                QImage qImage(w, h, QImage::Format_Grayscale8);
-                for (int y = 0; y < h; ++y) {
-                    const ushort *srcRow = src + static_cast<size_t>(y) * srcStrideShorts;
-                    uchar *dstRow = qImage.scanLine(y);
-                    for (int x = 0; x < w; ++x) dstRow[x] = (uchar)(srcRow[x] >> 8);
-                }
-                return qImage;
-            }
-        } else if (channelCount == 3) {
-            HTuple pointerR, pointerG, pointerB, type, widthByte, heightPixel;
-            GetImagePointer3(image, &pointerR, &pointerG, &pointerB, &type, &widthByte, &heightPixel);
-            std::string typeStr = type.S().Text();
-
-            if (typeStr == "byte") {
-                // RGB三通道：逐行交错一次拷贝（行缓存友好，避免逐像素三层随机访问）
-                const uchar *rData = (const uchar *)pointerR.L();
-                const uchar *gData = (const uchar *)pointerG.L();
-                const uchar *bData = (const uchar *)pointerB.L();
-                // L 复核：HALCON 的 byte 行是 4 字节对齐的，widthByte 可能大于像素宽 w。
-                // 原实现源行写死 y*w，宽度非 4 倍数时每行偏移错一位 ⇒ 彩色斜纹。
-                const int srcStride = widthByte.I();
-                QImage qImage(w, h, QImage::Format_RGB888);
-
-                for (int y = 0; y < h; ++y) {
-                    uchar *out = qImage.scanLine(y);
-                    const uchar *r = rData + static_cast<size_t>(y) * srcStride;
-                    const uchar *g = gData + static_cast<size_t>(y) * srcStride;
-                    const uchar *b = bData + static_cast<size_t>(y) * srcStride;
-                    int x = 0;
-                    // 4像素一块展开，减少循环开销
-                    for (; x + 4 <= w; x += 4) {
-                        out[0] = r[0]; out[1] = g[0]; out[2] = b[0];
-                        out[3] = r[1]; out[4] = g[1]; out[5] = b[1];
-                        out[6] = r[2]; out[7] = g[2]; out[8] = b[2];
-                        out[9] = r[3]; out[10] = g[3]; out[11] = b[3];
-                        out += 12; r += 4; g += 4; b += 4;
-                    }
-                    for (; x < w; ++x) {
-                        out[0] = r[0]; out[1] = g[0]; out[2] = b[0];
-                        out += 3; r += 1; g += 1; b += 1;
-                    }
-                }
-                return qImage;
-            }
-        }
-
-        VFP_DEBUG << "Unsupported image format";
-        return QImage();
-    } catch (HException &e) {
-        VFP_DEBUG << "Error converting image to QImage:" << e.ErrorMessage().Text();
-        return QImage();
-    }
+    return OpencvUtil::imageToQImage(image);
 }
 
-void HalconWindow::requestImage(const HImage &image, const QString &caption)
+void HalconWindow::requestImage(const ImageFrame &image, const QString &caption)
 {
     if (!image.IsInitialized())
         return;
@@ -264,20 +172,20 @@ void HalconWindow::flushPendingImage()
 {
     if (!m_pendingValid)
         return;
-    const HImage image = m_pendingImage;
+    const ImageFrame image = m_pendingImage;
     const QString caption = m_pendingCaption;
     m_pendingValid = false;
-    m_pendingImage = HImage();       // 释放待显示引用，避免长久持有大图
+    m_pendingImage = ImageFrame();       // 释放待显示引用，避免长久持有大图
     m_pendingCaption.clear();
     setImage(image, caption);
 }
 
-void HalconWindow::setImage(const HImage &image)
+void HalconWindow::setImage(const ImageFrame &image)
 {
     setImage(image, "");
 }
 
-void HalconWindow::setImage(const HImage &image, const QString &caption)
+void HalconWindow::setImage(const ImageFrame &image, const QString &caption)
 {
     VFP_DEBUG << "HalconWindow::setImage called";
     VFP_DEBUG << "Image initialized:" << image.IsInitialized();
@@ -288,9 +196,9 @@ void HalconWindow::setImage(const HImage &image, const QString &caption)
         return;
     }
 
-    QImage newImage = convertHImageToQImage(image);
+    QImage newImage = convertImageToQImage(image);
     if (newImage.isNull()) {
-        VFP_DEBUG << "Error: Failed to convert HImage to QImage";
+        VFP_DEBUG << "Error: Failed to convert ImageFrame to QImage";
         return;
     }
 
@@ -337,13 +245,13 @@ void HalconWindow::clearOverlay()
     emit displayContentChanged();
 }
 
-void HalconWindow::setHImageOverlays(const QVector<HImage> &images)
+void HalconWindow::setImageOverlays(const QVector<ImageFrame> &images)
 {
     m_imageOverlays.clear();
-    for (const HImage &image : images) {
+    for (const ImageFrame &image : images) {
         if (!image.IsInitialized())
             continue;
-        const QImage converted = convertHImageToQImage(image);
+        const QImage converted = convertImageToQImage(image);
         if (!converted.isNull())
             m_imageOverlays.append(converted);
     }
@@ -351,7 +259,7 @@ void HalconWindow::setHImageOverlays(const QVector<HImage> &images)
     emit displayContentChanged();
 }
 
-void HalconWindow::clearHImageOverlays()
+void HalconWindow::clearImageOverlays()
 {
     if (m_imageOverlays.isEmpty())
         return;
@@ -360,7 +268,7 @@ void HalconWindow::clearHImageOverlays()
     emit displayContentChanged();
 }
 
-void HalconWindow::setHImageOverlayOpacity(int percent)
+void HalconWindow::setImageOverlayOpacity(int percent)
 {
     const int clamped = qBound(0, percent, 100);
     if (clamped == m_imageOverlayOpacity)
@@ -398,11 +306,6 @@ void HalconWindow::clear()
     m_zoomLabel->hide();
     update();
     emit displayContentChanged();   // P2-5：清空画面后副视图同步清空
-}
-
-HWindow HalconWindow::getHWindow() const
-{
-    return m_hWindow;
 }
 
 void HalconWindow::resizeEvent(QResizeEvent *event)

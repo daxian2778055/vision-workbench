@@ -40,14 +40,14 @@ void OpencvCropNode::run(bool /*autoSwitch*/)
     m_outputImage.Clear();
     setOutputData(1, QSharedPointer<DataObject>());
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("ROI裁剪：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::himageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "ROI裁剪：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -81,10 +81,10 @@ void OpencvCropNode::run(bool /*autoSwitch*/)
             return;
         }
         m_params["moduleStatus"] = true;
-        m_outputImage = OpencvUtil::matToHimage(cropped);
+        m_outputImage = OpencvUtil::matToImage(cropped);
 
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(m_outputImage);
+        outObj->setImage(m_outputImage);
         setOutputData(1, outObj);
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =

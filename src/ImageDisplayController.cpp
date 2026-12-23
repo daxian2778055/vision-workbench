@@ -6,16 +6,12 @@
 #include "DataObject.h"
 #include "NodeResultFields.h"
 #include "GlobalVariableManager.h"
-#include "FindLineNode.h"
-#include "FindCircleNode.h"
-#include "CaliperMeasureNode.h"
 
 #include <QLabel>
 #include <QImage>
 #include <QRegularExpression>
 #include <cmath>
 
-using namespace HalconCpp;
 
 ImageDisplayController::ImageDisplayController(HalconWindow *view, QLabel *sourceLabel,
                                                QObject *parent)
@@ -55,7 +51,7 @@ bool ImageDisplayController::showInputOnPrimary(NodeBase *moduleNode)
     auto input = moduleNode->getInputData(0);
     if (!input)
         return false;
-    const HImage image = input->getHImage();
+    const ImageFrame image = input->getImage();
     if (!image.IsInitialized())
         return false;
     m_imageView->setImage(image, tr("输入 - %1").arg(moduleNode->fullName()));
@@ -63,7 +59,7 @@ bool ImageDisplayController::showInputOnPrimary(NodeBase *moduleNode)
     return true;
 }
 
-void ImageDisplayController::showImage(const HalconCpp::HImage &image, const QString &sourceName,
+void ImageDisplayController::showImage(const ImageFrame &image, const QString &sourceName,
                                        NodeBase *overlaySource)
 {
     if (!m_imageView || !image.IsInitialized())
@@ -99,7 +95,7 @@ bool ImageDisplayController::displayNodeOutput(NodeBase *node)
     auto outputData = node->getOutputData(0);
     if (!outputData)
         return false;
-    const HImage image = outputData->getHImage();
+    const ImageFrame image = outputData->getImage();
     if (!image.IsInitialized())
         return false;
 
@@ -771,11 +767,9 @@ bool ImageDisplayController::startRoiPick(NodeBase *node)
     m_searchRegionNode = nullptr;
     m_maskRegionNode = nullptr;
     m_coordinatePickNode = nullptr;
-    if (qobject_cast<FindCircleNode *>(node)) {
-        m_imageView->setRoiEditable(true, RoiType::Circle);
-    } else {
-        m_imageView->setRoiEditable(true, RoiType::Line);
-    }
+    // 旧 FindLine/FindCircle/CaliperMeasure 取点节点已随 HALCON 链路退役；
+    // 现役测量节点统一走几何 ROI 编辑（startGeometryPick）。
+    m_imageView->setRoiEditable(true, RoiType::Line);
     return true;
 }
 
@@ -1082,28 +1076,7 @@ NodeBase *ImageDisplayController::writeRoiToNode(const RoiShape &shape)
         return nullptr;
     }
 
-    const double r1 = shape.p1.y();
-    const double c1 = shape.p1.x();
-    if (auto *fl = qobject_cast<FindLineNode *>(node)) {
-        fl->setParam(QStringLiteral("row1"), r1);
-        fl->setParam(QStringLiteral("col1"), c1);
-        fl->setParam(QStringLiteral("row2"), shape.p2.y());
-        fl->setParam(QStringLiteral("col2"), shape.p2.x());
-    } else if (auto *cc = qobject_cast<CaliperMeasureNode *>(node)) {
-        cc->setParam(QStringLiteral("row1"), r1);
-        cc->setParam(QStringLiteral("col1"), c1);
-        cc->setParam(QStringLiteral("row2"), shape.p2.y());
-        cc->setParam(QStringLiteral("col2"), shape.p2.x());
-    } else if (auto *fc = qobject_cast<FindCircleNode *>(node)) {
-        fc->setParam(QStringLiteral("row"), r1);
-        fc->setParam(QStringLiteral("column"), c1);
-        const double rad = std::hypot(shape.p2.x() - c1, shape.p2.y() - r1);
-        if (rad > 1.0) {
-            fc->setParam(QStringLiteral("radius"), rad);
-        }
-    } else {
-        return nullptr;
-    }
-
-    return node;
+    // 旧线/圆/卡尺节点的直接取点分支已随 HALCON 链路退役；现役节点由几何 ROI 路径写回。
+    Q_UNUSED(shape);
+    return nullptr;
 }

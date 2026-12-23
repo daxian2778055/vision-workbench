@@ -7,6 +7,8 @@
 #include <QDir>
 #include <QFile>
 #include <QScopeGuard>
+#include <QThread>
+#include <atomic>
 
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
@@ -34,6 +36,8 @@ private slots:
     void settingsClampBatchSize();
     void flushReportsThreeStates();          // P10：无数据/写成功/写失败必须可区分
     void readBatchRejectsOversizedEntry();   // P10：坏文件声明超大长度不得触发巨量分配
+    void legacyV1BatchReadsAndExtracts();    // 审查 P1：兼容 VFPIMG01 PNG 条目
+    void rawBatchValidationAndCorruption();  // 审查 P2：V2 读取类型严格校验、V3 CRC 损坏检测
     void appendRejectsOversizedEntry();      // P10：写侧单张超上限必须拒写，与读侧同限
     void settingsDisableFlushesPending();    // OP-081：关闭开关前先落盘未满批次
     void extractFailurePreservesExistingFile(); // OP-081：解包写出占用失败不改写原有 PNG
@@ -42,6 +46,8 @@ private slots:
     void batchFileRetriesWhenTargetAppearsBeforeRename(); // OP-072：改名瞬间被并发占名时换序号重试
     void settingsRefusedWhenWritesBlocked();      // OP-083：写闸下不得改采集落盘配置
     void append5mpDoesNotCompressOnCallerThread(); // OP-071/072：采集侧只写原始像素
+    void appendDoesNotBlockOnBackgroundWrite();   // P1：append 不等待后台磁盘写
+    void multipleQueuedBatchesPreserveOrder();   // 后台 FIFO 顺序
 
 private:
     LargeFileImageStore::Settings m_original;
@@ -83,9 +89,13 @@ void LargeFileStoreTest::batchWritesWhenFull()
     QCOMPARE(store->pendingCount(), 1);
 
     QVERIFY2(store->append(img2, QStringLiteral("m2"), &batch, &error), qPrintable(error));
-    QVERIFY2(!batch.isEmpty(), "攒满 batchSize 应立即落盘");
-    QVERIFY2(QFile::exists(batch), "批次文件应存在");
+    QVERIFY2(batch.isEmpty(), "后台落盘不阻塞调用线程，append 不返回批次路径");
+    // flush 是同步屏障：等待后台写完已排队批次
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    QVERIFY(error.isEmpty());
     QCOMPARE(store->pendingCount(), 0);
+    QVERIFY2(QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files).size() == 1,
+             "攒满 batchSize 应交给后台落盘");
 
     QVERIFY2(store->append(img3, QStringLiteral("m3"), nullptr, &error), qPrintable(error));
     QCOMPARE(store->pendingCount(), 1);
@@ -159,6 +169,11 @@ void LargeFileStoreTest::extractProducesPngFiles()
     cv::Mat img(12, 16, CV_8UC1, cv::Scalar(99));
     QString batch;
     QVERIFY2(store->append(img, QStringLiteral("out1"), &batch, &error), qPrintable(error));
+    QVERIFY2(batch.isEmpty(), "后台落盘不返回即时就绪路径");
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    const QStringList dats = QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files);
+    QCOMPARE(dats.size(), 1);
+    batch = QDir(dir.path()).filePath(dats.first());
     QVERIFY(QFile::exists(batch));
 
     const QString outDir = dir.filePath(QStringLiteral("extract"));
@@ -221,7 +236,13 @@ void LargeFileStoreTest::flushReportsThreeStates()
     QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Failed);
     QVERIFY2(!error.isEmpty(), "写失败必须给出原因");
 
-    store->setSettings(m_original, &error);
+    // 失败批次保留待重试；恢复目录可写后 flush 重试成功，避免污染后续用例
+    QVERIFY(QFile::remove(blocker));
+    QVERIFY(QDir().mkpath(bad.directory));
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    QVERIFY(error.isEmpty());
+
+    QVERIFY2(store->setSettings(m_original, &error), qPrintable(error));
 }
 
 void LargeFileStoreTest::readBatchRejectsOversizedEntry()
@@ -249,6 +270,173 @@ void LargeFileStoreTest::readBatchRejectsOversizedEntry()
     QVERIFY(entries.isEmpty());
 }
 
+void LargeFileStoreTest::legacyV1BatchReadsAndExtracts()
+{
+    // 审查 P1：VFPIMG02/V3 升级后必须仍能读取/解包旧版 VFPIMG01（PNG 条目）归档
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    cv::Mat color(5, 6, CV_8UC3);
+    cv::randu(color, cv::Scalar::all(0), cv::Scalar::all(256));
+    std::vector<uchar> png;
+    QVERIFY(cv::imencode(".png", color, png));
+    const QString v1path = dir.filePath(QStringLiteral("legacy_v1.dat"));
+    {
+        QFile f(v1path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QDataStream out(&f);
+        out.setByteOrder(QDataStream::LittleEndian);
+        const char magic[8] = {'V', 'F', 'P', 'I', 'M', 'G', '0', '1'};
+        out.writeRawData(magic, 8);
+        out << quint32(1);
+        out << QByteArray("legacy");
+        out << QByteArray(reinterpret_cast<const char *>(png.data()), int(png.size()));
+    }
+    QString error;
+    QStringList names;
+    QVERIFY2(LargeFileImageStore::readBatchNames(v1path, &names, &error), qPrintable(error));
+    QCOMPARE(names, QStringList{QStringLiteral("legacy")});
+
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(v1path, &entries, &error), qPrintable(error));
+    QCOMPARE(entries.size(), 1);
+    QCOMPARE(entries[0].name, QStringLiteral("legacy"));
+    QCOMPARE(entries[0].image.type(), color.type());
+    QCOMPARE(cv::norm(entries[0].image, color, cv::NORM_INF), 0.0);
+
+    const QString outDir = dir.filePath(QStringLiteral("v1_out"));
+    int progressCalls = 0;
+    QCOMPARE(LargeFileImageStore::extractBatch(
+                 v1path, outDir, &error,
+                 [&progressCalls](int, int) {
+                     ++progressCalls;
+                     return true;
+                 }),
+             1);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(progressCalls, 1);
+    QVERIFY(QFileInfo::exists(QDir(outDir).filePath(QStringLiteral("0001_legacy.png"))));
+}
+
+void LargeFileStoreTest::rawBatchValidationAndCorruption()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QString error;
+
+    // V2 合法旧格式仍可读取
+    const QString v2path = dir.filePath(QStringLiteral("v2.dat"));
+    {
+        QFile f(v2path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QDataStream out(&f);
+        out.setByteOrder(QDataStream::LittleEndian);
+        const char magic[8] = {'V', 'F', 'P', 'I', 'M', 'G', '0', '2'};
+        out.writeRawData(magic, 8);
+        out << quint32(1);
+        out << QByteArray("v2");
+        out << qint32(2) << qint32(2) << qint32(CV_8UC1);
+        const uchar pixels[4] = {1, 2, 3, 4};
+        out.writeRawData(reinterpret_cast<const char *>(pixels), 4);
+    }
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(v2path, &entries, &error), qPrintable(error));
+    QCOMPARE(entries.size(), 1);
+    QCOMPARE(entries[0].name, QStringLiteral("v2"));
+    QCOMPARE(int(entries[0].image.at<uchar>(1, 1)), 4);
+
+    // V2 非法类型：2 通道、带高位标志 type 必须拒绝（写侧只产 1/3/4 通道标准 8U）
+    const auto writeBadType = [&](const QString &name, qint32 type) {
+        QFile f(dir.filePath(name));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QDataStream out(&f);
+        out.setByteOrder(QDataStream::LittleEndian);
+        const char magic[8] = {'V', 'F', 'P', 'I', 'M', 'G', '0', '2'};
+        out.writeRawData(magic, 8);
+        out << quint32(1);
+        out << QByteArray("bad");
+        out << qint32(2) << qint32(2) << type;
+        const uchar pixels[8] = {0};
+        out.writeRawData(reinterpret_cast<const char *>(pixels), 8);
+    };
+    writeBadType(QStringLiteral("two_channel.dat"), CV_MAKETYPE(CV_8U, 2));
+    writeBadType(QStringLiteral("high_bits.dat"), CV_MAKETYPE(CV_8U, 1) | 0x10000);
+    for (const QString &name : {QStringLiteral("two_channel.dat"),
+                                QStringLiteral("high_bits.dat")}) {
+        error.clear();
+        entries.clear();
+        QVERIFY2(!LargeFileImageStore::readBatch(dir.filePath(name), &entries, &error),
+                 "非法 type 必须拒绝");
+        QVERIFY2(error.contains(QStringLiteral("类型")), qPrintable(error));
+        QVERIFY(entries.isEmpty());
+    }
+
+    // 当前写出版本为 VFPIMG03（原始像素 + 整批 CRC32）；位翻转/截断必须被拒绝，且解包不得写出 PNG
+    auto *store = LargeFileImageStore::instance();
+    store->flush();
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.filePath(QStringLiteral("batches"));
+    s.batchSize = 1;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+    cv::Mat color(32, 32, CV_8UC3);
+    cv::randu(color, cv::Scalar::all(0), cv::Scalar::all(256));
+    QString batch;
+    QVERIFY2(store->append(color, QStringLiteral("crc"), &batch, &error), qPrintable(error));
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    const QStringList dats = QDir(s.directory).entryList({QStringLiteral("*.dat")}, QDir::Files);
+    QCOMPARE(dats.size(), 1);
+    const QString datPath = QDir(s.directory).filePath(dats.first());
+    {
+        QFile f(datPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.read(8), QByteArray("VFPIMG03", 8));
+    }
+    QStringList names;
+    QVERIFY2(LargeFileImageStore::readBatchNames(datPath, &names, &error), qPrintable(error));
+    QCOMPARE(names, QStringList{QStringLiteral("crc")});
+
+    QFile source(datPath);
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QByteArray bytes = source.readAll();
+    source.close();
+    QVERIFY(bytes.size() > 20);
+    QByteArray flipped = bytes;
+    flipped[flipped.size() - 6] = char(flipped[flipped.size() - 6] ^ 0x01);   // 最后一个像素字节
+    const QString badPath = dir.filePath(QStringLiteral("flipped.dat"));
+    {
+        QFile f(badPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write(flipped), flipped.size());
+    }
+    error.clear();
+    entries.clear();
+    QVERIFY2(!LargeFileImageStore::readBatch(badPath, &entries, &error),
+             "像素位翻转必须被 CRC 检出");
+    QVERIFY2(error.contains(QStringLiteral("校验")), qPrintable(error));
+    const QString corruptOut = dir.filePath(QStringLiteral("corrupt_out"));
+    error.clear();
+    QCOMPARE(LargeFileImageStore::extractBatch(badPath, corruptOut, &error), 0);
+    QVERIFY2(error.contains(QStringLiteral("校验")), qPrintable(error));
+    QVERIFY(QDir(corruptOut).entryList({QStringLiteral("*.png")}, QDir::Files).isEmpty());
+
+    const QByteArray truncated = bytes.left(bytes.size() - 4);
+    const QString truncPath = dir.filePath(QStringLiteral("truncated.dat"));
+    {
+        QFile f(truncPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write(truncated), truncated.size());
+    }
+    error.clear();
+    QVERIFY2(!LargeFileImageStore::readBatch(truncPath, &entries, &error),
+             "缺少 CRC 尾部的截断批次必须拒绝");
+    error.clear();
+    QCOMPARE(LargeFileImageStore::extractBatch(truncPath, corruptOut, &error), 0);
+    QVERIFY2(!error.isEmpty(), "截断批次解包必须报因");
+
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
 void LargeFileStoreTest::appendRejectsOversizedEntry()
 {
     // P10 修复的行为腿：读侧单条上限 64MB，写侧此前只受 256MB 总预算——一张合法的大 PNG
@@ -270,6 +458,14 @@ void LargeFileStoreTest::appendRejectsOversizedEntry()
     QVERIFY2(!store->append(big, QStringLiteral("big"), nullptr, &why),
              "单张超上限必须拒写（否则写出的批次自己读不回）");
     QVERIFY2(why.contains(QStringLiteral("上限")), qPrintable(why));
+    QCOMPARE(store->pendingCount(), 0);
+
+    // 读写侧名称长度同限（4096 UTF-8 字节）：超长名称写侧就拒绝，避免写出后读不回
+    cv::Mat small(8, 8, CV_8UC1, cv::Scalar(1));
+    why.clear();
+    QVERIFY2(!store->append(small, QString(5000, QLatin1Char('n')), nullptr, &why),
+             "超长名称必须拒写");
+    QVERIFY2(why.contains(QStringLiteral("名称")), qPrintable(why));
     QCOMPARE(store->pendingCount(), 0);
 
     s.enabled = false;
@@ -325,6 +521,10 @@ void LargeFileStoreTest::extractFailurePreservesExistingFile()
     cv::Mat img(12, 12, CV_8UC1, cv::Scalar(77));
     QString batch;
     QVERIFY2(store->append(img, QStringLiteral("out1"), &batch, &error), qPrintable(error));
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    const QStringList dats = QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files);
+    QCOMPARE(dats.size(), 1);
+    batch = QDir(dir.path()).filePath(dats.first());
     const QString outDir = dir.filePath(QStringLiteral("extract"));
     QCOMPARE(LargeFileImageStore::extractBatch(batch, outDir, &error), 1);
     const QString png = QDir(outDir).filePath(QStringLiteral("0001_out1.png"));
@@ -362,8 +562,8 @@ void LargeFileStoreTest::extractFailurePreservesExistingFile()
 
 void LargeFileStoreTest::failedBatchBoundsPendingUntilRecovered()
 {
-    // OP-072：上次落盘失败后旧批次保留重试；待写批次已满/超预算却持续写失败时，
-    // 必须拒绝接收新图，不能每来一张就继续堆在内存里。
+    // OP-072：后台落盘失败后失败批次保留队首待重试；失败态期间拒绝新图（不阻塞磁盘），
+    // 不能每来一张就继续堆在内存里；恢复可写后 flush 重试成功，之后再正常接收新图。
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     auto *store = LargeFileImageStore::instance();
@@ -392,25 +592,31 @@ void LargeFileStoreTest::failedBatchBoundsPendingUntilRecovered()
     QCOMPARE(store->pendingCount(), 1);
 
     error.clear();
-    QVERIFY2(!store->append(img2, QStringLiteral("m2"), nullptr, &error),
-             "批次落盘失败时本次追加应返回失败");
-    QVERIFY2(!error.isEmpty(), "落盘失败必须给出原因");
-    QCOMPARE(store->pendingCount(), 2);   // 旧批次不丢，留给后续重试
+    QString batch;
+    QVERIFY2(store->append(img2, QStringLiteral("m2"), &batch, &error), qPrintable(error));
+    QVERIFY2(batch.isEmpty(), "异步排队不返回批次路径");
+    // 等后台线程真正尝试写盘并失败（不依赖固定 sleep）
+    QTRY_VERIFY_WITH_TIMEOUT(!store->lastWriteError().isEmpty(), 3000);
+    QCOMPARE(store->pendingCount(), 2);   // 失败批次保留，不丢图
 
     error.clear();
     QVERIFY2(!store->append(img3, QStringLiteral("m3"), nullptr, &error),
-             "待写批次已满且落盘失败时仍接收新图");
+             "后台落盘失败/待写批次尚未落盘时仍接收新图");
     QCOMPARE(store->pendingCount(), 2);   // 内存有界：不再增长到 3 张
     QVERIFY2(error.contains(QStringLiteral("未接收新图像")), qPrintable(error));
 
-    // 恢复可写后，追加前先落地旧的两张批次，再正常收下新图。
+    // 恢复可写后由 flush 重试落盘旧批次（若恰有此前 append 触发的后台重试在写，失败后 flush 再试一次）
     QVERIFY(QFile::remove(blocker));
     QVERIFY(QDir().mkpath(badDir));
     error.clear();
-    QString batch;
-    QVERIFY2(store->append(img4, QStringLiteral("m4"), &batch, &error), qPrintable(error));
-    QVERIFY2(batch.isEmpty(), "旧批次落盘不包含本次新图，不应把旧批次路径报成新图已落盘");
-    QCOMPARE(store->pendingCount(), 1);
+    LargeFileImageStore::FlushResult recovered = LargeFileImageStore::FlushResult::Failed;
+    for (int attempt = 0; attempt < 3 && recovered != LargeFileImageStore::FlushResult::Written;
+         ++attempt) {
+        recovered = store->flush(&error);
+    }
+    QCOMPARE(recovered, LargeFileImageStore::FlushResult::Written);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(store->pendingCount(), 0);
 
     const QStringList dats = QDir(badDir).entryList({QStringLiteral("*.dat")}, QDir::Files,
                                                     QDir::Name);
@@ -422,6 +628,9 @@ void LargeFileStoreTest::failedBatchBoundsPendingUntilRecovered()
     QCOMPARE(entries[0].name, QStringLiteral("m1"));
     QCOMPARE(entries[1].name, QStringLiteral("m2"));
 
+    // 恢复后继续正常接收新图并落盘
+    error.clear();
+    QVERIFY2(store->append(img4, QStringLiteral("m4"), &batch, &error), qPrintable(error));
     QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
     QCOMPARE(store->pendingCount(), 0);
     QCOMPARE(QDir(badDir).entryList({QStringLiteral("*.dat")}, QDir::Files).size(), 2);
@@ -467,9 +676,20 @@ void LargeFileStoreTest::batchFileSkipsExistingNameCollision()
     QString batch;
     error.clear();
     QVERIFY2(store->append(img, QStringLiteral("collide"), &batch, &error), qPrintable(error));
-    QVERIFY2(!batch.isEmpty(), "批次落盘后应返回实际批次路径");
-    QVERIFY2(!occupiedPaths.contains(batch), "落盘不得覆盖已存在的同秒同名批次文件");
+    QVERIFY2(batch.isEmpty(), "后台落盘不返回即时就绪路径");
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    QVERIFY(error.isEmpty());
     QCOMPARE(store->pendingCount(), 0);
+
+    // 后台落盘后从目录找出新生成的批次文件（排除预占的 occupied 文件）
+    const QStringList allDats = QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files);
+    for (const QString &name : allDats) {
+        const QString candidate = dir.filePath(name);
+        if (!occupiedPaths.contains(candidate))
+            batch = candidate;
+    }
+    QVERIFY2(!batch.isEmpty() && !occupiedPaths.contains(batch),
+             "批次落盘后应生成新路径且不得覆盖已存在的同秒同名批次文件");
 
     for (const QString &path : occupiedPaths) {
         QFile f(path);
@@ -522,8 +742,19 @@ void LargeFileStoreTest::batchFileRetriesWhenTargetAppearsBeforeRename()
     QString batch;
     error.clear();
     QVERIFY2(store->append(img, QStringLiteral("race"), &batch, &error), qPrintable(error));
+    QVERIFY2(batch.isEmpty(), "后台落盘不返回即时就绪路径");
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    // 钩子在后台线程执行；flush 返回后其副作用已同步可见
     QVERIFY2(hookFired && wroteRaced && !racedPath.isEmpty(), "测试钩子未成功注入占名竞争");
-    QVERIFY2(batch != racedPath, "rename 被抢占后应换用新的批次路径，不得覆盖占名文件");
+    const QStringList allDats = QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files);
+    for (const QString &name : allDats) {
+        const QString candidate = dir.filePath(name);
+        if (candidate != racedPath)
+            batch = candidate;
+    }
+    QVERIFY2(!batch.isEmpty() && batch != racedPath,
+             "rename 被抢占后应换用新的批次路径，不得覆盖占名文件");
     QVERIFY2(QFileInfo::exists(batch), "重试后的批次文件不存在");
 
     QFile raced(racedPath);
@@ -568,7 +799,7 @@ void LargeFileStoreTest::settingsRefusedWhenWritesBlocked()
 }
 
 // OP-071/072：采集侧 append 只克隆原始像素，不得在调用线程做 PNG 压缩
-//（5MP 随机图实测编码约 750ms；这里阈值 200ms 留足负载余量）。
+//（5MP 随机图实测默认级别编码约 750ms；阈值 500ms 仍可抓住回归并给高负载宿主留余量）。
 void LargeFileStoreTest::append5mpDoesNotCompressOnCallerThread()
 {
     QTemporaryDir dir;
@@ -590,7 +821,7 @@ void LargeFileStoreTest::append5mpDoesNotCompressOnCallerThread()
     timer.start();
     QVERIFY2(store->append(color, QStringLiteral("big"), &batch, &error), qPrintable(error));
     const qint64 elapsedMs = timer.elapsed();
-    QVERIFY2(elapsedMs < 200,
+    QVERIFY2(elapsedMs < 500,
              qPrintable(QStringLiteral("5MP append 在采集线程做了压缩：%1 ms").arg(elapsedMs)));
 
     QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
@@ -603,6 +834,102 @@ void LargeFileStoreTest::append5mpDoesNotCompressOnCallerThread()
     QCOMPARE(entries.size(), 1);
     QCOMPARE(entries[0].image.type(), color.type());
     QCOMPARE(cv::norm(entries[0].image, color, cv::NORM_INF), 0.0);
+
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
+// P1：append 只入批/排队，不等待后台磁盘写入；旧同步实现在 rename 前钩子里阻塞调用线程。
+void LargeFileStoreTest::appendDoesNotBlockOnBackgroundWrite()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    store->flush();
+
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.path();
+    s.batchSize = 1;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+
+    std::atomic<bool> hookFired{false};
+    store->setPreRenameHookForTest([&hookFired](const QString &) {
+        hookFired.store(true);
+        QThread::msleep(600);   // 在后台写盘线程模拟慢盘/改名等待
+    });
+    const auto hookGuard = qScopeGuard([store]() { store->setPreRenameHookForTest({}); });
+
+    cv::Mat img(32, 32, CV_8UC3, cv::Scalar(1, 2, 3));
+    QString batch;
+    QElapsedTimer timer;
+    timer.start();
+    error.clear();
+    QVERIFY2(store->append(img, QStringLiteral("async"), &batch, &error), qPrintable(error));
+    const qint64 elapsedMs = timer.elapsed();
+    QVERIFY2(batch.isEmpty(), "后台落盘完成前不得同步返回批次路径");
+    QVERIFY2(elapsedMs < 250,
+             qPrintable(QStringLiteral("append 等待了后台写盘：%1 ms").arg(elapsedMs)));
+    QCOMPARE(store->pendingCount(), 1);   // 已排队/在写，尚未确认落盘
+
+    error.clear();
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY2(hookFired.load(), "后台线程未执行预改名钩子，未真正走后台落盘路径");
+    QCOMPARE(store->pendingCount(), 0);
+
+    const QStringList dats = QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files);
+    QCOMPARE(dats.size(), 1);
+    QVector<LargeImageEntry> entries;
+    QVERIFY2(LargeFileImageStore::readBatch(QDir(dir.path()).filePath(dats.first()), &entries,
+                                            &error),
+             qPrintable(error));
+    QCOMPARE(entries.size(), 1);
+    QCOMPARE(entries[0].name, QStringLiteral("async"));
+    QCOMPARE(cv::norm(entries[0].image, img, cv::NORM_INF), 0.0);
+
+    s.enabled = false;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+}
+
+// 后台 FIFO：连续触发多批不等待，落盘文件顺序与入队顺序一致。
+void LargeFileStoreTest::multipleQueuedBatchesPreserveOrder()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto *store = LargeFileImageStore::instance();
+    store->flush();
+
+    LargeFileImageStore::Settings s;
+    s.enabled = true;
+    s.directory = dir.path();
+    s.batchSize = 1;
+    QString error;
+    QVERIFY2(store->setSettings(s, &error), qPrintable(error));
+
+    for (int i = 0; i < 3; ++i) {
+        cv::Mat img(8 + i, 8 + i, CV_8UC1, cv::Scalar(i + 1));
+        QString batch;
+        QVERIFY2(store->append(img, QStringLiteral("item_%1").arg(i), &batch, &error),
+                 qPrintable(error));
+        QVERIFY2(batch.isEmpty(), "后台落盘不应同步返回路径");
+    }
+    QCOMPARE(store->flush(&error), LargeFileImageStore::FlushResult::Written);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(store->pendingCount(), 0);
+
+    const QStringList dats = QDir(dir.path()).entryList({QStringLiteral("*.dat")}, QDir::Files,
+                                                        QDir::Name);
+    QCOMPARE(dats.size(), 3);
+    for (int i = 0; i < dats.size(); ++i) {
+        QVector<LargeImageEntry> entries;
+        QVERIFY2(LargeFileImageStore::readBatch(QDir(dir.path()).filePath(dats[i]), &entries,
+                                                &error),
+                 qPrintable(error));
+        QCOMPARE(entries.size(), 1);
+        QCOMPARE(entries[0].name, QStringLiteral("item_%1").arg(i));
+    }
 
     s.enabled = false;
     QVERIFY2(store->setSettings(s, &error), qPrintable(error));

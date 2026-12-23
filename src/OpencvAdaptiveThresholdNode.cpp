@@ -40,13 +40,13 @@ void OpencvAdaptiveThresholdNode::run(bool /*autoSwitch*/)
         setOutputData(1, QSharedPointer<DataObject>());
         setOutputData(2, QSharedPointer<DataObject>());
         m_params[QStringLiteral("foregroundPixels")] = 0;
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("自适应阈值：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::himageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("自适应阈值：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -86,7 +86,7 @@ void OpencvAdaptiveThresholdNode::run(bool /*autoSwitch*/)
 
         m_outputImage = m_inputImage;
         auto binObj = QSharedPointer<DataObject>::create();
-        binObj->setHImage(OpencvUtil::matToHimage(bin));
+        binObj->setImage(OpencvUtil::matToImage(bin));
         setOutputData(1, binObj);
         auto numObj = QSharedPointer<DataObject>::create();
         numObj->setValue(double(fg));

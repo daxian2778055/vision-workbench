@@ -29,8 +29,6 @@
 #include "DataObject.h"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
-#include <HalconCpp.h>
-
 namespace {
 
 cv::RNG g_rng(20260924);
@@ -87,7 +85,7 @@ struct NodeRun {
 
 NodeRun runOnce(AnomalyDetectNode &node, const cv::Mat &img)
 {
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run();
     NodeRun r;
     r.count = node.getParam(QStringLiteral("anomalyCount")).toInt();

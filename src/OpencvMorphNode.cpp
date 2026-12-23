@@ -75,13 +75,13 @@ void OpencvMorphNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("roiWidth")] = 0.0;
         m_params[QStringLiteral("roiHeight")] = 0.0;
         m_params[QStringLiteral("roiAngle")] = 0.0;
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("形态学：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::himageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("形态学：输入图像无法转换为 OpenCV 矩阵");
@@ -159,9 +159,9 @@ void OpencvMorphNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("roiHeight")] = 0.0;
         }
         m_params[QStringLiteral("roiAngle")] = 0.0;   // 本节点只支持轴对齐矩形
-        m_outputImage = OpencvUtil::matToHimage(output);
+        m_outputImage = OpencvUtil::matToImage(output);
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(m_outputImage);
+        outObj->setImage(m_outputImage);
         setOutputData(1, outObj);
         m_params[QStringLiteral("elapsedMs")] = static_cast<double>(runTimer.elapsed());
     } catch (const std::exception &e) {

@@ -1,8 +1,9 @@
-// OpenCV 桥接与最小节点算法验证（替换版环境下）：
-// HImage↔cv::Mat 双向转换 + 阈值/Blob/形态学链路输出正确性
+// OpenCV/ImageFrame 与最小节点算法验证（ADR-20261223 后零 HALCON）：
+// ImageFrame↔cv::Mat 拷贝语义 + 阈值/Blob/形态学链路输出正确性
 #include "OpencvUtil.h"
-#include <halconcpp/HalconCpp.h>
+#include "ImageFrame.h"
 #include <opencv2/imgproc.hpp>
+#include <QImage>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/objdetect.hpp>
 #include <zxing/ZXingCpp.h>
@@ -13,7 +14,6 @@
 #include <cmath>
 #include <algorithm>
 
-using namespace HalconCpp;
 
 static int g_fail = 0;
 static int g_checked = 0;   // 真正跑过的检查项数（PASS/FAIL 都算）：0 项不得判绿，见文件末尾的汇总
@@ -38,18 +38,12 @@ static FILE *g_detail = nullptr;
         }                                                                   \
     } while (0)
 
-// HALCON 合成 400x400：背景 0，亮矩形 (50,50)-(149,149) 灰度 200（像素直接写入，替换版下图像可写）
-static HImage makeTestImage()
+// 合成 400x400：背景 0，亮矩形 (50,50)-(149,149) 灰度 200。
+static cv::Mat makeTestMat()
 {
-    HImage img;
-    GenImageConst(&img, "byte", 400, 400);
-    HTuple pointer, type, w, h;
-    GetImagePointer1(img, &pointer, &type, &w, &h);
-    uchar *ptr = reinterpret_cast<uchar *>(pointer.L());
-    for (int y = 50; y < 150; ++y)
-        for (int x = 50; x < 150; ++x)
-            ptr[y * 400 + x] = 200;
-    return img;
+    cv::Mat mat = cv::Mat::zeros(400, 400, CV_8UC1);
+    mat(cv::Rect(50, 50, 100, 100)).setTo(200);
+    return mat;
 }
 
 int main(int argc, char **argv)
@@ -68,15 +62,20 @@ int main(int argc, char **argv)
         }
     }
 
-    // 1) HImage → cv::Mat
-    HImage img = makeTestImage();
-    cv::Mat mat = OpencvUtil::himageToMat(img);
+    // 1) ImageFrame → cv::Mat（深拷贝隔离）
+    const cv::Mat source = makeTestMat();
+    const ImageFrame img(source);
+    cv::Mat mat = OpencvUtil::imageToMat(img);
     char buf[160];
+    mat.at<uchar>(50, 50) = 17;   // 修改工作副本不得污染原帧
+    CHECK(source.at<uchar>(50, 50) == 200 && img.mat().at<uchar>(50, 50) == 200,
+          "imageToMat 深拷贝隔离", "原帧像素保持 200");
+    mat = OpencvUtil::imageToMat(img);
 
     snprintf(buf, sizeof(buf), "mat %dx%d C%d，矩形角点灰度=%d",
              mat.cols, mat.rows, mat.channels(), mat.at<uchar>(50, 50));
     CHECK(!mat.empty() && mat.cols == 400 && mat.rows == 400 && mat.at<uchar>(50, 50) == 200,
-          "HImage→cv::Mat", buf);
+          "ImageFrame→cv::Mat", buf);
 
     // 2) 阈值（OpenCV 二值化，替代 HALCON Threshold）
     cv::Mat bin;
@@ -105,22 +104,23 @@ int main(int argc, char **argv)
     snprintf(buf, sizeof(buf), "膨胀后面积=%d（应 >10000）", dArea);
     CHECK(dArea > 10000, "cv::dilate 面积增大", buf);
 
-    // 5) cv::Mat → HImage（回写验证）
-    HImage back = OpencvUtil::matToHimage(bin);
-    HTuple g1, g2;
-    GetGrayval(back, 50, 50, &g1);
-    GetGrayval(back, 10, 10, &g2);
-    snprintf(buf, sizeof(buf), "矩形内=%d（期望255），背景=%d（期望0）", g1.I(), g2.I());
-    CHECK(g1.I() == 255 && g2.I() == 0, "cv::Mat→HImage 回写", buf);
+    // 5) cv::Mat → ImageFrame（引用计数浅包装，零像素复制）
+    const ImageFrame back = OpencvUtil::matToImage(bin);
+    CHECK(back.IsInitialized() && back.mat().data == bin.data
+              && back.mat().at<uchar>(50, 50) == 255 && back.mat().at<uchar>(10, 10) == 0,
+          "cv::Mat→ImageFrame 零拷贝回写", "矩形内=255 背景=0");
 
-    // 6) 三通道桥接
-    HObject rgb;
-    Compose3(img, img, img, &rgb);
-    HImage rgbImg(rgb);
-    cv::Mat rgbMat = OpencvUtil::himageToMat(rgbImg);
-    snprintf(buf, sizeof(buf), "三通道 mat %dx%d C%d", rgbMat.cols, rgbMat.rows, rgbMat.channels());
-    CHECK(!rgbMat.empty() && rgbMat.channels() == 3 && rgbMat.at<cv::Vec3b>(50, 50)[2] == 200,
-          "三通道 HImage→cv::Mat", buf);
+    // 6) 三通道 ImageFrame 零拷贝 + 转 QImage 预览
+    cv::Mat color(16, 16, CV_8UC3, cv::Scalar(10, 20, 200));   // BGR
+    const ImageFrame rgbImg(color);
+    const cv::Mat rgbMat = OpencvUtil::imageToMat(rgbImg);
+    const QImage preview = OpencvUtil::imageToQImage(rgbImg);
+    snprintf(buf, sizeof(buf), "三通道 mat %dx%d C%d preview=%dx%d",
+             rgbMat.cols, rgbMat.rows, rgbMat.channels(), preview.width(), preview.height());
+    CHECK(!rgbMat.empty() && rgbMat.channels() == 3
+              && rgbMat.at<cv::Vec3b>(0, 0)[2] == 200
+              && preview.width() == 16 && preview.pixelColor(0, 0).red() == 200,
+          "三通道 ImageFrame→Mat/QImage", buf);
 
     // 7) 开运算（替代 HALCON opening）
     cv::Mat opened;

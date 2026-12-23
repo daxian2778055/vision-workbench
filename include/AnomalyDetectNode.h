@@ -18,7 +18,7 @@
 ///    （score/k 的一半映射到 0..255），人眼和程序读同一把尺子；
 ///  · Measure 端口 `extraValues` 是 `x y w h` 四元组序列，与 `OpencvDefectNode` **完全同口径**，
 ///    下游与统计侧零改动；
-///  · 与仓内所有 OpenCV 替代节点一致：**不构造 HRegion**（区域算子跨进程反转的既有实证）。
+///  · 与仓内所有 OpenCV 替代节点一致：**不构造区域对象**（区域算子跨进程反转的既有实证）。
 class AnomalyDetectNode : public HalconNode
 {
     Q_OBJECT

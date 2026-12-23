@@ -33,6 +33,7 @@ private slots:
     void testPruneIgnoresForeignFiles();
     void testConfigRoundTripWithInjectedSettings();
     void testConfigWritesRespectGateAndRole();
+    void testSaveConfigReportsSettingsFailure();
     void testLastExportPersisted();
 };
 
@@ -375,6 +376,36 @@ void ReportAutoExportTest::testConfigWritesRespectGateAndRole()
     QCOMPARE(current.enabled, false);
     QCOMPARE(current.intervalMinutes, 5);
     QCOMPARE(ReportAutoExport::yieldTargetPercent(&settings), 12.0);
+}
+
+void ReportAutoExportTest::testSaveConfigReportsSettingsFailure()
+{
+    // QSettings 落盘失败必须如实返回 false，让调用方回滚 UI 配置（不能显示未保存值）。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString blocker = QDir(tmp.path()).filePath(QStringLiteral("blocker"));
+    QFile blockerFile(blocker);
+    QVERIFY(blockerFile.open(QIODevice::WriteOnly));
+    blockerFile.close();
+    // 父路径是普通文件，ini 无法创建/写入 ⇒ sync 后 QSettings::status() 应为 AccessError
+    QSettings badSettings(blocker + QStringLiteral("/settings.ini"), QSettings::IniFormat);
+
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto guard = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+    QVERIFY(ReportAutoExport::configWritable());
+
+    ReportAutoExport::Config cfg;
+    cfg.enabled = true;
+    cfg.intervalMinutes = 15;
+    QVERIFY2(!ReportAutoExport::saveConfig(cfg, &badSettings),
+             "QSettings 写入失败时 saveConfig 仍返回成功");
+    QVERIFY2(!ReportAutoExport::saveYieldTargetPercent(88.0, &badSettings),
+             "QSettings 写入失败时 saveYieldTargetPercent 仍返回成功");
 }
 
 QTEST_MAIN(ReportAutoExportTest)

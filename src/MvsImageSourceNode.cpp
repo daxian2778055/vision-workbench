@@ -696,32 +696,38 @@ bool MvsImageSourceNode::grabImage()
         VFP_DEBUG << "取图成功: " << width << "x" << height
                   << " pixelType=0x" << QString::number(static_cast<int>(frameInfo.enPixelType), 16);
 
-        // 根据像素格式构造 Halcon 图像
-        HalconCpp::HImage image;
+        // ADR-20261223：直接构造 ImageFrame/cv::Mat，不再经过 HALCON。
+        // 相机缓冲会被复用，必须 clone 一份交给下游。
+        cv::Mat frameMat;
         switch (frameInfo.enPixelType) {
         case PixelType_Gvsp_Mono8:
-            image.GenImage1("byte", width, height, imgPtr);
+            frameMat = cv::Mat(height, width, CV_8UC1, imgPtr).clone();
             break;
         case PixelType_Gvsp_Mono10:
         case PixelType_Gvsp_Mono12:
         case PixelType_Gvsp_Mono16:
-            image.GenImage1("uint2", width, height, imgPtr);
+            frameMat = cv::Mat(height, width, CV_16UC1, imgPtr).clone();
             break;
-        case PixelType_Gvsp_RGB8_Packed:
-            image.GenImageInterleaved(imgPtr, "rgb",  width, height, 0,
-                                      "byte", width, height, 0, 0, 8, 0);
+        case PixelType_Gvsp_RGB8_Packed: {
+            const cv::Mat rgb(height, width, CV_8UC3, imgPtr);
+            cv::cvtColor(rgb, frameMat, cv::COLOR_RGB2BGR);
             break;
+        }
         case PixelType_Gvsp_BGR8_Packed:
-            image.GenImageInterleaved(imgPtr, "bgr",  width, height, 0,
-                                      "byte", width, height, 0, 0, 8, 0);
+            frameMat = cv::Mat(height, width, CV_8UC3, imgPtr).clone();
             break;
         default:
             VFP_DEBUG << "不支持的像素格式 0x"
                       << QString::number(static_cast<int>(frameInfo.enPixelType), 16)
                       << "，按 Mono8 后备处理";
-            image.GenImage1("byte", width, height, imgPtr);
+            frameMat = cv::Mat(height, width, CV_8UC1, imgPtr).clone();
             break;
         }
+        if (frameMat.empty()) {
+            VFP_DEBUG << "取图失败：像素缓冲构造为空";
+            return false;
+        }
+        const ImageFrame image(frameMat);
 
         // 更新成员 & 输出端口
         {
@@ -737,7 +743,7 @@ bool MvsImageSourceNode::grabImage()
         }
 
         QSharedPointer<DataObject> output(new DataObject(DataObject::DataType::Image, QVariant()));
-        output->setHImage(image);
+        output->setImage(image);
         setOutputData(0, output);
 
         VFP_DEBUG << "真实取图成功:" << width << "x" << height
@@ -770,24 +776,23 @@ bool MvsImageSourceNode::loadImageFromFile()
     const QString filePath = m_imageFiles[m_currentImageIndex];
     m_displayImageIndex = m_currentImageIndex;
     try {
-        // OP-021：文件→HImage（含 mono8 转换）下沉纯读取层；清单/索引/状态仍在本节点。
+        // 文件→ImageFrame（OpenCV 解码，含 mono8 转换）下沉纯读取层；清单/索引/状态仍在本节点。
         const auto loaded = vfp::operators::readLocalImage(filePath, m_mono8Mode);
         if (!loaded.ok)
             return fail(loaded.error);
         m_outputImage = loaded.image;
         m_outputImageWidth = m_outputImage.Width();
         m_outputImageHeight = m_outputImage.Height();
-        HTuple channels;
-        CountChannels(m_outputImage, &channels);
-        m_outputPixelFormat = (m_mono8Mode || channels.I() == 1)
+        const int channels = m_outputImage.CountChannels();
+        m_outputPixelFormat = (m_mono8Mode || channels == 1)
                                   ? QStringLiteral("mono8")
-                                  : (channels.I() == 3 ? QStringLiteral("RGB8") : QStringLiteral("unknown"));
+                                  : (channels == 3 ? QStringLiteral("RGB8") : QStringLiteral("unknown"));
         m_imageName = QFileInfo(filePath).fileName();
         m_imageWidth = m_outputImageWidth;
         m_imageHeight = m_outputImageHeight;
 
         QSharedPointer<DataObject> output(new DataObject(DataObject::DataType::Image, QVariant()));
-        output->setHImage(m_outputImage);
+        output->setImage(m_outputImage);
         setOutputData(0, output);
 
         markSuccessLocked();
@@ -800,9 +805,6 @@ bool MvsImageSourceNode::loadImageFromFile()
         m_allowAutoAdvance = true;
         emit thumbnailUpdated();
         return true;
-    } catch (const HException &e) {
-        return fail(QStringLiteral("图像读取异常：")
-                    + QString::fromStdString(e.ErrorMessage().TextA()));
     } catch (const std::exception &e) {
         return fail(QStringLiteral("图像读取异常：") + QString::fromUtf8(e.what()));
     } catch (...) {

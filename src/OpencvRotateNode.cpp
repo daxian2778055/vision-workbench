@@ -56,13 +56,13 @@ void OpencvRotateNode::run(bool /*autoSwitch*/)
         invalidateRoundReasonFields();
         m_outputImage.Clear();
         setOutputData(1, QSharedPointer<DataObject>());
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("图像旋转：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat src = OpencvUtil::himageToMat(input);
+        cv::Mat src = OpencvUtil::imageToMat(input);
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像旋转：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -91,9 +91,9 @@ void OpencvRotateNode::run(bool /*autoSwitch*/)
         cv::Mat dst = OpencvUtil::warpAffineVm(src, m, lockSize, interp, ext, fill);
 
         m_params["moduleStatus"] = !dst.empty();
-        m_outputImage = OpencvUtil::matToHimage(dst);
+        m_outputImage = OpencvUtil::matToImage(dst);
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(m_outputImage);
+        outObj->setImage(m_outputImage);
         setOutputData(1, outObj);
     } catch (const std::exception &e) {
         VFP_DEBUG << "OpencvRotateNode error:" << e.what();

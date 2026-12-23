@@ -15,8 +15,6 @@
 
 #include <opencv2/imgcodecs.hpp>
 
-using namespace HalconCpp;
-
 OutputImageNode::OutputImageNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("输出图像"));
@@ -125,7 +123,7 @@ void OutputImageNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
+        cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
             m_outputImage.Clear();
@@ -168,9 +166,6 @@ void OutputImageNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("lastSavedPath")] = path;
         m_params[QStringLiteral("moduleStatus")] = true;
         m_outputImage = m_inputImage;
-    } catch (const HException &e) {
-        m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.ErrorMessage().TextA());
-        m_outputImage.Clear();
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(e.what());
         m_outputImage.Clear();

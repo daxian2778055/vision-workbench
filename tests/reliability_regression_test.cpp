@@ -4145,14 +4145,14 @@ void ReliabilityRegressionTest::thresholdFailureClearsPriorRoundResults()
     OpencvThresholdNode node;
     node.init();
     node.setParam(QStringLiteral("binaryType"), 0);
-    node.setInputImage(OpencvUtil::matToHimage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(200))));
+    node.setInputImage(OpencvUtil::matToImage(cv::Mat(16, 16, CV_8UC1, cv::Scalar(200))));
     node.run();
     QVERIFY(node.getOutputImage().IsInitialized());
     QCOMPARE(node.getParam(QStringLiteral("foregroundPixels")).toInt(), 256);
     QVERIFY(node.getOutputData(1));
     QVERIFY(node.getOutputData(2));
 
-    node.setInputImage(HObject());
+    node.setInputImage(ImageFrame());
     node.run();
     QVERIFY(!node.getOutputImage().IsInitialized());
     QVERIFY(!node.getOutputData(0));

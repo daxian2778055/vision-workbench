@@ -8,7 +8,7 @@
 #include <QSharedPointer>
 #include <QMutex>
 #include <QMutexLocker>
-#include <HalconCpp.h>
+#include "ImageFrame.h"
 
 /// 测量结果结构（供卡尺、距离、角度等测量算子输出）
 struct MeasureResult {
@@ -52,7 +52,7 @@ public:
         Array,
         Point,      /// 二维点（QPointF）
         Measure,    /// 测量结果（MeasureResult）
-        Matrix,     /// 齐次变换矩阵（HOMat2D / HTuple 6 元组）
+        Matrix,     /// 齐次变换矩阵（6 元仿射/9 元内参等数值元组）
         Bool,       /// 布尔
         Detections, /// 目标检测结果（DetectionResult）
         Unknown
@@ -77,21 +77,9 @@ public:
         m_type = DataType::Number;
     }
 
-    // HImage相关方法
-    HalconCpp::HImage getHImage() const;
-    void setHImage(const HalconCpp::HImage &image);
-
-    // 通用 HObject（Region / XLD 等）
-    HalconCpp::HObject getHObject() const;
-    void setHObject(const HalconCpp::HObject &obj);
-
-    // Region 便捷访问
-    HalconCpp::HRegion getHRegion() const;
-    void setHRegion(const HalconCpp::HRegion &region);
-
-    // XLD 便捷访问
-    HalconCpp::HXLDCont getHXLDCont() const;
-    void setHXLDCont(const HalconCpp::HXLDCont &xld);
+    // 图像帧（ImageFrame 内部持有 cv::Mat，引用计数共享像素，无 HALCON 类型）
+    ImageFrame getImage() const;
+    void setImage(const ImageFrame &image);
 
     // 测量结果
     MeasureResult getMeasureResult() const;
@@ -130,13 +118,12 @@ private:
     /// 内部读写锁：DataObject 发布到输出端口**之后**仍可能被写
     /// （如 FlowExecutor::propagateData 打来源戳、节点复用输出对象），
     /// 而界面线程同时在读（结果面板/变量面板/预览）——无锁即为数据竞争。
-    /// 用递归锁：setHRegion / setHXLDCont 内部复用 setHObject。
+    /// 递归锁：兼容历史上同一线程内的嵌套访问。
     mutable QRecursiveMutex m_mutex;
 
     DataType m_type;
     QVariant m_data;
-    HalconCpp::HImage m_hImage; // 专门存储HImage对象
-    HalconCpp::HObject m_hObject; // 通用 HObject（Region/XLD 等）
+    ImageFrame m_image; // 图像数据（cv::Mat 引用计数共享）
     QString m_sourceInfo; // 数据来源信息
     /// 附加测量结果（统一输出：主类型仍是图像/数值时结果不丢）
     QVector<MeasureResult> m_measureResults;

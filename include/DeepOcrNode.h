@@ -2,7 +2,7 @@
 
 #include "HalconNode.h"
 
-/// HALCON DeepOCR 节点：加载官方预训练 OCR 模型，识别图像文字（开箱即用）
+/// DeepOCR 节点：经按需加载的可选 HALCON 插件识别图像文字（非 OCR 路径不触碰 HALCON）。
 class DeepOcrNode : public HalconNode
 {
     Q_OBJECT

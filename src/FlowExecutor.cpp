@@ -2686,7 +2686,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         // 判 NG 但结果有效时也要推本轮图像，让运行界面看到红色结果那一帧（P0）。
         if (resultUsable) {
             if (nodeOut0) {
-                HalconCpp::HImage img = nodeOut0->getHImage();
+                ImageFrame img = nodeOut0->getImage();
                 if (img.IsInitialized()) {
                     timedEmit(UiEventKinds::ImageAvailable, [&] {
                         emit imageAvailable(QPointer<NodeBase>(node), img,
@@ -2739,7 +2739,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         // 仅拓扑末端节点发出 imageReady，避免整链重复刷新预览（与其它节点仍可经 nodeExecuted 更新状态）
         if (resultUsable && isLastNode) {
             if (nodeOut0) {
-                HalconCpp::HImage image = nodeOut0->getHImage();
+                ImageFrame image = nodeOut0->getImage();
                 if (image.IsInitialized()) {
                     timedEmit(UiEventKinds::ImageReady, [&] {
                         emit imageReady(QPointer<NodeBase>(node), image,
@@ -2894,19 +2894,16 @@ void FlowExecutor::releaseRoundOutputsOverBudget()
             const auto obj = pit.value();
             if (!obj)
                 continue;
-            // L 复核：setHImage 明确不再把 HImage 写进 m_data（图像只存在节点的
-            // m_outputData），原来走 getData()/canConvert<HImage>() 恒不成立 ⇒ 预算
-            // 统计永远为 0、这段释放逻辑从未生效。
-            const HImage img = obj->getHImage();
+            // 图像只存在节点的 ImageFrame（不写 m_data），预算按 cv::Mat 实际字节数统计。
+            const ImageFrame img = obj->getImage();
             if (img.IsInitialized()) {
-                HTuple w, h, ch;
                 try {
-                    GetImageSize(img, &w, &h);
-                    CountChannels(img, &ch);
-                    const qint64 bytes = qint64(w.I()) * qint64(h.I()) * qint64(ch.I());
+                    const cv::Mat &m = img.mat();
+                    const qint64 bytes = static_cast<qint64>(m.total())
+                                         * static_cast<qint64>(m.elemSize());
                     total += bytes;
                     images.append({it.key(), pit.key()});
-                } catch (HException &) {
+                } catch (const std::exception &) {
                     // 取不到尺寸就按 0 计（不影响别的条目）
                 }
             }

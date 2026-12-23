@@ -65,9 +65,9 @@ void AnnotationDialog::loadImage()
     auto *hn = qobject_cast<HalconNode *>(m_node);
     if (!hn || !m_view)
         return;
-    HImage img(hn->getInputImage());
+    ImageFrame img(hn->getInputImage());
     if (!img.IsInitialized())
-        img = HImage(hn->getOutputImage());
+        img = hn->getOutputImage();
     if (img.IsInitialized())
         m_view->setImage(img, QStringLiteral("标注"));
 }
@@ -115,10 +115,10 @@ void AnnotationDialog::onRoiEdited(const RoiShape &shape)
         m_hint->setText(QStringLiteral("请先填写类别名。"));
         return;
     }
-    HImage input(hn->getInputImage());
+    ImageFrame input(hn->getInputImage());
     if (!input.IsInitialized())
-        input = HImage(hn->getOutputImage());
-    cv::Mat mat = OpencvUtil::himageToMat(input);
+        input = hn->getOutputImage();
+    cv::Mat mat = OpencvUtil::imageToMat(input);
     if (mat.empty())
         return;
     const QRectF r = roiAxisAlignedBounds(shape);

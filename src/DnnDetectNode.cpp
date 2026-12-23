@@ -272,7 +272,7 @@ void DnnDetectNode::run(bool /*autoSwitch*/)
     setOutputData(2, QSharedPointer<DataObject>());
     setOutputData(3, QSharedPointer<DataObject>());
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("DNN 目标检测：缺少输入图像");
@@ -306,7 +306,7 @@ void DnnDetectNode::run(bool /*autoSwitch*/)
         if (parts.size() == 3)
             mean = cv::Scalar(parts[0].toDouble(), parts[1].toDouble(), parts[2].toDouble());
 
-        cv::Mat img = OpencvUtil::himageToMat(input);
+        cv::Mat img = OpencvUtil::imageToMat(input);
         if (img.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "DNN 目标检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -371,7 +371,7 @@ void DnnDetectNode::run(bool /*autoSwitch*/)
                         cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 220, 0), 1);
         }
         auto imgObj = QSharedPointer<DataObject>::create();
-        imgObj->setHImage(OpencvUtil::matToHimage(vis));
+        imgObj->setImage(OpencvUtil::matToImage(vis));
         setOutputData(3, imgObj);
 
         m_params[QStringLiteral("detCount")] = boxes.size();

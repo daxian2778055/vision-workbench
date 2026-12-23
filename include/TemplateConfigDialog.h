@@ -1,6 +1,6 @@
 #pragma once
 
-// windows.h 的 min/max 宏会吃掉 std::min/max（HalconCpp 会带进 windows.h），
+// windows.h 的 min/max 宏会吃掉 std::min/max（Windows SDK 头会带进 windows.h），
 // 必须在包含 opencv 之前关掉，否则 imgproc.hpp 的模板代码直接编译不过。
 #ifdef _WIN32
 #ifndef NOMINMAX

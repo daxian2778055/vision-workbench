@@ -500,7 +500,7 @@ void SoakTest::testPipelineBench()
     if (!coldWindow) {
         QTest::qWait(warmupMs);   // 预热：首轮读图/懒初始化不进基线
         exec.setPhaseProfilingEnabled(withPhases);
-        // OP-070：同一窗口采集 HImage↔Mat 转换画像（默认关闭，关闭时零业务影响）。
+        // OP-070：同一窗口采集 ImageFrame↔Mat 转换画像（默认关闭，关闭时零业务影响）。
         OpencvUtil::resetConversionPhaseProfile();
         OpencvUtil::setConversionProfilingEnabled(withPhases);
         cpu0 = processCpuMs();
@@ -607,7 +607,7 @@ void SoakTest::testPipelineBench()
         // 结构锁（复核最终写入 root 的内容，而不是本地构造对象的自证）：
         // ① 即使当前灰度基准没有 split 调用，三个阶段键也必须都在 phases 与 conversion_copy 里；
         // ② 每个核算对象必须带三个数值字段，避免脚本/看板拿到缺字段的旧 schema 后把“未采集”误读成 0；
-        // ③ 该链路每轮必然发生 HImage→Mat 与 Mat→HImage：两个阶段的 allocations/copied_bytes
+        // ③ 该链路每轮必然发生 ImageFrame→Mat 与 Mat→ImageFrame：两个阶段的 allocations/copied_bytes
         //    必须为正，否则是转换画像未开启或阶段键漂移，不能静默当成“本轮没有分配”。
         QSet<QString> emittedPhaseNames;
         for (const QJsonValue &entry : phaseArray)

@@ -39,14 +39,14 @@ void SharpenNode::run(bool /*autoSwitch*/)
     // 直接 run()（测试/嵌入调用）不经过 process() 的每轮清场：先作废上一轮原因。
     invalidateRoundReasonFields();
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("锐化：缺少输入图像");
             m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
-        cv::Mat mat = OpencvUtil::himageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("锐化：输入图像无法转换为 OpenCV 矩阵");
@@ -101,7 +101,7 @@ void SharpenNode::run(bool /*autoSwitch*/)
         OpencvUtil::keepOriginalOutside(processed, mat, allowed);
 
         m_params["moduleStatus"] = true;
-        m_outputImage = OpencvUtil::matToHimage(processed);
+        m_outputImage = OpencvUtil::matToImage(processed);
     } catch (const std::exception &e) {
         VFP_DEBUG << "SharpenNode error:" << e.what();
         m_params[QStringLiteral("lastError")] = QString::fromUtf8(e.what());

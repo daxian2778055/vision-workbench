@@ -66,14 +66,14 @@ void TesseractOcrNode::run(bool /*autoSwitch*/)
     m_outputImage.Clear();
     setOutputData(1, QSharedPointer<DataObject>());
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("TesseractOCR：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat gray = OpencvUtil::himageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMat(input);
         if (gray.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "TesseractOCR：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

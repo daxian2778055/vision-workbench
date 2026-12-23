@@ -283,7 +283,7 @@ void OpencvFitLineNode::run(bool /*autoSwitch*/)
             // 与图像模式同一口径：最多取点数最多的前 maxContours 组
             FitPointSource::limitGroups(&groups, maxContours);
         } else {
-            HImage input(m_inputImage);
+            ImageFrame input(m_inputImage);
             if (!input.IsInitialized()) {
                 // 正常流程不会到这里（requiresInputImage 已判失败），保留兜底原因
                 m_params[QStringLiteral("lastError")] =
@@ -293,7 +293,7 @@ void OpencvFitLineNode::run(bool /*autoSwitch*/)
                 m_outputImage.Clear();
                 return;
             }
-            cv::Mat mat = OpencvUtil::himageToMat(input);
+            cv::Mat mat = OpencvUtil::imageToMat(input);
             if (mat.empty()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("直线拟合：输入图像无法转换为 OpenCV 矩阵");

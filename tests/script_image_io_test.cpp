@@ -7,7 +7,6 @@
 #include "ScriptSecurityPolicy.h"
 #include "OpencvUtil.h"
 
-#include <halconcpp/HalconCpp.h>
 #include <opencv2/imgproc.hpp>
 #include <QtTest/QtTest>
 #include <vector>
@@ -21,19 +20,15 @@ private slots:
     void noOutputFileFallsBackToPassthrough();
 };
 
-using namespace HalconCpp;
-
 namespace {
 
-HImage patternImage(int w = 16, int h = 12)
+ImageFrame patternImage(int w = 16, int h = 12)
 {
-    std::vector<uchar> px(size_t(w) * h);
+    cv::Mat mat(h, w, CV_8UC1);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x)
-            px[size_t(y * w + x)] = uchar((x * 7 + y * 11) % 251);
-    HImage img;
-    GenImage1(&img, "byte", w, h, reinterpret_cast<Hlong>(px.data()));
-    return img;
+            mat.at<uchar>(y, x) = uchar((x * 7 + y * 11) % 251);
+    return ImageFrame(mat);
 }
 
 } // namespace
@@ -70,10 +65,10 @@ void ScriptImageIoTest::scriptCanReturnAnImage()
              qPrintable(node.getParam(QStringLiteral("lastOutput")).toString()));
     QVERIFY(node.getParam(QStringLiteral("lastOutput")).toString().contains(QStringLiteral("echo-back")));
 
-    HImage out(node.getOutputImage());
+    ImageFrame out(node.getOutputImage());
     QVERIFY2(out.IsInitialized(), "脚本回传的图没有成为输出图");
-    cv::Mat a = OpencvUtil::himageToMat(patternImage());
-    cv::Mat b = OpencvUtil::himageToMat(out);
+    cv::Mat a = OpencvUtil::imageToMat(patternImage());
+    cv::Mat b = OpencvUtil::imageToMat(out);
     QCOMPARE(b.rows, a.rows);
     QCOMPARE(b.cols, a.cols);
     QVERIFY2(cv::countNonZero(a != b) == 0, "回传图与输入图不一致");
@@ -90,8 +85,8 @@ void ScriptImageIoTest::noOutputFileFallsBackToPassthrough()
     node.run(false);
 
     QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
-    cv::Mat a = OpencvUtil::himageToMat(patternImage());
-    cv::Mat b = OpencvUtil::himageToMat(HImage(node.getOutputImage()));
+    cv::Mat a = OpencvUtil::imageToMat(patternImage());
+    cv::Mat b = OpencvUtil::imageToMat(ImageFrame(node.getOutputImage()));
     QCOMPARE(b.rows, a.rows);
     QCOMPARE(b.cols, a.cols);
     QVERIFY2(cv::countNonZero(a != b) == 0, "未产出图时应透传输入图");

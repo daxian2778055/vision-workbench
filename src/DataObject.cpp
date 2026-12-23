@@ -11,16 +11,7 @@ DataObject::DataObject(DataType type, const QVariant &data)
 {
 }
 
-DataObject::~DataObject()
-{
-    // 清理HImage对象
-    if (m_hImage.IsInitialized()) {
-        m_hImage.Clear();
-    }
-    if (m_hObject.IsInitialized()) {
-        m_hObject.Clear();
-    }
-}
+DataObject::~DataObject() = default;
 
 DataObject::DataType DataObject::getType() const
 {
@@ -58,77 +49,20 @@ void DataObject::setData(const QVariant &data)
     }
 }
 
-// HImage相关方法
-HalconCpp::HImage DataObject::getHImage() const
+// 图像帧方法
+ImageFrame DataObject::getImage() const
 {
     QMutexLocker locker(&m_mutex);
-    return m_hImage;
+    return m_image;
 }
 
-void DataObject::setHImage(const HalconCpp::HImage &image)
+void DataObject::setImage(const ImageFrame &image)
 {
     QMutexLocker locker(&m_mutex);
-    // 清理旧的HImage对象
-    if (m_hImage.IsInitialized()) {
-        m_hImage.Clear();
-    }
-    // 复制新的HImage对象
-    m_hImage = image;
-    m_type = DataType::Image;
-    // 这里**不再**额外写一份 m_data = QVariant::fromValue(image)：
-    // 全仓读图像一律走 getHImage()，没有任何 getData().value<HImage>() 的读取者
-    // （已用 grep 核实），那份 QVariant 只是每次赋值多一次元类型拷贝与堆分配。
-    // m_data 仍继续承担数值/字符串/Bool/MeasureResult/Point 等非图像类型。
-}
-
-HalconCpp::HObject DataObject::getHObject() const
-{
-    QMutexLocker locker(&m_mutex);
-    return m_hObject;
-}
-
-void DataObject::setHObject(const HalconCpp::HObject &obj)
-{
-    QMutexLocker locker(&m_mutex);
-    if (m_hObject.IsInitialized()) {
-        m_hObject.Clear();
-    }
-    m_hObject = obj;
-    // 类型推断
-    if (obj.IsInitialized()) {
-        // Region 与 XLD 均可用 HObject 承载，交由 getType() 用户判断
-        m_type = DataType::Region;
-    }
-}
-
-HalconCpp::HRegion DataObject::getHRegion() const
-{
-    QMutexLocker locker(&m_mutex);
-    if (m_hObject.IsInitialized())
-        return HalconCpp::HRegion(m_hObject);
-    return HalconCpp::HRegion();
-}
-
-void DataObject::setHRegion(const HalconCpp::HRegion &region)
-{
-    QMutexLocker locker(&m_mutex);   // 递归锁：setHObject 内部再加锁不会自锁
-    setHObject(HalconCpp::HObject(region));
-    m_type = DataType::Region;
-}
-
-HalconCpp::HXLDCont DataObject::getHXLDCont() const
-{
-    QMutexLocker locker(&m_mutex);
-    if (m_hObject.IsInitialized())
-        return HalconCpp::HXLDCont(m_hObject);
-    return HalconCpp::HXLDCont();
-}
-
-void DataObject::setHXLDCont(const HalconCpp::HXLDCont &xld)
-{
-    QMutexLocker locker(&m_mutex);
-    setHObject(HalconCpp::HObject(xld));
-    m_type = DataType::XLD;
+    m_image = image;
+    if (image.isInitialized())
+        m_type = DataType::Image;
+    // 图像只存在 m_image，不写入 m_data，避免每次赋值多一次元类型拷贝与堆分配。
 }
 
 MeasureResult DataObject::getMeasureResult() const

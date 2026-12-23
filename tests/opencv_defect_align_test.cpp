@@ -18,8 +18,6 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
-#include <HalconCpp.h>
-
 class OpencvDefectAlignTest : public QObject
 {
     Q_OBJECT
@@ -70,7 +68,7 @@ cv::Mat rotateImage(const cv::Mat &src, double deg)
 
 RunResult runOnce(OpencvDefectNode &node, const cv::Mat &current)
 {
-    node.setInputImage(OpencvUtil::matToHimage(current));
+    node.setInputImage(OpencvUtil::matToImage(current));
     node.run();
     RunResult r;
     r.count = node.getParam(QStringLiteral("defectCount")).toInt();

@@ -1,11 +1,9 @@
-// OpenCV 桥接的深度保真（2026-10-25 复核 P1-1 / P2-1）。
-//
-// P1-1：himageToMat 取了 HALCON 的 type 却直接按 CV_8UC1 包像素——uint2（MVS 的
-// Mono10/12/16、16 位图像文件）被拆成字节对，45 个调用方全部在错图上跑且判绿。
-// P2-1：matToHimage 把一切非 8UC1/3 都 convertTo(CV_8U, 1.0)——ConvertImageNode 的六个
-// 目标类型全部输出 byte，0/1000/60000 → 0/255/255（饱和截断，注释写"归一化"是错的）。
-//
-// 本用例用真 HALCON 图像做往返，不依赖相机/文件。
+// ImageFrame/OpenCV 图像总线与转换契约（ADR-20261223 后零 HALCON）。
+// 保留原桥接测试里与 HALCON 无关的模型缓存/掩膜/几何/策略回归，并钉住：
+//  - ImageFrame→Mat 深拷贝隔离、Mat→ImageFrame 引用计数零拷贝与生命周期；
+//  - 各深度/通道往返不再饱和截断（ConvertImageNode 16U 真值）；
+//  - 转换画像仅开启时记录、方向/分配核算口径一致；
+//  - ImageFrame→QImage 的 BGR→RGB、灰度与 16U 显示契约。
 #include "ModelCache.h"
 #include <opencv2/imgcodecs.hpp>
 #include <QDateTime>
@@ -13,11 +11,11 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include "OpencvUtil.h"
+#include "ImageFrame.h"
 #include "ConvertImageNode.h"
 #include "NodeBase.h"
-
-#include <halconcpp/HalconCpp.h>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 #include <QtTest/QtTest>
 #include <QImage>
 #include <vector>
@@ -29,212 +27,203 @@ class OpencvBridgeTest : public QObject
 {
     Q_OBJECT
 private slots:
-    void byteSingleChannelRoundTrip();      // 回归：8 位单通道
-    void byteThreeChannelRoundTrip();       // 回归：8 位三通道
-    void uint2RoundTripPreservesValues();   // P1：16 位单通道
-    void uint2ThreeChannelRoundTrip();      // P1：16 位三通道
-    void colorConversionLargeImageRoundTrip(); // OP-070：大图三通道往返正确性与吞吐读数
-    void convertImage16uIsNotSaturated();   // P2-1：ConvertImageNode 的 16U 目标
-    void realRoundTripPreservesValues();    // real（float）往返
-    void conversionProfileOnlyRecordsWhenEnabled();  // OP-070：可选画像
-    void conversionCopyAccountingCoversGrayAndThreeChannel(); // OP-070：分配/复制细项
-    void colorConversion5mpCopyAccounting(); // OP-070：5MP 三通道分配/复制基准
-    // r19 P1-7：每轮 imread/imdecode/重算关键点太贵，按 (键, mtime, 参数) 缓存
+    void imageFrameConversionIsolationAndLifetime();
+    void convertImage16uIsNotSaturated();
+    void conversionProfileOnlyRecordsWhenEnabled();
+    void imageFrameToQImageContract();
     void modelCacheCachesByMtime();
     void modelCacheReloadsOnSameMtimeReplacement();
     void modelCacheCapacityAndLruEviction();
-    void maskAndRoiHelpersTruth();           // OP-051：掩膜/ROI 共用口径真值
-    void warpAffineVmTruth();                // OP-051：几何仿射共用核真值
-    void requireGray8ChannelsContract();    // OP-051：8 位输入策略只放行单/三通道
-    void conversionStageBreakdown5mp();     // OP-070/071：5MP 转换分阶段耗时构成
-    void genImage3ExternLifetimeProbe();    // OP-071：GenImage3Extern 的 ClearProc 语义与耗时
-
+    void maskAndRoiHelpersTruth();
+    void warpAffineVmTruth();
+    void requireGray8ChannelsContract();
 };
 
-using namespace HalconCpp;
-
-namespace {
-
-HImage makeImage1(const char *type, int w, int h, const void *data)
+void OpencvBridgeTest::imageFrameConversionIsolationAndLifetime()
 {
-    HImage img;
-    GenImage1(&img, type, w, h, reinterpret_cast<Hlong>(const_cast<void *>(data)));
-    return img;
-}
+    // 空帧语义
+    const ImageFrame empty;
+    QVERIFY(!empty.IsInitialized());
+    QVERIFY(OpencvUtil::imageToMat(empty).empty());
+    QVERIFY(!OpencvUtil::isImageValid(empty));
+    QVERIFY(!OpencvUtil::matToImage(cv::Mat()).IsInitialized());
+    QVERIFY(OpencvUtil::imageToQImage(empty).isNull());
 
-} // namespace
+    // 单通道 8U：imageToMat 深拷贝，下游就地修改不污染输入帧
+    cv::Mat gray = cv::Mat::zeros(3, 4, CV_8UC1);
+    gray.at<uchar>(0, 0) = 42;
+    const ImageFrame frame(gray);
+    QVERIFY(frame.IsInitialized());
+    QVERIFY(OpencvUtil::isImageValid(frame));
+    QCOMPARE(frame.Width(), 4);
+    QCOMPARE(frame.Height(), 3);
+    QCOMPARE(frame.CountChannels(), 1);
+    cv::Mat work = OpencvUtil::imageToMat(frame);
+    work.at<uchar>(0, 0) = 7;
+    QCOMPARE(int(frame.mat().at<uchar>(0, 0)), 42);
+    work.at<uchar>(0, 0) = 42;
+    cv::Mat clone = frame.cloneMat();
+    clone.at<uchar>(0, 0) = 9;
+    QCOMPARE(int(frame.mat().at<uchar>(0, 0)), 42);
 
-void OpencvBridgeTest::byteSingleChannelRoundTrip()
-{
-    std::vector<uchar> px = { 1, 2, 3, 4, 5, 6 };
-    HImage img = makeImage1("byte", 3, 2, px.data());
-    cv::Mat m = OpencvUtil::himageToMat(img);
-    QCOMPARE(m.type(), CV_8UC1);
-    QCOMPARE(m.rows, 2);
-    QCOMPARE(m.cols, 3);
-    QCOMPARE(int(m.at<uchar>(0, 0)), 1);
-    QCOMPARE(int(m.at<uchar>(1, 2)), 6);
-
-    HImage back = OpencvUtil::matToHimage(m);
-    HTuple t, p, w, h;
-    GetImagePointer1(back, &p, &t, &w, &h);
-    QCOMPARE(QByteArray(t.S()), QByteArray("byte"));
-    const uchar *q = reinterpret_cast<const uchar *>(p.L());
-    QCOMPARE(int(q[0]), 1);
-    QCOMPARE(int(q[5]), 6);
-}
-
-void OpencvBridgeTest::byteThreeChannelRoundTrip()
-{
-    // HALCON RGB 平面；Mat 侧应是 BGR 交织
-    std::vector<uchar> r = { 10, 11 }, g = { 20, 21 }, b = { 30, 31 };
-    HImage img;
-    GenImage3(&img, "byte", 2, 1,
-              reinterpret_cast<Hlong>(r.data()),
-              reinterpret_cast<Hlong>(g.data()),
-              reinterpret_cast<Hlong>(b.data()));
-    cv::Mat m = OpencvUtil::himageToMat(img);
-    QCOMPARE(m.type(), CV_8UC3);
-    QCOMPARE(int(m.at<cv::Vec3b>(0, 0)[0]), 30);   // B
-    QCOMPARE(int(m.at<cv::Vec3b>(0, 0)[1]), 20);   // G
-    QCOMPARE(int(m.at<cv::Vec3b>(0, 0)[2]), 10);   // R
-
-    HImage back = OpencvUtil::matToHimage(m);
-    HTuple t, pR, pG, pB, w, h;
-    GetImagePointer3(back, &pR, &pG, &pB, &t, &w, &h);
-    QCOMPARE(QByteArray(t.S()), QByteArray("byte"));
-    const uchar *qr = reinterpret_cast<const uchar *>(pR.L());
-    const uchar *qb = reinterpret_cast<const uchar *>(pB.L());
-    QCOMPARE(int(qr[0]), 10);
-    QCOMPARE(int(qb[1]), 31);
-}
-
-void OpencvBridgeTest::uint2RoundTripPreservesValues()
-{
-    // 2×2，取值带字节序特征（0x1112 小端字节是 12 11——旧实现会把它读成两个像素）
-    std::vector<quint16> px = { 0x1112, 0x1314, 0x1516, 0x1718 };
-    HImage img = makeImage1("uint2", 2, 2, px.data());
-    cv::Mat m = OpencvUtil::himageToMat(img);
-    QCOMPARE(m.type(), CV_16UC1);          // 旧实现这里是 CV_8UC1 且数据被拆成字节对
-    QCOMPARE(m.rows, 2);
-    QCOMPARE(m.cols, 2);
-    QCOMPARE(int(m.at<quint16>(0, 0)), 0x1112);
-    QCOMPARE(int(m.at<quint16>(0, 1)), 0x1314);
-    QCOMPARE(int(m.at<quint16>(1, 0)), 0x1516);
-    QCOMPARE(int(m.at<quint16>(1, 1)), 0x1718);
-
-    HImage back = OpencvUtil::matToHimage(m);
-    HTuple t, p, w, h;
-    GetImagePointer1(back, &p, &t, &w, &h);
-    QCOMPARE(QByteArray(t.S()), QByteArray("uint2"));
-    const quint16 *q = reinterpret_cast<const quint16 *>(p.L());
-    QCOMPARE(int(q[0]), 0x1112);
-    QCOMPARE(int(q[3]), 0x1718);
-}
-
-void OpencvBridgeTest::uint2ThreeChannelRoundTrip()
-{
-    std::vector<quint16> r = { 0x0102, 0x0304 }, g = { 0x0506, 0x0708 },
-                         b = { 0x090A, 0x0B0C };
-    HImage img;
-    GenImage3(&img, "uint2", 2, 1,
-              reinterpret_cast<Hlong>(r.data()),
-              reinterpret_cast<Hlong>(g.data()),
-              reinterpret_cast<Hlong>(b.data()));
-    cv::Mat m = OpencvUtil::himageToMat(img);
-    QCOMPARE(m.type(), CV_16UC3);
-    QCOMPARE(int(m.at<cv::Vec3w>(0, 0)[2]), 0x0102);   // R
-    QCOMPARE(int(m.at<cv::Vec3w>(0, 1)[0]), 0x0B0C);   // B
-
-    HImage back = OpencvUtil::matToHimage(m);
-    HTuple t, pR, pG, pB, w, h;
-    GetImagePointer3(back, &pR, &pG, &pB, &t, &w, &h);
-    QCOMPARE(QByteArray(t.S()), QByteArray("uint2"));
-    const quint16 *qr = reinterpret_cast<const quint16 *>(pR.L());
-    const quint16 *qb = reinterpret_cast<const quint16 *>(pB.L());
-    QCOMPARE(int(qr[0]), 0x0102);
-    QCOMPARE(int(qb[1]), 0x0B0C);
-}
-
-void OpencvBridgeTest::colorConversionLargeImageRoundTrip()
-{
-    // OP-070：三通道大图往返必须逐像素无损；同时输出转换耗时读数供优化前后对比（不做硬阈值断言）。
-    const int width = 1280;
-    const int height = 720;
-    const int iterations = 30;
-    cv::Mat color(height, width, CV_8UC3);
-    cv::RNG rng(0x5A17);
-    rng.fill(color, cv::RNG::UNIFORM, 0, 256);
-
-    HImage lastImage;
-    QElapsedTimer toHalconTimer;
-    toHalconTimer.start();
-    for (int i = 0; i < iterations; ++i) {
-        lastImage = OpencvUtil::matToHimage(color);
-        QVERIFY2(lastImage.IsInitialized(), "matToHimage 三通道返回空图像");
+    // Mat→ImageFrame：零拷贝共享像素，且局部 Mat 销毁后帧仍持有数据（引用计数保活）
+    ImageFrame alive;
+    {
+        cv::Mat local = cv::Mat::zeros(2, 3, CV_16UC1);
+        local.at<quint16>(0, 0) = 60000;
+        alive = OpencvUtil::matToImage(local);
+        QCOMPARE(alive.mat().data, local.data);
+        QCOMPARE(alive.mat().type(), CV_16UC1);
     }
-    const qint64 toHalconUs = toHalconTimer.nsecsElapsed() / 1000;
+    QVERIFY(alive.IsInitialized());
+    QCOMPARE(alive.mat().rows, 2);
+    QCOMPARE(alive.mat().cols, 3);
+    QCOMPARE(int(alive.mat().at<quint16>(0, 0)), 60000);
 
-    QElapsedTimer toMatTimer;
-    toMatTimer.start();
-    cv::Mat lastBack;
-    for (int i = 0; i < iterations; ++i) {
-        lastBack = OpencvUtil::himageToMat(lastImage);
-        QVERIFY2(!lastBack.empty(), "himageToMat 三通道返回空矩阵");
+    // 多深度/单三通道透传（8U/16U/32F × 1/3 通道）不被截断或降通道
+    struct Case { int type; double v0; };
+    const Case cases[] = {
+        {CV_8UC1, 200.0}, {CV_8UC3, 123.0},
+        {CV_16UC1, 60000.0}, {CV_16UC3, 4095.0},
+        {CV_32FC1, -1.25}, {CV_32FC3, 3.5},
+    };
+    for (const Case &c : cases) {
+        cv::Mat src(2, 2, c.type, cv::Scalar::all(c.v0));
+        const ImageFrame img(src);
+        const cv::Mat back = OpencvUtil::imageToMat(img);
+        QCOMPARE(back.type(), c.type);
+        QCOMPARE(back.size(), src.size());
+        QCOMPARE(QByteArray(reinterpret_cast<const char *>(back.data), back.elemSize()),
+                 QByteArray(reinterpret_cast<const char *>(src.data), src.elemSize()));
     }
-    const qint64 toMatUs = toMatTimer.nsecsElapsed() / 1000;
 
-    QCOMPARE(lastBack.type(), CV_8UC3);
-    QCOMPARE(lastBack.cols, width);
-    QCOMPARE(lastBack.rows, height);
-    QCOMPARE(cv::norm(lastBack, color, cv::NORM_INF), 0.0);
-    qInfo("COLOR_CONVERT_BENCH %dx%d iters=%d matToHimage_us=%.1f himageToMat_us=%.1f",
-          width, height, iterations,
-          static_cast<double>(toHalconUs) / iterations,
-          static_cast<double>(toMatUs) / iterations);
+    // 2/4 通道：节点转换边界必须返回空矩阵（由节点显式判红，不静默丢通道）；
+    // ImageFrame 本身与零拷贝 mat() 访问仍可承载任意通道（通道拆分/合并节点依赖）。
+    for (int badType : {CV_8UC2, CV_8UC4, CV_16UC4}) {
+        cv::Mat src(2, 2, badType, cv::Scalar::all(7));
+        const ImageFrame img(src);
+        QVERIFY(img.IsInitialized());
+        QCOMPARE(img.mat().type(), badType);
+        QVERIFY(OpencvUtil::imageToMat(img).empty());
+    }
 }
 
 void OpencvBridgeTest::convertImage16uIsNotSaturated()
 {
-    // P2-1：ConvertImageNode 的 16U 目标必须真出 16 位、值不被饱和截断
-    std::vector<quint16> px = { 0, 1000, 60000, 4095 };
-    HImage img = makeImage1("uint2", 2, 2, px.data());
+    // P2-1：ConvertImageNode 的 16U 目标必须真出 16 位、值不被饱和截断。
+    cv::Mat src(2, 2, CV_16UC1);
+    src.at<quint16>(0, 0) = 0;
+    src.at<quint16>(0, 1) = 1000;
+    src.at<quint16>(1, 0) = 60000;
+    src.at<quint16>(1, 1) = 4095;
 
     ConvertImageNode node;
     node.init();
-    node.setInputImage(img);
+    node.setInputImage(ImageFrame(src));
     node.setParam(QStringLiteral("targetType"), 3);   // CV_16U
     node.run(false);
 
-    HImage out = node.getOutputImage();
+    const ImageFrame out = node.getOutputImage();
     QVERIFY(out.IsInitialized());
-    HTuple t, p, w, h;
-    GetImagePointer1(out, &p, &t, &w, &h);
-    // 旧实现：type=byte 且 0/1000/60000 → 0/255/255
-    QCOMPARE(QByteArray(t.S()), QByteArray("uint2"));
-    const quint16 *q = reinterpret_cast<const quint16 *>(p.L());
-    QCOMPARE(int(q[0]), 0);
-    QCOMPARE(int(q[1]), 1000);
-    QCOMPARE(int(q[2]), 60000);
-    QCOMPARE(int(q[3]), 4095);
+    QCOMPARE(out.mat().type(), CV_16UC1);
+    QCOMPARE(int(out.mat().at<quint16>(0, 0)), 0);
+    QCOMPARE(int(out.mat().at<quint16>(0, 1)), 1000);
+    QCOMPARE(int(out.mat().at<quint16>(1, 0)), 60000);
+    QCOMPARE(int(out.mat().at<quint16>(1, 1)), 4095);
 }
 
-void OpencvBridgeTest::realRoundTripPreservesValues()
+void OpencvBridgeTest::conversionProfileOnlyRecordsWhenEnabled()
 {
-    std::vector<float> px = { 0.5f, -1.25f, 100.0f, 0.0f };
-    HImage img = makeImage1("real", 2, 2, px.data());
-    cv::Mat m = OpencvUtil::himageToMat(img);
-    QCOMPARE(m.type(), CV_32FC1);
-    QCOMPARE(m.at<float>(0, 0), 0.5f);
-    QCOMPARE(m.at<float>(1, 1), 0.0f);
+    // 画像默认关闭：发生转换也不记录；开启后累计合计/方向/拷贝核算，关闭后不再增长。
+    QVERIFY(!OpencvUtil::conversionProfilingEnabled());
+    OpencvUtil::resetConversionPhaseProfile();
+    QVERIFY(OpencvUtil::conversionCopyProfiles().isEmpty());
+    QVERIFY(OpencvUtil::conversionCopyAccounting().isEmpty());
 
-    HImage back = OpencvUtil::matToHimage(m);
-    HTuple t, p, w, h;
-    GetImagePointer1(back, &p, &t, &w, &h);
-    QCOMPARE(QByteArray(t.S()), QByteArray("real"));
-    const float *q = reinterpret_cast<const float *>(p.L());
-    QCOMPARE(q[1], -1.25f);
-    QCOMPARE(q[2], 100.0f);
+    cv::Mat gray(8, 8, CV_8UC1, cv::Scalar(42));
+    const ImageFrame frame = OpencvUtil::matToImage(gray);
+    const cv::Mat back = OpencvUtil::imageToMat(frame);
+    QCOMPARE(int(back.at<uchar>(0, 0)), 42);
+    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(0));
+    QVERIFY(OpencvUtil::conversionDirectionProfiles().isEmpty());
+    QVERIFY(OpencvUtil::conversionCopyProfiles().isEmpty());
+    QVERIFY(OpencvUtil::conversionCopyAccounting().isEmpty());
+
+    OpencvUtil::setConversionProfilingEnabled(true);
+    const ImageFrame frame2 = OpencvUtil::matToImage(gray);
+    const cv::Mat back2 = OpencvUtil::imageToMat(frame2);
+    QCOMPARE(int(back2.at<uchar>(0, 0)), 42);
+    const PhaseProfile profile = OpencvUtil::conversionPhaseProfile();
+    QCOMPARE(profile.calls, quint64(2));   // mat_to_image + image_to_mat 各一次
+    QVERIFY(profile.totalUs >= 0);
+
+    const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
+    QCOMPARE(directions.size(), 2);
+    QVERIFY(directions.contains(QStringLiteral("mat_to_image")));
+    QVERIFY(directions.contains(QStringLiteral("image_to_mat")));
+    const PhaseProfile wrapProfile = directions.value(QStringLiteral("mat_to_image"));
+    const PhaseProfile matProfile = directions.value(QStringLiteral("image_to_mat"));
+    QCOMPARE(wrapProfile.calls, quint64(1));
+    QCOMPARE(matProfile.calls, quint64(1));
+    QCOMPARE(wrapProfile.phase, QStringLiteral("mat_to_image"));
+    QCOMPARE(matProfile.phase, QStringLiteral("image_to_mat"));
+    QCOMPARE(wrapProfile.totalUs + matProfile.totalUs, profile.totalUs);
+    QVERIFY(wrapProfile.maxUs + matProfile.maxUs >= profile.maxUs);
+
+    // imageToMat 深拷贝阶段：8×8=64 字节，仅单次分配；matToImage 零拷贝不产生分配。
+    const QHash<QString, PhaseProfile> copyProfiles = OpencvUtil::conversionCopyProfiles();
+    QCOMPARE(copyProfiles.size(), 1);
+    const PhaseProfile copyProfile = copyProfiles.value(QStringLiteral("image_to_mat_copy"));
+    QCOMPARE(copyProfile.phase, QStringLiteral("image_to_mat_copy"));
+    QCOMPARE(copyProfile.calls, quint64(1));
+    const QHash<QString, OpencvUtil::ConversionCopyAccounting> accounting =
+        OpencvUtil::conversionCopyAccounting();
+    QCOMPARE(accounting.size(), 1);
+    const OpencvUtil::ConversionCopyAccounting acc =
+        accounting.value(QStringLiteral("image_to_mat_copy"));
+    QCOMPARE(acc.allocations, quint64(1));
+    QCOMPARE(acc.allocatedBytes, quint64(64));
+    QCOMPARE(acc.copiedBytes, quint64(64));
+
+    OpencvUtil::setConversionProfilingEnabled(false);
+    const quint64 callsBefore = OpencvUtil::conversionPhaseProfile().calls;
+    const ImageFrame frame3 = OpencvUtil::matToImage(gray);
+    const cv::Mat back3 = OpencvUtil::imageToMat(frame3);
+    QCOMPARE(int(back3.at<uchar>(0, 0)), 42);
+    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, callsBefore);   // 关闭后不再增长
+
+    OpencvUtil::resetConversionPhaseProfile();
+    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(0));
+    QVERIFY(OpencvUtil::conversionDirectionProfiles().isEmpty());
+    QVERIFY(OpencvUtil::conversionCopyProfiles().isEmpty());
+    QVERIFY(OpencvUtil::conversionCopyAccounting().isEmpty());
+}
+
+void OpencvBridgeTest::imageFrameToQImageContract()
+{
+    // 灰度 8U
+    cv::Mat gray(3, 5, CV_8UC1, cv::Scalar(123));
+    const QImage g = OpencvUtil::imageToQImage(ImageFrame(gray));
+    QCOMPARE(g.width(), 5);
+    QCOMPARE(g.height(), 3);
+    QCOMPARE(g.pixelColor(2, 1).red(), 123);
+
+    // BGR 8U → RGB 预览（内部 BGR 不能被当成 RGB 显示）
+    cv::Mat bgr(2, 2, CV_8UC3, cv::Scalar(10, 20, 200));   // B=10,G=20,R=200
+    const QImage c = OpencvUtil::imageToQImage(ImageFrame(bgr));
+    QCOMPARE(c.pixelColor(0, 0).red(), 200);
+    QCOMPARE(c.pixelColor(0, 0).green(), 20);
+    QCOMPARE(c.pixelColor(0, 0).blue(), 10);
+
+    // 16U 按高 8 位显示
+    cv::Mat u16(1, 1, CV_16UC1);
+    u16.at<quint16>(0, 0) = 0x8000;
+    const QImage q16 = OpencvUtil::imageToQImage(ImageFrame(u16));
+    QCOMPARE(q16.pixelColor(0, 0).red(), 128);
+
+    // 不支持的深度返回空图而不崩溃
+    const cv::Mat f32(2, 2, CV_32FC1, cv::Scalar(1.0f));
+    QVERIFY(OpencvUtil::imageToQImage(ImageFrame(f32)).isNull());
 }
 
 void OpencvBridgeTest::modelCacheCachesByMtime()
@@ -394,228 +383,6 @@ void OpencvBridgeTest::modelCacheCapacityAndLruEviction()
     ModelCache::clear();
 }
 
-void OpencvBridgeTest::conversionProfileOnlyRecordsWhenEnabled()
-{
-    // OP-070：转换画像默认关闭；关闭时即使发生转换也不记录，开启后记录并可按调用次数核对。
-    QVERIFY(!OpencvUtil::conversionProfilingEnabled());
-    OpencvUtil::resetConversionPhaseProfile();
-    QVERIFY(OpencvUtil::conversionCopyProfiles().isEmpty());
-    QVERIFY(OpencvUtil::conversionCopyAccounting().isEmpty());
-    cv::Mat gray(8, 8, CV_8UC1, cv::Scalar(42));
-    const HImage image = OpencvUtil::matToHimage(gray);
-    const cv::Mat back = OpencvUtil::himageToMat(image);
-    QCOMPARE(int(back.at<uchar>(0, 0)), 42);
-    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(0));   // 关闭：不记录
-    QVERIFY(OpencvUtil::conversionDirectionProfiles().isEmpty());
-    QVERIFY(OpencvUtil::conversionCopyProfiles().isEmpty());
-    QVERIFY(OpencvUtil::conversionCopyAccounting().isEmpty());
-
-    OpencvUtil::setConversionProfilingEnabled(true);
-    const HImage image2 = OpencvUtil::matToHimage(gray);
-    const cv::Mat back2 = OpencvUtil::himageToMat(image2);
-    QCOMPARE(int(back2.at<uchar>(0, 0)), 42);
-    const PhaseProfile profile = OpencvUtil::conversionPhaseProfile();
-    QCOMPARE(profile.calls, quint64(2));    // 一去一回各一次
-    QVERIFY(profile.totalUs >= 0);
-    // OP-070 细分：按方向记录并保持合计口径一致
-    const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
-    QCOMPARE(directions.size(), 2);
-    QVERIFY(directions.contains(QStringLiteral("mat_to_himage")));
-    QVERIFY(directions.contains(QStringLiteral("himage_to_mat")));
-    const PhaseProfile matToH = directions.value(QStringLiteral("mat_to_himage"));
-    const PhaseProfile hToMat = directions.value(QStringLiteral("himage_to_mat"));
-    QCOMPARE(matToH.calls, quint64(1));
-    QCOMPARE(hToMat.calls, quint64(1));
-    QCOMPARE(matToH.phase, QStringLiteral("mat_to_himage"));
-    QCOMPARE(hToMat.phase, QStringLiteral("himage_to_mat"));
-    QCOMPARE(matToH.totalUs + hToMat.totalUs, profile.totalUs);
-    QCOMPARE(matToH.maxUs + hToMat.maxUs >= profile.maxUs, true);
-    OpencvUtil::setConversionProfilingEnabled(false);
-
-    const QHash<QString, PhaseProfile> copyProfilesBefore = OpencvUtil::conversionCopyProfiles();
-    const QHash<QString, OpencvUtil::ConversionCopyAccounting> copyAccountingBefore =
-        OpencvUtil::conversionCopyAccounting();
-    const HImage image3 = OpencvUtil::matToHimage(gray);
-    Q_UNUSED(image3);
-    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(2));   // 关闭后不再增长
-    const QHash<QString, PhaseProfile> copyProfilesAfter = OpencvUtil::conversionCopyProfiles();
-    QCOMPARE(copyProfilesAfter.size(), copyProfilesBefore.size());
-    for (auto it = copyProfilesBefore.cbegin(); it != copyProfilesBefore.cend(); ++it) {
-        const PhaseProfile after = copyProfilesAfter.value(it.key());
-        QCOMPARE(after.calls, it.value().calls);
-        QCOMPARE(after.totalUs, it.value().totalUs);
-    }
-    const QHash<QString, OpencvUtil::ConversionCopyAccounting> copyAccountingAfter =
-        OpencvUtil::conversionCopyAccounting();
-    QCOMPARE(copyAccountingAfter.size(), copyAccountingBefore.size());
-    for (auto it = copyAccountingBefore.cbegin(); it != copyAccountingBefore.cend(); ++it) {
-        const OpencvUtil::ConversionCopyAccounting after = copyAccountingAfter.value(it.key());
-        QCOMPARE(after.allocations, it.value().allocations);
-        QCOMPARE(after.allocatedBytes, it.value().allocatedBytes);
-        QCOMPARE(after.copiedBytes, it.value().copiedBytes);
-    }
-    OpencvUtil::resetConversionPhaseProfile();
-    QCOMPARE(OpencvUtil::conversionPhaseProfile().calls, quint64(0));
-    QVERIFY(OpencvUtil::conversionDirectionProfiles().isEmpty());
-    QVERIFY(OpencvUtil::conversionCopyProfiles().isEmpty());
-    QVERIFY(OpencvUtil::conversionCopyAccounting().isEmpty());
-}
-
-void OpencvBridgeTest::conversionCopyAccountingCoversGrayAndThreeChannel()
-{
-    // OP-070 分配/复制细项：灰度与三通道往返的拷贝阶段画像、逻辑分配次数与搬运字节核算。
-    OpencvUtil::resetConversionPhaseProfile();
-    OpencvUtil::setConversionProfilingEnabled(true);
-
-    const cv::Mat gray(4, 4, CV_8UC1, cv::Scalar(7));
-    const HImage grayImg = OpencvUtil::matToHimage(gray);
-    const cv::Mat grayBack = OpencvUtil::himageToMat(grayImg);
-    QCOMPARE(grayBack.rows, 4);
-    QCOMPARE(grayBack.cols, 4);
-
-    const cv::Mat bgr(2, 3, CV_8UC3, cv::Scalar(1, 2, 3));
-    const HImage colorImg = OpencvUtil::matToHimage(bgr);
-    const cv::Mat colorBack = OpencvUtil::himageToMat(colorImg);
-    QCOMPARE(colorBack.rows, 2);
-    QCOMPARE(colorBack.cols, 3);
-
-    const QHash<QString, PhaseProfile> profiles = OpencvUtil::conversionCopyProfiles();
-    QCOMPARE(profiles.size(), 3);
-    const PhaseProfile copyProfile = profiles.value(QStringLiteral("himage_to_mat_copy"));
-    const PhaseProfile splitProfile = profiles.value(QStringLiteral("mat_to_himage_split"));
-    const PhaseProfile genProfile = profiles.value(QStringLiteral("mat_to_himage_gen"));
-    QCOMPARE(copyProfile.phase, QStringLiteral("himage_to_mat_copy"));
-    QCOMPARE(copyProfile.calls, quint64(2));   // 灰度 clone + 三通道 merge
-    QCOMPARE(splitProfile.phase, QStringLiteral("mat_to_himage_split"));
-    QCOMPARE(splitProfile.calls, quint64(1));  // 仅三通道 cv::split
-    QCOMPARE(genProfile.phase, QStringLiteral("mat_to_himage_gen"));
-    QCOMPARE(genProfile.calls, quint64(2));    // 灰度 GenImage1 + 三通道 GenImage3
-    QVERIFY(copyProfile.totalUs >= 0 && splitProfile.totalUs >= 0 && genProfile.totalUs >= 0);
-
-    const QHash<QString, OpencvUtil::ConversionCopyAccounting> accounting =
-        OpencvUtil::conversionCopyAccounting();
-    QCOMPARE(accounting.size(), 3);
-    const OpencvUtil::ConversionCopyAccounting copyAcc =
-        accounting.value(QStringLiteral("himage_to_mat_copy"));
-    const OpencvUtil::ConversionCopyAccounting splitAcc =
-        accounting.value(QStringLiteral("mat_to_himage_split"));
-    const OpencvUtil::ConversionCopyAccounting genAcc =
-        accounting.value(QStringLiteral("mat_to_himage_gen"));
-    // 灰度 4×4=16 字节，三通道 2×3×3=18 字节，合计 34 字节
-    QCOMPARE(copyAcc.allocations, quint64(2));
-    QCOMPARE(copyAcc.allocatedBytes, quint64(34));
-    QCOMPARE(copyAcc.copiedBytes, quint64(34));
-    QCOMPARE(splitAcc.allocations, quint64(3));    // split 输出 3 个平面缓冲
-    QCOMPARE(splitAcc.allocatedBytes, quint64(18));
-    QCOMPARE(splitAcc.copiedBytes, quint64(18));
-    // 灰度 4×4 走 GenImage1（1 次 16 字节）；三通道改用 GenImage3Extern 借用平面，不再分配/拷贝
-    QCOMPARE(genAcc.allocations, quint64(1));
-    QCOMPARE(genAcc.allocatedBytes, quint64(16));
-    QCOMPARE(genAcc.copiedBytes, quint64(16));
-
-    // 方向合计口径不受拷贝细项影响
-    const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
-    QCOMPARE(directions.size(), 2);
-    QCOMPARE(directions.value(QStringLiteral("mat_to_himage")).calls, quint64(2));
-    QCOMPARE(directions.value(QStringLiteral("himage_to_mat")).calls, quint64(2));
-
-    OpencvUtil::setConversionProfilingEnabled(false);
-    OpencvUtil::resetConversionPhaseProfile();
-    QVERIFY(OpencvUtil::conversionCopyProfiles().isEmpty());
-    QVERIFY(OpencvUtil::conversionCopyAccounting().isEmpty());
-}
-
-void OpencvBridgeTest::colorConversion5mpCopyAccounting()
-{
-    // OP-070：5MP 三通道真实尺寸往返的分配/复制基准。只锁逻辑分配/拷贝字节口径，
-    // 耗时读数输出供与灰度链对比；不做硬阈值断言，避免机器负载抖动误判。
-    const int width = 2448;
-    const int height = 2048;
-    const int iterations = 3;
-    const quint64 pixels = quint64(width) * quint64(height);
-    const quint64 colorBytes = pixels * 3;   // CV_8UC3 每通道 1 字节
-    cv::Mat color(height, width, CV_8UC3);
-    cv::RNG rng(0x5A17);
-    rng.fill(color, cv::RNG::UNIFORM, 0, 256);
-
-    OpencvUtil::resetConversionPhaseProfile();
-    OpencvUtil::setConversionProfilingEnabled(true);
-    const auto restore = qScopeGuard([] {
-        OpencvUtil::setConversionProfilingEnabled(false);
-        OpencvUtil::resetConversionPhaseProfile();
-    });
-
-    qint64 toHalconNs = 0;
-    qint64 toMatNs = 0;
-    for (int i = 0; i < iterations; ++i) {
-        QElapsedTimer toHalconTimer;
-        toHalconTimer.start();
-        const HImage image = OpencvUtil::matToHimage(color);
-        toHalconNs += toHalconTimer.nsecsElapsed();
-        QVERIFY2(image.IsInitialized(), "5MP 三通道 matToHimage 返回空图像");
-        QElapsedTimer toMatTimer;
-        toMatTimer.start();
-        const cv::Mat back = OpencvUtil::himageToMat(image);
-        toMatNs += toMatTimer.nsecsElapsed();
-        QCOMPARE(back.rows, height);
-        QCOMPARE(back.cols, width);
-        QCOMPARE(back.type(), CV_8UC3);
-        QCOMPARE(cv::norm(back, color, cv::NORM_INF), 0.0);
-    }
-
-    const QHash<QString, PhaseProfile> profiles = OpencvUtil::conversionCopyProfiles();
-    QCOMPARE(profiles.size(), 3);
-    const PhaseProfile copyProfile = profiles.value(QStringLiteral("himage_to_mat_copy"));
-    const PhaseProfile splitProfile = profiles.value(QStringLiteral("mat_to_himage_split"));
-    const PhaseProfile genProfile = profiles.value(QStringLiteral("mat_to_himage_gen"));
-    QCOMPARE(copyProfile.calls, quint64(iterations));
-    QCOMPARE(splitProfile.calls, quint64(iterations));
-    QCOMPARE(genProfile.calls, quint64(iterations));
-
-    const QHash<QString, OpencvUtil::ConversionCopyAccounting> accounting =
-        OpencvUtil::conversionCopyAccounting();
-    QCOMPARE(accounting.size(), 3);
-    const OpencvUtil::ConversionCopyAccounting copyAcc =
-        accounting.value(QStringLiteral("himage_to_mat_copy"));
-    const OpencvUtil::ConversionCopyAccounting splitAcc =
-        accounting.value(QStringLiteral("mat_to_himage_split"));
-    const OpencvUtil::ConversionCopyAccounting genAcc =
-        accounting.value(QStringLiteral("mat_to_himage_gen"));
-    const quint64 totalColorBytes = quint64(iterations) * colorBytes;
-    // himageToMat：cv::merge 生成 1 个交织输出缓冲；matToHimage：cv::split 3 个平面
-    // + GenImage3 1 次生成。每轮三通道 3P 字节，3 轮共 9P。
-    QCOMPARE(copyAcc.allocations, quint64(iterations));
-    QCOMPARE(copyAcc.allocatedBytes, totalColorBytes);
-    QCOMPARE(copyAcc.copiedBytes, totalColorBytes);
-    QCOMPARE(splitAcc.allocations, quint64(iterations) * 3);
-    QCOMPARE(splitAcc.allocatedBytes, totalColorBytes);
-    QCOMPARE(splitAcc.copiedBytes, totalColorBytes);
-    QCOMPARE(genAcc.allocations, quint64(0));
-    QCOMPARE(genAcc.allocatedBytes, quint64(0));
-    QCOMPARE(genAcc.copiedBytes, quint64(0));   // OP-071：GenImage3Extern 借用平面，不再整图拷贝
-
-    const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
-    QCOMPARE(directions.value(QStringLiteral("mat_to_himage")).calls, quint64(iterations));
-    QCOMPARE(directions.value(QStringLiteral("himage_to_mat")).calls, quint64(iterations));
-
-    qInfo().noquote()
-        << QStringLiteral("COLOR_COPY_BENCH width=%1 height=%2 channels=3 bytes=%3 iters=%4 "
-                          "matToHimage_us=%5 himageToMat_us=%6 "
-                          "copy_us=%7 split_us=%8 gen_us=%9 "
-                          "copy_alloc=%10 split_alloc=%11 gen_alloc=%12 copied_bytes=%13")
-               .arg(width).arg(height).arg(colorBytes).arg(iterations)
-               .arg(double(toHalconNs) / double(iterations) / 1000.0, 0, 'f', 1)
-               .arg(double(toMatNs) / double(iterations) / 1000.0, 0, 'f', 1)
-               .arg(copyProfile.totalUs).arg(splitProfile.totalUs).arg(genProfile.totalUs)
-               .arg(copyAcc.allocations + splitAcc.allocations + genAcc.allocations)
-               .arg(splitAcc.allocations)
-               .arg(genAcc.allocations)
-               .arg(copyAcc.copiedBytes + splitAcc.copiedBytes + genAcc.copiedBytes);
-}
-
-// OP-051 掩膜/ROI 契约：allowedMask/applyGrayMask/keepOriginalOutside 是十余个算子共用的
-// 掩膜口径（白=保留、黑=忽略、ROI 矩形 ∩ 掩膜、尺寸不符按最近邻缩放、位深不符按 256 换算），
-// 此前只有零散的节点级使用、没有直接真值回归。
 void OpencvBridgeTest::maskAndRoiHelpersTruth()
 {
     // ① 无 ROI、无掩膜：全图允许
@@ -771,9 +538,6 @@ void OpencvBridgeTest::maskAndRoiHelpersTruth()
     }
 }
 
-// OP-051：warpAffineVm 是「图像旋转 / 图像平移」两个算子的共用几何核，此前没有直接
-// 真值回归。钉住：锁定尺寸平移、扩展画布（原画布 ∪ 变换后画布）、负向平移的坐标回正、
-// 常量填充与邻近复制、空输入。
 void OpencvBridgeTest::warpAffineVmTruth()
 {
     cv::Mat tiny(3, 3, CV_8UC1, cv::Scalar(0));
@@ -825,7 +589,6 @@ void OpencvBridgeTest::warpAffineVmTruth()
     }
 }
 
-// OP-051：requireGray8 的文档契约是“只放行 8 位单/三通道”，不能只查位深。
 void OpencvBridgeTest::requireGray8ChannelsContract()
 {
     QString why;
@@ -847,162 +610,6 @@ void OpencvBridgeTest::requireGray8ChannelsContract()
     why.clear();
     QVERIFY2(!OpencvUtil::requireGray8(cv::Mat(), &why), "空图不得放行");
     QVERIFY(!why.isEmpty());
-}
-
-// OP-070/071：5MP 三通道转换各阶段耗时构成（只打印读数，不做硬阈值，避免负载抖动误判）。
-void OpencvBridgeTest::conversionStageBreakdown5mp()
-{
-    const int width = 2448;
-    const int height = 2048;
-    const int iterations = 5;
-    cv::Mat color(height, width, CV_8UC3);
-    cv::RNG rng(0x5A17);
-    rng.fill(color, cv::RNG::UNIFORM, 0, 256);
-
-    qint64 tFullToHalcon = 0, tSplit = 0, tGen3 = 0, tFullToMat = 0, tMerge = 0;
-    for (int i = 0; i <= iterations; ++i) {
-        QElapsedTimer timer;
-        timer.start();
-        const HImage image = OpencvUtil::matToHimage(color);
-        const qint64 toHalcon = timer.nsecsElapsed();
-
-        std::vector<cv::Mat> planes;
-        timer.restart();
-        cv::split(color, planes);
-        const qint64 split = timer.nsecsElapsed();
-
-        HImage gen;
-        timer.restart();
-        GenImage3(&gen, "byte", width, height,
-                  reinterpret_cast<Hlong>(planes[2].data),
-                  reinterpret_cast<Hlong>(planes[1].data),
-                  reinterpret_cast<Hlong>(planes[0].data));
-        const qint64 gen3 = timer.nsecsElapsed();
-
-        timer.restart();
-        const cv::Mat back = OpencvUtil::himageToMat(image);
-        const qint64 toMat = timer.nsecsElapsed();
-        QVERIFY(!back.empty());
-
-        cv::Mat merged;
-        timer.restart();
-        cv::merge(planes, merged);
-        const qint64 merge = timer.nsecsElapsed();
-
-        if (i == 0)
-            continue;   // 预热轮不计数
-        tFullToHalcon += toHalcon;
-        tSplit += split;
-        tGen3 += gen3;
-        tFullToMat += toMat;
-        tMerge += merge;
-    }
-    auto perIterMs = [iterations](qint64 ns) { return double(ns) / 1e6 / iterations; };
-    qInfo("5MP-3CH MS matToHimage=%.2f split=%.2f gen3=%.2f himageToMat=%.2f merge=%.2f",
-          perIterMs(tFullToHalcon), perIterMs(tSplit), perIterMs(tGen3),
-          perIterMs(tFullToMat), perIterMs(tMerge));
-
-    // OP-072/071：大文件存图的 PNG 编码在调用线程上，量化各压缩级别的耗时/体积取舍。
-    for (const int level : {0, 1, 3, 9}) {
-        std::vector<uchar> encoded;
-        const std::vector<int> encodeParams{cv::IMWRITE_PNG_COMPRESSION, level};
-        QElapsedTimer encodeTimer;
-        encodeTimer.start();
-        QVERIFY(cv::imencode(".png", color, encoded, encodeParams));
-        const double encodeMs = double(encodeTimer.nsecsElapsed()) / 1.0e6;
-        qInfo("PNG-5MP level=%d ms=%.2f KB=%d", level, encodeMs, int(encoded.size() / 1024));
-    }
-}
-
-namespace {
-struct Gen3ExternProbe
-{
-    static std::atomic<int> calls;
-    static void *seen[4];
-    static void clear(void *p)
-    {
-        const int i = calls.fetch_add(1);
-        if (i < 4)
-            seen[i] = p;
-    }
-};
-std::atomic<int> Gen3ExternProbe::calls{0};
-void *Gen3ExternProbe::seen[4] = {nullptr, nullptr, nullptr, nullptr};
-}   // namespace
-
-// OP-071：量化 GenImage3Extern 是否能免掉 GenImage3 的整图拷贝，以及 ClearProc 被调用的形态。
-void OpencvBridgeTest::genImage3ExternLifetimeProbe()
-{
-    {
-        const int w = 64, h = 48;
-        const size_t bytes = size_t(w) * h;
-        uchar *bufs[3] = {static_cast<uchar *>(malloc(bytes)),
-                         static_cast<uchar *>(malloc(bytes)),
-                         static_cast<uchar *>(malloc(bytes))};
-        for (int i = 0; i < 3; ++i)
-            memset(bufs[i], 10 + i, bytes);
-        {
-            HImage img;
-            img.GenImage3Extern("byte", w, h, bufs[0], bufs[1], bufs[2],
-                                reinterpret_cast<void *>(&Gen3ExternProbe::clear));
-            QVERIFY(img.IsInitialized());
-            HTuple ww, hh, ch;
-            GetImageSize(img, &ww, &hh);
-            CountChannels(img, &ch);
-            QCOMPARE(ww.I(), w);
-            QCOMPARE(hh.I(), h);
-            QCOMPARE(ch.I(), 3);
-        }
-        qInfo("GEN3EXTERN calls=%d seen0=%p seen1=%p seen2=%p base=%p,%p,%p",
-              Gen3ExternProbe::calls.load(), Gen3ExternProbe::seen[0], Gen3ExternProbe::seen[1],
-              Gen3ExternProbe::seen[2], bufs[0], bufs[1], bufs[2]);
-        // 探针的 ClearProc 只记录不释放：内存所有权仍在本测试，统一释放。
-        for (int i = 0; i < 3; ++i)
-            free(bufs[i]);
-    }
-
-    // 5MP：split 后 GenImage3 vs GenImage3Extern 的耗时对比（Extern 的内存由探针回收）。
-    const int width = 2448, height = 2048, iterations = 5;
-    cv::Mat color(height, width, CV_8UC3);
-    cv::RNG rng(0x5A17);
-    rng.fill(color, cv::RNG::UNIFORM, 0, 256);
-    std::vector<cv::Mat> planes;
-    cv::split(color, planes);
-    qint64 tGen = 0, tExtern = 0;
-    for (int i = 0; i <= iterations; ++i) {
-        QElapsedTimer timer;
-        timer.start();
-        HImage gen;
-        GenImage3(&gen, "byte", width, height,
-                  reinterpret_cast<Hlong>(planes[2].data),
-                  reinterpret_cast<Hlong>(planes[1].data),
-                  reinterpret_cast<Hlong>(planes[0].data));
-        const qint64 genNs = timer.nsecsElapsed();
-
-        // Extern 路径：单独分配三平面并拷入，再交给 HALCON 借用。
-        const size_t bytes = size_t(width) * height;
-        uchar *bufs[3] = {static_cast<uchar *>(malloc(bytes)),
-                         static_cast<uchar *>(malloc(bytes)),
-                         static_cast<uchar *>(malloc(bytes))};
-        memcpy(bufs[0], planes[2].data, bytes);
-        memcpy(bufs[1], planes[1].data, bytes);
-        memcpy(bufs[2], planes[0].data, bytes);
-        timer.restart();
-        HImage ext;
-        ext.GenImage3Extern("byte", width, height, bufs[0], bufs[1], bufs[2],
-                            reinterpret_cast<void *>(&Gen3ExternProbe::clear));
-        const qint64 externNs = timer.nsecsElapsed();
-        // ext 离开作用域后 HALCON 不再引用；探针不释放，这里统一回收三平面。
-        ext = HImage();
-        for (int k = 0; k < 3; ++k)
-            free(bufs[k]);
-        if (i == 0)
-            continue;
-        tGen += genNs;
-        tExtern += externNs;
-    }
-    qInfo("5MP-3CH GEN ms GenImage3=%.2f GenImage3Extern(不含三平面拷贝)=%.2f",
-          double(tGen) / 1e6 / iterations, double(tExtern) / 1e6 / iterations);
 }
 
 QTEST_MAIN(OpencvBridgeTest)

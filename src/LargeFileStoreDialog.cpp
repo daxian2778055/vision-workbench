@@ -4,6 +4,7 @@
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -12,10 +13,14 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTableWidget>
+#include <QThread>
 #include <QVBoxLayout>
+#include <atomic>
+#include <exception>
 
 LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
 {
@@ -195,28 +200,83 @@ void LargeFileStoreDialog::extractSelected()
         this, QStringLiteral("选择解包输出目录"), QFileInfo(path).absolutePath());
     if (outDir.isEmpty())
         return;
-    // P10：解包会按 <序号>_<名称>.png 写文件，不确认可能静默覆盖已有产物
-    QVector<LargeImageEntry> probe;
+    // P10：解包会按 <序号>_<名称>.png 写文件，不确认可能静默覆盖已有产物。
+    // 改为元数据预检（只读条目名，不解码 256MB 原始像素），避免 GUI 线程大内存峰值。
+    QStringList names;
     QString probeError;
-    if (LargeFileImageStore::readBatch(path, &probe, &probeError)) {
-        int existing = 0;
-        for (int i = 0; i < probe.size(); ++i) {
-            QString base = QFileInfo(probe[i].name).fileName();
-            if (base.isEmpty()) base = QStringLiteral("image");
-            const QString outPath = QDir(outDir).filePath(
-                QStringLiteral("%1_%2.png").arg(i + 1, 4, 10, QLatin1Char('0')).arg(base));
-            if (QFileInfo::exists(outPath))
-                ++existing;
-        }
-        if (existing > 0
-            && QMessageBox::question(this, QStringLiteral("覆盖确认"),
-                   QStringLiteral("输出目录已有 %1 个同名 PNG，解包会覆盖它们。是否继续？")
-                       .arg(existing),
-                   QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-            return;
+    if (!LargeFileImageStore::readBatchNames(path, &names, &probeError)) {
+        QMessageBox::warning(this, QStringLiteral("解包失败"),
+                             probeError.isEmpty() ? QStringLiteral("批次文件损坏") : probeError);
+        return;
     }
+    int existing = 0;
+    for (int i = 0; i < names.size(); ++i) {
+        QString base = QFileInfo(names[i]).fileName();
+        if (base.isEmpty()) base = QStringLiteral("image");
+        const QString outPath = QDir(outDir).filePath(
+            QStringLiteral("%1_%2.png").arg(i + 1, 4, 10, QLatin1Char('0')).arg(base));
+        if (QFileInfo::exists(outPath))
+            ++existing;
+    }
+    if (existing > 0
+        && QMessageBox::question(this, QStringLiteral("覆盖确认"),
+               QStringLiteral("输出目录已有 %1 个同名 PNG，解包会覆盖它们。是否继续？")
+                   .arg(existing),
+               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    // 流式解包放到工作线程，GUI 线程仅显示模态进度并支持取消，避免大批次解包卡死界面。
+    QProgressDialog progress(QStringLiteral("正在校验并解包批次…"), QStringLiteral("取消"), 0,
+                             qMax(1, names.size()), this);
+    progress.setWindowTitle(QStringLiteral("解包"));
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(0);
+    progress.setAutoClose(false);
+    progress.setAutoReset(false);
+    std::atomic_bool cancel{false};
+    connect(&progress, &QProgressDialog::canceled, this, [&cancel, &progress]() {
+        cancel.store(true);
+        progress.setLabelText(QStringLiteral("正在取消解包…"));
+    });
+
     QString error;
-    const int count = LargeFileImageStore::extractBatch(path, outDir, &error);
+    int count = 0;
+    QThread *worker = QThread::create([&]() {
+        try {
+            count = LargeFileImageStore::extractBatch(
+                path, outDir, &error, [&](int done, int total) -> bool {
+                    QMetaObject::invokeMethod(
+                        &progress,
+                        [&progress, done, total]() {
+                            progress.setMaximum(qMax(1, total));
+                            progress.setValue(done);
+                        },
+                        Qt::QueuedConnection);
+                    return !cancel.load();
+                });
+        } catch (const std::exception &e) {
+            count = 0;
+            error = QStringLiteral("解包异常：%1").arg(QString::fromUtf8(e.what()));
+        } catch (...) {
+            count = 0;
+            error = QStringLiteral("解包异常");
+        }
+    });
+    QEventLoop loop;
+    connect(worker, &QThread::finished, &loop, &QEventLoop::quit);
+    connect(worker, &QThread::finished, &progress, &QDialog::accept);
+    worker->start();
+    progress.show();
+    loop.exec();
+    worker->wait();
+    delete worker;
+
+    if (cancel.load()) {
+        QMessageBox::information(
+            this, QStringLiteral("已取消"),
+            QStringLiteral("已取消解包，已写出 %1 张图像到：\n%2").arg(count).arg(outDir));
+        return;
+    }
     if (count <= 0 || !error.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("解包失败"),
                              error.isEmpty() ? QStringLiteral("没有可解包的图像") : error);

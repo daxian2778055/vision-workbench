@@ -4,6 +4,10 @@
 //
 // U-202（通信监听地址收紧为必填）：十处服务端配置的 bindAddress 从「留空＝全网卡」改为
 // 显式 127.0.0.1 —— 收紧后留空即未配置、从站拒启动（生产侧同口径：配置面必须显式给地址）。
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <QtTest>
 #include <QPushButton>
 #include <QAbstractButton>
@@ -55,6 +59,10 @@
 #include "ModbusNode.h"
 #include "PlcCommNode.h"
 #include "NodeBase.h"
+#include "OpencvCaliperNode.h"
+#include "OpencvThresholdNode.h"
+#include "OpencvFitLineNode.h"
+#include "OpencvFitCircleNode.h"
 #include "ReceiveDataNode.h"
 #include "SendDataNode.h"
 #include "NodeTemplateStore.h"
@@ -62,14 +70,6 @@
 #include "GlobalVariableManager.h"
 #include "GlobalCameraManager.h"
 #include "NodeRegistry.h"
-#include "FindCircleNode.h"
-#include "FindLineNode.h"
-#include "CaliperMeasureNode.h"
-#include "EdgePointsNode.h"
-#include "ThresholdNode.h"
-#include "BlobAnalysisNode.h"
-#include "OtsuThresholdNode.h"
-#include "DynThresholdNode.h"
 #include "ReceiveEvent.h"
 #include "SendEvent.h"
 #include "CommResponseManager.h"
@@ -1837,72 +1837,28 @@ void CommWritebackTest::testRecipeMutationsRefusedWhileWritesBlocked()
 
 void CommWritebackTest::testRoiParamRoundTrip()
 {
-    // ROI 的"几何 ⇄ 参数"映射：画布上的拖拽测不了，但真正容易出错的就是这一层
-    // （拖完框没写回参数、或参数改了框不跟着动）。这里直接构造节点（ctor 是 public，
-    // 不需要场景也不需要注册表），验证往返一致，并验证"清除几何"后不再显示。
-    FindCircleNode circle;
-    circle.init();
-    RoiShape c;
-    c.type = RoiType::Circle;
-    c.p1 = QPointF(300.0, 120.0);   // 圆心（x=列, y=行）
-    c.p2 = QPointF(340.0, 120.0);   // 圆上一点 → 半径 40
-    circle.applyGeometryRoi(c);
-
-    const RoiShape cBack = circle.geometryRoi();
-    QVERIFY(cBack.type == RoiType::Circle);
-    QCOMPARE(cBack.p1, QPointF(300.0, 120.0));
-    QVERIFY(qAbs((cBack.p2.x() - cBack.p1.x()) - 40.0) < 1e-6);   // 半径经参数往返不变
-
-    // 清除几何 → 半径归零 → 不再显示（搜索区域是必需参数，归零后节点会明确失败，
-    // 而不是悄悄沿用上一次的圆）
-    circle.applyGeometryRoi(RoiShape());
-    QVERIFY(circle.geometryRoi().type == RoiType::None);
-
-    FindLineNode line;
-    line.init();
+    // 现役 OpenCV 测量/处理节点的「几何 ⇄ 参数」往返：拖完框写回参数、清除几何后
+    // 不再显示。旧 FindLine/FindCircle/CaliperMeasure/Threshold/Blob 等节点已随
+    // HALCON 链路退役，此处改为验证其现役替代节点（ADR-20261223）。
+    OpencvCaliperNode caliper;
+    caliper.init();
     RoiShape l;
     l.type = RoiType::Line;
     l.p1 = QPointF(50.0, 60.0);     // (列, 行)
     l.p2 = QPointF(250.0, 160.0);
-    line.applyGeometryRoi(l);
-
-    const RoiShape lBack = line.geometryRoi();
-    QVERIFY(lBack.type == RoiType::Line);
-    QCOMPARE(lBack.p1, QPointF(50.0, 60.0));
-    QCOMPARE(lBack.p2, QPointF(250.0, 160.0));
-
-    line.applyGeometryRoi(RoiShape());
-    QVERIFY(line.geometryRoi().type == RoiType::None);
-
-    // 卡尺测量：与线段查找同为 Metrology 线型（Line），复用上面的线段几何
-    CaliperMeasureNode caliper;
-    caliper.init();
     caliper.applyGeometryRoi(l);
     const RoiShape calBack = caliper.geometryRoi();
     QVERIFY(calBack.type == RoiType::Line);
     QCOMPARE(calBack.p1, l.p1);
     QCOMPARE(calBack.p2, l.p2);
-    caliper.applyGeometryRoi(RoiShape());
-    QVERIFY(caliper.geometryRoi().type == RoiType::None);
+    // 卡尺的搜索线是必选几何（不存在「清除几何」态），不要求 None；矩形删除态由下方节点覆盖。
 
-    // 亚像素边缘点：矩形 ROI（参数与几何的映射同拟合族）
-    EdgePointsNode edges;
-    edges.init();
     RoiShape r;
     r.type = RoiType::Rect;
     r.p1 = QPointF(30.0, 40.0);     // 左上（列, 行）
     r.p2 = QPointF(130.0, 140.0);   // 右下
-    edges.applyGeometryRoi(r);
-    const RoiShape rBack = edges.geometryRoi();
-    QVERIFY(rBack.type == RoiType::Rect);
-    QCOMPARE(rBack.p1, QPointF(30.0, 40.0));
-    QCOMPARE(rBack.p2, QPointF(130.0, 140.0));
-    edges.applyGeometryRoi(RoiShape());
-    QVERIFY(edges.geometryRoi().type == RoiType::None);
 
-    // 阈值分割 / Blob 分析：矩形 ROI（同一套映射；它们的参数面板是手工搭的，
-    // 因此 ROI 靠画布拖框设置，不会出现在面板上）
-    ThresholdNode threshold;
+    OpencvThresholdNode threshold;
     threshold.init();
     threshold.applyGeometryRoi(r);
     const RoiShape thBack = threshold.geometryRoi();
@@ -1912,38 +1868,27 @@ void CommWritebackTest::testRoiParamRoundTrip()
     threshold.applyGeometryRoi(RoiShape());
     QVERIFY(threshold.geometryRoi().type == RoiType::None);
 
-    BlobAnalysisNode blob;
-    blob.init();
-    blob.applyGeometryRoi(r);
-    const RoiShape blobBack = blob.geometryRoi();
-    QVERIFY(blobBack.type == RoiType::Rect);
-    QCOMPARE(blobBack.p1, QPointF(30.0, 40.0));
-    QCOMPARE(blobBack.p2, QPointF(130.0, 140.0));
-    blob.applyGeometryRoi(RoiShape());
-    QVERIFY(blob.geometryRoi().type == RoiType::None);
+    OpencvFitLineNode fitLine;
+    fitLine.init();
+    fitLine.applyGeometryRoi(r);
+    const RoiShape fitBack = fitLine.geometryRoi();
+    QVERIFY(fitBack.type == RoiType::Rect);
+    QCOMPARE(fitBack.p1, QPointF(30.0, 40.0));
+    QCOMPARE(fitBack.p2, QPointF(130.0, 140.0));
+    fitLine.applyGeometryRoi(RoiShape());
+    QVERIFY(fitLine.geometryRoi().type == RoiType::None);
 
-    // Otsu 二值化 / 动态阈值：矩形 ROI（这两个走 registerParams，
-    // ROI 参数与其它参数同一条面板/序列化通路）
-    OtsuThresholdNode otsu;
-    otsu.init();
-    otsu.applyGeometryRoi(r);
-    const RoiShape otsuBack = otsu.geometryRoi();
-    QVERIFY(otsuBack.type == RoiType::Rect);
-    QCOMPARE(otsuBack.p1, QPointF(30.0, 40.0));
-    QCOMPARE(otsuBack.p2, QPointF(130.0, 140.0));
-    otsu.applyGeometryRoi(RoiShape());
-    QVERIFY(otsu.geometryRoi().type == RoiType::None);
-
-    DynThresholdNode dyn;
-    dyn.init();
-    dyn.applyGeometryRoi(r);
-    const RoiShape dynBack = dyn.geometryRoi();
-    QVERIFY(dynBack.type == RoiType::Rect);
-    QCOMPARE(dynBack.p1, QPointF(30.0, 40.0));
-    QCOMPARE(dynBack.p2, QPointF(130.0, 140.0));
-    dyn.applyGeometryRoi(RoiShape());
-    QVERIFY(dyn.geometryRoi().type == RoiType::None);
+    OpencvFitCircleNode fitCircle;
+    fitCircle.init();
+    fitCircle.applyGeometryRoi(r);
+    const RoiShape circleBack = fitCircle.geometryRoi();
+    QVERIFY(circleBack.type == RoiType::Rect);
+    QCOMPARE(circleBack.p1, QPointF(30.0, 40.0));
+    QCOMPARE(circleBack.p2, QPointF(130.0, 140.0));
+    fitCircle.applyGeometryRoi(RoiShape());
+    QVERIFY(fitCircle.geometryRoi().type == RoiType::None);
 }
+
 
 void CommWritebackTest::testRecipeTypeMismatchSkipped()
 {

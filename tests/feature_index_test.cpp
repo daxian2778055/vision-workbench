@@ -201,7 +201,7 @@ void FeatureIndexTest::featureMatchCanUseLibrarySample()
     node.init();
     node.setParam(QStringLiteral("templateSource"), 1);          // 特征库样本
     node.setParam(QStringLiteral("librarySampleName"), QStringLiteral("variant_A"));
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run(false);
 
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),

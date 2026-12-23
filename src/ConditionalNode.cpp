@@ -52,7 +52,7 @@ void ConditionalNode::run(bool /*autoSwitch*/)
     m_outputImage = m_inputImage;
     if (m_outputImage.IsInitialized()) {
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(HalconCpp::HImage(m_outputImage));
+        outObj->setImage(m_outputImage);
         setOutputData(0, outObj);
         setOutputData(1, outObj);
         setOutputData(2, outObj);

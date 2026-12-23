@@ -60,15 +60,9 @@
 #include "PointCircleDistanceNode.h"
 #include "DistanceMeasureNode.h"
 #include "DistanceNode.h"
-#include "AngleMeasureNode.h"
-#include "CaliperMeasureNode.h"
 #include "LineLineMeasureNode.h"
 #include "LineCircleMeasureNode.h"
 #include "CircleCircleMeasureNode.h"
-#include "FitLineNode.h"
-#include "FitCircleNode.h"
-#include "FindLineNode.h"
-#include "FindCircleNode.h"
 #include "OpencvFitLineNode.h"
 #include "OpencvFitCircleNode.h"
 #include "OpencvPixelStatsNode.h"
@@ -129,8 +123,6 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
-#include <HalconCpp.h>
-
 #include <algorithm>
 #include <functional>
 #include <limits>
@@ -200,6 +192,9 @@ const QHash<QString, QString> kFailsWithoutResource = {
     // 在冒烟里是"喂图就跑成功"的那一类，因此不在本表；默认改成匹配模式后它与上面那条
     // 停在同一道闸上 ⇒ 入本表，反向守卫（unconfiguredResourceNodesFail）继续判它必须红。
     {QStringLiteral("OpencvTemplateMatchNode"), QStringLiteral("匹配模式无模板文件路径 ⇒ 无结果是失败")},
+    // ADR-20261223：DeepOCR 是唯一允许按需加载 HALCON 的插件能力；非 OCR 测试环境
+    // 剥离 HALCON PATH 时必须显式判红并写清插件/运行库缺失原因，不得静默成功。
+    {QStringLiteral("DeepOcrNode"), QStringLiteral("可选 DeepOCR HALCON 插件/HALCON 运行环境未就绪 ⇒ 显式失败")},
 };
 
 // W-2 的专测清单：这八个节点的 process() 走 HalconNode::processDataOutputs() 且**受两道判据约束**。
@@ -263,7 +258,7 @@ NodeBase *makeNode(const QString &id, QObject *parent)
     return node;
 }
 
-void feedImage(NodeBase *node, const HalconCpp::HImage &himg)
+void feedImage(NodeBase *node, const ImageFrame &himg)
 {
     // B2：逻辑槽（图像2/掩膜图像）也吃图——否则图像四则/模板匹配的"第二图"路径永远测不到。
     const int inCount = node->logicalInputPortCount();
@@ -274,7 +269,7 @@ void feedImage(NodeBase *node, const HalconCpp::HImage &himg)
         if (i >= node->inputPorts().size() && t != PortDataType::Image)
             continue;
         auto d = QSharedPointer<DataObject>::create();
-        d->setHImage(himg);
+        d->setImage(himg);
         node->setInputData(i, d);
     }
 }
@@ -315,7 +310,7 @@ bool dataOnlyNode(NodeBase *node)
 }
 
 // 给数据端口喂一个**类型相符**的值。不能沿用 feedImage：把图像对象连到 Number 端口上，
-// DataObject::getData() 仍是无值的（setHImage 不写 m_data），在 W-2 口径里就是空载。
+// DataObject::getData() 仍是无值的（setImage 不写 m_data），在 W-2 口径里就是空载。
 void feedDataInputs(NodeBase *node)
 {
     const QList<Port *> ports = node->inputPorts();
@@ -350,7 +345,7 @@ void feedDataInputs(NodeBase *node)
 bool imageOutputEmpty(NodeBase *node)
 {
     const QSharedPointer<DataObject> out = node->getOutputData(0);
-    return !(out && out->getHImage().IsInitialized());
+    return !(out && out->getImage().IsInitialized());
 }
 
 // ---- 产出守卫的直接回归锁（不依赖"恰好有真实节点走到 Clear() 分支"）----
@@ -479,7 +474,7 @@ private slots:
 
     void defaultParamsWithImageSucceed()
     {
-        const HalconCpp::HImage himg = OpencvUtil::matToHimage(makePart());
+        const ImageFrame himg = OpencvUtil::matToImage(makePart());
         const QList<NodeRegistration> regs = NodeRegistry::instance().all();
 
         // eligible 由注册表直接算出（不进循环），才能校验"确有节点被静默漏掉"这一维
@@ -555,7 +550,7 @@ private slots:
     // 节点走到 Clear() 分支"的那些情形，守卫本身被删掉/改成无条件都会漏过去。
     void outputGuardShapesBehaveAsContracted()
     {
-        const HalconCpp::HImage himg = OpencvUtil::matToHimage(makePart());
+        const ImageFrame himg = OpencvUtil::matToImage(makePart());
 
         SilentClearNode silent;          // 不传 parent：栈对象由作用域销毁
         silent.init();
@@ -685,8 +680,8 @@ private slots:
     // 多输入节点也算进来——给它的数据端口喂一张 32×32 图并不构成有意义的"尺寸不符"，虚增分母。
     void mismatchedImageSizesNeverGreen()
     {
-        const HalconCpp::HImage big = OpencvUtil::matToHimage(makePart(64, 64));
-        const HalconCpp::HImage small = OpencvUtil::matToHimage(makePart(32, 32));
+        const ImageFrame big = OpencvUtil::matToImage(makePart(64, 64));
+        const ImageFrame small = OpencvUtil::matToImage(makePart(32, 32));
         QStringList greenWithNoOutput;
         QStringList notCreated;
         int eligible = 0, executed = 0;
@@ -708,7 +703,7 @@ private slots:
             const int inCount = node->inputPorts().size();
             for (int i = 0; i < inCount; ++i) {
                 auto d = QSharedPointer<DataObject>::create();
-                d->setHImage(i == 0 ? big : small);
+                d->setImage(i == 0 ? big : small);
                 node->setInputData(i, d);
             }
             ++executed;
@@ -1299,7 +1294,7 @@ private slots:
     // 本条先把这个集合量出来（谁、几个），再决定补守卫还是补带理由的豁免表。
     void baseProcessNodesWithDataPortsAreMeasured()
     {
-        const HalconCpp::HImage himg = OpencvUtil::matToHimage(makePart());
+        const ImageFrame himg = OpencvUtil::matToImage(makePart());
         const QList<NodeRegistration> regs = NodeRegistry::instance().all();
         int candidates = 0;
         int guardedByImageContract = 0;
@@ -1338,7 +1333,7 @@ private slots:
                     for (int i = 0; i < outs.size(); ++i) {
                         const bool empty = node->getOutputData(i).isNull()
                                            || (outs[i] && outs[i]->dataType() == PortDataType::Image
-                                               && !node->getOutputData(i)->getHImage().IsInitialized());
+                                               && !node->getOutputData(i)->getImage().IsInitialized());
                         if (empty)
                             continue;
                         anyPortProduced = true;
@@ -1374,7 +1369,7 @@ private slots:
 
     void unconfiguredResourceNodesFail()
     {
-        const HalconCpp::HImage himg = OpencvUtil::matToHimage(makePart());
+        const ImageFrame himg = OpencvUtil::matToImage(makePart());
         QStringList wronglySucceeded;
         for (auto it = kFailsWithoutResource.constBegin(); it != kFailsWithoutResource.constEnd(); ++it) {
             NodeBase *node = makeNode(it.key(), this);
@@ -1693,7 +1688,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     // 收集全部契约失败而不在第一处中断：红臂一次看清本族所有缺口。
@@ -1703,7 +1698,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
             failures << message;
     };
 
-    // 4 通道图：himageToMat 只支持 1/3 通道，供各预处理节点验证非法输入的显式失败路径。
+    // 4 通道图：imageToMat 只支持 1/3 通道，供各预处理节点验证非法输入的显式失败路径。
     QSharedPointer<DataObject> fourChannel;
     {
         ChannelMergeNode merge;
@@ -1713,7 +1708,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         }
         QVERIFY2(merge.execute(), "通道合并 4 路应成功");
         fourChannel = merge.getOutputData(0);
-        QVERIFY(fourChannel && fourChannel->getHImage().IsInitialized());
+        QVERIFY(fourChannel && fourChannel->getImage().IsInitialized());
     }
 
     // 1) 非法/不支持输入：必须失败、写可读 lastError、moduleStatus=false 且不发布输出
@@ -1771,27 +1766,27 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
             {QStringLiteral("图像除法"), [] { return new ImageDivNode; }, true},
         };
         const auto part = makeImage(makePart());
-        const HObject noImage;
+        const ImageFrame noImage;
         for (const DirectCase &item : directCases) {
             std::unique_ptr<HalconNode> node(item.make());
             node->init();
             if (item.twoInputs)
                 node->setInputData(1, part);
-            auto runWith = [&](const HObject &img) {
+            auto runWith = [&](const ImageFrame &img) {
                 node->setInputImage(img);
                 // 与 process() 的“成功默认值”契约对齐：失败必须由 run() 显式写 false。
                 node->setParam(QStringLiteral("moduleStatus"), true);
                 node->run();
             };
-            runWith(part->getHImage());
+            runWith(part->getImage());
             check(node->getParam(QStringLiteral("moduleStatus")).toBool()
                       && node->getParam(QStringLiteral("lastError")).toString().isEmpty(),
                   item.label + QStringLiteral("：直接 run 合法输入应成功且无原因"));
-            runWith(fourChannel->getHImage());
+            runWith(fourChannel->getImage());
             check(!node->getParam(QStringLiteral("moduleStatus")).toBool()
                       && !node->getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
                   item.label + QStringLiteral("：直接 run 4 通道必须判红并写原因"));
-            runWith(part->getHImage());
+            runWith(part->getImage());
             const QString stale = node->getParam(QStringLiteral("lastError")).toString();
             check(node->getParam(QStringLiteral("moduleStatus")).toBool() && stale.isEmpty(),
                   item.label + QStringLiteral("：直接 run 失败→成功残留原因=") + stale);
@@ -1915,7 +1910,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         QVERIFY2(gray.execute(), "灰度拉伸：16 位输入应归一化为 8 位输出");
         const auto outObj = gray.getOutputData(0);
         QVERIFY(outObj);
-        const cv::Mat out = OpencvUtil::himageToMat(outObj->getHImage());
+        const cv::Mat out = OpencvUtil::imageToMat(outObj->getImage());
         QCOMPARE(out.type(), CV_8UC1);
         QVERIFY2(qAbs(int(out.at<uchar>(0, 0)) - 108) <= 1,
                  qPrintable(QStringLiteral("16 位归一化暗区=%1").arg(int(out.at<uchar>(0, 0)))));
@@ -1933,7 +1928,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         conv.setInputData(0, QSharedPointer<DataObject>());
         check(!conv.execute(), QStringLiteral("颜色转换：空输入必须失败"));
         check(!conv.getOutputData(0), QStringLiteral("颜色转换：失败轮不得残留上一轮输出数据"));
-        check(!HImage(conv.getOutputImage()).IsInitialized(),
+        check(!ImageFrame(conv.getOutputImage()).IsInitialized(),
               QStringLiteral("颜色转换：失败轮不得残留上一轮输出图像"));
         check(!conv.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
               QStringLiteral("颜色转换：失败必须写 lastError"));
@@ -1961,7 +1956,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         merge.setInputData(1, QSharedPointer<DataObject>());
         check(!merge.execute(), QStringLiteral("通道合并：只剩 1 通道必须失败"));
         check(!merge.getOutputData(0), QStringLiteral("通道合并：失败轮不得残留上一轮输出数据"));
-        check(!HImage(merge.getOutputImage()).IsInitialized(),
+        check(!ImageFrame(merge.getOutputImage()).IsInitialized(),
               QStringLiteral("通道合并：失败轮不得残留上一轮输出图像"));
         check(!merge.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
               QStringLiteral("通道合并：失败必须写 lastError"));
@@ -1985,7 +1980,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         resizeReloaded.setInputData(0, makeImage(cv::Mat(20, 20, CV_8UC1, cv::Scalar(120))));
         QVERIFY2(resizeReloaded.execute(), "缩放序列化往返后应可执行");
         const cv::Mat resized =
-            OpencvUtil::himageToMat(resizeReloaded.getOutputData(0)->getHImage());
+            OpencvUtil::imageToMat(resizeReloaded.getOutputData(0)->getImage());
         QCOMPARE(resized.cols, 64);
         QCOMPARE(resized.rows, 32);
 
@@ -2001,7 +1996,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         mirrorReloaded.setInputData(0, makeImage(corner));
         QVERIFY2(mirrorReloaded.execute(), "镜像序列化往返后应可执行");
         const cv::Mat flipped =
-            OpencvUtil::himageToMat(mirrorReloaded.getOutputData(0)->getHImage());
+            OpencvUtil::imageToMat(mirrorReloaded.getOutputData(0)->getImage());
         QCOMPARE(flipped.cols, 5);
         QCOMPARE(flipped.rows, 4);
         QCOMPARE(int(flipped.at<uchar>(3, 4)), 255);
@@ -2015,7 +2010,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         QCOMPARE(subReloaded.getParam(QStringLiteral("value")).toDouble(), 25.0);
         subReloaded.setInputData(0, makeImage(cv::Mat(3, 3, CV_8UC1, cv::Scalar(100))));
         QVERIFY2(subReloaded.execute(), "图像减法序列化往返后应可执行");
-        QCOMPARE(int(OpencvUtil::himageToMat(subReloaded.getOutputData(0)->getHImage())
+        QCOMPARE(int(OpencvUtil::imageToMat(subReloaded.getOutputData(0)->getImage())
                          .at<uchar>(0, 0)),
                  75);
 
@@ -2029,7 +2024,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         convReloaded.setInputData(0, makeImage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(80))));
         QVERIFY2(convReloaded.execute(), "颜色转换序列化往返后应可执行");
         const cv::Mat rgb =
-            OpencvUtil::himageToMat(convReloaded.getOutputData(0)->getHImage());
+            OpencvUtil::imageToMat(convReloaded.getOutputData(0)->getImage());
         QCOMPARE(rgb.channels(), 3);
         QCOMPARE(int(rgb.at<cv::Vec3b>(0, 0)[0]), 80);
         QCOMPARE(int(rgb.at<cv::Vec3b>(0, 0)[1]), 80);
@@ -2054,8 +2049,8 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
         small.at<uchar>(1, 1) = 40;
         auto readOut = [](HalconNode &n) -> cv::Mat {
             const auto obj = n.getOutputData(0);
-            return (obj && obj->getHImage().IsInitialized())
-                       ? OpencvUtil::himageToMat(obj->getHImage())
+            return (obj && obj->getImage().IsInitialized())
+                       ? OpencvUtil::imageToMat(obj->getImage())
                        : cv::Mat();
         };
 
@@ -2147,7 +2142,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
 
         const auto chainOut = div.getOutputData(0);
         QVERIFY(chainOut);
-        const cv::Mat out = OpencvUtil::himageToMat(chainOut->getHImage());
+        const cv::Mat out = OpencvUtil::imageToMat(chainOut->getImage());
         QCOMPARE(out.type(), CV_8UC1);
         QCOMPARE(out.cols, 4);
         QCOMPARE(out.rows, 4);
@@ -2181,7 +2176,7 @@ struct RawParamAccessNode : NodeT
     }
     void setRawInputImage(const QSharedPointer<DataObject> &image)
     {
-        this->m_inputImage = image->getHImage();
+        this->m_inputImage = image->getImage();
     }
     void clearRawInputImage()
     {
@@ -2197,7 +2192,7 @@ void NodeExecuteSmokeTest::measurementFamilyFailuresAndChain()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeMeasure = [](const QString &type, const QPointF &p1, const QPointF &p2,
@@ -2316,99 +2311,8 @@ void NodeExecuteSmokeTest::measurementFamilyFailuresAndChain()
               QStringLiteral("两点距离：无图像早退必须写 lastError"));
     }
 
-    // 3) 无测量结果：不得发布 0 值成功结果，必须判红并给原因
-    {
-        AngleMeasureNode node;
-        node.init();
-        node.setInputData(0, image);
-        check(!node.execute(), QStringLiteral("角度测量：无边缘必须失败，不得发布 0° 成功结果"));
-        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
-              QStringLiteral("角度测量：失败必须写 lastError"));
-        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
-              QStringLiteral("角度测量：失败轮 moduleStatus 必须为 false"));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("角度测量：失败轮不得发布 Measure/XLD"));
-    }
-    {
-        CaliperMeasureNode node;
-        node.init();
-        node.setInputData(0, image);
-        check(!node.execute(), QStringLiteral("卡尺测量：无边缘点必须失败，不得发布 0 点成功结果"));
-        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
-              QStringLiteral("卡尺测量：失败必须写 lastError"));
-        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
-              QStringLiteral("卡尺测量：失败轮 moduleStatus 必须为 false"));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("卡尺测量：失败轮不得发布 Measure/XLD"));
-    }
-    {
-        FitLineNode node;
-        node.init();
-        node.setParam(QStringLiteral("minGray"), 200);
-        node.setParam(QStringLiteral("maxGray"), 255);
-        node.setInputData(0, image);
-        check(!node.execute(), QStringLiteral("直线拟合：无轮廓必须失败"));
-        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
-              QStringLiteral("直线拟合：失败必须写 lastError"));
-        check(!node.getOutputData(1), QStringLiteral("直线拟合：失败轮不得发布测量结果"));
-    }
-    {
-        FitCircleNode node;
-        node.init();
-        node.setParam(QStringLiteral("minGray"), 200);
-        node.setParam(QStringLiteral("maxGray"), 255);
-        node.setInputData(0, image);
-        check(!node.execute(), QStringLiteral("圆拟合：无轮廓必须失败"));
-        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
-              QStringLiteral("圆拟合：失败必须写 lastError"));
-        check(!node.getOutputData(1), QStringLiteral("圆拟合：失败轮不得发布测量结果"));
-    }
-
-    {
-        FindLineNode node;
-        node.init();
-        node.setInputData(0, image);
-        check(!node.execute(),
-              QStringLiteral("线段查找：无边缘必须失败，不得发布空直线成功结果"));
-        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
-              QStringLiteral("线段查找：无结果必须写 lastError"));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("线段查找：失败轮不得发布 Measure/XLD"));
-    }
-    {
-        FindLineNode node;
-        node.init();
-        node.setInputData(0, image);
-        node.setParam(QStringLiteral("row2"), 100.0);
-        node.setParam(QStringLiteral("col2"), 100.0);
-        check(!node.execute(), QStringLiteral("线段查找：搜索线两端点重合必须失败"));
-        check(node.getParam(QStringLiteral("lastError")).toString().contains(
-                  QStringLiteral("重合")),
-              QStringLiteral("线段查找：退化搜索线原因不可读=%1")
-                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
-    }
-    {
-        FindCircleNode node;
-        node.init();
-        node.setInputData(0, image);
-        check(!node.execute(),
-              QStringLiteral("圆查找：无边缘必须失败，不得发布空圆成功结果"));
-        check(!node.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
-              QStringLiteral("圆查找：无结果必须写 lastError"));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("圆查找：失败轮不得发布 Measure/XLD"));
-    }
-    {
-        FindCircleNode node;
-        node.init();
-        node.setInputData(0, image);
-        node.setParam(QStringLiteral("radius"), 0.0);
-        check(!node.execute(), QStringLiteral("圆查找：搜索半径 0 必须失败"));
-        check(node.getParam(QStringLiteral("lastError")).toString().contains(
-                  QStringLiteral("半径")),
-              QStringLiteral("圆查找：半径 0 原因不可读=%1")
-                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
-    }
+    // 3) 旧 Angle/Caliper/FitLine/FitCircle/FindLine/FindCircle(HALCON) 节点已退役，
+    //    其专项失败面用例随旧链路退役（现役 OpenCV 等价节点由其他套件覆盖）。
 
     // 4) 订阅到非有限几何：NaN/Inf 不得穿过端点/半径校验
     {
@@ -2590,62 +2494,7 @@ void NodeExecuteSmokeTest::measurementFamilyFailuresAndChain()
                   .arg(node.getParam(QStringLiteral("lastError")).toString()));
         check(!node.getOutputData(1), QStringLiteral("两点距离：溢出不得发布结果"));
     }
-    {
-        RawParamAccessNode<FindLineNode> node;
-        node.init();
-        node.setRawInputImage(image);
-        node.setRawParam(QStringLiteral("row1"), QVariant(nan));
-        node.run(false);
-        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
-              QStringLiteral("线段查找：NaN 搜索线参数不得判成功"));
-        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
-              QStringLiteral("线段查找：NaN 参数原因不可读=%1")
-                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("线段查找：NaN 参数不得发布 Measure/XLD"));
-    }
-    {
-        RawParamAccessNode<FindLineNode> node;
-        node.init();
-        node.setRawInputImage(image);
-        node.setRawParam(QStringLiteral("col2"), QVariant(inf));
-        node.run(false);
-        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
-              QStringLiteral("线段查找：Inf 搜索线参数不得判成功"));
-        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
-              QStringLiteral("线段查找：Inf 参数原因不可读=%1")
-                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("线段查找：Inf 参数不得发布 Measure/XLD"));
-    }
-    {
-        RawParamAccessNode<FindCircleNode> node;
-        node.init();
-        node.setRawInputImage(image);
-        node.setRawParam(QStringLiteral("radius"), QVariant(inf));
-        node.run(false);
-        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
-              QStringLiteral("圆查找：Inf 半径不得判成功"));
-        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
-              QStringLiteral("圆查找：Inf 半径原因不可读=%1")
-                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("圆查找：Inf 半径不得发布 Measure/XLD"));
-    }
-    {
-        RawParamAccessNode<FindCircleNode> node;
-        node.init();
-        node.setRawInputImage(image);
-        node.setRawParam(QStringLiteral("row"), QVariant(nan));
-        node.run(false);
-        check(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
-              QStringLiteral("圆查找：NaN 圆心不得判成功"));
-        check(node.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("有限数")),
-              QStringLiteral("圆查找：NaN 圆心原因不可读=%1")
-                  .arg(node.getParam(QStringLiteral("lastError")).toString()));
-        check(!node.getOutputData(1) && !node.getOutputData(2),
-              QStringLiteral("圆查找：NaN 圆心不得发布 Measure/XLD"));
-    }
+    // 旧 FindLine/FindCircle 的 RawParam 守卫随 HALCON 旧链路退役。
 
     // 5) 合法几何独立真值（不是"跑成功就算对"）
     {
@@ -2856,15 +2705,15 @@ void NodeExecuteSmokeTest::openCvRegionAndRotateFamilyFailuresAndChain()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto imageOf = [](HalconNode &node, int port = 0) {
         auto obj = node.getOutputData(port);
         if (!obj)
             return cv::Mat();
-        const HalconCpp::HImage img = obj->getHImage();
-        return img.IsInitialized() ? OpencvUtil::himageToMat(img) : cv::Mat();
+        const ImageFrame img = obj->getImage();
+        return img.IsInitialized() ? OpencvUtil::imageToMat(img) : cv::Mat();
     };
     auto numberAt = [](HalconNode &node, int port) {
         auto obj = node.getOutputData(port);
@@ -3246,10 +3095,10 @@ void NodeExecuteSmokeTest::openCvRegionAndRotateFamilyFailuresAndChain()
         threshold.setInputData(0, makeImage(src));
         check(threshold.execute(), QStringLiteral("组合链：OpenCV 阈值应成功"));
         const bool thValid = threshold.getOutputData(0)
-            && threshold.getOutputData(0)->getHImage().IsInitialized();
+            && threshold.getOutputData(0)->getImage().IsInitialized();
         auto binaryObject = QSharedPointer<DataObject>::create();
         if (thValid)
-            binaryObject->setHImage(threshold.getOutputData(0)->getHImage());
+            binaryObject->setImage(threshold.getOutputData(0)->getImage());
         OpencvPixelStatsNode stats;
         stats.init();
         stats.setInputData(0, binaryObject);
@@ -3273,7 +3122,7 @@ void NodeExecuteSmokeTest::recognitionAndTrackingFamilyFailuresAndChain()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeFourChannel = [&makeImage](int w, int h) {
@@ -3643,7 +3492,7 @@ void NodeExecuteSmokeTest::cropArithTrainingAndFeatureSearchFamilyFailuresAndCha
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeFourChannel = [&makeImage](int w, int h) {
@@ -3657,8 +3506,8 @@ void NodeExecuteSmokeTest::cropArithTrainingAndFeatureSearchFamilyFailuresAndCha
         auto obj = node.getOutputData(port);
         if (!obj)
             return cv::Mat();
-        const HalconCpp::HImage img = obj->getHImage();
-        return img.IsInitialized() ? OpencvUtil::himageToMat(img) : cv::Mat();
+        const ImageFrame img = obj->getImage();
+        return img.IsInitialized() ? OpencvUtil::imageToMat(img) : cv::Mat();
     };
     QStringList failures;
     auto check = [&failures](bool cond, const QString &message) {
@@ -3874,7 +3723,7 @@ void NodeExecuteSmokeTest::defectAndAnomalyFamilyFailureCleanup()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeFourChannel = [&makeImage](int w, int h) {
@@ -4005,7 +3854,7 @@ void NodeExecuteSmokeTest::positionTransformAndDistanceFiniteGuards()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     QStringList failures;
@@ -4144,7 +3993,7 @@ void NodeExecuteSmokeTest::dnnAndCountingFamilyFailureGuards()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeFourChannel = [&makeImage](int w, int h) {
@@ -4300,7 +4149,7 @@ void NodeExecuteSmokeTest::calibrationAndMeasurementFailureCleanup()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     QStringList failures;
@@ -4615,9 +4464,9 @@ void NodeExecuteSmokeTest::editMaskScopesFilterFamily()
     };
     auto outMat = [](HalconNode *node) -> cv::Mat {
         const auto obj = node->getOutputData(0);
-        if (!obj || !obj->getHImage().IsInitialized())
+        if (!obj || !obj->getImage().IsInitialized())
             return cv::Mat();
-        return OpencvUtil::himageToMat(obj->getHImage());
+        return OpencvUtil::imageToMat(obj->getImage());
     };
 
     for (const Case &c : cases) {
@@ -4630,7 +4479,7 @@ void NodeExecuteSmokeTest::editMaskScopesFilterFamily()
         QImage black(16, 16, QImage::Format_Grayscale8);
         black.fill(0);
         node->setEditMask(black);
-        feedImage(node.get(), OpencvUtil::matToHimage(src));
+        feedImage(node.get(), OpencvUtil::matToImage(src));
         check(node->execute(), c.name + QStringLiteral("：全黑掩膜轮必须成功"));
         const cv::Mat blackOut = outMat(node.get());
         check(!blackOut.empty() && blackOut.size() == src.size()
@@ -4639,7 +4488,7 @@ void NodeExecuteSmokeTest::editMaskScopesFilterFamily()
 
         // ② 无掩膜：确实做了处理（否则 ① 可能只是"恒等算子"的巧合）
         node->clearEditMask();
-        feedImage(node.get(), OpencvUtil::matToHimage(src));
+        feedImage(node.get(), OpencvUtil::matToImage(src));
         check(node->execute(), c.name + QStringLiteral("：无掩膜轮必须成功"));
         const cv::Mat freeOut = outMat(node.get());
         check(!freeOut.empty() && cv::norm(freeOut, src, cv::NORM_INF) > 0.0,
@@ -4652,7 +4501,7 @@ void NodeExecuteSmokeTest::editMaskScopesFilterFamily()
             for (int x = 0; x < 8; ++x)
                 half.scanLine(y)[x] = 255;
         node->setEditMask(half);
-        feedImage(node.get(), OpencvUtil::matToHimage(src));
+        feedImage(node.get(), OpencvUtil::matToImage(src));
         check(node->execute(), c.name + QStringLiteral("：半掩膜轮必须成功"));
         const cv::Mat halfOut = outMat(node.get());
         bool rightKept = !halfOut.empty();
@@ -4676,7 +4525,7 @@ void NodeExecuteSmokeTest::directRunReasonResetForMeasureAndCalib()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto numberArray = [](const QVector<double> &values) {
@@ -4883,7 +4732,7 @@ void NodeExecuteSmokeTest::directRunReasonResetForOpencvFamily()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeFourChannel = [&makeImage](int w, int h) {
@@ -5267,7 +5116,7 @@ void NodeExecuteSmokeTest::directRunReasonResetForMatchFamily()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeFourChannel = [&makeImage](int w, int h) {
@@ -5526,7 +5375,7 @@ void NodeExecuteSmokeTest::writeFileDirectRunCleanup()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     auto makeFourChannel = [&makeImage](int w, int h) {
@@ -5617,7 +5466,7 @@ void NodeExecuteSmokeTest::genericImageOpsDirectRunStatusCleanup()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     QStringList failures;
@@ -5703,7 +5552,7 @@ void NodeExecuteSmokeTest::conditionalScriptOutputDirectRunCleanup()
 {
     auto makeImage = [](const cv::Mat &mat) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(mat));
+        obj->setImage(OpencvUtil::matToImage(mat));
         return obj;
     };
     const auto validImage = makeImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(30)));

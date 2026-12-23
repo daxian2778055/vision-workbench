@@ -19,6 +19,7 @@
 #include "DelayNode.h"
 
 #include <QtTest/QtTest>
+#include <opencv2/core.hpp>
 #include <QCoreApplication>
 #include <QPointF>
 
@@ -375,7 +376,7 @@ void SubFlowTest::testSubFlowWithNestedLoopPropagates()
 {
     // 子流程内含循环的成员调度（OP-032 剩余项）：
     // 成员 m1(p0+7) 是入口、innerLoop(LoopNode) 是中间成员、body(DelayNode) 是循环体与出口。
-    // v1 口径：LoopNode 输出 HImage，不向循环体传数值；循环体用 DelayNode 只验证调度次数，
+    // v1 口径：LoopNode 输出 ImageFrame，不向循环体传数值；循环体用 DelayNode 只验证调度次数，
     // 子流程出口取 m1 的数值（body 若输出空则回落到缓存中的 m1 值——见下断言）。
     // 本用例证明：循环体存在不破坏入口成员数值传播，且循环体每迭代恰执行一次
     // （exec-20261207-07 修复重复调度后，loopCount=2 ⇒ 严格 2 次）。
@@ -905,10 +906,9 @@ namespace {
 
 QSharedPointer<DataObject> makeTestImage()
 {
-    HalconCpp::HImage image;
-    HalconCpp::GenImageConst(&image, "byte", 8, 8);
+    const ImageFrame image(cv::Mat(8, 8, CV_8UC1, cv::Scalar(0)));
     auto data = QSharedPointer<DataObject>::create();
-    data->setHImage(image);
+    data->setImage(image);
     return data;
 }
 

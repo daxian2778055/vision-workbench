@@ -7,7 +7,7 @@
 #include <QVariantMap>
 
 #include "RuntimeInterface.h"
-#include <halconcpp/HalconCpp.h>
+#include "ImageFrame.h"
 
 class QLabel;
 class QPushButton;
@@ -29,7 +29,7 @@ public:
     static void broadcastVariable(const QString &name, const QVariant &value);
     static void broadcastNodeOutput(const QString &nodeFullName, const QVariant &value);
     static void broadcastNodePortMap(const QString &nodeFullName, const QVariantMap &ports);
-    static void broadcastImage(const QString &nodeFullName, const HalconCpp::HImage &image);
+    static void broadcastImage(const QString &nodeFullName, const ImageFrame &image);
     /// 子界面嵌套层级：根视图 0；弹窗 = 父层级 + 1，超过 3 层拒绝继续打开。
     void setSubLevel(int level) { m_subLevel = qMax(0, level); }
     int subLevel() const { return m_subLevel; }
@@ -38,7 +38,7 @@ public:
     void setInterface(const RuntimeInterface &layout);
 
     /// 更新绑定到指定节点名的图像控件
-    void pushImage(const QString &nodeFullName, const HalconCpp::HImage &image);
+    void pushImage(const QString &nodeFullName, const ImageFrame &image);
     /// 更新绑定到指定全局变量的值（自动匹配数值/状态灯/结果表格列）
     void updateVariable(const QString &name, const QVariant &value);
     /// 更新节点输出值（ValueDisplay/StatusLight 绑定 node；并喂给结果表格的节点列）

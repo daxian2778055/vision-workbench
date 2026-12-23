@@ -5,8 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <QFile>
 
-using namespace HalconCpp;
 
 namespace vfp::operators {
 
@@ -93,34 +94,45 @@ BlobSummary summarizeBlobs(const QVector<BlobCandidateView> &candidates)
 LocalImageResult readLocalImage(const QString &path, bool mono8)
 {
     LocalImageResult result;
-    HalconCpp::HImage image;
+    if (path.trimmed().isEmpty()) {
+        result.error = QStringLiteral("图像读取失败：路径为空");
+        return result;
+    }
+    // 使用 QFile + imdecode：Windows 下中文/Unicode 路径不会被 cv::imread 误判。
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        result.error = QStringLiteral("图像读取失败：无法打开文件 %1（%2）")
+                           .arg(path, file.errorString());
+        return result;
+    }
+    const QByteArray bytes = file.readAll();
+    file.close();
+    if (bytes.isEmpty()) {
+        result.error = QStringLiteral("图像读取失败：文件为空 ") + path;
+        return result;
+    }
     try {
-        image.ReadImage(path.toLocal8Bit().data());
-        if (!image.IsInitialized()) {
+        const std::vector<uchar> buffer(bytes.constBegin(), bytes.constEnd());
+        cv::Mat decoded = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
+        if (decoded.empty()) {
             result.error = QStringLiteral("图像解码失败：") + path;
             return result;
         }
-        if (mono8) {
-            HTuple channels;
-            CountChannels(image, &channels);
-            if (channels.I() > 1) {
-                try {
-                    cv::Mat src = OpencvUtil::himageToMat(image);
-                    cv::Mat gray;
-                    if (src.channels() == 3)
-                        cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
-                    else
-                        gray = src;
-                    if (!gray.empty())
-                        image = OpencvUtil::matToHimage(gray);
-                } catch (...) {
-                    // 转换失败保留原图，与既有节点口径一致
-                }
-            }
+        if (mono8 && decoded.channels() > 1) {
+            cv::Mat gray;
+            if (decoded.channels() == 3)
+                cv::cvtColor(decoded, gray, cv::COLOR_BGR2GRAY);
+            else if (decoded.channels() == 4)
+                cv::cvtColor(decoded, gray, cv::COLOR_BGRA2GRAY);
+            if (!gray.empty())
+                decoded = gray;
         }
-    } catch (const HalconCpp::HException &e) {
-        result.error = QStringLiteral("图像读取异常：")
-                       + QString::fromStdString(e.ErrorMessage().TextA());
+        result.image = ImageFrame(decoded);
+        if (!result.image.IsInitialized()) {
+            result.error = QStringLiteral("图像读取失败：解码结果无效 ") + path;
+            return result;
+        }
+        result.ok = true;
         return result;
     } catch (const std::exception &e) {
         result.error = QStringLiteral("图像读取异常：") + QString::fromUtf8(e.what());
@@ -129,9 +141,6 @@ LocalImageResult readLocalImage(const QString &path, bool mono8)
         result.error = VmSharedText::imageReadUnknownError();
         return result;
     }
-    result.image = image;
-    result.ok = true;
-    return result;
 }
 
 }   // namespace vfp::operators

@@ -5,8 +5,6 @@
 #include <opencv2/core.hpp>
 #include <QtGlobal>
 
-using namespace HalconCpp;
-
 ImageDivNode::ImageDivNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("图像除法"));
@@ -37,7 +35,7 @@ void ImageDivNode::run(bool)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat a = OpencvUtil::himageToMat(HImage(m_inputImage));
+        cv::Mat a = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
         if (a.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像除法：输入图像无法转换为 OpenCV 矩阵");
@@ -46,8 +44,8 @@ void ImageDivNode::run(bool)
             return;
         }
         cv::Mat dst;
-        if (m_inputData.contains(1) && m_inputData[1] && m_inputData[1]->getHImage().IsInitialized()) {
-            cv::Mat b = OpencvUtil::himageToMat(m_inputData[1]->getHImage());
+        if (m_inputData.contains(1) && m_inputData[1] && m_inputData[1]->getImage().IsInitialized()) {
+            cv::Mat b = OpencvUtil::imageToMat(m_inputData[1]->getImage());
             if (b.empty()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("图像除法：图像2 无法转换为 OpenCV 矩阵");
@@ -78,7 +76,7 @@ void ImageDivNode::run(bool)
             }
             cv::divide(a, v, dst);
         }
-        m_outputImage = OpencvUtil::matToHimage(dst);
+        m_outputImage = OpencvUtil::matToImage(dst);
         m_params[QStringLiteral("moduleStatus")] = true;
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =

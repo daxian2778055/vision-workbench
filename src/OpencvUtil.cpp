@@ -1,254 +1,47 @@
 #include "OpencvUtil.h"
-#include <halconcpp/HalconCpp.h>
 #include <opencv2/imgproc.hpp>
 #include <QImage>
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
 #include <QMutex>
 #include <QElapsedTimer>
 #include <cmath>
-#include <cstring>
 #include <vector>
-
-using namespace HalconCpp;
 
 namespace OpencvUtil {
 
 namespace {
+void recordConversion(const QString &direction, qint64 us);
 void recordCopyStage(const QString &stage, qint64 us, quint64 allocations, quint64 bytes);
 
-/// OP-071：GenImage3Extern 的 ClearProc。HALCON 释放多通道图像时对每个通道调用一次
-/// （实测 3 次、参数为传入的三个平面指针），因此逐平面 free 是安全的。
-void freeExternPlane(void *p)
+cv::Mat imageToMatImpl(const ImageFrame &img, bool profile)
 {
-    std::free(p);
-}
-}
-
-// HALCON 像素类型串 → OpenCV 深度（2026-10-25 复核 P1-1：原实现取了 type 却直接按
-// CV_8UC1 包像素——uint2（Mono10/12/16、16 位图像文件）会被拆成字节对，45 个调用方
-// 全部在错图上跑且判绿）。
-static int halconTypeToCvDepth(const QByteArray &type)
-{
-    if (type == "byte") return CV_8U;
-    if (type == "int1") return CV_8S;
-    if (type == "uint2") return CV_16U;
-    if (type == "int2") return CV_16S;
-    if (type == "int4") return CV_32S;
-    if (type == "real") return CV_32F;
-    return -1;
-}
-
-static const char *cvDepthToHalconType(int depth)
-{
-    switch (depth) {
-    case CV_8U:  return "byte";
-    case CV_8S:  return "int1";
-    case CV_16U: return "uint2";
-    case CV_16S: return "int2";
-    case CV_32S: return "int4";
-    case CV_32F: return "real";
-    default:     return nullptr;
-    }
-}
-
-static cv::Mat himageToMatImpl(const HImage &img, bool profile)
-{
-    try {
-        HTuple width, height;
-        GetImageSize(img, &width, &height);
-        const int w = width.I();
-        const int h = height.I();
-
-        HTuple ch;
-        CountChannels(img, &ch);
-
-        HTuple type, pointer;
-        if (ch.I() == 1) {
-            GetImagePointer1(img, &pointer, &type, &width, &height);
-            const int depth = halconTypeToCvDepth(QByteArray(type.S()));
-            if (depth < 0) return cv::Mat();
-            const uchar *ptr = reinterpret_cast<const uchar *>(pointer.L());
-            if (!ptr) return cv::Mat();
-            const quint64 bytes = quint64(w) * quint64(h)
-                                  * static_cast<quint64>(CV_ELEM_SIZE(depth));
-            // 共享像素内存：行对齐按 HALCON 惯例为偶数对齐，多数情况与 Mat 连续一致
-            if (profile) {
-                QElapsedTimer timer;
-                timer.start();
-                cv::Mat out = cv::Mat(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(ptr)).clone();
-                recordCopyStage(QStringLiteral("himage_to_mat_copy"),
-                                timer.nsecsElapsed() / 1000, 1, bytes);
-                return out;
-            }
-            return cv::Mat(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(ptr)).clone();
-        }
-        // 图像桥接只支持单/三通道；2 通道或 4 通道以上返回空矩阵，
-        // 由调用方显式判失败，避免 GetImagePointer3 静默丢掉多余通道。
-        if (ch.I() != 3)
-            return cv::Mat();
-        // 三通道（RGB）
-        HTuple pR, pG, pB;
-        GetImagePointer3(img, &pR, &pG, &pB, &type, &width, &height);
-        const int depth = halconTypeToCvDepth(QByteArray(type.S()));
-        if (depth < 0) return cv::Mat();
-        const size_t elem = static_cast<size_t>(CV_ELEM_SIZE(depth));
-        const uchar *r = reinterpret_cast<const uchar *>(pR.L());
-        const uchar *g = reinterpret_cast<const uchar *>(pG.L());
-        const uchar *b = reinterpret_cast<const uchar *>(pB.L());
-        if (!r || !g || !b) return cv::Mat();
-        // HALCON RGB 平面 → OpenCV BGR 交织（r19 P1-10）：改用 cv::merge（SIMD）。
-        // 原实现是逐像素三重 memcpy（5MP RGB 一次约 15MB 搬运，全库 59 个调用点都在走它）。
-        // 注意这里是**拷贝**：HALCON 的平面与 OpenCV 的交织布局不同，无法零拷贝。
-        cv::Mat pr(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(r));
-        cv::Mat pg(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(g));
-        cv::Mat pb(h, w, CV_MAKETYPE(depth, 1), const_cast<uchar *>(b));
-        std::vector<cv::Mat> bgr = {pb, pg, pr};
-        cv::Mat rgb;
-        if (profile) {
-            QElapsedTimer timer;
-            timer.start();
-            cv::merge(bgr, rgb);
-            const quint64 bytes = quint64(w) * quint64(h) * 3 * elem;
-            recordCopyStage(QStringLiteral("himage_to_mat_copy"),
-                            timer.nsecsElapsed() / 1000, 1, bytes);
-        } else {
-            cv::merge(bgr, rgb);
-        }
-        return rgb;
-    } catch (const HException &) {
+    if (!img.isInitialized())
         return cv::Mat();
-    }
+    const cv::Mat &src = img.mat();
+    // 保持节点边界的显式失败契约：日常图像算法只接受单/三通道输入，
+    // 2 通道或 4 通道以上返回空矩阵，由调用方判红并写明通道限制（不得静默截断通道）。
+    if (src.channels() != 1 && src.channels() != 3)
+        return cv::Mat();
+    if (!profile)
+        return src.clone();
+    QElapsedTimer timer;
+    timer.start();
+    cv::Mat out = src.clone();
+    const quint64 bytes = static_cast<quint64>(out.total()) * static_cast<quint64>(out.elemSize());
+    recordCopyStage(QStringLiteral("image_to_mat_copy"),
+                    timer.nsecsElapsed() / 1000, 1, bytes);
+    return out;
 }
 
-static HImage matToHimageImpl(const cv::Mat &matIn, bool profile)
+ImageFrame matToImageImpl(const cv::Mat &mat)
 {
-    if (matIn.empty()) return HImage();
-    cv::Mat mat = matIn;
-    // 深度映射到 HALCON 类型（2026-10-25 复核 P2-1）：原实现把一切非 8UC1/3 都 convertTo
-    // CV_8U（scale=1.0，**饱和截断**，注释写"归一化"是错的）——ConvertImageNode 的六个
-    // 目标类型全部变成 byte，0/1000/60000 → 0/255/255（真探针实测）。现在保留深度。
-    int depth = mat.depth();
-    const char *halType = cvDepthToHalconType(depth);
-    if (!halType) {
-        cv::Mat tmp;
-        if (depth == CV_64F) {
-            mat.convertTo(tmp, CV_32F);          // 64F → 32F（值域保留）
-        } else {
-            mat.convertTo(tmp, CV_8U);           // 其余不支持的深度：饱和截断到 byte
-        }
-        mat = tmp;
-        depth = mat.depth();
-        halType = cvDepthToHalconType(depth);
-    }
-    if (!halType) return HImage();
-    // 保证连续，避免行对齐问题
-    if (!mat.isContinuous()) mat = mat.clone();
-
-    try {
-        if (mat.channels() == 1) {
-            HImage img;
-            const quint64 bytes = quint64(mat.cols) * quint64(mat.rows)
-                                  * static_cast<quint64>(mat.elemSize());
-            if (profile) {
-                QElapsedTimer timer;
-                timer.start();
-                GenImage1(&img, halType, mat.cols, mat.rows,
-                          reinterpret_cast<Hlong>(mat.data));
-                recordCopyStage(QStringLiteral("mat_to_himage_gen"),
-                                timer.nsecsElapsed() / 1000, 1, bytes);
-            } else {
-                GenImage1(&img, halType, mat.cols, mat.rows,
-                          reinterpret_cast<Hlong>(mat.data));
-            }
-            return img;
-        }
-        if (mat.channels() == 3) {
-            // BGR 交织 → HALCON RGB 平面：cv::split（SIMD，全深度通用）。
-            // split 输出通道序为 B/G/R，HALCON 需要 R/G/B。
-            const quint64 bytes = quint64(mat.cols) * quint64(mat.rows)
-                                  * static_cast<quint64>(mat.elemSize());
-            // OP-071：GenImage3 会整图再拷贝一次（5MP 实测 3.3ms，占 matToHimage 近一半）。
-            // GenImage3Extern 借用三平面内存，HALCON 释放图像时经 ClearProc 逐平面 free
-            // （实测调用 3 次、参数正是三个平面指针）。分配失败时回退整图拷贝路径。
-            const size_t planeBytes =
-                size_t(mat.cols) * size_t(mat.rows) * size_t(mat.elemSize1());
-            uchar *buffers[3] = {static_cast<uchar *>(std::malloc(planeBytes)),
-                                static_cast<uchar *>(std::malloc(planeBytes)),
-                                static_cast<uchar *>(std::malloc(planeBytes))};
-            if (buffers[0] && buffers[1] && buffers[2]) {
-                const int planeType = CV_MAKETYPE(depth, 1);
-                std::vector<cv::Mat> dst = {
-                    cv::Mat(mat.rows, mat.cols, planeType, buffers[0]),
-                    cv::Mat(mat.rows, mat.cols, planeType, buffers[1]),
-                    cv::Mat(mat.rows, mat.cols, planeType, buffers[2])};
-                if (profile) {
-                    QElapsedTimer timer;
-                    timer.start();
-                    cv::split(mat, dst);
-                    recordCopyStage(QStringLiteral("mat_to_himage_split"),
-                                    timer.nsecsElapsed() / 1000, 3, bytes);
-                } else {
-                    cv::split(mat, dst);
-                }
-                HImage img;
-                if (profile) {
-                    QElapsedTimer timer;
-                    timer.start();
-                    img.GenImage3Extern(halType, mat.cols, mat.rows,
-                                        buffers[2], buffers[1], buffers[0],
-                                        reinterpret_cast<void *>(&freeExternPlane));
-                    recordCopyStage(QStringLiteral("mat_to_himage_gen"),
-                                    timer.nsecsElapsed() / 1000, 0, 0);
-                } else {
-                    img.GenImage3Extern(halType, mat.cols, mat.rows,
-                                        buffers[2], buffers[1], buffers[0],
-                                        reinterpret_cast<void *>(&freeExternPlane));
-                }
-                return img;
-            }
-            for (int i = 0; i < 3; ++i)
-                std::free(buffers[i]);   // free(nullptr) 安全
-            cv::Mat planes[3];
-            cv::split(mat, planes);
-            HImage img;
-            GenImage3(&img, halType, mat.cols, mat.rows,
-                      reinterpret_cast<Hlong>(planes[2].data),
-                      reinterpret_cast<Hlong>(planes[1].data),
-                      reinterpret_cast<Hlong>(planes[0].data));
-            return img;
-        }
-        return HImage();
-    } catch (const HException &) {
-        return HImage();
-    }
+    // 引用计数浅包装：不分配、不复制像素；Mat 生命周期由 cv::Mat 引用计数保证。
+    if (mat.empty())
+        return ImageFrame();
+    return ImageFrame(mat);
 }
-
-bool isImageValid(const HImage &img)
-{
-    try {
-        if (!img.IsInitialized()) return false;
-        HTuple w, h;
-        GetImageSize(img, &w, &h);
-        if (w.I() <= 0 || h.I() <= 0) return false;
-        HTuple channels;
-        CountChannels(img, &channels);
-        // GetImagePointer1 只接受单通道对象：三通道图此前会抛异常并被 catch 成“无效”，
-        // 把合法彩色图误报为桥接失败。按通道数选对应的指针接口。
-        if (channels.I() == 3) {
-            HTuple ptrR, ptrG, ptrB, type;
-            GetImagePointer3(img, &ptrR, &ptrG, &ptrB, &type, &w, &h);
-            return ptrR.L() != 0 && ptrG.L() != 0 && ptrB.L() != 0;
-        }
-        HImage first = channels.I() == 1 ? img : img.AccessChannel(1);
-        HTuple pointer, type;
-        GetImagePointer1(first, &pointer, &type, &w, &h);
-        return pointer.L() != 0;
-    } catch (const HException &) {
-        return false;
-    }
-}
+} // namespace
 
 bool requireGray8(const cv::Mat &mat, QString *why)
 {
@@ -258,7 +51,7 @@ bool requireGray8(const cv::Mat &mat, QString *why)
     }
     if (mat.depth() == CV_8U) {
         // 头文件契约：只放行单/三通道。多通道 8 位图 downstream 会按单通道 at<uchar>
-        // 或 cvtColor 误读，必须在入口拒绝（2 通道 HImage 经桥接可能到达这里）。
+        // 或 cvtColor 误读，必须在入口拒绝（2 通道图像帧可能到达这里）。
         if (mat.channels() == 1 || mat.channels() == 3)
             return true;
         if (why) {
@@ -505,7 +298,7 @@ AlignInfo alignToReference(const cv::Mat &ref, const cv::Mat &cur, int mode,
 }
 
 
-// OP-070：HImage↔Mat 转换画像（默认关闭）。开启时才计时与收集样本。
+// 转换画像（默认关闭）：只在开启时计时与收集样本。
 namespace {
 
 std::atomic<bool> s_conversionProfiling{false};
@@ -595,26 +388,69 @@ void resetConversionPhaseProfile()
     s_conversionCopyAccounting.clear();
 }
 
-cv::Mat himageToMat(const HImage &img)
+cv::Mat imageToMat(const ImageFrame &img)
 {
     if (!conversionProfilingEnabled())
-        return himageToMatImpl(img, false);
+        return imageToMatImpl(img, false);
     QElapsedTimer timer;
     timer.start();
-    cv::Mat out = himageToMatImpl(img, true);
-    recordConversion(QStringLiteral("himage_to_mat"), timer.nsecsElapsed() / 1000);
+    cv::Mat out = imageToMatImpl(img, true);
+    recordConversion(QStringLiteral("image_to_mat"), timer.nsecsElapsed() / 1000);
     return out;
 }
 
-HImage matToHimage(const cv::Mat &mat)
+ImageFrame matToImage(const cv::Mat &mat)
 {
     if (!conversionProfilingEnabled())
-        return matToHimageImpl(mat, false);
+        return matToImageImpl(mat);
     QElapsedTimer timer;
     timer.start();
-    HImage out = matToHimageImpl(mat, true);
-    recordConversion(QStringLiteral("mat_to_himage"), timer.nsecsElapsed() / 1000);
+    ImageFrame out = matToImageImpl(mat);
+    recordConversion(QStringLiteral("mat_to_image"), timer.nsecsElapsed() / 1000);
     return out;
+}
+
+bool isImageValid(const ImageFrame &img)
+{
+    return img.isInitialized() && img.mat().data != nullptr;
+}
+
+QImage imageToQImage(const ImageFrame &img)
+{
+    if (!img.isInitialized())
+        return QImage();
+    const cv::Mat &src = img.mat();
+    try {
+        if (src.depth() == CV_8U && src.channels() == 1) {
+            const QImage view(src.data, src.cols, src.rows, static_cast<int>(src.step),
+                              QImage::Format_Grayscale8);
+            return view.copy();
+        }
+        if (src.depth() == CV_8U && src.channels() == 3) {
+            cv::Mat rgb;
+            cv::cvtColor(src, rgb, cv::COLOR_BGR2RGB);
+            const QImage view(rgb.data, rgb.cols, rgb.rows, static_cast<int>(rgb.step),
+                              QImage::Format_RGB888);
+            return view.copy();
+        }
+        if (src.depth() == CV_8U && src.channels() == 4) {
+            cv::Mat rgb;
+            cv::cvtColor(src, rgb, cv::COLOR_BGRA2RGB);
+            const QImage view(rgb.data, rgb.cols, rgb.rows, static_cast<int>(rgb.step),
+                              QImage::Format_RGB888);
+            return view.copy();
+        }
+        if (src.depth() == CV_16U && src.channels() == 1) {
+            cv::Mat gray8;
+            src.convertTo(gray8, CV_8U, 1.0 / 256.0);
+            const QImage view(gray8.data, gray8.cols, gray8.rows, static_cast<int>(gray8.step),
+                              QImage::Format_Grayscale8);
+            return view.copy();
+        }
+        return QImage();
+    } catch (const std::exception &) {
+        return QImage();
+    }
 }
 
 } // namespace OpencvUtil

@@ -513,15 +513,15 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     connect(useCurrentBtn, &QPushButton::clicked, this, [this]() {
         if (!m_node)
             return;
-        const HObject input = m_node->getInputImage();
+        const ImageFrame input = m_node->getInputImage();
         if (!input.IsInitialized()) {
             m_hint->setText(QStringLiteral("当前算子还没有输入图像——先执行一次算子再建模板。"));
             return;
         }
-        m_trainGray = OpencvUtil::himageToMat(HImage(input));
+        m_trainGray = OpencvUtil::imageToMat(input);
         if (m_trainGray.channels() == 3)
             cv::cvtColor(m_trainGray, m_trainGray, cv::COLOR_BGR2GRAY);
-        m_view->setImage(HImage(input), QStringLiteral("当前输入图像"));
+        m_view->setImage(input, QStringLiteral("当前输入图像"));
         m_trainLabel = QStringLiteral("当前输入图像");
         m_hint->setText(QStringLiteral("已选择当前输入图像；在图上框出模板区域。"));
         refreshFeaturePreview();
@@ -758,12 +758,12 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
 
     // 图像：优先当前输入图，没有再看模板文件
     if (m_node) {
-        const HObject input = m_node->getInputImage();
+        const ImageFrame input = m_node->getInputImage();
         if (input.IsInitialized()) {
-            m_trainGray = OpencvUtil::himageToMat(HImage(input));
+            m_trainGray = OpencvUtil::imageToMat(input);
             if (m_trainGray.channels() == 3)
                 cv::cvtColor(m_trainGray, m_trainGray, cv::COLOR_BGR2GRAY);
-            m_view->setImage(HImage(input), QStringLiteral("当前输入图像"));
+            m_view->setImage(input, QStringLiteral("当前输入图像"));
             m_trainLabel = QStringLiteral("当前输入图像");
         }
     }
@@ -802,7 +802,7 @@ void TemplateConfigDialog::onPickOtherImage()
     }
     m_trainGray = img;
     m_trainLabel = QFileInfo(path).fileName();
-    m_view->setImage(OpencvUtil::matToHimage(img), m_trainLabel);
+    m_view->setImage(OpencvUtil::matToImage(img), m_trainLabel);
     m_hint->setText(QStringLiteral("已选择训练图像：%1").arg(m_trainLabel));
     refreshFeaturePreview();
 }

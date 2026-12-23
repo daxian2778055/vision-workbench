@@ -465,7 +465,7 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
         clearReadings();
         QElapsedTimer runTimer;          // 官方模块结果「耗时（ms）」
         runTimer.start();
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("卡尺：缺少输入图像");
@@ -473,7 +473,7 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::himageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMat(input);
         if (gray.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("卡尺：输入图像无法转换为 OpenCV 矩阵");

@@ -52,14 +52,14 @@ void TranslateImageNode::run(bool /*autoSwitch*/)
     // 直接 run()（测试/嵌入调用）不经过 process() 的每轮清场：先作废上一轮原因。
     invalidateRoundReasonFields();
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("图像平移：缺少输入图像");
             m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::himageToMat(input);
+        cv::Mat src = OpencvUtil::imageToMat(input);
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像平移：输入图像无法转换为 OpenCV 矩阵");
@@ -78,7 +78,7 @@ void TranslateImageNode::run(bool /*autoSwitch*/)
         cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, double(dx), 0, 1, double(dy));
         cv::Mat dst = OpencvUtil::warpAffineVm(src, m, lockSize, interp, ext, fill);
         m_params["moduleStatus"] = !dst.empty();
-        m_outputImage = OpencvUtil::matToHimage(dst);
+        m_outputImage = OpencvUtil::matToImage(dst);
     } catch (const std::exception &e) {
         VFP_DEBUG << "TranslateImageNode error:" << e.what();
         m_params[QStringLiteral("lastError")] = QString::fromUtf8(e.what());

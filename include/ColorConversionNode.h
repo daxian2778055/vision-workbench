@@ -35,7 +35,7 @@ public:
     QStringList getAvailableConversions() const;
 
 signals:
-    void imageConverted(const HalconCpp::HImage &image);
+    void imageConverted(const ImageFrame &image);
 
 private:
     // S1 残留收口（第二批补漏 · 第 12 类）：conversionType 的唯一来源是参数表（默认值在 init() 写入），

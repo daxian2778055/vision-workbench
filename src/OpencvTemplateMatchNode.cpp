@@ -126,41 +126,18 @@ QVector<RoiShape> maskPolygonsFromText(const QString &text)
     return out;
 }
 
-/// 把订阅到的屏蔽区对象转成全图掩膜（8U，255=屏蔽）。支持 Region / 图像 /
-/// 具名子结果「掩膜」三种形态；取不到返回空（=没有屏蔽区）。
+/// 把订阅到的屏蔽区对象转成全图掩膜（8U，255=屏蔽）。支持图像 / 具名子结果「掩膜」
+/// 两种形态（Region 已随旧 HALCON 链路退役）；取不到返回空（=没有屏蔽区）。
 cv::Mat maskRegionFromData(const QSharedPointer<DataObject> &data, const cv::Size &size,
                            int depth = 0)
 {
     if (!data || size.width <= 0 || size.height <= 0 || depth > 1)
         return {};
-    if (data->getType() == DataObject::DataType::Region) {
-        try {
-            const HalconCpp::HRegion region = data->getHRegion();
-            if (region.IsInitialized()) {
-                cv::Mat m(size, CV_8UC1, cv::Scalar(0));
-                HalconCpp::HTuple rows, cols;
-                region.GetRegionPoints(&rows, &cols);
-                const Hlong n = rows.Length();
-                for (Hlong i = 0; i < n; ++i) {
-                    const Hlong y = rows[i].L();
-                    const Hlong x = cols[i].L();
-                    if (x >= 0 && y >= 0 && x < size.width && y < size.height)
-                        m.at<uchar>(int(y), int(x)) = 255;
-                }
-                return m;
-            }
-        } catch (const HalconCpp::HException &) {
-            // 有意的降级路径（2026-11-09 复核澄清）：Region 句柄失效或本就不是
-            // Region 时，下面仍会尝试「图像形态」和具名子结果「掩膜」。本函数是纯
-            // 转换工具、没有节点上下文，且降级成功后不算错误，故不写 lastError；
-            // 三种形态全失败才由调用方按「无掩膜」处理（返回空 Mat）。
-        }
-    }
-    if (data->getHImage().IsInitialized()) {
-        // himageToMat 会保留 HALCON 的 16U/32F 深度；下游把本掩膜与别的 CV_8U
-        // 掩膜 bitwise_and 时，OpenCV 会因类型不一致直接断言。统一成 CV_8UC1。
+    if (data->getImage().IsInitialized()) {
+        // imageToMat 保留 16U/32F 深度；下游与 CV_8U 掩膜按位与时类型不一致会断言，
+        // 故统一归一化为 CV_8UC1。
         cv::Mat m = OpencvTemplateMatchNode::normalizeMaskTo8U(
-            OpencvUtil::himageToMat(HImage(data->getHImage())));
+            OpencvUtil::imageToMat(data->getImage()));
         if (!m.empty()) {
             if (m.size() != size)
                 cv::resize(m, m, size, 0, 0, cv::INTER_NEAREST);
@@ -1445,7 +1422,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
     m_params[QStringLiteral("elapsedMs")] = 0.0;
     setOutputData(1, QSharedPointer<DataObject>());
     try {
-        HImage input(m_inputImage);
+        const ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             // 缺图必须判红并写原因：原来只清输出就返回，直接 run() 时是静默绿灯。
             m_params[QStringLiteral("lastError")] =
@@ -1454,7 +1431,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::himageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMat(input);
 
         // 只在搜索区域内搜（r19 批 A 第 2 步）：0 = 整图；裁剪后坐标再换算回原图
         // 未裁剪原图（r19 P1-14 ③）：训练抠模板必须用原图坐标，不能用裁过的 gray
@@ -1978,15 +1955,15 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             const QSharedPointer<DataObject> maskData = m_inputData.value(1);
             // B2：图像型 ROI 的掩膜来源是「输入订阅」，不是第二个输入点。
             // 没订阅时必须明确报错，不能静默退回图形 ROI（现场会以为 ROI 生效了）。
-            if (!maskData || !maskData->getHImage().IsInitialized()) {
+            if (!maskData || !maskData->getImage().IsInitialized()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("ROI区域类型=图像，但未订阅「掩膜图像」（基本参数 → 输入订阅）");
                 m_params[QStringLiteral("moduleStatus")] = false;
                 m_outputImage.Clear();
                 return;
             }
-            if (maskData && maskData->getHImage().IsInitialized()) {
-                cv::Mat m = OpencvUtil::himageToMat(HImage(maskData->getHImage()));
+            if (maskData && maskData->getImage().IsInitialized()) {
+                cv::Mat m = OpencvUtil::imageToMat(maskData->getImage());
                 if (m.channels() == 3)
                     cv::cvtColor(m, m, cv::COLOR_BGR2GRAY);
                 if (!m.empty()) {
@@ -2963,7 +2940,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
                 }
             }
             roiMaskObj = QSharedPointer<DataObject>::create();
-            roiMaskObj->setHImage(OpencvUtil::matToHimage(maskOut));
+            roiMaskObj->setImage(OpencvUtil::matToImage(maskOut));
         }
 
         // VM「模块结果 → 输出掩膜」：检测区域掩膜 − 屏蔽区（官方：根据检测区域和屏蔽区域
@@ -2994,7 +2971,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
         QSharedPointer<DataObject> searchMaskObj;
         if (m_params.value(QStringLiteral("outputSearchMask"), false).toBool()) {
             searchMaskObj = QSharedPointer<DataObject>::create();
-            searchMaskObj->setHImage(OpencvUtil::matToHimage(matchMaskFull));
+            searchMaskObj->setImage(OpencvUtil::matToImage(matchMaskFull));
         }
 
         MeasureResult res;
@@ -3380,9 +3357,9 @@ QVector<QPointF> OpencvTemplateMatchNode::editorFeaturePoints() const
     if (!path.isEmpty())
         tmpl = ModelCache::imageFor(path, cv::IMREAD_GRAYSCALE);
     if (tmpl.empty()) {
-        const HObject input = getInputImage();
+        const ImageFrame input = getInputImage();
         if (input.IsInitialized()) {
-            cv::Mat gray = OpencvUtil::himageToMat(HImage(input));
+            cv::Mat gray = OpencvUtil::imageToMat(input);
             if (gray.channels() == 3)
                 cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
             tmpl = extractTemplatePatch(gray, geometryRoi());
@@ -3456,10 +3433,10 @@ bool OpencvTemplateMatchNode::applySuggestedParams()
     if (!path.isEmpty())
         tmpl = ModelCache::imageFor(path, cv::IMREAD_GRAYSCALE);
     if (tmpl.empty()) {
-        const HObject input = getInputImage();
+        const ImageFrame input = getInputImage();
         if (!input.IsInitialized())
             return false;
-        cv::Mat gray = OpencvUtil::himageToMat(HImage(input));
+        cv::Mat gray = OpencvUtil::imageToMat(input);
         if (gray.channels() == 3)
             cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
         tmpl = extractTemplatePatch(gray, geometryRoi());

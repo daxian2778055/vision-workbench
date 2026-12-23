@@ -28,7 +28,7 @@ QSharedPointer<DataObject> makeGrayImage(int width = 32, int height = 32)
 {
     cv::Mat image(height, width, CV_8UC1, cv::Scalar(0));
     auto data = QSharedPointer<DataObject>::create();
-    data->setHImage(OpencvUtil::matToHimage(image));
+    data->setImage(OpencvUtil::matToImage(image));
     return data;
 }
 

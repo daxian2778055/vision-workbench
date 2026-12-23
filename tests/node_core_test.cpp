@@ -26,7 +26,6 @@
 #include "OpencvDefectNode.h"
 #include "OpencvFeatureMatchNode.h"
 #include "ZxingBarcodeNode.h"
-#include "DataCode2DNode.h"
 #include "TesseractOcrNode.h"
 #include "DeepOcrNode.h"
 #include "DnnInferNode.h"
@@ -68,16 +67,8 @@
 #include "HistogramEqualizeNode.h"
 #include "GrayStretchNode.h"
 #include "ResizeNode.h"
-#include "ImageAddNode.h"
-#include "ImageMulNode.h"
 #include "ImageSubNode.h"
 #include "ImageDivNode.h"
-#include "TopHatNode.h"
-#include "BottomHatNode.h"
-#include "DilateNode.h"
-#include "ErodeNode.h"
-#include "OpenNode.h"
-#include "CloseNode.h"
 #include <QElapsedTimer>
 #include <QMetaType>
 #include "TranslateImageNode.h"
@@ -115,7 +106,6 @@ private slots:
     // 端口测试
     void testPortCreation();
     void testPortConnection();
-    void testHalconMorphologyFamily();
     void testHalconArithmeticFamily();
     void testShapeBindingFollowsRoiShapeContract();
     void testConfigParamDeclaredAndTracked();
@@ -160,7 +150,6 @@ private slots:
     void testStabilityGuards();
     void testRuntimeParamNormalization();
     void testAtomicNodeFlagsSerialization();
-    void testImageArithAndHatOpenCv();
     void testCropBasic();
     void testImageFailureReasonsAndClampedRoiEcho();   // Y2
     void testDnnFailureFieldsDoNotStale();             // AA2
@@ -174,7 +163,6 @@ private slots:
     void testMvsImageSourceStateCleanupContract();
     void testMvsLocalImageJsonRelPath();
     void testMvsSetFilePathSwitchesToLocalMode();
-    void testDataCode2DDecodedContentGuard();   // P2：空串/全空白/有效串三组判据
     void testChannelSplitAndMergeRoundtrip();
     void testFailedRoundClearsStaleModuleStatus();
     void testOutputImageSavesByRule();
@@ -362,56 +350,12 @@ void NodeCoreTest::testPortConnection()
     QVERIFY(portTypesWireCompatible(PortDataType::Image, PortDataType::Unknown));
 }
 
-void NodeCoreTest::testHalconMorphologyFamily()
-{
-    // 单像素图在 3×3 矩形结构元下的四种形态学结果：膨胀成 3×3、腐蚀消失、
-    // 开运算消失（先腐后胀）、闭运算原样保留（先胀后腐）。
-    cv::Mat pattern = cv::Mat::zeros(9, 9, CV_8U);
-    pattern.at<uchar>(4, 4) = 255;
-    const HImage img = OpencvUtil::matToHimage(pattern);
-    auto runOn = [&img](HalconNode &node) -> cv::Mat {
-        node.init();
-        node.setParam(QStringLiteral("maskWidth"), 3);
-        node.setParam(QStringLiteral("maskHeight"), 3);
-        node.setParam(QStringLiteral("iterations"), 1);
-        node.setInputImage(img);
-        node.run(false);
-        const HObject out = node.getOutputImage();
-        if (!out.IsInitialized())
-            return cv::Mat();
-        return OpencvUtil::himageToMat(HImage(out));
-    };
-
-    {
-        DilateNode node;
-        const cv::Mat out = runOn(node);
-        QCOMPARE(cv::countNonZero(out), 9);
-        QCOMPARE(int(out.at<uchar>(3, 3)), 255);
-        QCOMPARE(int(out.at<uchar>(5, 5)), 255);
-        QCOMPARE(int(out.at<uchar>(2, 2)), 0);
-    }
-    {
-        ErodeNode node;
-        QCOMPARE(cv::countNonZero(runOn(node)), 0);
-    }
-    {
-        OpenNode node;
-        QCOMPARE(cv::countNonZero(runOn(node)), 0);
-    }
-    {
-        CloseNode node;
-        const cv::Mat out = runOn(node);
-        QCOMPARE(cv::countNonZero(out), 1);
-        QCOMPARE(int(out.at<uchar>(4, 4)), 255);
-    }
-}
-
 void NodeCoreTest::testHalconArithmeticFamily()
 {
     auto gray = [](int v) { return cv::Mat(8, 8, CV_8UC1, cv::Scalar(v)); };
     auto secondInput = [](int v) {
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(v))));
+        obj->setImage(OpencvUtil::matToImage(cv::Mat(8, 8, CV_8UC1, cv::Scalar(v))));
         return obj;
     };
 
@@ -419,44 +363,44 @@ void NodeCoreTest::testHalconArithmeticFamily()
     {
         ImageSubNode node;
         node.init();
-        node.setInputImage(OpencvUtil::matToHimage(gray(200)));
+        node.setInputImage(OpencvUtil::matToImage(gray(200)));
         node.setInputData(1, secondInput(50));
         node.run(false);
-        const HImage out(node.getOutputImage());
+        const ImageFrame out(node.getOutputImage());
         QVERIFY(out.IsInitialized());
-        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 150);
+        QCOMPARE(int(OpencvUtil::imageToMat(out).at<uchar>(0, 0)), 150);
     }
     {
         ImageSubNode node;
         node.init();
-        node.setInputImage(OpencvUtil::matToHimage(gray(50)));
+        node.setInputImage(OpencvUtil::matToImage(gray(50)));
         node.setInputData(1, secondInput(200));
         node.run(false);
-        const HImage out(node.getOutputImage());
+        const ImageFrame out(node.getOutputImage());
         QVERIFY(out.IsInitialized());
-        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 0);   // 饱和到 0
+        QCOMPARE(int(OpencvUtil::imageToMat(out).at<uchar>(0, 0)), 0);   // 饱和到 0
     }
 
     // 除法：第二图为 0 时按 1 处理，不产生除零；正常值精确整除。
     {
         ImageDivNode node;
         node.init();
-        node.setInputImage(OpencvUtil::matToHimage(gray(100)));
+        node.setInputImage(OpencvUtil::matToImage(gray(100)));
         node.setInputData(1, secondInput(0));
         node.run(false);
-        const HImage out(node.getOutputImage());
+        const ImageFrame out(node.getOutputImage());
         QVERIFY(out.IsInitialized());
-        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 100);
+        QCOMPARE(int(OpencvUtil::imageToMat(out).at<uchar>(0, 0)), 100);
     }
     {
         ImageDivNode node;
         node.init();
-        node.setInputImage(OpencvUtil::matToHimage(gray(100)));
+        node.setInputImage(OpencvUtil::matToImage(gray(100)));
         node.setInputData(1, secondInput(4));
         node.run(false);
-        const HImage out(node.getOutputImage());
+        const ImageFrame out(node.getOutputImage());
         QVERIFY(out.IsInitialized());
-        QCOMPARE(int(OpencvUtil::himageToMat(out).at<uchar>(0, 0)), 25);
+        QCOMPARE(int(OpencvUtil::imageToMat(out).at<uchar>(0, 0)), 25);
     }
 
     // 标量除数下限 0.0001：设 0 会被归一化到下限，故 run() 里的 qFuzzyIsNull 失败分支
@@ -766,9 +710,8 @@ void NodeCoreTest::testThresholdBasic()
     OpencvThresholdNode node;
     node.init();
 
-    // 创建测试图像（通过 HALCON）
-    HImage testImg;
-    GenImageConst(&testImg, "byte", 100, 100);
+    // 创建测试图像（零 HALCON：直接构造 ImageFrame）
+    const ImageFrame testImg(cv::Mat(100, 100, CV_8UC1, cv::Scalar(0)));
 
     // 设置输入
     node.setInputImage(testImg);
@@ -789,12 +732,12 @@ void NodeCoreTest::testThresholdVmModesAndRoi()
     node.setParam(QStringLiteral("nonRoiProcess"), 0);
 
     auto runOn = [&node](const cv::Mat &gray) -> cv::Mat {
-        node.setInputImage(OpencvUtil::matToHimage(gray));
+        node.setInputImage(OpencvUtil::matToImage(gray));
         node.run(false);
         Q_ASSERT(node.getParam(QStringLiteral("moduleStatus")).toBool());
         auto out = node.getOutputData(1);
-        Q_ASSERT(out && out->getHImage().IsInitialized());
-        return OpencvUtil::himageToMat(out->getHImage());
+        Q_ASSERT(out && out->getImage().IsInitialized());
+        return OpencvUtil::imageToMat(out->getImage());
     };
 
     // ① 硬阈值：低<高，区间内置 255
@@ -905,11 +848,11 @@ void NodeCoreTest::testThresholdVmModesAndRoi()
         masked.setParam(QStringLiteral("lowThreshold"), 100);
         masked.setParam(QStringLiteral("highThreshold"), 255);
         auto runMasked = [&masked](const cv::Mat &gray) -> cv::Mat {
-            masked.setInputImage(OpencvUtil::matToHimage(gray));
+            masked.setInputImage(OpencvUtil::matToImage(gray));
             masked.run(false);
             auto outMasked = masked.getOutputData(1);
-            return (outMasked && outMasked->getHImage().IsInitialized())
-                       ? OpencvUtil::himageToMat(outMasked->getHImage())
+            return (outMasked && outMasked->getImage().IsInitialized())
+                       ? OpencvUtil::imageToMat(outMasked->getImage())
                        : cv::Mat();
         };
 
@@ -970,7 +913,7 @@ void NodeCoreTest::testThresholdResultDisplaySpec()
     node.setParam(QStringLiteral("roiRectCol"), 20);
     node.setParam(QStringLiteral("roiRectWidth"), 40);
     node.setParam(QStringLiteral("roiRectHeight"), 50);
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run(false);
 
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(), "二值化用例执行失败");
@@ -989,10 +932,10 @@ void NodeCoreTest::testGenericResultJudgment()
     node.init();
     cv::Mat img(10, 10, CV_8UC1, cv::Scalar(0));
     img(cv::Rect(5, 0, 5, 10)).setTo(cv::Scalar(255));
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     // process() 从输入端口取图（setInputImage 只服务直接 run() 的用例），补一份端口数据
     auto inputObj = QSharedPointer<DataObject>::create();
-    inputObj->setHImage(OpencvUtil::matToHimage(img));
+    inputObj->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, inputObj);
 
     auto condition = [](const QString &param, const QString &op, const QString &value) {
@@ -1171,12 +1114,12 @@ void NodeCoreTest::testMorphVmParamsAndRoi()
     QCOMPARE(node.getParam(QStringLiteral("kernelHeight")).toInt(), 3);
 
     auto runOn = [&node](const cv::Mat &gray) -> cv::Mat {
-        node.setInputImage(OpencvUtil::matToHimage(gray));
+        node.setInputImage(OpencvUtil::matToImage(gray));
         node.run(false);
         Q_ASSERT(node.getParam(QStringLiteral("moduleStatus")).toBool());
         auto out = node.getOutputData(1);
-        Q_ASSERT(out && out->getHImage().IsInitialized());
-        return OpencvUtil::himageToMat(out->getHImage());
+        Q_ASSERT(out && out->getImage().IsInitialized());
+        return OpencvUtil::imageToMat(out->getImage());
     };
 
     // ① 腐蚀：10×10 方块缩成 8×8
@@ -1285,7 +1228,7 @@ void NodeCoreTest::testMorphResultDisplaySpec()
     node.setParam(QStringLiteral("roiRectCol"), 20);
     node.setParam(QStringLiteral("roiRectWidth"), 20);
     node.setParam(QStringLiteral("roiRectHeight"), 20);
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run(false);
 
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(), "形态学用例执行失败");
@@ -1300,12 +1243,12 @@ void NodeCoreTest::testMorphResultDisplaySpec()
 void NodeCoreTest::testFilterVmParamsAndRoi()
 {
     auto runOn = [](HalconNode &node, const cv::Mat &gray) -> cv::Mat {
-        node.setInputImage(OpencvUtil::matToHimage(gray));
+        node.setInputImage(OpencvUtil::matToImage(gray));
         node.run(false);
         Q_ASSERT(node.getParam(QStringLiteral("moduleStatus")).toBool());
         auto out = node.getOutputData(1);
-        Q_ASSERT(out && out->getHImage().IsInitialized());
-        return OpencvUtil::himageToMat(out->getHImage());
+        Q_ASSERT(out && out->getImage().IsInitialized());
+        return OpencvUtil::imageToMat(out->getImage());
     };
 
     // ① 高斯滤波：默认核 3，单像素亮点被摊开
@@ -1372,10 +1315,10 @@ void NodeCoreTest::testFilterVmParamsAndRoi()
 void NodeCoreTest::testEnhanceVmParamsAndRoi()
 {
     auto runOn = [](HalconNode &node, const cv::Mat &gray) -> cv::Mat {
-        node.setInputImage(OpencvUtil::matToHimage(gray));
+        node.setInputImage(OpencvUtil::matToImage(gray));
         node.run(false);
         Q_ASSERT(node.getParam(QStringLiteral("moduleStatus")).toBool());
-        return OpencvUtil::himageToMat(node.getOutputImage());
+        return OpencvUtil::imageToMat(node.getOutputImage());
     };
 
     // ① 锐化：默认强度 0 = 原图；强度 200 在台阶边缘产生过冲
@@ -1447,10 +1390,10 @@ void NodeCoreTest::testEnhanceVmParamsAndRoi()
 void NodeCoreTest::testNormalizeAndResizeVmParams()
 {
     auto runOn = [](HalconNode &node, const cv::Mat &gray) -> cv::Mat {
-        node.setInputImage(OpencvUtil::matToHimage(gray));
+        node.setInputImage(OpencvUtil::matToImage(gray));
         node.run(false);
         Q_ASSERT(node.getParam(QStringLiteral("moduleStatus")).toBool());
-        return OpencvUtil::himageToMat(node.getOutputImage());
+        return OpencvUtil::imageToMat(node.getOutputImage());
     };
 
     // ① 均值标准差归一化：原图均值 120/标准差 20 → 目标均值 128/标准差 20
@@ -1506,10 +1449,10 @@ void NodeCoreTest::testNormalizeAndResizeVmParams()
 void NodeCoreTest::testAffineVmParams()
 {
     auto runOn = [](HalconNode &node, const cv::Mat &gray) -> cv::Mat {
-        node.setInputImage(OpencvUtil::matToHimage(gray));
+        node.setInputImage(OpencvUtil::matToImage(gray));
         node.run(false);
         Q_ASSERT(node.getParam(QStringLiteral("moduleStatus")).toBool());
-        return OpencvUtil::himageToMat(node.getOutputImage());
+        return OpencvUtil::imageToMat(node.getOutputImage());
     };
 
     // ① 平移：默认 0；未锁定 → 画布扩展；锁定 → 原尺寸 + 常量填充
@@ -1588,7 +1531,7 @@ void NodeCoreTest::testBlobThresholdVmModes()
     QCOMPARE(blob.getParam(QStringLiteral("findNum")).toInt(), 100);
 
     auto runOn = [&blob](const cv::Mat &gray) {
-        blob.setInputImage(OpencvUtil::matToHimage(gray));
+        blob.setInputImage(OpencvUtil::matToImage(gray));
         blob.run(false);
         // Release 下 Q_ASSERT 会被编译掉，前置条件必须走 QVERIFY2 才真的守得住
         QVERIFY2(blob.getParam(QStringLiteral("moduleStatus")).toBool(),
@@ -1684,7 +1627,7 @@ void NodeCoreTest::testBlobShapeFilters()
     QCOMPARE(blob.getParam(QStringLiteral("selectByRectangularity")).toBool(), false);
 
     auto runOn = [&blob](const cv::Mat &gray) {
-        blob.setInputImage(OpencvUtil::matToHimage(gray));
+        blob.setInputImage(OpencvUtil::matToImage(gray));
         blob.run(false);
         // 本用例有些配置会「全部被筛掉 → 判红」，那是预期结果，不能拿 moduleStatus
         // 当执行成功的前置（旧 Q_ASSERT 在 Release 被编译掉，一直没暴露）。
@@ -1760,7 +1703,7 @@ void NodeCoreTest::testBlobSortAndJudgment()
     cv::rectangle(img, cv::Rect(10, 10, 10, 10), cv::Scalar(255), cv::FILLED);    // 100
     cv::rectangle(img, cv::Rect(40, 10, 20, 20), cv::Scalar(255), cv::FILLED);    // 400
     cv::rectangle(img, cv::Rect(70, 10, 30, 30), cv::Scalar(255), cv::FILLED);    // 900
-    blob.setInputImage(OpencvUtil::matToHimage(img));
+    blob.setInputImage(OpencvUtil::matToImage(img));
 
     // ① 面积降序 + 只留 2 个 → 900、400
     blob.setParam(QStringLiteral("findNum"), 2);
@@ -1829,7 +1772,7 @@ void NodeCoreTest::testBlobSortAndJudgment()
     // ⑦ 无目标：默认 NG；OKWhenNumIsZero=true → OK
     blob.setParam(QStringLiteral("blobTotalAreaLimitEnable"), false);
     cv::Mat empty(60, 60, CV_8U, cv::Scalar(0));
-    blob.setInputImage(OpencvUtil::matToHimage(empty));
+    blob.setInputImage(OpencvUtil::matToImage(empty));
     blob.run(false);
     QVERIFY(!blob.getParam(QStringLiteral("moduleStatus")).toBool());
     blob.setParam(QStringLiteral("okWhenNumIsZero"), true);
@@ -1867,7 +1810,7 @@ void NodeCoreTest::testImageFailureReasonsAndClampedRoiEcho()
     crop.setParam(QStringLiteral("column"), 190);
     crop.setParam(QStringLiteral("width"), 100);
     crop.setParam(QStringLiteral("height"), 100);
-    crop.setInputImage(OpencvUtil::matToHimage(cv::Mat(10, 10, CV_8UC1, cv::Scalar(80))));
+    crop.setInputImage(OpencvUtil::matToImage(cv::Mat(10, 10, CV_8UC1, cv::Scalar(80))));
     crop.run(false);
     QVERIFY(crop.getParam(QStringLiteral("moduleStatus")).toBool());
     const RoiShape roi = crop.geometryRoi();
@@ -1875,14 +1818,14 @@ void NodeCoreTest::testImageFailureReasonsAndClampedRoiEcho()
     QCOMPARE(roi.p2, QPointF(10, 10));
     const auto out = crop.getOutputData(1);
     QVERIFY(out);
-    const cv::Mat cropped = OpencvUtil::himageToMat(out->getHImage());
+    const cv::Mat cropped = OpencvUtil::imageToMat(out->getImage());
     QCOMPARE(cropped.cols, 1);
     QCOMPARE(cropped.rows, 10);
 
     // Y2-b：自适应阈值要求 8U，非 8 位须给出可操作原因而不是 OpenCV assert
     OpencvAdaptiveThresholdNode adaptive;
     adaptive.init();
-    adaptive.setInputImage(OpencvUtil::matToHimage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
+    adaptive.setInputImage(OpencvUtil::matToImage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
     adaptive.run(false);
     QVERIFY2(!adaptive.getParam(QStringLiteral("moduleStatus")).toBool(),
              "16 位输入不得直接进 cv::adaptiveThreshold");
@@ -1961,9 +1904,9 @@ void NodeCoreTest::testImageArithSecondImageSlot()
     cv::Mat b(8, 8, CV_8UC1, cv::Scalar(50));
     node.setParam(QStringLiteral("operandType"), 1);
     node.setParam(QStringLiteral("op"), 0);
-    node.setInputImage(OpencvUtil::matToHimage(a));
+    node.setInputImage(OpencvUtil::matToImage(a));
     auto second = QSharedPointer<DataObject>::create();
-    second->setHImage(OpencvUtil::matToHimage(b));
+    second->setImage(OpencvUtil::matToImage(b));
     node.setInputData(1, second);
 
     node.run(false);
@@ -1971,7 +1914,7 @@ void NodeCoreTest::testImageArithSecondImageSlot()
              qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
     const auto out = node.getOutputData(1);
     QVERIFY(out);
-    const cv::Mat result = OpencvUtil::himageToMat(out->getHImage());
+    const cv::Mat result = OpencvUtil::imageToMat(out->getImage());
     QCOMPARE(result.at<uchar>(0, 0), uchar(150));
 }
 
@@ -1982,7 +1925,7 @@ void NodeCoreTest::testImageArithFailureReasons()
     node.init();
     node.setParam(QStringLiteral("operandType"), 1);
     node.setParam(QStringLiteral("op"), 0);
-    node.setInputImage(OpencvUtil::matToHimage(a));
+    node.setInputImage(OpencvUtil::matToImage(a));
 
     node.run(false);
     QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
@@ -1994,7 +1937,7 @@ void NodeCoreTest::testImageArithFailureReasons()
     cv::Mat b(8, 8, CV_8UC1, cv::Scalar(50));
     b.at<uchar>(0, 0) = 0;
     auto second = QSharedPointer<DataObject>::create();
-    second->setHImage(OpencvUtil::matToHimage(b));
+    second->setImage(OpencvUtil::matToImage(b));
     node.setInputData(1, second);
     node.setParam(QStringLiteral("op"), 3);
     node.run(false);
@@ -2009,7 +1952,7 @@ void NodeCoreTest::testMedianFilterRejectsNon8Bit()
     node.init();
     node.setParam(QStringLiteral("kernelWidth"), 5);
     node.setParam(QStringLiteral("kernelHeight"), 3);   // 矩形核走手写 uchar 直方图
-    node.setInputImage(OpencvUtil::matToHimage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
+    node.setInputImage(OpencvUtil::matToImage(cv::Mat(8, 8, CV_16UC1, cv::Scalar(1000))));
     node.run(false);
     QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(),
              "16 位图上的矩形中值滤波不得静默产出低字节垃圾图");
@@ -2309,7 +2252,7 @@ void NodeCoreTest::testVmRegressionGuards()
         blob.setParam(QStringLiteral("softLowRatio"), 40);
         blob.setParam(QStringLiteral("softHighRatio"), 60);
         blob.setParam(QStringLiteral("polarity"), 0);
-        blob.setInputImage(OpencvUtil::matToHimage(img));
+        blob.setInputImage(OpencvUtil::matToImage(img));
         blob.run(false);
         const int cnt = blob.getParam(QStringLiteral("blobCount")).toInt();
         const double area = blob.getParam(QStringLiteral("maxBlobArea")).toDouble();
@@ -2330,7 +2273,7 @@ void NodeCoreTest::testVmRegressionGuards()
         blob.setParam(QStringLiteral("blobNumLimitHigh"), 3);
         cv::Mat img(60, 60, CV_8UC1, cv::Scalar(0));
         cv::rectangle(img, cv::Rect(10, 10, 20, 20), cv::Scalar(200), cv::FILLED);
-        blob.setInputImage(OpencvUtil::matToHimage(img));
+        blob.setInputImage(OpencvUtil::matToImage(img));
         blob.run(false);
         const bool ok = blob.getParam(QStringLiteral("moduleStatus")).toBool();
         const QString reason = blob.getParam(QStringLiteral("lastError")).toString();
@@ -2370,13 +2313,13 @@ void NodeCoreTest::testBlobVmOutputAndBoundary()
         b.setParam(QStringLiteral("polarity"), 0);
         b.setParam(QStringLiteral("selectByArea"), false);
         b.setParam(QStringLiteral("okWhenNumIsZero"), true);
-        b.setInputImage(OpencvUtil::matToHimage(makeImg()));
+        b.setInputImage(OpencvUtil::matToImage(makeImg()));
     };
     auto outGray = [](OpencvBlobNode &b) -> cv::Mat {
         auto obj = b.getOutputData(1);
-        if (!obj || !obj->getHImage().IsInitialized())
+        if (!obj || !obj->getImage().IsInitialized())
             return cv::Mat();
-        cv::Mat m = OpencvUtil::himageToMat(HImage(obj->getHImage()));
+        cv::Mat m = OpencvUtil::imageToMat(ImageFrame(obj->getImage()));
         if (m.channels() == 3)
             cv::cvtColor(m, m, cv::COLOR_BGR2GRAY);
         return m;
@@ -2486,7 +2429,7 @@ void NodeCoreTest::testBlobResultDisplaySpec()
     blob.setParam(QStringLiteral("lowThreshold"), 150);
     blob.setParam(QStringLiteral("polarity"), 0);
     blob.setParam(QStringLiteral("sortMode"), 2);   // 不排序
-    blob.setInputImage(OpencvUtil::matToHimage(img));
+    blob.setInputImage(OpencvUtil::matToImage(img));
     blob.run(false);
     QVERIFY2(blob.getParam(QStringLiteral("moduleStatus")).toBool(), "Blob 用例执行失败");
     QCOMPARE(blob.getParam(QStringLiteral("blobCount")).toInt(), 2);
@@ -2575,7 +2518,7 @@ void NodeCoreTest::testRemainingResultDisplaySpecs()
     {
         cv::Mat gray(10, 10, CV_8UC1, cv::Scalar(0));
         gray(cv::Rect(5, 0, 5, 10)).setTo(cv::Scalar(255));
-        stats.setInputImage(OpencvUtil::matToHimage(gray));
+        stats.setInputImage(OpencvUtil::matToImage(gray));
         stats.run(false);
         QVERIFY2(stats.getParam(QStringLiteral("moduleStatus")).toBool(), "灰度统计执行失败");
         QCOMPARE(stats.getParam(QStringLiteral("minGray")).toDouble(), 0.0);
@@ -2760,7 +2703,7 @@ void NodeCoreTest::testCaliperVmParams()
         // VM 默认 EdgeMode=1（边缘对）、最大结果数=1；本用例主体按单边缘 + 全量输出
         c.setParam(QStringLiteral("edgeMode"), 0);
         c.setParam(QStringLiteral("maxCount"), 1000);
-        c.setInputImage(OpencvUtil::matToHimage(img));
+        c.setInputImage(OpencvUtil::matToImage(img));
     };
     auto firstPoint = [](OpencvCaliperNode &c) -> QPointF {
         auto obj = c.getOutputData(1);
@@ -2892,7 +2835,7 @@ void NodeCoreTest::testCaliperScoring()
         c.setParam(QStringLiteral("scoreSpacingDiff"), false);
         c.setParam(QStringLiteral("scoreContrast"), false);
         c.setParam(QStringLiteral("scorePairContrast"), false);
-        c.setInputImage(OpencvUtil::matToHimage(makeImg()));
+        c.setInputImage(OpencvUtil::matToImage(makeImg()));
     };
     auto widths = [](OpencvCaliperNode &c) -> QVector<double> {
         QVector<double> w;
@@ -3025,7 +2968,7 @@ void NodeCoreTest::testCaliperPositionScoringAndResults()
         c.setParam(QStringLiteral("scoreSpacingDiff"), false);
         c.setParam(QStringLiteral("scoreContrast"), false);
         c.setParam(QStringLiteral("scorePairContrast"), false);
-        c.setInputImage(OpencvUtil::matToHimage(makeImg()));
+        c.setInputImage(OpencvUtil::matToImage(makeImg()));
     };
     auto firstPosition = [](OpencvCaliperNode &c) -> double {
         const QStringList parts = c.getParam(QStringLiteral("edgePositions")).toString()
@@ -3145,7 +3088,7 @@ void NodeCoreTest::testCaliperProjectionDirection()
         c.setParam(QStringLiteral("maxCount"), 1000);
         c.setParam(QStringLiteral("scoreContrast"), false);   // 本用例只看几何，不计分
         c.setParam(QStringLiteral("projectionDirection"), dir);
-        c.setInputImage(OpencvUtil::matToHimage(img));
+        c.setInputImage(OpencvUtil::matToImage(img));
     };
     auto firstRow = [](OpencvCaliperNode &c) -> double {
         auto obj = c.getOutputData(1);
@@ -3312,7 +3255,7 @@ void NodeCoreTest::testCaliperBlurEdge()
         c.setParam(QStringLiteral("maxCount"), 1000);
         c.setParam(QStringLiteral("scoreContrast"), false);   // 只看候选数量
         c.setParam(QStringLiteral("blurEdge"), blur);
-        c.setInputImage(OpencvUtil::matToHimage(img));
+        c.setInputImage(OpencvUtil::matToImage(img));
         c.run(false);
         return c.getParam(QStringLiteral("edgeCount")).toInt();
     };
@@ -3350,7 +3293,7 @@ void NodeCoreTest::testCaliperPairSelection()
     // 默认「间距差 + 边缘对宽度 10」会把宽 10/8 的噪声对排到最前，遮住真实宽 20 的边对；
     // 本用例只验证配对策略，关掉计分让候选按对比度选优。
     c.setParam(QStringLiteral("scoreSpacingDiff"), false);
-    c.setInputImage(OpencvUtil::matToHimage(img));
+    c.setInputImage(OpencvUtil::matToImage(img));
     c.run(false);
 
     QVector<double> widths;
@@ -3387,7 +3330,7 @@ void NodeCoreTest::testCaliperJudgment()
         c.setParam(QStringLiteral("edgeMode"), 0);
         c.setParam(QStringLiteral("maxCount"), 1000);
         c.setParam(QStringLiteral("scoreContrast"), false);   // 不做分序，保持采集顺序
-        c.setInputImage(OpencvUtil::matToHimage(img));
+        c.setInputImage(OpencvUtil::matToImage(img));
     };
 
     // ① 数量判断：结果数 50，上限 10 → NG；上限 1000 → OK
@@ -3428,7 +3371,7 @@ void NodeCoreTest::testCaliperJudgment()
         c.setParam(QStringLiteral("numLimitLow"), 1);
         c.setParam(QStringLiteral("numLimitHigh"), 10);
         auto imgObj = QSharedPointer<DataObject>::create();
-        imgObj->setHImage(OpencvUtil::matToHimage(img));
+        imgObj->setImage(OpencvUtil::matToImage(img));
         c.setInputData(0, imgObj);
         QVERIFY2(!c.execute(), "判 NG 应返回失败");
         QVERIFY2(c.isResultNg(), "应标记为「判 NG 但结果有效」");
@@ -3581,7 +3524,7 @@ void NodeCoreTest::testCustomExecuteStillJudged()
     // 必须是彩色图：该节点对灰度图会直接报"无需转换"判失败，判断就没机会跑
     cv::Mat img(16, 16, CV_8UC3, cv::Scalar(80, 100, 120));
     auto obj = QSharedPointer<DataObject>::create();
-    obj->setHImage(OpencvUtil::matToHimage(img));
+    obj->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, obj);
 
     QJsonObject c;
@@ -3647,7 +3590,7 @@ void NodeCoreTest::testCaliperAcquisitionSortOrder()
     cB.setParam(QStringLiteral("scorePosition"), true);
     cB.setParam(QStringLiteral("maxCount"), 12);
     cB.setParam(QStringLiteral("sortType"), 0);
-    cB.setInputImage(OpencvUtil::matToHimage(imgB));
+    cB.setInputImage(OpencvUtil::matToImage(imgB));
     cB.run(false);
 
     const QVector<QPointF> ptsB = edgePoints(cB);
@@ -3694,7 +3637,7 @@ void NodeCoreTest::testCaliperAcquisitionSortOrder()
     // maxCount 注册下限是 1，setParam(0) 会被夹到 1；用大值表示"不截断"
     cC.setParam(QStringLiteral("maxCount"), 1000);
     cC.setParam(QStringLiteral("sortType"), 0);
-    cC.setInputImage(OpencvUtil::matToHimage(imgC));
+    cC.setInputImage(OpencvUtil::matToImage(imgC));
     cC.run(false);
 
     const QVector<QPointF> pairsC = pairCenters(cC);
@@ -3724,7 +3667,7 @@ void NodeCoreTest::testResultStateSnapshot()
     cv::Mat img(10, 10, CV_8UC1, cv::Scalar(0));
     img(cv::Rect(5, 0, 5, 10)).setTo(cv::Scalar(255));
     auto obj = QSharedPointer<DataObject>::create();
-    obj->setHImage(OpencvUtil::matToHimage(img));
+    obj->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, obj);
 
     NodeBase::ResultState s = node.resultState();
@@ -3791,7 +3734,7 @@ void NodeCoreTest::testStabilityGuards()
 
     // ② Resize 像素总量封顶：注册上限 65000² 会申请约 12 GB
     cv::Mat img(16, 16, CV_8UC1, cv::Scalar(80));
-    resize.setInputImage(OpencvUtil::matToHimage(img));
+    resize.setInputImage(OpencvUtil::matToImage(img));
     resize.setParam(QStringLiteral("widthValue"), 65000);
     resize.setParam(QStringLiteral("heightValue"), 65000);
     resize.run(false);
@@ -3809,7 +3752,7 @@ void NodeCoreTest::testStabilityGuards()
     caliper.setParam(QStringLiteral("col2"), 100000.0);
     caliper.setParam(QStringLiteral("step"), 1.0);
     caliper.setParam(QStringLiteral("halfWidth"), 10);
-    caliper.setInputImage(OpencvUtil::matToHimage(img));
+    caliper.setInputImage(OpencvUtil::matToImage(img));
     QElapsedTimer timer;
     timer.start();
     caliper.run(false);
@@ -3834,7 +3777,7 @@ public:
 void NodeCoreTest::testRuntimeParamNormalization()
 {
     cv::Mat img(16, 16, CV_8UC1, cv::Scalar(80));
-    const HalconCpp::HImage himage = OpencvUtil::matToHimage(img);
+    const ImageFrame himage = OpencvUtil::matToImage(img);
 
     auto feed = [&himage](auto &probe) {
         probe.init();
@@ -3904,81 +3847,10 @@ void NodeCoreTest::testAtomicNodeFlagsSerialization()
 
     cv::Mat img(10, 10, CV_8UC1, cv::Scalar(80));
     auto obj = QSharedPointer<DataObject>::create();
-    obj->setHImage(OpencvUtil::matToHimage(img));
+    obj->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, obj);
     QVERIFY2(node.execute(), "原子化后节点仍应能正常执行");
     QVERIFY2(node.resultState().executed, "执行后应提交状态快照");
-}
-
-// 4 个节点由 HALCON 算法改为 OpenCV 实现后的数值回归：饱和语义与形态学结构必须与
-// 原实现一致（顶帽/底帽特意保持"逐次开/闭运算"结构，而不是 morphologyEx 的 iterations）。
-void NodeCoreTest::testImageArithAndHatOpenCv()
-{
-    cv::Mat src(2, 2, CV_8UC1);
-    src.at<uchar>(0, 0) = 10;
-    src.at<uchar>(0, 1) = 200;
-    src.at<uchar>(1, 0) = 250;
-    src.at<uchar>(1, 1) = 0;
-    const HalconCpp::HImage himg = OpencvUtil::matToHimage(src);
-
-    // ① 图像加法：255 饱和（与 HALCON AddImage 的字节饱和一致）
-    {
-        ImageAddNode node;
-        node.init();
-        node.setParam(QStringLiteral("value"), 100.0);
-        node.setInputImage(himg);
-        node.run(false);
-        const cv::Mat out = OpencvUtil::himageToMat(node.getOutputImage());
-        QVERIFY2(!out.empty(), "图像加法应产出图像");
-        QCOMPARE(static_cast<int>(out.at<uchar>(0, 0)), 110);
-        QCOMPARE(static_cast<int>(out.at<uchar>(0, 1)), 255);   // 200+100 饱和
-        QCOMPARE(static_cast<int>(out.at<uchar>(1, 0)), 255);   // 250+100 饱和
-    }
-    // ② 图像乘法：255 饱和
-    {
-        ImageMulNode node;
-        node.init();
-        node.setParam(QStringLiteral("value"), 2.0);
-        node.setInputImage(himg);
-        node.run(false);
-        const cv::Mat out = OpencvUtil::himageToMat(node.getOutputImage());
-        QVERIFY2(!out.empty(), "图像乘法应产出图像");
-        QCOMPARE(static_cast<int>(out.at<uchar>(0, 0)), 20);
-        QCOMPARE(static_cast<int>(out.at<uchar>(0, 1)), 255);   // 200*2 饱和
-        QCOMPARE(static_cast<int>(out.at<uchar>(1, 0)), 255);   // 250*2 饱和
-    }
-    // ③ 顶帽：平坦背景应归零，孤立亮点保留 原值-背景
-    {
-        TopHatNode node;
-        node.init();
-        node.setParam(QStringLiteral("maskWidth"), 3);
-        node.setParam(QStringLiteral("maskHeight"), 3);
-        node.setParam(QStringLiteral("iterations"), 1);
-        cv::Mat src2(10, 10, CV_8UC1, cv::Scalar(50));
-        src2.at<uchar>(5, 5) = 200;
-        node.setInputImage(OpencvUtil::matToHimage(src2));
-        node.run(false);
-        const cv::Mat out = OpencvUtil::himageToMat(node.getOutputImage());
-        QVERIFY2(!out.empty(), "顶帽应产出图像");
-        QCOMPARE(static_cast<int>(out.at<uchar>(1, 1)), 0);      // 平坦区 → 0
-        QCOMPARE(static_cast<int>(out.at<uchar>(5, 5)), 150);    // 200 - 50
-    }
-    // ④ 底帽：平坦背景应归零，孤立暗点保留
-    {
-        BottomHatNode node;
-        node.init();
-        node.setParam(QStringLiteral("maskWidth"), 3);
-        node.setParam(QStringLiteral("maskHeight"), 3);
-        node.setParam(QStringLiteral("iterations"), 1);
-        cv::Mat src3(10, 10, CV_8UC1, cv::Scalar(200));
-        src3.at<uchar>(5, 5) = 50;
-        node.setInputImage(OpencvUtil::matToHimage(src3));
-        node.run(false);
-        const cv::Mat out = OpencvUtil::himageToMat(node.getOutputImage());
-        QVERIFY2(!out.empty(), "底帽应产出图像");
-        QCOMPARE(static_cast<int>(out.at<uchar>(1, 1)), 0);      // 平坦区 → 0
-        QCOMPARE(static_cast<int>(out.at<uchar>(5, 5)), 150);    // 200 - 50
-    }
 }
 
 // 通道分割/合并（VM「图像分割」类对标）：split → merge 往返字节级相等 + 边界判失败
@@ -4019,7 +3891,7 @@ void NodeCoreTest::testFitRoiBoundary()
     if (expectedOk && roi.width() > 0 && roi.height() > 0)
         cv::circle(image, cv::Point(55, 50), 40, cv::Scalar(255), 1);
     auto input = QSharedPointer<DataObject>::create();
-    input->setHImage(OpencvUtil::matToHimage(image));
+    input->setImage(OpencvUtil::matToImage(image));
     node->setInputData(0, input);
     node->setParam(QStringLiteral("roiCol"), 130);
     node->setParam(QStringLiteral("roiRow"), 100);
@@ -4093,7 +3965,7 @@ void NodeCoreTest::testFitFailureClearsResults()
     else
         cv::line(image, cv::Point(150, 120), cv::Point(190, 160), cv::Scalar(255), 1);
     auto input = QSharedPointer<DataObject>::create();
-    input->setHImage(OpencvUtil::matToHimage(image));
+    input->setImage(OpencvUtil::matToImage(image));
     node->setInputData(0, input);
     QVERIFY(node->execute());
     QVERIFY(node->getOutputData(0)->hasMeasureResult());
@@ -4110,7 +3982,7 @@ void NodeCoreTest::testFitFailureClearsResults()
     } else {
         cv::Mat badImage(240, 320, failure == 3 ? CV_16UC1 : CV_8UC1, cv::Scalar(0));
         auto badInput = QSharedPointer<DataObject>::create();
-        badInput->setHImage(OpencvUtil::matToHimage(badImage));
+        badInput->setImage(OpencvUtil::matToImage(badImage));
         node->setInputData(0, badInput);
     }
     QVERIFY(!node->execute());
@@ -4144,7 +4016,7 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         ChannelSplitNode split;
         split.init();
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(rgb));
+        obj->setImage(OpencvUtil::matToImage(rgb));
         split.setInputData(0, obj);
         QVERIFY2(split.execute(), "RGB split 应成功");
         QCOMPARE(split.logicalOutputPortCount(), 4);
@@ -4153,16 +4025,16 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         const auto ch1 = split.getOutputData(1);
         const auto ch2 = split.getOutputData(2);
         const auto ch3 = split.getOutputData(3);
-        QVERIFY(ch0 && ch0->getHImage().IsInitialized());
-        QVERIFY(ch1 && ch1->getHImage().IsInitialized());
-        QVERIFY(ch2 && ch2->getHImage().IsInitialized());
+        QVERIFY(ch0 && ch0->getImage().IsInitialized());
+        QVERIFY(ch1 && ch1->getImage().IsInitialized());
+        QVERIFY(ch2 && ch2->getImage().IsInitialized());
         QVERIFY2(!ch3, "RGB 只有 3 通道 ⇒ 端口 3 应为空");
 
-        const cv::Mat m0 = OpencvUtil::himageToMat(ch0->getHImage());
-        const cv::Mat m1 = OpencvUtil::himageToMat(ch1->getHImage());
-        const cv::Mat m2 = OpencvUtil::himageToMat(ch2->getHImage());
+        const cv::Mat m0 = OpencvUtil::imageToMat(ch0->getImage());
+        const cv::Mat m1 = OpencvUtil::imageToMat(ch1->getImage());
+        const cv::Mat m2 = OpencvUtil::imageToMat(ch2->getImage());
         QCOMPARE(m0.channels(), 1);
-        // HALCON AccessChannel 按 HALCON 内部通道序（RGB 优先），不按 OpenCV BGR 序。
+        // ChannelSplit 按对外 RGB 语义输出通道；这里只钉集合，避免把显示口径写死进测试。
         // 这里只钉"3 个值组成的集合 = {10, 20, 30}"，具体哪一端口拿哪一值不跨平台稳定。
         QVector<int> got = {
             static_cast<int>(m0.at<uchar>(0, 0)),
@@ -4182,8 +4054,8 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         QVERIFY2(merge.execute(), "3 通道 merge 应成功");
 
         const auto merged = merge.getOutputData(0);
-        QVERIFY(merged && merged->getHImage().IsInitialized());
-        const cv::Mat round = OpencvUtil::himageToMat(merged->getHImage());
+        QVERIFY(merged && merged->getImage().IsInitialized());
+        const cv::Mat round = OpencvUtil::imageToMat(merged->getImage());
         QCOMPARE(round.channels(), 3);
         QCOMPARE(round.rows, rgb.rows);
         QCOMPARE(round.cols, rgb.cols);
@@ -4203,34 +4075,31 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         merge2.init();
         auto o1 = QSharedPointer<DataObject>::create();
         auto o2 = QSharedPointer<DataObject>::create();
-        o1->setHImage(OpencvUtil::matToHimage(gray1));
-        o2->setHImage(OpencvUtil::matToHimage(gray2));
+        o1->setImage(OpencvUtil::matToImage(gray1));
+        o2->setImage(OpencvUtil::matToImage(gray2));
         merge2.setInputData(0, o1);
         merge2.setInputData(1, o2);
         QVERIFY2(merge2.execute(), "2 通道 merge 应成功");
 
         const auto merged2 = merge2.getOutputData(0);
         QVERIFY(merged2);
-        // OpencvUtil::himageToMat 只支持 1/3 通道，这里通过 HALCON 逐通道读取验证
-        HImage merged2Img = merged2->getHImage();
+        // 直接通过 cv::Mat 通道校验（2 通道往返，不经过 HALCON）。
+        const ImageFrame merged2Img = merged2->getImage();
         QVERIFY(merged2Img.IsInitialized());
-        HTuple nch2;
-        CountChannels(merged2Img, &nch2);
-        QCOMPARE(nch2.I(), 2);
-        const cv::Mat c0 = OpencvUtil::himageToMat(merged2Img.AccessChannel(1));
-        const cv::Mat c1 = OpencvUtil::himageToMat(merged2Img.AccessChannel(2));
-        QCOMPARE(c0.channels(), 1);
-        QCOMPARE(c1.channels(), 1);
-        QCOMPARE(static_cast<int>(c0.at<uchar>(0, 0)), 77);
-        QCOMPARE(static_cast<int>(c1.at<uchar>(0, 0)), 199);
+        QCOMPARE(merged2Img.mat().channels(), 2);
+        std::vector<cv::Mat> merged2Planes;
+        cv::split(merged2Img.mat(), merged2Planes);
+        QCOMPARE(static_cast<int>(merged2Planes.size()), 2);
+        QCOMPARE(static_cast<int>(merged2Planes[0].at<uchar>(0, 0)), 77);
+        QCOMPARE(static_cast<int>(merged2Planes[1].at<uchar>(0, 0)), 199);
 
         // 再 split：应回到两个单通道
         ChannelSplitNode split2;
         split2.init();
         split2.setInputData(0, merged2);
         QVERIFY2(split2.execute(), "2 通道 split 应成功");
-        const cv::Mat s0 = OpencvUtil::himageToMat(split2.getOutputData(0)->getHImage());
-        const cv::Mat s1 = OpencvUtil::himageToMat(split2.getOutputData(1)->getHImage());
+        const cv::Mat s0 = OpencvUtil::imageToMat(split2.getOutputData(0)->getImage());
+        const cv::Mat s1 = OpencvUtil::imageToMat(split2.getOutputData(1)->getImage());
         QCOMPARE(s0.channels(), 1);
         QCOMPARE(s1.channels(), 1);
         QCOMPARE(static_cast<int>(s0.at<uchar>(0, 0)), 77);
@@ -4245,7 +4114,7 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         splitH.init();
         splitH.setParam(QStringLiteral("colorSpace"), 1);     // HSV
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(rgb));
+        obj->setImage(OpencvUtil::matToImage(rgb));
         splitH.setInputData(0, obj);
         QVERIFY2(splitH.execute(), "HSV split 应成功");
         QVERIFY(splitH.getOutputData(0));
@@ -4259,7 +4128,7 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         ChannelSplitNode splitG;
         splitG.init();
         auto gray = QSharedPointer<DataObject>::create();
-        gray->setHImage(OpencvUtil::matToHimage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(128))));
+        gray->setImage(OpencvUtil::matToImage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(128))));
         splitG.setInputData(0, gray);
         QVERIFY2(splitG.execute(), "灰度 split 应成功（产出 1 通道）");
         QVERIFY(splitG.getOutputData(0));
@@ -4282,7 +4151,7 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         ChannelMergeNode merge;
         merge.init();
         auto only1 = QSharedPointer<DataObject>::create();
-        only1->setHImage(OpencvUtil::matToHimage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(100))));
+        only1->setImage(OpencvUtil::matToImage(cv::Mat(4, 4, CV_8UC1, cv::Scalar(100))));
         merge.setInputData(0, only1);
         QVERIFY2(!merge.execute(), "ChannelMerge 只接一个通道必须判失败");
         QVERIFY2(!merge.getParam(QStringLiteral("lastError")).toString().trimmed().isEmpty(),
@@ -4290,20 +4159,20 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
     }
 
     // ⑥ HSV 只接受恰好 3 通道（2026-11-12 审核）：旧实现 `ch >= 3` 会把 4 通道
-    //    也放进转换分支，而 himageToMat 只支持 1/3 通道 ⇒ 返回空 Mat 后 workImage
+    //    也放进转换分支，而 imageToMat 只支持 1/3 通道 ⇒ 返回空 Mat 后 workImage
     //    保持原图，参数说 HSV、实际输出 RGB 且完全不报错。
     {
         ChannelMergeNode merge4;
         merge4.init();
         for (int i = 0; i < 4; ++i) {
             auto ch = QSharedPointer<DataObject>::create();
-            ch->setHImage(OpencvUtil::matToHimage(
+            ch->setImage(OpencvUtil::matToImage(
                 cv::Mat(4, 4, CV_8UC1, cv::Scalar(50 + i * 10))));
             merge4.setInputData(i, ch);
         }
         QVERIFY2(merge4.execute(), "造 4 通道图应成功");
         const auto four = merge4.getOutputData(0);
-        QVERIFY(four && four->getHImage().IsInitialized());
+        QVERIFY(four && four->getImage().IsInitialized());
 
         ChannelSplitNode split4;
         split4.init();
@@ -4321,7 +4190,7 @@ void NodeCoreTest::testChannelSplitAndMergeRoundtrip()
         ok.init();
         ok.setParam(QStringLiteral("colorSpace"), 1);
         auto obj = QSharedPointer<DataObject>::create();
-        obj->setHImage(OpencvUtil::matToHimage(rgb));
+        obj->setImage(OpencvUtil::matToImage(rgb));
         ok.setInputData(0, obj);
         QVERIFY2(ok.execute(), "3 通道 HSV 应仍成功");
     }
@@ -4350,7 +4219,7 @@ void NodeCoreTest::testOutputImageSavesByRule()
     cv::Mat img(8, 6, CV_8UC3, cv::Scalar(12, 34, 56));
     // 基类 process() 会从 m_inputData[0] 同步输入图，必须走端口而不是 setInputImage
     auto imgObj = QSharedPointer<DataObject>::create();
-    imgObj->setHImage(OpencvUtil::matToHimage(img));
+    imgObj->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, imgObj);
     QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
     QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
@@ -4424,7 +4293,7 @@ void NodeCoreTest::testOutputImagePercentNExpands()
 
     cv::Mat img(8, 6, CV_8UC3, cv::Scalar(12, 34, 56));
     auto imgObj = QSharedPointer<DataObject>::create();
-    imgObj->setHImage(OpencvUtil::matToHimage(img));
+    imgObj->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, imgObj);
     QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
     const QString first = node.getParam(QStringLiteral("lastSavedPath")).toString();
@@ -4434,25 +4303,12 @@ void NodeCoreTest::testOutputImagePercentNExpands()
 
     // 第二次运行：%n 应推进到下一个空闲序号，不覆盖第一次
     auto imgObj2 = QSharedPointer<DataObject>::create();
-    imgObj2->setHImage(OpencvUtil::matToHimage(img));
+    imgObj2->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, imgObj2);
     QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
     const QString second = node.getParam(QStringLiteral("lastSavedPath")).toString();
     QVERIFY2(second != first && !second.contains(QLatin1Char('%')), qPrintable(second));
     QVERIFY2(QFileInfo::exists(first) && QFileInfo::exists(second), "两次都应留下独立文件");
-}
-
-void NodeCoreTest::testDataCode2DDecodedContentGuard()
-{
-    // P2 复核：码符号检出但内容为空/全空白时判红。纯函数注入三组输入，
-    // 原实现把判据改回 Length()>0 即可让此腿变红。
-    QVERIFY2(!DataCode2DNode::decodedContentIsValid({}), "空列表应判无效");
-    QVERIFY2(!DataCode2DNode::decodedContentIsValid({ QString() }), "单条空串应判无效");
-    QVERIFY2(!DataCode2DNode::decodedContentIsValid({ QStringLiteral("  "), QStringLiteral("\t") }),
-             "全空白串应判无效");
-    QVERIFY2(DataCode2DNode::decodedContentIsValid({ QStringLiteral("  "), QStringLiteral("HELLO") }),
-             "空串+有效串应判有效");
-    QVERIFY2(DataCode2DNode::decodedContentIsValid({ QStringLiteral("CODE128") }), "有效串应判有效");
 }
 
 // S2 复核：process() 早退只写 lastError 不写 moduleStatus 的算子，上一轮成功留下的
@@ -4462,7 +4318,7 @@ void NodeCoreTest::testFailedRoundClearsStaleModuleStatus()
     ChannelSplitNode node;
     node.init();
     auto img = QSharedPointer<DataObject>::create();
-    img->setHImage(OpencvUtil::matToHimage(cv::Mat(8, 8, CV_8UC3, cv::Scalar(10, 20, 30))));
+    img->setImage(OpencvUtil::matToImage(cv::Mat(8, 8, CV_8UC3, cv::Scalar(10, 20, 30))));
     node.setInputData(0, img);
     QVERIFY2(node.execute(), "有效三通道图应执行成功");
     QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
@@ -4504,7 +4360,7 @@ void NodeCoreTest::algorithmContractFixture()
         OpencvThresholdNode node;
         node.init();
         applyParams(node, row.value(QStringLiteral("params")).toObject());
-        node.setInputImage(OpencvUtil::matToHimage(img));
+        node.setInputImage(OpencvUtil::matToImage(img));
         node.run(false);
         const QString id = row.value(QStringLiteral("id")).toString();
         const auto expect = row.value(QStringLiteral("expect")).toObject();
@@ -4528,7 +4384,7 @@ void NodeCoreTest::algorithmContractFixture()
         node.init();
         applyParams(node, row.value(QStringLiteral("params")).toObject());
         if (row.value(QStringLiteral("setInput")).toBool())
-            node.setInputImage(OpencvUtil::matToHimage(img));
+            node.setInputImage(OpencvUtil::matToImage(img));
         // 缺输入必须走真实执行路径 process()，不能只测裸 run()
         node.process();
         QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool()

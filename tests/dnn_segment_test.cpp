@@ -20,8 +20,6 @@
 #include "DataObject.h"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
-#include <HalconCpp.h>
-
 class DnnSegmentTest : public QObject
 {
     Q_OBJECT
@@ -320,7 +318,7 @@ void DnnSegmentTest::testMissingAndBadModel()
     n2.setParam(QStringLiteral("modelPath"),
                 QStringLiteral("/nonexistent/definitely_missing.onnx"));
     cv::Mat img(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));
-    n2.setInputImage(OpencvUtil::matToHimage(img));
+    n2.setInputImage(OpencvUtil::matToImage(img));
     n2.run();
     QVERIFY(!n2.getParam(QStringLiteral("moduleStatus")).toBool());
     QVERIFY2(!n2.getParam(QStringLiteral("lastError")).toString().isEmpty(),
@@ -397,7 +395,7 @@ void DnnSegmentTest::testEndToEndOnnxSemantic()
 
     // 诊断前置 ①：确认 HALCON 图像桥接往返无损（不成立则问题在桥接，不在本算子）
     {
-        const cv::Mat back = OpencvUtil::himageToMat(OpencvUtil::matToHimage(img));
+        const cv::Mat back = OpencvUtil::imageToMat(OpencvUtil::matToImage(img));
         QVERIFY2(!back.empty() && back.type() == CV_8UC3, "图像桥接往返结果异常");
         QCOMPARE(int(back.at<cv::Vec3b>(2, 2)[0]), 0);
         QCOMPARE(int(back.at<cv::Vec3b>(25, 25)[0]), 255);   // 白方块范围 10..29
@@ -417,7 +415,7 @@ void DnnSegmentTest::testEndToEndOnnxSemantic()
             if (flat.at<float>(0, i) > 0.5f)
                 ++netFg;
     }
-    const cv::Mat nodeIn = OpencvUtil::himageToMat(OpencvUtil::matToHimage(img));
+    const cv::Mat nodeIn = OpencvUtil::imageToMat(OpencvUtil::matToImage(img));
     const QString diag =
         QStringLiteral("网络输出 min=%1 max=%2 前景=%3/%4；原图均值=%5、桥接后均值=%6")
             .arg(netMin).arg(netMax).arg(netFg).arg(64 * 64)
@@ -429,7 +427,7 @@ void DnnSegmentTest::testEndToEndOnnxSemantic()
     node.setParam(QStringLiteral("inputWidth"), 64);
     node.setParam(QStringLiteral("inputHeight"), 64);
     node.setParam(QStringLiteral("keepRatio"), true);
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run();
 
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
@@ -444,8 +442,8 @@ void DnnSegmentTest::testEndToEndOnnxSemantic()
     // 注意：模型输出是**概率**（含 Sigmoid），背景恰为 0.5，浮点误差会让极个别像素 > 0.5 成为离散前景点，
     // 故这里只钉"主体几何"，离散点交给 minArea（下一次运行）清理——这正是 minArea 存在的意义。
     const int area0 = node.getParam(QStringLiteral("maskArea")).toInt();
-    HImage outObj(node.getOutputImage());
-    const cv::Mat mask = OpencvUtil::himageToMat(outObj);
+    ImageFrame outObj(node.getOutputImage());
+    const cv::Mat mask = OpencvUtil::imageToMat(outObj);
     QVERIFY(!mask.empty());
     QCOMPARE(mask.size(), img.size());
     QCOMPARE(int(mask.at<uchar>(25, 25)), 255);   // 白方块内（10..29）
@@ -486,8 +484,8 @@ void DnnSegmentTest::testEndToEndOnnxSemantic()
     // 端口 4：叠加图（原图尺寸）
     auto vis = node.getOutputData(4);
     QVERIFY(vis);
-    // 注意：图像必须走 getHImage()——setHImage 只写 m_hImage，getHObject() 是另一份（Region/XLD 用）
-    const cv::Mat visMat = OpencvUtil::himageToMat(vis->getHImage());
+    // 注意：图像必须走 getImage()——图像只存在 ImageFrame（DataObject 不再有独立 Region/XLD 字段）
+    const cv::Mat visMat = OpencvUtil::imageToMat(vis->getImage());
     QVERIFY(!visMat.empty());
     QCOMPARE(visMat.size(), img.size());
 }
@@ -514,7 +512,7 @@ void DnnSegmentTest::testEndToEndLetterboxNonSquare()
     node.setParam(QStringLiteral("inputWidth"), 64);
     node.setParam(QStringLiteral("inputHeight"), 64);
     node.setParam(QStringLiteral("keepRatio"), true);
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
 
     // 三种配置各跑一次，先把数据都拿到手：任一配置出错时，断言消息里能同时看到对照值
     struct Probe {
@@ -531,7 +529,7 @@ void DnnSegmentTest::testEndToEndLetterboxNonSquare()
         node.run();
         Probe p;
         p.ok = node.getParam(QStringLiteral("moduleStatus")).toBool();
-        p.mask = OpencvUtil::himageToMat(HImage(node.getOutputImage()));
+        p.mask = OpencvUtil::imageToMat(ImageFrame(node.getOutputImage()));
         p.area = node.getParam(QStringLiteral("maskArea")).toInt();
         if (!p.mask.empty()) {
             const cv::Moments mm = cv::moments(p.mask, true);
@@ -604,7 +602,7 @@ void DnnSegmentTest::testEndToEndOnnxInstance()
     node.setParam(QStringLiteral("inputWidth"), 64);
     node.setParam(QStringLiteral("inputHeight"), 64);
     node.setParam(QStringLiteral("segMode"), 0);      // 自动：应为实例分割（4D 原型 + 3D 系数）
-    node.setInputImage(OpencvUtil::matToHimage(img));
+    node.setInputImage(OpencvUtil::matToImage(img));
     node.run();
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
              qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
@@ -615,7 +613,7 @@ void DnnSegmentTest::testEndToEndOnnxInstance()
              qPrintable(QStringLiteral("实例掩膜面积异常：%1（应≈49）").arg(area)));
     QCOMPARE(node.getParam(QStringLiteral("segmentCount")).toInt(), 1);   // 低置信滤掉 + 重叠框 NMS 合并
 
-    const cv::Mat mask = OpencvUtil::himageToMat(node.getOutputImage());
+    const cv::Mat mask = OpencvUtil::imageToMat(node.getOutputImage());
     QVERIFY(!mask.empty());
     QCOMPARE(cv::countNonZero(mask), area);
     QCOMPARE(int(mask.at<uchar>(27, 27)), 255);   // 框内 ∩ 亮区
@@ -638,7 +636,7 @@ void DnnSegmentTest::testEndToEndOnnxInstance()
     // 叠加图必须真的有内容（8UC3、原图尺寸）
     auto vis = node.getOutputData(4);
     QVERIFY(vis);
-    const cv::Mat visMat = OpencvUtil::himageToMat(vis->getHImage());
+    const cv::Mat visMat = OpencvUtil::imageToMat(vis->getImage());
     QVERIFY(!visMat.empty());
     QCOMPARE(visMat.size(), img.size());
 }
@@ -661,7 +659,7 @@ void DnnSegmentTest::testPreviewPanelShowsOutput()
     // 造一张叠加图塞进输出端口 4：预览必须真的转成 pixmap（不依赖外部模型文件）
     cv::Mat vis(32, 48, CV_8UC3, cv::Scalar(40, 80, 120));
     auto obj = QSharedPointer<DataObject>::create();
-    obj->setHImage(OpencvUtil::matToHimage(vis));
+    obj->setImage(OpencvUtil::matToImage(vis));
     node.setOutputData(4, obj);
     node.updateParamPanel(panel);
     QVERIFY2(!preview->pixmap().isNull(), "有输出图却没生成预览 pixmap");

@@ -4,8 +4,6 @@
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
 
-using namespace HalconCpp;
-
 ImageInvertNode::ImageInvertNode(QObject *parent) : HalconNode(parent)
 {
     setName(QStringLiteral("图像求反"));
@@ -30,7 +28,7 @@ void ImageInvertNode::run(bool)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::himageToMat(HImage(m_inputImage));
+        cv::Mat src = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像求反：输入图像无法转换为 OpenCV 矩阵");
@@ -40,7 +38,7 @@ void ImageInvertNode::run(bool)
         }
         cv::Mat dst;
         cv::bitwise_not(src, dst);
-        m_outputImage = OpencvUtil::matToHimage(dst);
+        m_outputImage = OpencvUtil::matToImage(dst);
         m_params[QStringLiteral("moduleStatus")] = true;
     } catch (const std::exception &e) {
         m_params[QStringLiteral("lastError")] =

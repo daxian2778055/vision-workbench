@@ -72,7 +72,7 @@ void DnnInferNode::run(bool /*autoSwitch*/)
     m_outputImage.Clear();
     setOutputData(1, QSharedPointer<DataObject>());
     try {
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("DNN 分类：缺少输入图像");
@@ -108,7 +108,7 @@ void DnnInferNode::run(bool /*autoSwitch*/)
             mean = cv::Scalar(parts[0].toDouble(), parts[1].toDouble(), parts[2].toDouble());
         }
 
-        cv::Mat img = OpencvUtil::himageToMat(input);
+        cv::Mat img = OpencvUtil::imageToMat(input);
         if (img.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "DNN 分类：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

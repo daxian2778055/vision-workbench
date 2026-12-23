@@ -520,14 +520,14 @@ void OpencvBlobNode::run(bool /*autoSwitch*/)
     try {
         // 直接 run 入口先作废上一轮原因字段：失败→成功后不得残留旧 lastError。
         invalidateRoundReasonFields();
-        HImage input(m_inputImage);
+        ImageFrame input(m_inputImage);
         if (!input.IsInitialized()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("Blob分析(OpenCV)：缺少输入图像");
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::himageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMat(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("Blob分析(OpenCV)：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -1061,7 +1061,7 @@ void OpencvBlobNode::run(bool /*autoSwitch*/)
         m_outputImage = m_inputImage;
         if (blobImageOutput) {
             auto visObj = QSharedPointer<DataObject>::create();
-            visObj->setHImage(OpencvUtil::matToHimage(vis));
+            visObj->setImage(OpencvUtil::matToImage(vis));
             setOutputData(1, visObj);
         } else {
             // VM「Blob 图像输出」关闭：不产出分析后的标记图

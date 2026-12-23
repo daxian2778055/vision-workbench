@@ -29,7 +29,20 @@ if(NOT _rc EQUAL 0)
     set(_hash "unknown")
 endif()
 
-string(TIMESTAMP _date "%Y-%m-%d")
+# OP-080：与 configure 期同口径——SOURCE_DATE_EPOCH 优先，否则 HEAD 提交日期，最后兜底当天。
+if(DEFINED ENV{SOURCE_DATE_EPOCH} AND NOT "$ENV{SOURCE_DATE_EPOCH}" STREQUAL "")
+    string(TIMESTAMP _date "%Y-%m-%d" UTC)
+else()
+    execute_process(
+        COMMAND "${GIT}" -C "${REPO}" show -s --format=%cs HEAD
+        OUTPUT_VARIABLE _date
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _date_rc)
+    if(NOT _date_rc EQUAL 0 OR NOT _date MATCHES "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$")
+        string(TIMESTAMP _date "%Y-%m-%d")
+    endif()
+endif()
 
 # 从唯一模板产出（替换语义与 configure_file 的 @ONLY 一致）
 file(READ "${TEMPLATE}" _content)

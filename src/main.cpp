@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QTextStream>
 #include <QMutex>
 #include <QAbstractNativeEventFilter>
@@ -21,7 +22,6 @@
 #include <QPushButton>
 #include <QCheckBox>
 #include <QSettings>
-#include <halconcpp/HalconCpp.h>
 #include "HalconEnvCheck.h"
 #include <exception>
 #include <csignal>
@@ -33,12 +33,8 @@
 #include <windows.h>
 #include <dbghelp.h>
 
-using namespace HalconCpp;
 
-// 注册Halcon类型到Qt元对象系统
-Q_DECLARE_METATYPE(HalconCpp::HImage)
-Q_DECLARE_METATYPE(HalconCpp::HRegion)
-Q_DECLARE_METATYPE(HalconCpp::HXLD)
+// ImageFrame 已由 ImageFrame.h 声明 Q_DECLARE_METATYPE；main 中注册供跨线程队列信号使用。
 
 // ---------- 异常信息收集与崩溃日志 ----------
 namespace {
@@ -88,9 +84,26 @@ void rotateCrashLogIfNeeded(const QString &path)
 /// 固定落在 **exe 旁 logs/**（与部署目录结构一致）：历史实现用 QDir::current()
 /// （进程工作目录）——双击、命令行、快捷方式启动会落到不同目录，现场"找不到
 /// 崩溃日志"多半是这个原因；且旧实现只 append、无上限。
+/// 解析可执行文件所在目录：启动最早期的崩溃日志路径计算发生在 QApplication 构造之前，
+/// 此时调用 QCoreApplication::applicationDirPath() 会让 Qt 打印
+/// "Please instantiate the QApplication object first" 告警（且告警会再次进入日志处理器形成递归）。
+/// 无 QCoreApplication 实例时回退到 Win32 模块路径，正常启动时行为与 Qt 一致。
+QString executableDir()
+{
+    if (QCoreApplication::instance()) {
+        return QCoreApplication::applicationDirPath();
+    }
+    wchar_t buffer[MAX_PATH] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return QDir::currentPath();
+    }
+    return QFileInfo(QString::fromWCharArray(buffer, static_cast<int>(len))).absolutePath();
+}
+
 QString prepareCrashLog()
 {
-    const QString dir = QDir(QCoreApplication::applicationDirPath())
+    const QString dir = QDir(executableDir())
                             .absoluteFilePath(QStringLiteral("logs"));
     QDir().mkpath(dir);
     const QString path = dir + QStringLiteral("/crash.log");
@@ -396,14 +409,8 @@ int main(int argc, char *argv[])
 
         QApplication a(argc, argv);
 
-        // 便携部署自举：包内自带 HALCON 运行库（halconcpp.dll/halcon.dll）与
-        // dl/ 下的 DeepOCR 预训练模型。目标机未设 HALCONROOT 时指向 exe 所在目录，
-        // HALCON 就会从 <exe>/dl/ 找模型、从 <exe>/license/ 找授权文件 ——
-        // 现场无需安装 HALCON，双击即用。已显式设置的环境变量优先，不覆盖。
-        if (qEnvironmentVariableIsEmpty("HALCONROOT")) {
-            qputenv("HALCONROOT",
-                    QCoreApplication::applicationDirPath().toLocal8Bit());
-        }
+        // ADR-20261223：非 OCR 启动路径不设置/不加载任何 HALCON 组件；
+        // 便携部署的 HALCONROOT 自举由 DeepOCR 插件按需加载时自行处理。
 
         // 主题/调色板必须在**任何 QWidget 构造之前**应用。原先放在 MainWindow 构造
         // 中途（此前已创建上百个控件），早建的控件拿不到新 palette，深浅混杂；
@@ -540,8 +547,8 @@ int main(int argc, char *argv[])
                       << AppDatabase::instance()->lastDatabaseError();
         }
 
-        // 启动不做 HALCON 区域/测量自检。帮助菜单可检测图像层；
-        // 仅当方案含 DeepOCR / Halcon图像源时提示需要 HALCON 运行时。
+        // 启动不做任何 HALCON 检测（ADR-20261223）：非 OCR 主链路零 HALCON 依赖；
+        // DeepOCR 插件缺失/异常时由 DeepOCR 节点执行轮显式判红。
 
         // 历史数据清理（控制数据库增长）。
         // 注意：purgeOldRecords 内含 VACUUM（重写整个库文件），原先在启动路径上同步执行，
@@ -574,9 +581,7 @@ int main(int argc, char *argv[])
             purgeTimer->start();   // 首次完成后开始每日周期
         });
 
-        qRegisterMetaType<HalconCpp::HImage>("HImage");
-        qRegisterMetaType<HalconCpp::HRegion>("HRegion");
-        qRegisterMetaType<HalconCpp::HXLD>("HXLD");
+        qRegisterMetaType<ImageFrame>("ImageFrame");
         qRegisterMetaType<MeasureResult>("MeasureResult");
         qRegisterMetaType<QVector<double>>("QVector<double>");
 

@@ -9,25 +9,23 @@
  * ---------------------------------------------------------------------------
  * · 物理设备绑定、打开/关闭、参数读写、MVS 句柄由单例 GlobalCameraManager 管理；
  *   主菜单「方案 → 全局相机配置」。
- * · MvsImageSourceNode 绑定全局相机名后，经 getCameraHandle 取流并转为 HImage。
- * · 「读取图像」用 HALCON ReadImage；「Halcon图像源」为 HALCON 采集接口。
+ * · MvsImageSourceNode 绑定全局相机名后，经 getCameraHandle 取流并直接写入 ImageFrame。
+ * · 本地读图统一走 OpenCV 解码（PureOperators::readLocalImage），不依赖 HALCON。
  *
- * 二、图容器与算法分工（当前产品约定）
+ * 二、图容器与算法分工（ADR-20261223）
  * ---------------------------------------------------------------------------
- * · 端口图像总线保持 HImage / DataObject（显示、存图、连线不改为 cv::Mat）。
- * · 日常图像算法（二值化、形态学、Blob、边缘、拟合、卡尺、模板匹配、缺陷、
- *   标定、DNN 等）一律走 OpenCV。不要再按「HALCON 正统 / OpenCV 替代」双轨描述。
- * · HALCON 算法仅保留 DeepOCR（CreateDeepOcr / ApplyDeepOcr）。
- * · HALCON 深度学习也只保留 DeepOCR：不提供、不保留其他 HALCON DL（ReadDlModel /
- *   ApplyDlModel 分类与检测、TrainDlModelBatch、HDevEngine 训练）的节点或探针；
- *   其余深度学习任务统一走 OpenCV DNN / ONNX 或外部训练。
- * · 未注册的 HALCON 区域 / 测量 / 形状匹配源码可留在仓库，但不得重新挂到工具库。
+ * · 端口图像总线为 ImageFrame / DataObject；ImageFrame 直接持有 cv::Mat（引用计数
+ *   共享像素），不得再引入任何 HALCON 类型。
+ * · 主程序、核心、已注册算子、UI、非 OCR 测试禁止包含 HALCON 头文件、链接 HALCON
+ *   库或加载 HALCON 运行库；日常算法统一走 OpenCV。
+ * · HALCON 算法仅保留 DeepOCR，且仅允许位于按需加载的独立插件
+ *   vfp_deepocr_halcon 中；核心只通过纯 C/JSON 接口调用，插件缺失必须显式失败。
+ * · 未注册的 HALCON 区域 / 测量 / 形状匹配源码仅作历史存档，不参与构建，不得重新挂到工具库。
  *
  * 三、基类说明
  * ---------------------------------------------------------------------------
- * · HalconNode 是 HImage 输入输出与参数面板的中间基类，不代表该算子调用 HALCON 算法。
- * · 用户可见名称不要加「OpenCV」前缀；需要 HALCON 的工具在名称或说明里写明
- *   （读取图像、Halcon图像源、HALCON DeepOCR）。
+ * · HalconNode 是历史命名，现为纯 ImageFrame 输入输出与参数面板的中间基类，
+ *   不代表该算子调用 HALCON 算法。
  *
  * （本文件无运行时代码，仅作文档锚点供 #include 与代码审查引用。）
  * =============================================================================

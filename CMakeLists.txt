@@ -26,15 +26,29 @@ if(GIT_FOUND)
         set(VFP_GIT_HASH "unknown")
     endif()
 endif()
-string(TIMESTAMP VFP_BUILD_DATE "%Y-%m-%d")
-configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Version.h.in"
-               "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.h" @ONLY)
-
-# 构建期刷新：每次构建都跑（ALL），内容不变则不重写文件（不碰时间戳，避免无谓重编）。
+# OP-080：可复现构建日期。优先 SOURCE_DATE_EPOCH（CMake string(TIMESTAMP) 原生支持）；
+# 否则取 HEAD 提交日期，保证同一提交跨天重编二进制一致；无 git 时回落当前日期。
 set(_vfp_git_exe "git")
 if(GIT_FOUND AND GIT_EXECUTABLE)
     set(_vfp_git_exe "${GIT_EXECUTABLE}")
 endif()
+if(DEFINED ENV{SOURCE_DATE_EPOCH} AND NOT "$ENV{SOURCE_DATE_EPOCH}" STREQUAL "")
+    string(TIMESTAMP VFP_BUILD_DATE "%Y-%m-%d" UTC)
+else()
+    execute_process(
+        COMMAND "${_vfp_git_exe}" -C "${CMAKE_CURRENT_SOURCE_DIR}" show -s --format=%cs HEAD
+        OUTPUT_VARIABLE VFP_BUILD_DATE
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _vfp_date_rc)
+    if(NOT _vfp_date_rc EQUAL 0 OR NOT VFP_BUILD_DATE MATCHES "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$")
+        string(TIMESTAMP VFP_BUILD_DATE "%Y-%m-%d")
+    endif()
+endif()
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Version.h.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.h" @ONLY)
+
+# 构建期刷新：每次构建都跑（ALL），内容不变则不重写文件（不碰时间戳，避免无谓重编）。
 add_custom_target(vfp_version_header ALL
     COMMAND "${CMAKE_COMMAND}"
             "-DHEADER=${CMAKE_CURRENT_BINARY_DIR}/generated/Version.h"
@@ -186,14 +200,6 @@ src/ModelCache.cpp
     src/HalconNode.cpp
     src/NodeSelfTest.cpp
     src/BlurNode.cpp
-    src/ThresholdNode.cpp
-    src/DilateNode.cpp
-    src/ErodeNode.cpp
-    src/OpenNode.cpp
-    src/CloseNode.cpp
-    src/TopHatNode.cpp
-    src/BottomHatNode.cpp
-    src/RotateImageNode.cpp
     src/TranslateImageNode.cpp
     src/ResizeNode.cpp
     src/MirrorNode.cpp
@@ -202,24 +208,13 @@ src/ModelCache.cpp
     src/SharpenNode.cpp
     src/GrayStretchNode.cpp
     src/MedianFilterNode.cpp
-    src/ImageAddNode.cpp
     src/ImageSubNode.cpp
-    src/ImageMulNode.cpp
     src/ImageDivNode.cpp
     src/ImageInvertNode.cpp
-    src/OtsuThresholdNode.cpp
-    src/DynThresholdNode.cpp
-    src/CropNode.cpp
     src/ConvertImageNode.cpp
     src/ChannelSplitNode.cpp
     src/ChannelMergeNode.cpp
-    src/PixelStatsNode.cpp
     src/CornerNode.cpp
-    src/EdgePointsNode.cpp
-    src/CaliperMeasureNode.cpp
-    src/FindLineNode.cpp
-    src/FindCircleNode.cpp
-    src/AngleMeasureNode.cpp
     src/PointLineDistanceNode.cpp
     src/PointCircleDistanceNode.cpp
     src/DistanceMeasureNode.cpp
@@ -228,14 +223,9 @@ src/ModelCache.cpp
     src/CircleCircleMeasureNode.cpp # 圆圆测量：交点/圆心距/位置关系（纯几何）
     src/PositionCorrectNode.cpp
     src/CoordinateTransformNode.cpp
-    src/DataCode2DNode.cpp
     src/NPointCalibNode.cpp
-    src/CalibrationBoardNode.cpp
     src/HandEyeCalibNode.cpp
     src/CalibrationManager.cpp
-    src/BlobAnalysisNode.cpp
-    src/EdgeDetectionNode.cpp
-    src/AreaNode.cpp
     src/DistanceNode.cpp
     src/ConditionalNode.cpp
     src/LoopNode.cpp
@@ -244,12 +234,6 @@ src/ModelCache.cpp
     src/OutputImageNode.cpp
     src/LargeFileImageStore.cpp
     src/LargeFileStoreDialog.cpp
-    src/TemplateMatchNode.cpp
-    src/CalibrationNode.cpp
-    src/OcrNode.cpp
-    src/BarcodeNode.cpp
-    src/FitLineNode.cpp
-    src/FitCircleNode.cpp
     src/CommunicationNodeBase.cpp
     src/SerialCommNode.cpp
     src/UdpCommNode.cpp
@@ -265,7 +249,6 @@ src/ModelCache.cpp
     src/PlcConfigDialog.cpp
     src/MvsImageSourceNode.cpp
     src/CameraTaskLedger.cpp
-    src/HalconImageSourceNode.cpp
     src/ColorConversionNode.cpp
     src/DataObject.cpp
     src/FlowScene.cpp
@@ -302,7 +285,8 @@ src/ModelCache.cpp
 src/FitPointSource.cpp   # 拟合点集订阅：XLD/Region/Point/卡尺点集 → 分组点集（订阅优先，不回退图像）
 src/CalibrationWizard.cpp   # 工具菜单「标定配置引导」：静态/动态/映射三类引导规格（纯数据面）
 src/CalibrationWizardDialog.cpp   # 工具菜单「标定配置引导」：类型选择 + 官方步骤引导页
-src/DeepOcrSelfTest.cpp   # --selftest-deepocr：换机后验证 HALCON 运行时 + dl 模型 + 识别结果
+src/DeepOcrClient.cpp     # ADR-20261223：按需加载 DeepOCR 插件（纯 JSON 边界，无 HALCON 依赖）
+    src/DeepOcrSelfTest.cpp   # --selftest-deepocr：换机后验证 DeepOCR 插件/模型/识别结果
     src/UpstreamWalk.cpp
     src/RoiGeometry.cpp
     src/FixtureValidation.cpp
@@ -426,6 +410,7 @@ set(HEADERS
     include/ClassifierTrainer.h
     include/OpencvTrainClassifierNode.h
     include/OpencvClassifyNode.h
+    include/DeepOcrClient.h
     include/DeepOcrNode.h
     include/OpenCvTracker.h
     include/OpencvTrackNode.h
@@ -451,14 +436,6 @@ set(HEADERS
     include/HalconNode.h
     include/NodeSelfTest.h
     include/BlurNode.h
-    include/ThresholdNode.h
-    include/DilateNode.h
-    include/ErodeNode.h
-    include/OpenNode.h
-    include/CloseNode.h
-    include/TopHatNode.h
-    include/BottomHatNode.h
-    include/RotateImageNode.h
     include/TranslateImageNode.h
     include/ResizeNode.h
     include/MirrorNode.h
@@ -467,24 +444,13 @@ set(HEADERS
     include/SharpenNode.h
     include/GrayStretchNode.h
     include/MedianFilterNode.h
-    include/ImageAddNode.h
     include/ImageSubNode.h
-    include/ImageMulNode.h
     include/ImageDivNode.h
     include/ImageInvertNode.h
-    include/OtsuThresholdNode.h
-    include/DynThresholdNode.h
-    include/CropNode.h
     include/ConvertImageNode.h
     include/ChannelSplitNode.h
     include/ChannelMergeNode.h
-    include/PixelStatsNode.h
     include/CornerNode.h
-    include/EdgePointsNode.h
-    include/CaliperMeasureNode.h
-    include/FindLineNode.h
-    include/FindCircleNode.h
-    include/AngleMeasureNode.h
     include/PointLineDistanceNode.h
     include/LineLineMeasureNode.h
     include/LineCircleMeasureNode.h
@@ -493,26 +459,15 @@ set(HEADERS
     include/DistanceMeasureNode.h
     include/PositionCorrectNode.h
     include/CoordinateTransformNode.h
-    include/DataCode2DNode.h
     include/NPointCalibNode.h
-    include/CalibrationBoardNode.h
     include/HandEyeCalibNode.h
     include/CalibrationManager.h
-    include/BlobAnalysisNode.h
-    include/EdgeDetectionNode.h
-    include/AreaNode.h
     include/DistanceNode.h
     include/ConditionalNode.h
     include/LoopNode.h
     include/DisplaySinkNode.h
     include/WriteFileNode.h
     include/OutputImageNode.h
-    include/TemplateMatchNode.h
-    include/CalibrationNode.h
-    include/OcrNode.h
-    include/BarcodeNode.h
-    include/FitLineNode.h
-    include/FitCircleNode.h
     include/CommunicationNodeBase.h
     include/SerialCommNode.h
     include/UdpCommNode.h
@@ -558,8 +513,8 @@ set(HEADERS
     include/RecordNode.h
     include/MvsImageSourceNode.h
     include/CameraTaskLedger.h
-    include/HalconImageSourceNode.h
     include/ColorConversionNode.h
+    include/ImageFrame.h
     include/DataObject.h
     include/FlowScene.h
     include/FlowCanvasView.h
@@ -684,9 +639,8 @@ add_library(vfp_operators STATIC
 target_include_directories(vfp_operators PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${OpenCV_INCLUDE_DIRS}
-    ${HALCON_INCLUDE_DIRS}
 )
-target_link_libraries(vfp_operators PUBLIC Qt6::Core Qt6::Gui ${OpenCV_LIBS} ${HALCON_LIBRARIES})
+target_link_libraries(vfp_operators PUBLIC Qt6::Core Qt6::Gui ${OpenCV_LIBS})
 
 # ---------------------------------------------------------------
 # 核心对象库
@@ -721,7 +675,6 @@ qt_add_resources(vfp_core manual_resources
 target_include_directories(vfp_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     "${CMAKE_CURRENT_BINARY_DIR}/generated"   # Version.h（configure_file 生成）
-    ${HALCON_INCLUDE_DIRS}
     ${MVS_INCLUDE_DIRS}
     ${OpenCV_INCLUDE_DIRS}
     "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zxing/include"
@@ -739,7 +692,6 @@ target_link_libraries(vfp_core PUBLIC
     Qt6::Network
     Qt6::SerialBus
     Qt6::Concurrent
-    ${HALCON_LIBRARIES}
     ${MVS_LIBRARIES}
     ${OpenCV_LIBS}
     vfp_operators
@@ -779,6 +731,41 @@ if(WIN32)
     set_target_properties(VisionFlowPlatform PROPERTIES
         WIN32_EXECUTABLE ON
     )
+endif()
+
+# ---------------------------------------------------------------
+# ADR-20261223：DeepOCR 可选插件（唯一允许链接 HALCON 的产品目标）。
+# 非 OCR 核心/主程序/测试完全不 include/link/load HALCON；核心仅在执行
+# DeepOCR 或自检时通过 DeepOcrClient 按需加载本 DLL。
+# 依赖文件缺失时跳过插件构建（核心仍可零 HALCON 构建并通过全部非 OCR 测试）。
+# ---------------------------------------------------------------
+set(VFP_DEEPOCR_PLUGIN_LIBS "${HALCON_ROOT}/lib/x64-win64/halconcpp.lib")
+set(VFP_DEEPOCR_PLUGIN_LIBS "${VFP_DEEPOCR_PLUGIN_LIBS}" "${HALCON_ROOT}/lib/x64-win64/halcon.lib")
+if(EXISTS "${HALCON_ROOT}/lib/x64-win64/halconcpp.lib"
+   AND EXISTS "${HALCON_ROOT}/lib/x64-win64/halcon.lib"
+   AND EXISTS "${HALCON_ROOT}/include/halconcpp/HalconCpp.h")
+    add_library(vfp_deepocr_halcon SHARED src/DeepOcrHalconPlugin.cpp)
+    target_include_directories(vfp_deepocr_halcon PRIVATE
+        ${HALCON_INCLUDE_DIRS}
+        ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(vfp_deepocr_halcon PRIVATE
+        Qt6::Core
+        ${OpenCV_LIBS}
+        ${VFP_DEEPOCR_PLUGIN_LIBS})
+    if(MSVC)
+        target_compile_options(vfp_deepocr_halcon PRIVATE /utf-8)
+    endif()
+    # 构建目录与主程序同目录，开发期直接可被 QLibrary 找到；同步部署到 dist 供现场运行。
+    add_custom_command(TARGET vfp_deepocr_halcon POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/dist/VisionFlowPlatform"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:vfp_deepocr_halcon>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/dist/VisionFlowPlatform/")
+    add_dependencies(VisionFlowPlatform vfp_deepocr_halcon)
+    message(STATUS "DeepOCR 插件已启用（仅插件目标链接 HALCON）")
+else()
+    message(STATUS "未找到 HALCON 开发库，跳过 DeepOCR 可选插件构建（核心照常零 HALCON 构建）")
 endif()
 
 # ---------------------------------------------------------------
@@ -823,114 +810,9 @@ else()
                         "（Qt bin 目录），否则无法生成 visionflow_en.qm，禁止静默出包")
 endif()
 
-# 可选：HALCON 冒烟测试（验证测量链路算子参数与官方签名一致）
-option(VFP_BUILD_TESTS "Build HALCON smoke tests" OFF)
-if(VFP_BUILD_TESTS)
-    add_executable(halcon_measure_smoke tests/halcon_measure_smoke.cpp)
-    target_include_directories(halcon_measure_smoke PRIVATE ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_measure_smoke PRIVATE ${HALCON_LIBRARIES})
+# ADR-20261223：旧 HALCON 冒烟/探针目标已退役，不再构建也不链接 HALCON。
+# 仅 DeepOCR 插件目标允许链接 HALCON（见下方 vfp_deepocr_halcon）。
 
-    # HALCON 节点算子族可用性验证（决定节点保留/移除）
-    # 注意：这两个目标编译 src/OpencvUtil.cpp，而 OpencvUtil.h 依赖 QImage，
-    # 必须链接 Qt6::Gui 以带入 Qt 头文件路径（原先缺失 → error C1083: 无法打开 "QImage"）
-    add_executable(halcon_node_probe tests/halcon_node_probe.cpp src/OpencvUtil.cpp)
-    target_include_directories(halcon_node_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${HALCON_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(halcon_node_probe PRIVATE ${HALCON_LIBRARIES} ${OpenCV_LIBS} Qt6::Gui)
-
-    # 保留 HALCON 节点数值级验证（与 OpenCV 逐像素对比 + 多序列稳定性）
-    add_executable(halcon_node_verify tests/halcon_node_verify.cpp src/OpencvUtil.cpp)
-    target_include_directories(halcon_node_verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${HALCON_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(halcon_node_verify PRIVATE ${HALCON_LIBRARIES} ${OpenCV_LIBS} Qt6::Gui)
-    if(MSVC)
-        target_compile_options(halcon_node_verify PRIVATE /utf-8)
-    endif()
-    if(MSVC)
-        # 测试源文件含中文注释，统一按 UTF-8 解析（与主 target 一致）
-        target_compile_options(halcon_node_probe PRIVATE /utf-8)
-        target_compile_options(halcon_measure_smoke PRIVATE /utf-8)
-    endif()
-    if(MSVC)
-        target_compile_options(halcon_measure_smoke PRIVATE /utf-8)
-    endif()
-    # HALCON 功能诊断（license/区域/绘制/测量/模板等算子族可用性矩阵）
-    add_executable(halcon_function_probe tests/halcon_function_probe.cpp)
-    target_include_directories(halcon_function_probe PRIVATE ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_function_probe PRIVATE ${HALCON_LIBRARIES})
-    if(MSVC)
-        target_compile_options(halcon_function_probe PRIVATE /utf-8)
-    endif()
-    # 替换版缺陷模式定位（顺序敏感性/尺寸矩阵）
-    add_executable(halcon_defect_probe tests/halcon_defect_probe.cpp)
-    target_include_directories(halcon_defect_probe PRIVATE ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_defect_probe PRIVATE ${HALCON_LIBRARIES})
-    if(MSVC)
-        target_compile_options(halcon_defect_probe PRIVATE /utf-8)
-    endif()
-    # 环境自检模块验证
-    add_executable(halcon_envcheck_demo tests/halcon_envcheck_demo.cpp src/HalconEnvCheck.cpp)
-    target_include_directories(halcon_envcheck_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_envcheck_demo PRIVATE ${HALCON_LIBRARIES} Qt6::Core)
-    if(MSVC)
-        target_compile_options(halcon_envcheck_demo PRIVATE /utf-8)
-    endif()
-    # 像素访问验证（OpenCV 桥接前提）
-    add_executable(halcon_pixel_probe tests/halcon_pixel_probe.cpp)
-    target_include_directories(halcon_pixel_probe PRIVATE ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_pixel_probe PRIVATE ${HALCON_LIBRARIES})
-    if(MSVC)
-        target_compile_options(halcon_pixel_probe PRIVATE /utf-8)
-    endif()
-    # 独立最小实验：棋盘检测
-    add_executable(calib_min_probe tests/calib_min_probe.cpp)
-    target_include_directories(calib_min_probe PRIVATE ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(calib_min_probe PRIVATE ${OpenCV_LIBS})
-    if(MSVC)
-        target_compile_options(calib_min_probe PRIVATE /utf-8)
-    endif()
-    # OpenCV ML 分类器 训练->推理 闭环测试
-    add_executable(classifier_train_test tests/classifier_train_test.cpp)
-    target_include_directories(classifier_train_test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(classifier_train_test PRIVATE ${OpenCV_LIBS})
-    if(MSVC)
-        target_compile_options(classifier_train_test PRIVATE /utf-8)
-    endif()
-    # ONNX 深度学习推理链路测试（模型由 tests/gen_min_onnx.py 生成）
-    add_executable(dnn_infer_test tests/dnn_infer_test.cpp)
-    target_include_directories(dnn_infer_test PRIVATE ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(dnn_infer_test PRIVATE ${OpenCV_LIBS})
-    if(MSVC)
-        target_compile_options(dnn_infer_test PRIVATE /utf-8)
-    endif()
-    # 注：HALCON 深度学习只保留 DeepOCR（产品约定，见 VisionIntegrationPolicy.h）。
-    # 其他 HALCON DL（ReadDlModel/ApplyDlModel 分类检测、TrainDlModelBatch）不建探针。
-    # OCR/条码/测量 替换版可用性诊断
-    add_executable(halcon_ocr_barcode_probe tests/halcon_ocr_barcode_probe.cpp)
-    target_include_directories(halcon_ocr_barcode_probe PRIVATE ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_ocr_barcode_probe PRIVATE ${HALCON_LIBRARIES})
-    if(MSVC)
-        target_compile_options(halcon_ocr_barcode_probe PRIVATE /utf-8)
-    endif()
-    # DL OCR（DeepOcr）替换版可用性
-    add_executable(halcon_deepocr_probe tests/halcon_deepocr_probe.cpp)
-    target_include_directories(halcon_deepocr_probe PRIVATE ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_deepocr_probe PRIVATE ${HALCON_LIBRARIES})
-    if(MSVC)
-        target_compile_options(halcon_deepocr_probe PRIVATE /utf-8)
-    endif()
-    # XLD 轮廓 + DeepOCR 附加能力探针（HALCON DL 只保留 DeepOCR）
-    add_executable(halcon_extra_probe tests/halcon_extra_probe.cpp)
-    target_include_directories(halcon_extra_probe PRIVATE ${HALCON_INCLUDE_DIRS})
-    target_link_libraries(halcon_extra_probe PRIVATE ${HALCON_LIBRARIES})
-    if(MSVC)
-        target_compile_options(halcon_extra_probe PRIVATE /utf-8)
-    endif()
-endif()
-if(MSVC)
-endif()
-
-if(MSVC)
-endif()
 
 if(MSVC)
     add_executable(tracker_test tests/tracker_test.cpp)
@@ -1713,9 +1595,9 @@ vfp_add_qtest(NAME RegisterValueParseTest TARGET register_value_parse_test)
 # OFF 且 tools/ci.ps1 的配置命令不传 -D，故默认配置下连目标都不进解决方案（见推进计划 §3.2 结论 E）。
 if(MSVC)
     add_executable(opencv_nodes_test tests/opencv_nodes_test.cpp src/OpencvUtil.cpp)
-    target_include_directories(opencv_nodes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${HALCON_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
-    # 同 halcon_node_probe：OpencvUtil.h 依赖 QImage，需要 Qt6::Gui 的头文件路径
-    target_link_libraries(opencv_nodes_test PRIVATE ${HALCON_LIBRARIES} ${OpenCV_LIBS} Qt6::Gui)
+    target_include_directories(opencv_nodes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${OpenCV_INCLUDE_DIRS})
+    # OpencvUtil/ImageFrame 依赖 QtCore/QtGui 头文件（QImage/ImageFrame），不依赖 HALCON
+    target_link_libraries(opencv_nodes_test PRIVATE ${OpenCV_LIBS} Qt6::Gui Qt6::Core)
     if(TARGET ZXing::ZXing)
         target_link_libraries(opencv_nodes_test PRIVATE ZXing::ZXing)
     endif()
@@ -1765,25 +1647,9 @@ if(MSVC)
         set_tests_properties(${VFP_TESTS} PROPERTIES
             ENVIRONMENT "QT_PLUGIN_PATH=${VFP_DEPLOY_DIR}"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${VFP_DEPLOY_DIR}")
-        if(EXISTS "${HALCON_ROOT}/bin/x64-win64")
-            # 本机 A/B：dist 前置时 HALCON 加载器在依赖初始化阶段反复 Access violation，
-            # 大量 vfp_core 测试在创建结果文件前退出；官方 bin 前置后同一 NodeCoreTest
-            # 91/91、CommWritebackTest 92/92、OpencvNodesTest 通过。只调整 CTest 进程
-            # 搜索顺序，不改产品部署；未安装 HALCON 的便携测试环境仍只使用 dist。
-            # GUI/特殊套件不在 VFP_TESTS 清单中，故对当前目录全部测试追加，并保留它们
-            # 已有的 Qt/OpenCV PATH 项；最后追加的 HALCON 项在最终 PATH 中最靠前。
-            get_property(_vfp_all_tests DIRECTORY PROPERTY TESTS)
-            if(_vfp_all_tests)
-                set_property(TEST ${_vfp_all_tests} APPEND PROPERTY
-                    ENVIRONMENT_MODIFICATION
-                    "PATH=path_list_prepend:${HALCON_ROOT}/bin/x64-win64")
-            endif()
-        endif()
+        # ADR-20261223：测试运行环境不再注入 HALCON PATH；非 OCR 测试必须零 HALCON 通过。
     else()
         set(_vfp_test_path "${VFP_DEPLOY_DIR}")
-        if(EXISTS "${HALCON_ROOT}/bin/x64-win64")
-            set(_vfp_test_path "${HALCON_ROOT}/bin/x64-win64;${_vfp_test_path}")
-        endif()
         set_tests_properties(${VFP_TESTS} PROPERTIES
             ENVIRONMENT "QT_PLUGIN_PATH=${VFP_DEPLOY_DIR};PATH=${_vfp_test_path}")
     endif()

@@ -230,7 +230,7 @@ void ObjectCountingNode::run(bool /*autoSwitch*/)
         m_params[QStringLiteral("lastError")] = QStringLiteral("没有输入图像");
         return;
     }
-    const cv::Mat img = OpencvUtil::himageToMat(m_inputImage);
+    const cv::Mat img = OpencvUtil::imageToMat(m_inputImage);
     if (img.empty()) {
         m_params[QStringLiteral("lastError")] = QStringLiteral(
             "计数节点：输入图像不可用（为空、桥接失败或仅支持单通道/三通道图像）");
@@ -395,10 +395,10 @@ void ObjectCountingNode::run(bool /*autoSwitch*/)
     cv::putText(vis, cv::format("count=%d (+%d)", m_totalCount, added), cv::Point(8, 28),
                 cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 255), 2);
 
-    m_outputImage = OpencvUtil::matToHimage(vis);
+    m_outputImage = OpencvUtil::matToImage(vis);
     if (m_outputImage.IsInitialized()) {
         auto imgObj = QSharedPointer<DataObject>::create();
-        imgObj->setHImage(m_outputImage);
+        imgObj->setImage(m_outputImage);
         setOutputData(0, imgObj);
     }
 

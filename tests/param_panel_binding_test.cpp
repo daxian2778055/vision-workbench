@@ -69,13 +69,12 @@
 #include <QStringListModel>
 #include <limits>
 
-#include "CalibrationNode.h"
 #include "TcpCommNode.h"
 #include "SendDataNode.h"
 #include "ReceiveDataNode.h"
 #include "CommunicationManager.h"
 #include "ColorConversionNode.h"
-#include "HalconImageSourceNode.h"
+#include "OpencvThresholdNode.h"
 #include "HalconNode.h"
 #include "MvsImageSourceNode.h"
 #include "NodeRegistry.h"
@@ -201,8 +200,6 @@ class ParamPanelBindingTest : public QObject
 private slots:
     void testUnnamedFindChildIsPositional();
     void testColorConversionPanelWritesToOwnWidget();
-    void testImageSourcePanelWritesToOwnWidget();
-    void testImageSourceRefreshKeepsParamTable();
     // U-4：paramSpecs × 面板 objectName 的完整性闸（全注册表，不只看有断言的字段）
     void testEveryParamSpecHasControlTheRefresherLooksFor();
     void testNoDuplicateParamDeclarations();
@@ -321,139 +318,6 @@ void ParamPanelBindingTest::testColorConversionPanelWritesToOwnWidget()
     // 释放 ColorConversionNode::createParamPanel 里 100ms 的延迟初始化
     // （其 lambda 裸捕获 panel/this，必须在对象存活期内跑完）
     QTest::qWait(200);
-
-    delete panel;
-    delete node;
-}
-
-// ── T3 真节点（HalconImageSourceNode）──
-// **修复前**该面板 createParamPanel 里没有任何 setObjectName，updateParamPanel 八次无名查找
-// （4 个 QComboBox + 4 个 QLineEdit）⇒ 五个下拉框的写入全落在第一个（图像源类型）、
-// 四个输入框的写入全落在第一个（文件路径）。
-void ParamPanelBindingTest::testImageSourcePanelWritesToOwnWidget()
-{
-    auto *node = new HalconImageSourceNode();
-
-    // 建面板**之前**先把四个行编辑框的值设成互不相同的已知量 ⇒
-    // 创建期读数即可反证"按布局顺序的位置识别"没有认错控件。
-    const QString pathBefore = QStringLiteral("E:/vfp_u1/before.png");
-    node->setParam(QStringLiteral("sourceType"), 0);          // 本地文件
-    node->setParam(QStringLiteral("filePath"), pathBefore);
-    node->setParam(QStringLiteral("isDirectory"), true);      // 必须在 filePath 之后：setParam(filePath) 会用 isDir() 重置它
-    node->setParam(QStringLiteral("exposureTime"), 1234.0);
-    node->setParam(QStringLiteral("gain"), 5.0);
-    node->setParam(QStringLiteral("frameRate"), 24.0);
-    node->setParam(QStringLiteral("triggerMode"), 0);         // 软件触发
-    node->setParam(QStringLiteral("pixelFormat"), QStringLiteral("默认"));
-
-    QWidget *panel = node->createParamPanel();
-    QVERIFY2(panel != nullptr, "createParamPanel 返回空");
-
-    // ── 识别前置（组合框：内容签名）──
-    const QStringList sourceTypes{QStringLiteral("本地文件"), QStringLiteral("相机")};
-    const QStringList fileModes{QStringLiteral("单文件"), QStringLiteral("多文件(目录)")};
-    const QStringList triggerModes{QStringLiteral("软件触发"), QStringLiteral("硬件触发"),
-                                   QStringLiteral("自由运行")};
-    const QStringList pixelFormats{QStringLiteral("默认"), QStringLiteral("Mono8"),
-                                   QStringLiteral("RGB8"), QStringLiteral("BayerRG8")};
-    QComboBox *sourceTypeCombo = comboByTexts(panel, sourceTypes);
-    QComboBox *fileModeCombo = comboByTexts(panel, fileModes);
-    QComboBox *triggerModeCombo = comboByTexts(panel, triggerModes);
-    QComboBox *pixelFormatCombo = comboByTexts(panel, pixelFormats);
-    QVERIFY2(sourceTypeCombo && fileModeCombo && triggerModeCombo && pixelFormatCombo,
-             "识别前置失败：未能按内容签名唯一定位四个下拉框");
-
-    // ── 识别前置（行编辑框：四个创建期初始值互不相同）──
-    const QList<QLineEdit *> edits = lineEditsInLayoutOrder(panel);
-    QCOMPARE(edits.size(), 4);
-    QCOMPARE(edits.at(0)->text(), pathBefore);
-    QCOMPARE(edits.at(1)->text(), QString::number(1234.0));
-    QCOMPARE(edits.at(2)->text(), QString::number(5.0));
-    QCOMPARE(edits.at(3)->text(), QString::number(24.0));
-
-    // 创建期读数：下拉框停在各自参数值
-    QCOMPARE(sourceTypeCombo->currentIndex(), 0);
-    QCOMPARE(fileModeCombo->currentIndex(), 1);       // isDirectory=true ⇒ findData(true) 命中"多文件(目录)"
-    QCOMPARE(triggerModeCombo->currentIndex(), 0);
-    QCOMPARE(pixelFormatCombo->currentText(), QStringLiteral("默认"));
-
-    // 造一次"面板已建好、参数随后被改"的常规场景
-    const QString pathAfter = QStringLiteral("E:/vfp_u1/after.png");
-    node->setParam(QStringLiteral("filePath"), pathAfter);
-    node->setParam(QStringLiteral("isDirectory"), false);     // 多文件(目录) → 单文件
-    node->setParam(QStringLiteral("exposureTime"), 4321.0);
-    node->setParam(QStringLiteral("gain"), 7.5);
-    node->setParam(QStringLiteral("frameRate"), 60.0);
-    node->setParam(QStringLiteral("triggerMode"), 1);         // 硬件触发
-    node->setParam(QStringLiteral("pixelFormat"), QStringLiteral("Mono8"));
-
-    const int sourceTypeIndexBefore = sourceTypeCombo->currentIndex();
-    // 契约③探针：程序化刷新不该触发变更信号（触发即经面板 lambda 回写参数、并把输入框标"脏"）。
-    // 文件路径框未修复态会被别的字段串写 ⇒ 本探针自身也红；曝光时间框未修复态没被写过，只作"撤 QSignalBlocker"的探针。
-    QSignalSpy pathChangedSpy(edits.at(0), &QLineEdit::textChanged);
-    QSignalSpy exposureChangedSpy(edits.at(1), &QLineEdit::textChanged);
-    node->updateParamPanel(panel);
-
-    // 契约①：每个字段写回自己的控件
-    QCOMPARE(edits.at(0)->text(), pathAfter);
-    QCOMPARE(edits.at(1)->text(), QString::number(4321.0));
-    QCOMPARE(edits.at(2)->text(), QString::number(7.5));
-    QCOMPARE(edits.at(3)->text(), QString::number(60.0));
-    QCOMPARE(fileModeCombo->currentIndex(), 0);
-    QCOMPARE(triggerModeCombo->currentIndex(), 1);
-    QCOMPARE(pixelFormatCombo->currentText(), QStringLiteral("Mono8"));
-
-    // 契约②：刷新面板不得改动别的参数（无名查找会把后写进来的值串到别的字段上）
-    QCOMPARE(node->getParam(QStringLiteral("sourceType")).toInt(), 0);
-    QCOMPARE(sourceTypeCombo->currentIndex(), sourceTypeIndexBefore);
-    QCOMPARE(node->getParam(QStringLiteral("filePath")).toString(), pathAfter);
-
-    // 契约③：刷新只改控件显示，不触发变更信号（不回流参数表、不标脏）
-    QCOMPARE((int)pathChangedSpy.count(), 0);
-    QCOMPARE((int)exposureChangedSpy.count(), 0);
-
-    delete panel;
-    delete node;
-}
-
-// ── T4 契约②独立成例：刷新面板不得改动参数表 ──
-// T3 里显示断言先中止 ⇒ "参数被写脏"那半句（T3 末尾的 getParam 断言）从未跑到；本例不看任何控件，
-// 只在 updateParamPanel 前后读 getParam ⇒ 未修复态"写错控件→控件 lambda 回写 m_params"直接落在这里。
-void ParamPanelBindingTest::testImageSourceRefreshKeepsParamTable()
-{
-    auto *node = new HalconImageSourceNode();
-    node->setParam(QStringLiteral("sourceType"), 0);
-    node->setParam(QStringLiteral("filePath"), QStringLiteral("E:/vfp_u1/before.png"));
-    node->setParam(QStringLiteral("isDirectory"), true);
-    node->setParam(QStringLiteral("exposureTime"), 1234.0);
-    node->setParam(QStringLiteral("gain"), 5.0);
-    node->setParam(QStringLiteral("frameRate"), 24.0);
-    node->setParam(QStringLiteral("triggerMode"), 0);
-    node->setParam(QStringLiteral("pixelFormat"), QStringLiteral("默认"));
-
-    QWidget *panel = node->createParamPanel();
-    QVERIFY2(panel != nullptr, "createParamPanel 返回空");
-
-    const QString pathAfter = QStringLiteral("E:/vfp_u1/after.png");
-    node->setParam(QStringLiteral("filePath"), pathAfter);
-    node->setParam(QStringLiteral("isDirectory"), false);
-    node->setParam(QStringLiteral("exposureTime"), 4321.0);
-    node->setParam(QStringLiteral("gain"), 7.5);
-    node->setParam(QStringLiteral("frameRate"), 60.0);
-    node->setParam(QStringLiteral("triggerMode"), 1);
-    node->setParam(QStringLiteral("pixelFormat"), QStringLiteral("Mono8"));
-
-    node->updateParamPanel(panel);
-
-    // 刷新只做"参数 → 控件"的单向推送 ⇒ 八个参数逐条等于刷新前那一刻的值
-    QCOMPARE(node->getParam(QStringLiteral("sourceType")).toInt(), 0);
-    QCOMPARE(node->getParam(QStringLiteral("filePath")).toString(), pathAfter);
-    QCOMPARE(node->getParam(QStringLiteral("isDirectory")).toBool(), false);
-    QCOMPARE(node->getParam(QStringLiteral("exposureTime")).toDouble(), 4321.0);
-    QCOMPARE(node->getParam(QStringLiteral("gain")).toDouble(), 7.5);
-    QCOMPARE(node->getParam(QStringLiteral("frameRate")).toDouble(), 60.0);
-    QCOMPARE(node->getParam(QStringLiteral("triggerMode")).toInt(), 1);
-    QCOMPARE(node->getParam(QStringLiteral("pixelFormat")).toString(), QStringLiteral("Mono8"));
 
     delete panel;
     delete node;
@@ -2296,14 +2160,14 @@ void ParamPanelBindingTest::testLoadPathClampsOutOfRangeSpecValues()
 
 void ParamPanelBindingTest::testInvalidSpecValuesFallBackAcrossEntryPoints()
 {
-    class TestCalibrationNode : public CalibrationNode {
+    class TestThresholdNode : public OpencvThresholdNode {
     public:
         using HalconNode::setParamDirect;
     };
-    TestCalibrationNode node;
+    TestThresholdNode node;
     node.init();
 
-    const double defaultFocus = 16.0;
+    const double defaultFocus = 1.0;   // OpencvThresholdNode::gaussSigma 默认值
     ParamSpec unboundedDouble;
     unboundedDouble.name = QStringLiteral("unboundedDouble");
     unboundedDouble.type = ParamType::Double;
@@ -2339,9 +2203,9 @@ void ParamPanelBindingTest::testInvalidSpecValuesFallBackAcrossEntryPoints()
     stringSpec.defaultValue = QStringLiteral("safe");
     node.registerParam(stringSpec);
 
-    node.setParam(QStringLiteral("focus"),
+    node.setParam(QStringLiteral("gaussSigma"),
                   std::numeric_limits<double>::infinity());
-    QCOMPARE(node.getParam(QStringLiteral("focus")).toDouble(), defaultFocus);
+    QCOMPARE(node.getParam(QStringLiteral("gaussSigma")).toDouble(), defaultFocus);
     node.setParam(QStringLiteral("unboundedDouble"),
                    std::numeric_limits<double>::infinity());
     QCOMPARE(node.getParam(QStringLiteral("unboundedDouble")).toDouble(), 3.5);
@@ -2350,19 +2214,19 @@ void ParamPanelBindingTest::testInvalidSpecValuesFallBackAcrossEntryPoints()
     node.setParam(QStringLiteral("declaredBool"), QStringLiteral("not-bool"));
     QVERIFY(!node.getParam(QStringLiteral("declaredBool")).toBool());
 
-    const QJsonObject params{{QStringLiteral("focus"), QStringLiteral("NaN")},
+    const QJsonObject params{{QStringLiteral("gaussSigma"), QStringLiteral("NaN")},
                               {QStringLiteral("declaredBool"), QStringLiteral("not-bool")}};
     node.fromJson(QJsonObject{{QStringLiteral("params"), params}});
-    QCOMPARE(node.getParam(QStringLiteral("focus")).toDouble(), defaultFocus);
+    QCOMPARE(node.getParam(QStringLiteral("gaussSigma")).toDouble(), defaultFocus);
     QVERIFY(!node.getParam(QStringLiteral("declaredBool")).toBool());
 
-    node.setParamDirect(QStringLiteral("focus"),
+    node.setParamDirect(QStringLiteral("gaussSigma"),
                         std::numeric_limits<double>::quiet_NaN());
     node.setParamDirect(QStringLiteral("unboundedDouble"),
                         std::numeric_limits<double>::quiet_NaN());
     node.setParamDirect(QStringLiteral("declaredBool"), QStringLiteral("not-bool"));
     node.normalizeRuntimeParams();
-    QCOMPARE(node.getParam(QStringLiteral("focus")).toDouble(), defaultFocus);
+    QCOMPARE(node.getParam(QStringLiteral("gaussSigma")).toDouble(), defaultFocus);
     QCOMPARE(node.getParam(QStringLiteral("unboundedDouble")).toDouble(), 3.5);
     QVERIFY(!node.getParam(QStringLiteral("declaredBool")).toBool());
 }

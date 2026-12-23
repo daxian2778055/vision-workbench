@@ -89,13 +89,13 @@ void FeatureSearchNode::run(bool /*autoSwitch*/)
     setOutputData(1, QSharedPointer<DataObject>());
     setOutputData(2, QSharedPointer<DataObject>());
 
-    HImage input(m_inputImage);
+    ImageFrame input(m_inputImage);
     if (!input.IsInitialized()) {
         m_params[QStringLiteral("lastError")] =
             QStringLiteral("特征检索：缺少输入图像");
         return;
     }
-    const cv::Mat mat = OpencvUtil::himageToMat(input);
+    const cv::Mat mat = OpencvUtil::imageToMat(input);
     if (mat.empty()) {
         m_params[QStringLiteral("lastError")] = QStringLiteral(
             "特征检索：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -150,7 +150,7 @@ void FeatureSearchNode::run(bool /*autoSwitch*/)
         m_outputImage = m_inputImage;
         if (m_outputImage.IsInitialized()) {
             auto outObj = QSharedPointer<DataObject>::create();
-            outObj->setHImage(m_outputImage);
+            outObj->setImage(m_outputImage);
             setOutputData(0, outObj);
         }
         setParamDirect(QStringLiteral("moduleStatus"), true);
@@ -220,13 +220,13 @@ void FeatureSearchNode::run(bool /*autoSwitch*/)
     // 没命中或画不出来则透传输入图
     m_outputImage = m_inputImage;
     if (!annotated.empty()) {
-        HImage viz = OpencvUtil::matToHimage(annotated);
+        ImageFrame viz = OpencvUtil::matToImage(annotated);
         if (viz.IsInitialized())
             m_outputImage = viz;
     }
     if (m_outputImage.IsInitialized()) {
         auto outObj = QSharedPointer<DataObject>::create();
-        outObj->setHImage(m_outputImage);
+        outObj->setImage(m_outputImage);
         setOutputData(0, outObj);
     }
     // 空库/无命中判红（与"识别不到内容"同口径：读不到就是没测到）

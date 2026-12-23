@@ -1296,17 +1296,17 @@ void UiGuardsTest::nodeExecutionPreviewGuards()
         return begin >= 0 && end > begin ? halconSource.mid(begin, end - begin) : QString();
     };
     const QString inputGetter = functionBody(
-        QStringLiteral("HObject HalconNode::getInputImage() const"),
+        QStringLiteral("ImageFrame HalconNode::getInputImage() const"),
         QStringLiteral("void HalconNode::setInputImage("));
     const QString outputGetter = functionBody(
-        QStringLiteral("HObject HalconNode::getOutputImage() const"),
+        QStringLiteral("ImageFrame HalconNode::getOutputImage() const"),
         QStringLiteral("QVariantMap HalconNode::commonResultFields("));
     QVERIFY2(inputGetter.contains(QStringLiteral("m_executionMutex.tryLock()"))
              && inputGetter.contains(QStringLiteral("getInputData(0)"))
              && outputGetter.contains(QStringLiteral("m_executionMutex.tryLock()"))
              && outputGetter.contains(QStringLiteral("getOutputData(0)")),
              "图像 getter 忙时必须返回同侧端口快照，不能无锁复制成员或等待长推理");
-    // 解锁必须是 RAII 且早于返回成员：手工 unlock 在 HObject 拷贝抛异常时泄漏执行锁。
+    // 解锁必须是 RAII 且早于返回成员：手工 unlock 在 ImageFrame 拷贝抛异常时泄漏执行锁。
     const auto raiiUnlockBeforeReturn = [](const QString &body, const QString &memberReturn) {
         const int guard = body.indexOf(QStringLiteral("qScopeGuard"));
         // 解锁必须发生在 RAII 守卫内：只要求出现 qScopeGuard 会被无关守卫骗过。
@@ -1319,7 +1319,7 @@ void UiGuardsTest::nodeExecutionPreviewGuards()
              "图像 getter 必须在返回成员前登记 RAII 解锁（异常安全）");
     const QString inputSetter = functionBody(
         QStringLiteral("void HalconNode::setInputImage("),
-        QStringLiteral("HObject HalconNode::getOutputImage() const"));
+        QStringLiteral("ImageFrame HalconNode::getOutputImage() const"));
     QVERIFY2(inputSetter.contains(QStringLiteral("QMutexLocker executionLocker(&m_executionMutex);")),
              "setInputImage 必须与执行/读取使用同一把节点递归锁");
 
@@ -1394,7 +1394,8 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     // P10 存储健壮性：写侧单张上限、序号同域、两处 flush 告知
     QVERIFY2(store.contains(QStringLiteral("ownedBytes > kMaxEntryBytes")),
              "写侧单张图像必须与读侧共用上限，超限拒写");
-    QVERIFY2(store.contains(QStringLiteral("m_batchSeq = (m_batchSeq + 1) % 10000")),
+    QVERIFY2(store.contains(QStringLiteral("seq = (seq + 1) % 10000"))
+             && store.contains(QStringLiteral("m_batchSeq = nextSeq")),
              "序号写出取模须与加载钳制 [0,9999] 同域，往返一致");
     QFile mw2(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
     QVERIFY2(mw2.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
@@ -2049,13 +2050,15 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && !feLocalSrc.contains(QStringLiteral("executeNode(node, i == sortedNodes.size() - 1)")),
              "imageReady 的 isLastNode 必须取本轮实际最后执行的节点，而非拓扑下标");
     const QString hwSrc = readSrc("src/HalconWindow.cpp");
-    QVERIFY2(hwSrc.contains(QStringLiteral("const int srcStride = widthByte.I();"))
-             && hwSrc.contains(QStringLiteral("uchar *out = qImage.scanLine(y);")),
-             "RGB 转换必须按 HALCON 行距取源行、按 Qt 行距写目标行");
+    // ADR-20261223：显示层不再读取 HALCON 像素指针/行距，统一走 ImageFrame→QImage 助手。
+    QVERIFY2(hwSrc.contains(QStringLiteral("OpencvUtil::imageToQImage(image)"))
+             && !hwSrc.contains(QStringLiteral("GetImagePointer"))
+             && !hwSrc.contains(QStringLiteral("halconcpp")),
+             "图像显示必须走 ImageFrame→QImage 统一路径且不依赖 HALCON 像素访问");
     const int budgetIdx = feLocalSrc.indexOf(QStringLiteral("void FlowExecutor::releaseRoundOutputsOverBudget()"));
-    QVERIFY2(budgetIdx >= 0 && feLocalSrc.mid(budgetIdx, 1800).contains(QStringLiteral("obj->getHImage()"))
-             && !feLocalSrc.mid(budgetIdx, 1800).contains(QStringLiteral("v.canConvert<HImage>()")),
-             "图像预算统计必须走 getHImage()，不能走永远为空的 getData()/QVariant");
+    QVERIFY2(budgetIdx >= 0 && feLocalSrc.mid(budgetIdx, 1800).contains(QStringLiteral("obj->getImage()"))
+             && !feLocalSrc.mid(budgetIdx, 1800).contains(QStringLiteral("v.canConvert<ImageFrame>()")),
+             "图像预算统计必须走 getImage()，不能走永远为空的 getData()/QVariant");
     // ㊲ 相机域 M：句柄锁串行化所有 SDK 调用 + 方案改绑失效旧句柄
     const QString gcmSrc = readSrc("src/GlobalCameraManager.cpp");
     QVERIFY2(gcmSrc.count(QStringLiteral("sdkMutexFor(")) >= 7,
