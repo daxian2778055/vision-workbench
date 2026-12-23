@@ -604,12 +604,23 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
     static const SectionArray arraySections[] = {
         {"globalVariables", "variables", true},
         {"communication", "devices", true},
-        {"communication", "receiveEvents", false},
-        {"communication", "sendEvents", false},
-        {"globalTriggers", "triggers", false},
-        {"heartbeat", "heartbeats", false},
+        {"communication", "receiveEvents", true},
+        {"communication", "sendEvents", true},
+        {"globalTriggers", "triggers", true},
+        {"heartbeat", "heartbeats", true},
         {"cameras", "cameras", true},
     };
+    // 已声明的通信设备名：供事件/心跳跨引用校验（设备段本身在下面逐条验）。
+    QSet<QString> declaredDeviceNames;
+    if (root.contains(QStringLiteral("communication"))) {
+        for (const QJsonValue &v :
+             root.value(QStringLiteral("communication")).toObject()
+                 .value(QStringLiteral("devices")).toArray()) {
+            const QString name = v.toObject().value(QStringLiteral("name")).toString();
+            if (!name.isEmpty())
+                declaredDeviceNames.insert(name);
+        }
+    }
     for (const SectionArray &entry : arraySections) {
         const QString section = QString::fromLatin1(entry.section);
         if (!root.contains(section))
@@ -713,7 +724,7 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                 seenNames.insert(camName);
             }
             // 通信设备条目：config 类型错误会让 addDevice 拿到空配置并静默丢参数。
-            if (section == QStringLiteral("communication")) {
+            if (section == QStringLiteral("communication") && arrayKey == QStringLiteral("devices")) {
                 const QJsonObject devObj = array.at(i).toObject();
                 if (devObj.value(QStringLiteral("name")).toString().isEmpty()
                     || devObj.value(QStringLiteral("type")).toString().isEmpty()
@@ -736,6 +747,71 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                                 .arg(it.key()));
                         return false;
                     }
+                }
+            }
+            // 收发事件条目：非对象/空 id 会变成空名事件占住映射键；
+            // 指向未声明设备的事件永远收不到/发不出数据。
+            if (section == QStringLiteral("communication")
+                && (arrayKey == QStringLiteral("receiveEvents")
+                    || arrayKey == QStringLiteral("sendEvents"))) {
+                const QJsonObject evObj = array.at(i).toObject();
+                if (evObj.value(QStringLiteral("id")).toString().isEmpty()) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的 %2 第 %3 个事件缺少 id，已拒绝应用并回滚")
+                            .arg(section, arrayKey)
+                            .arg(i));
+                    return false;
+                }
+                const QString evDevice = evObj.value(QStringLiteral("deviceName")).toString();
+                if (evDevice.isEmpty() || !declaredDeviceNames.contains(evDevice)) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的 %2 第 %3 个事件引用了未声明设备 %4，已拒绝应用并回滚")
+                            .arg(section, arrayKey)
+                            .arg(i)
+                            .arg(evDevice));
+                    return false;
+                }
+                // 事件类型枚举：坏值会被 fromJson 静默当成另一个具体类型。
+                const int evType = evObj.value(QStringLiteral("type")).toInt(-1);
+                if (!evObj.value(QStringLiteral("type")).isDouble() || evType < 0 || evType > 1) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的 %2 第 %3 个事件 type 越界，已拒绝应用并回滚")
+                            .arg(section, arrayKey)
+                            .arg(i));
+                    return false;
+                }
+            }
+            // 触发条目：只校验对象与 type 数值；空字符串触发源由 GlobalTriggerManager
+            // 按既有 U-154 闸带留痕拒装（不要在这里提前抢掉那条路径）。
+            if (section == QStringLiteral("globalTriggers")) {
+                const QJsonObject trgObj = array.at(i).toObject();
+                // TriggerType 只有 STRING_TRIGGER(0)/EVENT_TRIGGER(1)：越界值会被静默归入事件触发。
+                const QJsonValue typeValue = trgObj.value(QStringLiteral("type"));
+                if (!typeValue.isDouble() || typeValue.toInt() < 0 || typeValue.toInt() > 1) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个触发缺少数值 type 或越界，已拒绝应用并回滚")
+                            .arg(section)
+                            .arg(i));
+                    return false;
+                }
+            }
+            // 心跳条目：空 deviceName 会建出空名条目，字段类型错误会被静默读成默认值。
+            if (section == QStringLiteral("heartbeat")) {
+                const QJsonObject hbObj = array.at(i).toObject();
+                const bool intervalTyped =
+                    !hbObj.contains(QStringLiteral("intervalMs"))
+                    || hbObj.value(QStringLiteral("intervalMs")).isDouble();
+                const bool activeTyped =
+                    !hbObj.contains(QStringLiteral("active"))
+                    || hbObj.value(QStringLiteral("active")).isBool();
+                if (hbObj.value(QStringLiteral("deviceName")).toString().isEmpty()
+                    || !declaredDeviceNames.contains(hbObj.value(QStringLiteral("deviceName")).toString())
+                    || !intervalTyped || !activeTyped) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：全局配置段 %1 的第 %2 个心跳 deviceName 为空或字段类型错误，已拒绝应用并回滚")
+                            .arg(section)
+                            .arg(i));
+                    return false;
                 }
             }
         }

@@ -19,6 +19,88 @@
 #include <QJsonArray>
 #include <QDataStream>
 #include <QMutexLocker>
+#include <cmath>
+#include <limits>
+
+namespace {
+
+enum class CfgKind { Str, Int, Bool };
+struct CfgField
+{
+    const char *key;
+    CfgKind kind;
+};
+
+/// 设备配置的键→JSON 类型表：与 createDeviceNode 的读取方式（toString/toInt/toBool）
+/// 一一对应。只校验“已知键若存在则类型正确”，未知键放行（允许其它模块扩展）。
+/// 返回空串表示通过。
+QString validateDeviceConfig(const QString &type, const QJsonObject &config)
+{
+    QVector<CfgField> fields;
+    if (type == QStringLiteral("Serial") || type == QStringLiteral("串口")) {
+        fields = {{"portName", CfgKind::Str},      {"baudRate", CfgKind::Int},
+                  {"dataBits", CfgKind::Int},     {"stopBits", CfgKind::Int},
+                  {"parity", CfgKind::Str},       {"autoReconnect", CfgKind::Bool},
+                  {"reconnectInterval", CfgKind::Int}, {"frameTimeoutMs", CfgKind::Int},
+                  {"frameTerminator", CfgKind::Str}};
+    } else if (type == QStringLiteral("TCP")) {
+        fields = {{"serverIp", CfgKind::Str},      {"port", CfgKind::Int},
+                  {"mode", CfgKind::Str},         {"bindAddress", CfgKind::Str},
+                  {"autoReconnect", CfgKind::Bool}, {"reconnectInterval", CfgKind::Int},
+                  {"frameTimeoutMs", CfgKind::Int}, {"frameTerminator", CfgKind::Str}};
+    } else if (type == QStringLiteral("UDP")) {
+        fields = {{"localPort", CfgKind::Int},     {"remoteIp", CfgKind::Str},
+                  {"remotePort", CfgKind::Int},   {"bindAddress", CfgKind::Str},
+                  {"frameTimeoutMs", CfgKind::Int}, {"frameTerminator", CfgKind::Str}};
+    } else if (type == QStringLiteral("Modbus")) {
+        fields = {{"role", CfgKind::Str},          {"connectionType", CfgKind::Str},
+                  {"portName", CfgKind::Str},     {"baudRate", CfgKind::Int},
+                  {"dataBits", CfgKind::Int},     {"stopBits", CfgKind::Int},
+                  {"parity", CfgKind::Str},       {"host", CfgKind::Str},
+                  {"port", CfgKind::Int},         {"slaveAddress", CfgKind::Int},
+                  {"bindAddress", CfgKind::Str},  {"autoReconnect", CfgKind::Bool},
+                  {"reconnectInterval", CfgKind::Int}, {"pollInterval", CfgKind::Int},
+                  {"writeVerify", CfgKind::Bool}};
+    } else if (type == QStringLiteral("PLC")) {
+        fields = {{"plcBrand", CfgKind::Str},      {"host", CfgKind::Str},
+                  {"port", CfgKind::Int},         {"slaveAddress", CfgKind::Int},
+                  {"autoReconnect", CfgKind::Bool}, {"reconnectInterval", CfgKind::Int},
+                  {"pollInterval", CfgKind::Int}, {"writeVerify", CfgKind::Bool}};
+    } else if (type.compare(QStringLiteral("FINS TCP"), Qt::CaseInsensitive) == 0) {
+        fields = {{"targetIp", CfgKind::Str},      {"targetPort", CfgKind::Int},
+                  {"pollInterval", CfgKind::Int}, {"timeoutMs", CfgKind::Int},
+                  {"autoReconnect", CfgKind::Bool}, {"reconnectInterval", CfgKind::Int},
+                  {"localNode", CfgKind::Int},    {"remoteNode", CfgKind::Int}};
+    } else {
+        return QString();   // 未知类型由 createDeviceNode 判失败并留痕
+    }
+
+    const auto integerValue = [](const QJsonValue &v) {
+        if (!v.isDouble())
+            return false;
+        const double d = v.toDouble();
+        return std::isfinite(d) && d == std::floor(d)
+               && d >= double(std::numeric_limits<int>::min())
+               && d <= double(std::numeric_limits<int>::max());
+    };
+    for (const CfgField &field : fields) {
+        const QString key = QString::fromLatin1(field.key);
+        if (!config.contains(key))
+            continue;
+        const QJsonValue value = config.value(key);
+        bool ok = false;
+        switch (field.kind) {
+        case CfgKind::Str:  ok = value.isString(); break;
+        case CfgKind::Bool: ok = value.isBool(); break;
+        case CfgKind::Int:  ok = integerValue(value); break;
+        }
+        if (!ok)
+            return QStringLiteral("配置项 %1 类型不符").arg(key);
+    }
+    return QString();
+}
+
+}   // namespace
 
 CommunicationManager *CommunicationManager::instance()
 {
@@ -79,6 +161,10 @@ bool CommunicationManager::hasDevice(const QString &name) const
 
 bool CommunicationManager::addDevice(const QString &name, const QString &type, const QJsonObject &config)
 {
+    if (const QString why = validateDeviceConfig(type, config); !why.isEmpty()) {
+        VFP_DEBUG << "Communication device config rejected:" << name << type << why;
+        return false;
+    }
     {
         QMutexLocker locker(&m_mutex);
         if (m_deviceInfos.contains(name)) {

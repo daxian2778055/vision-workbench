@@ -1235,6 +1235,64 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
                          {QStringLiteral("receiveEvents"), QJsonArray{}},
                          {QStringLiteral("sendEvents"), QJsonArray{}}}});
     }
+    {
+        // 接收事件缺 id：会以空名键进事件表
+        QJsonObject recvEntry;
+        recvEntry[QStringLiteral("deviceName")] = QStringLiteral("d");
+        QJsonObject commWithBadRecv;
+        commWithBadRecv[QStringLiteral("devices")] = QJsonArray{};
+        commWithBadRecv[QStringLiteral("receiveEvents")] = QJsonArray{recvEntry};
+        commWithBadRecv[QStringLiteral("sendEvents")] = QJsonArray{};
+        badInnerSections.append({QStringLiteral("communication"), commWithBadRecv});
+
+        // 心跳条目为空对象：会建出空 deviceName 条目
+        QJsonObject heartbeatSection;
+        heartbeatSection[QStringLiteral("heartbeats")] = QJsonArray{QJsonObject{}};
+        badInnerSections.append({QStringLiteral("heartbeat"), heartbeatSection});
+
+        // 触发条目不是对象：会被自动编号成幽灵触发
+        QJsonObject triggerSection;
+        triggerSection[QStringLiteral("triggers")] = QJsonArray{42};
+        badInnerSections.append({QStringLiteral("globalTriggers"), triggerSection});
+
+        // 触发 type 越界：会被静默归入事件触发
+        QJsonObject triggerBadType;
+        triggerBadType[QStringLiteral("triggers")] =
+            QJsonArray{QJsonObject{{QStringLiteral("type"), 9}}};
+        badInnerSections.append({QStringLiteral("globalTriggers"), triggerBadType});
+
+        // 接收事件 type 越界（设备已声明，确保走到 type 判据）
+        QJsonObject badEvent;
+        badEvent[QStringLiteral("id")] = QStringLiteral("e1");
+        badEvent[QStringLiteral("deviceName")] = QStringLiteral("d");
+        badEvent[QStringLiteral("type")] = 9;
+        QJsonObject commBadEvent;
+        commBadEvent[QStringLiteral("devices")] =
+            QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("d")},
+                                   {QStringLiteral("type"), QStringLiteral("TCP")},
+                                   {QStringLiteral("config"),
+                                    QJsonObject{{QStringLiteral("serverIp"), QStringLiteral("127.0.0.1")},
+                                                {QStringLiteral("port"), 0}}}}};
+        commBadEvent[QStringLiteral("receiveEvents")] = QJsonArray{badEvent};
+        commBadEvent[QStringLiteral("sendEvents")] = QJsonArray{};
+        badInnerSections.append({QStringLiteral("communication"), commBadEvent});
+
+        // 心跳/接收事件指向未声明设备：永远发不出去/收不到
+        QJsonObject hbGhost;
+        hbGhost[QStringLiteral("deviceName")] = QStringLiteral("ghost");
+        QJsonObject heartbeatGhost;
+        heartbeatGhost[QStringLiteral("heartbeats")] = QJsonArray{hbGhost};
+        badInnerSections.append({QStringLiteral("heartbeat"), heartbeatGhost});
+
+        QJsonObject recvGhost;
+        recvGhost[QStringLiteral("id")] = QStringLiteral("e1");
+        recvGhost[QStringLiteral("deviceName")] = QStringLiteral("ghost");
+        QJsonObject commGhost;
+        commGhost[QStringLiteral("devices")] = QJsonArray{};
+        commGhost[QStringLiteral("receiveEvents")] = QJsonArray{recvGhost};
+        commGhost[QStringLiteral("sendEvents")] = QJsonArray{};
+        badInnerSections.append({QStringLiteral("communication"), commGhost});
+    }
     QStringList innerProblems;
     for (const auto &item : badInnerSections) {
         const QJsonObject root{

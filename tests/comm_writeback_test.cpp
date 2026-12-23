@@ -158,6 +158,7 @@ private slots:
     void testGlobalConfigSavesRefusedByGateAndRole();
     void testCommDialogGtdRefusedByGateAndRole();
     void testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss();
+    void addDeviceRejectsWrongConfigTypes();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRecipeStorageWriteFailureIsReportedAndRollsBack();
@@ -7884,6 +7885,30 @@ void CommWritebackTest::readPollingRejectsInvalidRegisterConfig()
         QCOMPARE(node.registers().first().hasLastValue, false);
         node.closeConnection();
     }
+}
+
+// OP-081：设备 config 的已知键必须与 createDeviceNode 的读取类型一致
+// （port 传字符串会被 toInt() 静默读成 0）。
+void CommWritebackTest::addDeviceRejectsWrongConfigTypes()
+{
+    auto *comm = CommunicationManager::instance();
+    const QString name = QStringLiteral("OP176_BAD_CFG");
+    comm->removeDevice(name, true);
+    const auto cleanup = qScopeGuard([comm, name] { comm->removeDevice(name, true); });
+
+    QVERIFY2(!comm->addDevice(name, QStringLiteral("TCP"),
+                              QJsonObject{{QStringLiteral("port"), QStringLiteral("1234")}}),
+             "port 为字符串仍被接受");
+    QVERIFY2(!comm->hasDevice(name), "被拒绝的设备不得登记");
+    QVERIFY2(!comm->addDevice(name, QStringLiteral("TCP"),
+                              QJsonObject{{QStringLiteral("port"), 1.5}}),
+             "非整数端口仍被接受");
+    QVERIFY2(!comm->hasDevice(name), "被拒绝的设备不得登记");
+
+    const QJsonObject good{{QStringLiteral("serverIp"), QStringLiteral("127.0.0.1")},
+                           {QStringLiteral("port"), 0}};
+    QVERIFY2(comm->addDevice(name, QStringLiteral("TCP"), good), "合法配置应接受");
+    QVERIFY(comm->hasDevice(name));
 }
 
 QTEST_MAIN(CommWritebackTest)

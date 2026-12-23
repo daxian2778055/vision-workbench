@@ -4070,7 +4070,13 @@ void ReliabilityRegressionTest::bytePackLoadNoteAndMigration()
     scenes.append(QJsonObject{{QStringLiteral("name"), QStringLiteral("OP010Load")}});
     root[QStringLiteral("scenes")] = scenes;
     QJsonObject comm;
-    comm[QStringLiteral("devices")] = QJsonArray{};   // 夹具自洽：非兼容旧格式
+    // 夹具自洽：事件引用的设备必须在 devices 里声明（载入层做跨引用校验）。
+    comm[QStringLiteral("devices")] = QJsonArray{
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("unused")},
+                    {QStringLiteral("type"), QStringLiteral("TCP")},
+                    {QStringLiteral("config"),
+                     QJsonObject{{QStringLiteral("serverIp"), QStringLiteral("127.0.0.1")},
+                                 {QStringLiteral("port"), 0}}}}};
     comm[QStringLiteral("receiveEvents")] = QJsonArray{};
     comm[QStringLiteral("sendEvents")] = QJsonArray{bad.toJson()};
     root[QStringLiteral("communication")] = comm;
