@@ -1481,8 +1481,8 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && x2src("src/OpencvCaliperNode.cpp").contains(QStringLiteral("卡尺：输入图像无法转换为 OpenCV 矩阵"))
              && x2src("src/OpencvEdgeNode.cpp").contains(QStringLiteral("边缘检测：输入图像无法转换为 OpenCV 矩阵")),
              "卡尺信号太短/转换失败与边缘图转换失败必须判红并写原因，不能静默 0 结果");
-    QVERIFY2(x2src("src/OpencvFitCircleNode.cpp").contains(QStringLiteral("移除该点后最小外接圆半径缩小量超过该值视为离群点")),
-             "圆拟合剔除距离的帮助文本须与实际『半径缩小量』判据同口径");
+    QVERIFY2(x2src("src/OpencvFitCircleNode.cpp").contains(QStringLiteral("到拟合圆周的距离超过该值视为圆外离群点（px；圆内点保留）")),
+             "圆拟合剔除距离的帮助文本须与实际『三点定圆一致性选点、只剔圆周外侧点』判据同口径");
     // Y1：图像运算第二输入槽、中值滤波 8 位门闸
     QVERIFY2(x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("addInputSlot(QStringLiteral(\"图像2\"), PortDataType::Image)"))
              && x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("除数图像含 0 像素")),

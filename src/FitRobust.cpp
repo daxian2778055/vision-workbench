@@ -98,23 +98,23 @@ bool robustInitialLine(const QVector<QPointF> &points, double l2vx, double l2vy,
     std::sort(samples.begin(), samples.end(),
               [](const Sample &a, const Sample &b) { return a.primary < b.primary; });
 
+    // 每半取"中位点"（偶数个时取中间两点的均值），方向 = 右中位点 − 左中位点。
+    // 旧实现分别对 primary / secondary 取中位数：半区为偶数个点时两个中位数来自
+    // 不同的点（x 升序与 y 降序的中位下标不同），方向被拧偏约 0.5°——完美共线点集上
+    // 两端点会被挤出 1 px 剔除带（剩 43/45，EXEC-183 D2 遗留，EXEC-187 修）。
+    auto medianSample = [&samples](int lo, int hi) -> Sample {
+        const int n = hi - lo;
+        if (n % 2 == 1)
+            return samples.at(lo + n / 2);
+        const Sample &a = samples.at(lo + n / 2 - 1);
+        const Sample &b = samples.at(lo + n / 2);
+        return Sample{0.5 * (a.primary + b.primary), 0.5 * (a.secondary + b.secondary)};
+    };
     const int mid = samples.size() / 2;
-    QVector<double> leftPrimary, leftSecondary, rightPrimary, rightSecondary;
-    leftPrimary.reserve(mid);
-    leftSecondary.reserve(mid);
-    rightPrimary.reserve(samples.size() - mid);
-    rightSecondary.reserve(samples.size() - mid);
-    for (int i = 0; i < samples.size(); ++i) {
-        if (i < mid) {
-            leftPrimary.append(samples.at(i).primary);
-            leftSecondary.append(samples.at(i).secondary);
-        } else {
-            rightPrimary.append(samples.at(i).primary);
-            rightSecondary.append(samples.at(i).secondary);
-        }
-    }
-    const double dp = medianOf(rightPrimary) - medianOf(leftPrimary);
-    const double ds = medianOf(rightSecondary) - medianOf(leftSecondary);
+    const Sample leftMed = medianSample(0, mid);
+    const Sample rightMed = medianSample(mid, samples.size());
+    const double dp = rightMed.primary - leftMed.primary;
+    const double ds = rightMed.secondary - leftMed.secondary;
     if (std::hypot(dp, ds) < 1e-9)
         return false;
 
@@ -128,16 +128,22 @@ bool robustInitialLine(const QVector<QPointF> &points, double l2vx, double l2vy,
     *vx = dx / norm;
     *vy = dy / norm;
 
-    // 过点取分量中位数（比均值更抗离群）
-    QVector<double> xs, ys;
-    xs.reserve(points.size());
-    ys.reserve(points.size());
+    // 锚点：沿法线/方向各取投影中位数，再合成点。旧实现直接拿"x 中位数、y 中位数"当锚点，
+    // 两个分量各自的中位数一般不落在线上，方向一偏整条线就平移——实测干净数据上
+    // 偏移 0.166 px、还会把两端点挤出 1 px 剔除带（执行清单 EXEC-183 D2）。
+    const double nx = -*vy;
+    const double ny = *vx;
+    QVector<double> normalProj, dirProj;
+    normalProj.reserve(points.size());
+    dirProj.reserve(points.size());
     for (const QPointF &p : points) {
-        xs.append(p.x());
-        ys.append(p.y());
+        normalProj.append(p.x() * nx + p.y() * ny);
+        dirProj.append(p.x() * *vx + p.y() * *vy);
     }
-    *x0 = medianOf(xs);
-    *y0 = medianOf(ys);
+    const double d0 = medianOf(normalProj);
+    const double t0 = medianOf(dirProj);
+    *x0 = d0 * nx + t0 * *vx;
+    *y0 = d0 * ny + t0 * *vy;
     return true;
 }
 

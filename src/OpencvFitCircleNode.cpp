@@ -8,6 +8,7 @@
 #include <QWidget>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -28,20 +29,84 @@ struct CircleChoice
     int rejectedPoints = 0;
     /// 与**本组输入点**一一对应的匹配掩码（未剔除的点为 true）
     QVector<bool> usedMask;
+    /// 不可拟合的原因（选点找不到一致圆时给出，供 chooseCircle 上报）
+    QString failureReason;
 };
+
+/// 代数最小二乘圆（Kasa）：只用于判断"被剔的圆外点是否自身成圆"。
+/// 返回 false 表示退化（点数不足 / 共线 / 拟合半径远大于点集尺度——直线不是圆）。
+bool fitCircleLeastSquares(const std::vector<cv::Point2f> &pts,
+                           double *rms, double *radiusOut = nullptr)
+{
+    if (pts.size() < 3)
+        return false;
+    double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sxz = 0, syz = 0, sz = 0;
+    for (const cv::Point2f &p : pts) {
+        const double x = p.x, y = p.y;
+        const double z = x * x + y * y;
+        sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
+        sxz += x * z; syz += y * z; sz += z;
+    }
+    const double n = double(pts.size());
+    const double m[3][3] = {{sxx, sxy, sx}, {sxy, syy, sy}, {sx, sy, n}};
+    const double v[3] = {sxz, syz, sz};
+    auto det3 = [](const double a[3][3]) {
+        return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+             - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+             + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    };
+    const double d = det3(m);
+    const double scale = std::max({sxx, syy, n, 1.0});
+    if (std::fabs(d) < 1e-12 * scale * scale * scale)
+        return false;   // 共线/近共线：定不出圆
+    double mx[3][3], my[3][3], mc[3][3];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            mx[r][c] = (c == 0) ? v[r] : m[r][c];
+            my[r][c] = (c == 1) ? v[r] : m[r][c];
+            mc[r][c] = (c == 2) ? v[r] : m[r][c];
+        }
+    }
+    const double A = det3(mx) / d;
+    const double B = det3(my) / d;
+    const double C = det3(mc) / d;
+    const double ux = A * 0.5, uy = B * 0.5;
+    const double r2 = C + ux * ux + uy * uy;
+    if (!(r2 > 0.0) || !std::isfinite(ux) || !std::isfinite(uy))
+        return false;
+    const double rr = std::sqrt(r2);
+    // 直线不是圆：拟合半径远大于点集自身尺度时判退化（共线/近共线的 Kasa 解半径会爆大）。
+    double spread = 0.0;
+    for (const cv::Point2f &p : pts)
+        spread = std::max(spread, std::hypot(double(p.x) - ux, double(p.y) - uy));
+    if (!(spread > 0.0) || rr > 4.0 * spread)
+        return false;
+    double sum = 0.0;
+    for (const cv::Point2f &p : pts) {
+        const double e = std::hypot(double(p.x) - ux, double(p.y) - uy) - rr;
+        sum += e * e;
+    }
+    *rms = std::sqrt(sum / n);
+    if (radiusOut)
+        *radiusOut = rr;
+    return true;
+}
 
 /// 用一组点拟合最小外接圆（口径见 §15.5：圆保持 minEnclosingCircle，不换最小二乘）。
 ///
-/// 2026-11-12 修三处与口径无关的真缺陷：
-/// ① 剔除基准：外接圆语义下所有点都在圆内/圆上，旧的 |r_p - radius| 对圆内合法
-///    采样点系统性偏大，剔除会优先删掉圆内点而不是真正撑大半径的远点。改为
-///    「移除该点后外接圆半径缩小多少」的留一法判据。
-/// ② 剔除下限：旧代码写死 usable.size()-3，完全绕过 minPoints 约束，能剔到
-///    剩 3 点（任意 3 点定一个圆、残差恒 0）报出「完美拟合」的假成功。
-/// ③ 残差统计：旧代码只统计保留点，剔得越多残差越小，fitResidual 变成可以
-///    自己刷出来的假读数；改为覆盖剔除前的全部有效输入点。
+/// 剔除基准（2026-12-24 修 D1）：远端离群点会把最小外接圆整体撑大，旧的"移除该点后
+/// 外接圆半径缩小多少"留一法无法区分内点与离群点（实测 3 个远端点只剔 1 个、圆心偏
+/// 15 px 仍报成功）。现改为**三点定圆 + 圆周内点计数**的一致性选点：圆周内点须严格
+/// 过半且不少于 minPoints，否则显式失败；只剔除圆周**外侧**超过 rejectDistance 的点；
+/// 被剔的圆外点自身成圆时判为多轮廓并显式失败（不替用户选内圈）；
+/// 圆内点不影响最小外接圆、按口径保留；需剔点数超过「剔除点数」上限也显式失败。
+/// 执行清单 EXEC-183 D1 / EXEC-184 / EXEC-185。
 ///
-/// 默认 0/0 = 不剔除，数值与旧版一致。
+/// 保留的既有口径：
+/// ② 剔除下限：剔除后仍必须满足 minPoints（不能剔到剩 3 点报「完美拟合」假成功）。
+/// ③ 残差统计：覆盖剔除前的全部有效输入点，不允许靠剔点刷小 fitResidual。
+///
+/// 默认 0/0 = 不剔除。
 CircleChoice fitCircleGroup(const QVector<QPointF> &points, int needPoints,
                             int rejectPoints, double rejectDistance)
 {
@@ -69,62 +134,136 @@ CircleChoice fitCircleGroup(const QVector<QPointF> &points, int needPoints,
     const size_t minKept = static_cast<size_t>(needPoints);
 
     if (rejectPoints > 0 && rejectDistance > 0.0 && usable.size() > minKept) {
-        cv::Point2f initialCenter;
-        float initialRadius = 0.0f;
-        cv::minEnclosingCircle(usable, initialCenter, initialRadius);
-        if (initialRadius > 0.0f) {
-            // 只有最外侧的点可能撑大外接圆：先按到圆心距离降序取有限候选，
-            // 再逐个做留一拟合，避免 O(n^2) 全扫（①）。
-            std::vector<size_t> order(usable.size());
-            std::iota(order.begin(), order.end(), size_t(0));
-            const size_t candidateCap = std::min<size_t>(
-                usable.size(), std::max<size_t>(size_t(rejectPoints) * 3, 8));
-            std::partial_sort(order.begin(), order.begin() + candidateCap, order.end(),
-                [&](size_t a, size_t b) {
-                    return std::hypot(usable[a].x - initialCenter.x,
-                                      usable[a].y - initialCenter.y)
-                         > std::hypot(usable[b].x - initialCenter.x,
-                                      usable[b].y - initialCenter.y);
-                });
+        // 一致性选点（三点定圆 + 圆周内点计数）：远端离群点会把最小外接圆整体撑大，
+        // 旧实现按"移除某点后外接圆缩小多少"找离群点——内点与离群点都能让圆缩小，
+        // 实测 3 个远端点只剔掉 1 个、圆心偏 15 px（执行清单 EXEC-183 D1）。
+        // 采样用固定种子的线性同余：同一输入必得同一结果，门禁可复现。
+        std::uint32_t lcg = 20261224u;
+        auto nextIndex = [&lcg](std::size_t mod) {
+            lcg = lcg * 1664525u + 1013904223u;
+            return static_cast<std::size_t>(lcg % static_cast<std::uint32_t>(mod));
+        };
+        // 三点共线判据用相对面积阈值：绝对阈值在归一化/亚毫米小坐标下会全判共线，
+        // 在 1e6 量级大坐标下又会放过不稳定的近共线假设。
+        double coordScale = 1.0;
+        for (const cv::Point2f &p : usable)
+            coordScale = std::max(coordScale, std::max(std::fabs(double(p.x)), std::fabs(double(p.y))));
+        const double collinearEps = 1e-14 * coordScale * coordScale;
 
-            std::vector<std::pair<double, size_t>> outliers;
-            for (size_t c = 0; c < candidateCap; ++c) {
-                const size_t k = order[c];
-                std::vector<cv::Point2f> without;
-                without.reserve(usable.size() - 1);
-                for (size_t j = 0; j < usable.size(); ++j)
-                    if (j != k) without.push_back(usable[j]);
-                if (without.size() < 3) break;
-                cv::Point2f c2;
-                float r2 = 0.0f;
-                cv::minEnclosingCircle(without, c2, r2);
-                const double shrink = double(initialRadius) - double(r2);
-                if (shrink > rejectDistance)
-                    outliers.emplace_back(shrink, k);
-            }
-            if (!outliers.empty()) {
-                std::sort(outliers.begin(), outliers.end(),
-                          [](const auto &a, const auto &b) { return a.first > b.first; });
-                const size_t maxRemove = std::min({size_t(rejectPoints), outliers.size(),
-                                                   usable.size() - minKept});
-                std::vector<bool> removed(usable.size(), false);
-                for (size_t k = 0; k < maxRemove; ++k)
-                    removed[outliers[k].second] = true;
-                std::vector<cv::Point2f> kept;
-                QVector<int> keptIndex;
-                kept.reserve(usable.size() - maxRemove);
-                keptIndex.reserve(static_cast<int>(usable.size() - maxRemove));
-                for (size_t k = 0; k < usable.size(); ++k) {
-                    if (!removed[k]) {
-                        kept.push_back(usable[k]);
-                        keptIndex.append(usableIndex.at(static_cast<int>(k)));
-                    }
+        constexpr int kIterations = 256;
+        cv::Point2f bestCenter;
+        double bestRadius = 0.0;
+        std::size_t bestInliers = 0;
+        double bestRms = 1e18;
+        for (int it = 0; it < kIterations; ++it) {
+            const std::size_t i1 = nextIndex(usable.size());
+            const std::size_t i2 = nextIndex(usable.size());
+            const std::size_t i3 = nextIndex(usable.size());
+            if (i1 == i2 || i2 == i3 || i1 == i3)
+                continue;
+            const cv::Point2f &pa = usable[i1];
+            const cv::Point2f &pb = usable[i2];
+            const cv::Point2f &pc = usable[i3];
+            const double ax = pa.x, ay = pa.y;
+            const double bx = pb.x, by = pb.y;
+            const double cx = pc.x, cy = pc.y;
+            const double d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+            if (std::fabs(d) <= collinearEps)
+                continue;   // 三点共线/近共线定不出稳定圆
+            const double a2 = ax * ax + ay * ay;
+            const double b2 = bx * bx + by * by;
+            const double c2 = cx * cx + cy * cy;
+            const double ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+            const double uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+            if (!std::isfinite(ux) || !std::isfinite(uy))
+                continue;
+            const double r = std::hypot(ax - ux, ay - uy);
+            if (!(r > 0.0) || !std::isfinite(r))
+                continue;
+
+            std::size_t inliers = 0;
+            double squares = 0.0;
+            for (std::size_t k = 0; k < usable.size(); ++k) {
+                const double dist = std::hypot(double(usable[k].x) - ux,
+                                               double(usable[k].y) - uy) - r;
+                // 圆周两侧容差都算内点：内圈点不能靠"更小的圆"压倒真正的外接轮廓。
+                if (std::fabs(dist) <= rejectDistance) {
+                    ++inliers;
+                    squares += dist * dist;
                 }
-                usable.swap(kept);
-                usableIndex = keptIndex;
-                choice.rejectedPoints = static_cast<int>(maxRemove);
+            }
+            if (inliers < bestInliers)
+                continue;
+            const double rms = inliers ? std::sqrt(squares / double(inliers)) : 1e18;
+            if (inliers == bestInliers && rms >= bestRms)
+                continue;
+            bestInliers = inliers;
+            bestRms = rms;
+            bestCenter = cv::Point2f(static_cast<float>(ux), static_cast<float>(uy));
+            bestRadius = r;
+        }
+
+        // 内点必须**严格过半**且不少于 minPoints：恰好一半时不能替用户拍板选哪一半。
+        // 与其报一个被离群点撑大的圆，不如明确失败（本项目禁止静默错结果）。
+        if (bestInliers < minKept || bestInliers * 2 <= usable.size()) {
+            choice.failureReason =
+                QStringLiteral("圆拟合失败：过半的点不在同一个圆上（内点 %1 / %2，容差 %3 px）")
+                    .arg(static_cast<int>(bestInliers))
+                    .arg(static_cast<int>(usable.size()))
+                    .arg(rejectDistance);
+            return choice;
+        }
+
+        // 只剔除圆周**外侧**超过容差的点：圆内点不影响最小外接圆，按旧口径保留
+        // （既有用例 testCircleRejectionKeepsInnerPointsAndHonestResidual 依赖这一点）。
+        std::vector<cv::Point2f> kept;
+        QVector<int> keptIndex;
+        kept.reserve(usable.size());
+        keptIndex.reserve(static_cast<int>(usable.size()));
+        int rejectedOutside = 0;
+        std::vector<cv::Point2f> rejectedOutsidePoints;
+        for (std::size_t k = 0; k < usable.size(); ++k) {
+            const double dist = std::hypot(double(usable[k].x) - bestCenter.x,
+                                           double(usable[k].y) - bestCenter.y) - bestRadius;
+            if (dist > rejectDistance) {
+                ++rejectedOutside;
+                rejectedOutsidePoints.push_back(usable[k]);
+                continue;
+            }
+            kept.push_back(usable[k]);
+            keptIndex.append(usableIndex.at(static_cast<int>(k)));
+        }
+        // 剔除点数受参数约束：需要剔的比用户允许的多，就明说，不擅自多剔。
+        if (static_cast<std::size_t>(rejectedOutside) > static_cast<std::size_t>(rejectPoints)) {
+            choice.failureReason =
+                QStringLiteral("圆拟合失败：需要剔除 %1 点，超过「剔除点数」上限 %2")
+                    .arg(rejectedOutside).arg(rejectPoints);
+            return choice;
+        }
+        // 多轮廓（垫圈/孔/相邻目标）：对称计数下内圈点更多时内圈会赢，外圈整圈被当成
+        // "圆外离群点"剔掉——旧实现（全体点最小外接圆）返回的是外圈。这里不能替用户
+        // 拍板选内圈：被剔的圆外点自身成圆（按同一容差判）就显式判红并给可操作原因。
+        // 不用"被剔占比"做判据：既有用例 testCircleRejectionCannotBypassMinPoints 是
+        // 12 个圆点 + 8 个共线离群点（40%），那是合法的离群点场景，必须继续成功。
+        // 执行清单 EXEC-186。
+        if (rejectedOutside >= static_cast<int>(minKept)) {
+            double rejectedRms = 0.0;
+            double rejectedRadius = 0.0;
+            // 容差取 max(rejectDistance, 2% 半径)：外圈点噪声大于用户设的容差时，
+            // 只要它自身"够圆"（残差 ≤ 2% 半径）仍判为多轮廓，避免漏判（EXEC-187）。
+            // 散乱离群点的 Kasa 残差通常是半径的 20%~30%，不会被误判成圆。
+            if (fitCircleLeastSquares(rejectedOutsidePoints, &rejectedRms, &rejectedRadius)
+                && rejectedRms <= std::max(rejectDistance, 0.02 * rejectedRadius)) {
+                choice.failureReason =
+                    QStringLiteral("圆拟合失败：检测到多个轮廓（当前圆 %1 点，圆外另有 %2 点成圆），"
+                                   "请用「局部最优」或按轮廓分组")
+                        .arg(static_cast<int>(bestInliers)).arg(rejectedOutside);
+                return choice;
             }
         }
+        usable.swap(kept);
+        usableIndex = keptIndex;
+        choice.rejectedPoints = rejectedOutside;
     }
 
     // 剔除后重新检查：不能因为剔除而绕过 minPoints 约束
@@ -184,8 +323,10 @@ CircleChoice chooseCircle(const QVector<QVector<QPointF>> &groups,
         }
         best = fitCircleGroup(allPoints, minPoints, rejectPoints, rejectDistance);
         if (!best.valid && failureReason) {
-            *failureReason = QStringLiteral("圆拟合失败（有效边缘点不足，本轮 %1 点）")
-                                 .arg(allPoints.size());
+            *failureReason = best.failureReason.isEmpty()
+                                 ? QStringLiteral("圆拟合失败（有效边缘点不足，本轮 %1 点）")
+                                       .arg(allPoints.size())
+                                 : best.failureReason;
         }
         return best;
     }
@@ -200,8 +341,11 @@ CircleChoice chooseCircle(const QVector<QVector<QPointF>> &groups,
             continue;
         CircleChoice candidate = fitCircleGroup(group, minPoints, rejectPoints,
                                                 rejectDistance);
-        if (!candidate.valid)
+        if (!candidate.valid) {
+            if (failureReason && failureReason->isEmpty() && !candidate.failureReason.isEmpty())
+                *failureReason = candidate.failureReason;
             continue;
+        }
         // P1 复核：用保留点 RMS 排序——含剔除点的 residual 会惩罚剔除成功的组
         if (!best.valid || candidate.selectionScore < best.selectionScore) {
             // 候选掩码是本组相对下标：选中最优组后映射到全部候选点上
@@ -212,7 +356,9 @@ CircleChoice chooseCircle(const QVector<QVector<QPointF>> &groups,
             best = candidate;
         }
     }
-    if (!best.valid && failureReason) {
+    // 只在候选都没给出具体原因时才回退到通用文案：局部最优多组时，第一组的
+    // "过半的点不在同一个圆上/超过剔除上限"不能被后面的通用文案冲掉。
+    if (!best.valid && failureReason && failureReason->isEmpty()) {
         *failureReason = QStringLiteral("圆拟合失败（有效边缘点不足，本轮 %1 点）")
                              .arg(largestGroup);
     }
@@ -311,12 +457,12 @@ void OpencvFitCircleNode::init()
     setParamTooltip(QStringLiteral("initType"),
                     QStringLiteral("全局法把全部候选点合并成一个圆；局部最优逐轮廓拟合，"
                                    "取径向残差最小的圆（多轮廓时不再按点数多少先到先得）"));
-    // X2：实际判据是"移除该点后最小外接圆半径的缩小量"，不是点到初拟合圆圆周的径向距离；
-    // 对外说明必须与实现同口径，否则按帮助文本设阈值会得到完全不同的剔除结果。
+    // X2：实际判据是"三点定圆一致性选点，只剔除圆周外侧超过容差的点"；对外说明必须与
+    // 实现同口径，否则按帮助文本设阈值会得到完全不同的剔除结果。
     setParamTooltip(QStringLiteral("rejectPoints"),
-                    QStringLiteral("剔除最多该数量的离群轮廓点：按移除该点后外接圆半径的缩小量排序（0=不剔除）"));
+                    QStringLiteral("剔除最多该数量的圆外离群点（三点定圆一致性选点；0=不剔除）"));
     setParamTooltip(QStringLiteral("rejectDistance"),
-                    QStringLiteral("移除该点后最小外接圆半径缩小量超过该值视为离群点（px）"));
+                    QStringLiteral("到拟合圆周的距离超过该值视为圆外离群点（px；圆内点保留）"));
     m_params[QStringLiteral("fitRow")] = 0.0;
     m_params[QStringLiteral("fitCol")] = 0.0;
     m_params[QStringLiteral("fitRadius")] = 0.0;

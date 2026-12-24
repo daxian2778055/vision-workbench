@@ -656,6 +656,45 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
                    + gray.at<uchar>(y1, x1) * fx * fy;
         };
 
+        // ROI 像素噪声估计（EXEC-188）：5 点拉普拉斯响应 |4I − I左 − I右 − I上 − I下| 的中位数。
+        // 高斯噪声下响应 std = sqrt(20)·σ，|N(0,1)| 的中位数 = 0.6745 ⇒ σ = median/(0.6745·sqrt(20))。
+        // 用 ROI 而不是单条剖面：短剖面里多条边缘会把剖面自身的中位数抬成边缘梯度；
+        // ROI 里平坦像素占多数时中位数为 0，与剖面估计取小者即可兼顾。
+        double roiNoiseSigma = 0.0;
+        {
+            const double halfLen = L * 0.5;
+            const int bx0 = std::max(1, int(std::floor(std::min(c1, c2) - half - 1.0)));
+            const int bx1 = std::min(gray.cols - 2, int(std::ceil(std::max(c1, c2) + half + 1.0)));
+            const int by0 = std::max(1, int(std::floor(std::min(r1, r2) - half - 1.0)));
+            const int by1 = std::min(gray.rows - 2, int(std::ceil(std::max(r1, r2) + half + 1.0)));
+            if (bx1 >= bx0 && by1 >= by0) {
+                const double area = double(bx1 - bx0 + 1) * double(by1 - by0 + 1);
+                const int stride = std::max(1, int(std::sqrt(area / 20000.0)));
+                std::vector<float> lap;
+                for (int y = by0; y <= by1; y += stride) {
+                    const uchar *row = gray.ptr<uchar>(y);
+                    const uchar *rowUp = gray.ptr<uchar>(y - 1);
+                    const uchar *rowDn = gray.ptr<uchar>(y + 1);
+                    for (int x = bx0; x <= bx1; x += stride) {
+                        const double s = (x - midCol) * ux + (y - midRow) * uy;
+                        if (std::fabs(s) > halfLen)
+                            continue;
+                        const double t = (x - midCol) * nx + (y - midRow) * ny;
+                        if (std::fabs(t) > half)
+                            continue;
+                        const int v = 4 * int(row[x]) - int(row[x - 1]) - int(row[x + 1])
+                                      - int(rowUp[x]) - int(rowDn[x]);
+                        lap.push_back(float(std::abs(v)));
+                    }
+                }
+                if (lap.size() >= 8) {
+                    const size_t midIdx = lap.size() / 2;
+                    std::nth_element(lap.begin(), lap.begin() + midIdx, lap.end());
+                    roiNoiseSigma = double(lap[midIdx]) / (0.6745 * std::sqrt(20.0));
+                }
+            }
+        }
+
         std::vector<EdgeHit> hits;    // 单边模式：保留的边缘
         std::vector<PairHit> pairs;   // 边对模式：保留的边对
         std::vector<std::vector<EdgeHit>> pairProfiles;   // 边对模式：逐剖面候选边缘（配对延后到评分就绪）
@@ -722,6 +761,32 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
                 grad[m] = static_cast<float>((right - left) / side);
             }
 
+            // 噪声地板（EXEC-188）：低对比度下用户阈值（如 3 灰度级）会低于梯度噪声，
+            // 噪声极值全部变成候选边缘——实测对比度 20 / 噪声 σ=2 时每帧检出 122~157 条
+            // （真实 45 条）、σ 退化到 1 px 量级。有效阈值取 max(用户阈值, k×σ_g)：
+            // 干净图 σ_g≈0 行为不变；有噪声时噪声极值被挡在门外。
+            // σ_g 两路取小者：① 剖面梯度幅值中位数（1.4826×median，含投影/滤波/双线性全部
+            // 效应，但短剖面里多条边缘会把中位数本身抬成边缘梯度——NodeCoreTest 纵向投影
+            // 21 点 6 条边实测中位数 85、最大 170，单用这一路会把真边缘全挡成 0 对）；
+            // ② ROI 像素噪声换算值（σ_pixel×sqrt(2/side)/√P，边缘密集时仍稳）。
+            // k=4：高斯噪声下单点超限概率 6e-5，40 点剖面约 0.25% 误报；
+            // 实测对比度 20 档 σ 1.09 → 0.14 px、边缘数 122~157 → 35~45。
+            constexpr double kNoiseSigma = 4.0;
+            double gradNoise = 0.0;
+            {
+                std::vector<float> absGrad(grad.size());
+                for (size_t i = 0; i < grad.size(); ++i)
+                    absGrad[i] = std::fabs(grad[i]);
+                const size_t midIdx = absGrad.size() / 2;
+                std::nth_element(absGrad.begin(), absGrad.begin() + midIdx, absGrad.end());
+                const double fromProfile = 1.4826 * double(absGrad[midIdx]);
+                const double projGain = (projectionType == 0)
+                                            ? std::sqrt(double(2 * projHalf + 1)) : 1.0;
+                const double fromRoi = roiNoiseSigma * std::sqrt(2.0 / double(side)) / projGain;
+                gradNoise = std::min(fromProfile, fromRoi);
+            }
+            const double profileThr = std::max(effThr, kNoiseSigma * gradNoise);
+
             // 收集本剖面所有满足阈值的跨零极值点（一个窗口可输出多个边缘，对应 measure_select='all'）
             std::vector<EdgeHit> profileEdges;
             for (int m = 1; m < nSig - 2; ++m) {
@@ -736,7 +801,7 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
                 // 滤波核放大后梯度峰两侧同号，真实边缘会被全部漏检（实测 k=5 → 0 条）。
                 if (!(a1 >= a0 && a1 > a2))
                     continue;
-                if (a1 < effThr)
+                if (a1 < profileThr)
                     continue;
 
                 const bool rising = gc > 0.0f;   // 沿法线方向变亮

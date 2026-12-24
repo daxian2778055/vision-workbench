@@ -928,6 +928,16 @@ if(MSVC)
     vfp_add_qtest(NAME CalibChainTest TARGET calib_chain_test)
 endif()
 
+# 计量精度离线基线：卡尺亚像素链路的偏差/重复性/线性/倾斜剖面/边对宽度（合成真值，非真机）
+if(MSVC)
+    add_executable(measurement_metrology_test tests/measurement_metrology_test.cpp)
+    target_link_libraries(measurement_metrology_test PRIVATE vfp_core Qt6::Test)
+    vfp_add_qtest(NAME MeasurementMetrologyTest TARGET measurement_metrology_test)
+    # 与其它 vfp_core 用例同一套注入：整库链接会把 MVS 相机源拉进来，启动需要 MvCameraControl.dll
+    set_tests_properties(MeasurementMetrologyTest PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/dist/VisionFlowPlatform")
+endif()
+
 # 异常检测（G-P1-2 后端 A：OK 样本逐像素统计基线）功能测试
 if(MSVC)
     add_executable(anomaly_detect_test tests/anomaly_detect_test.cpp)
