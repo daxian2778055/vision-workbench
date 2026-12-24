@@ -1387,6 +1387,15 @@
       "package_dir": "dist/VisionFlowPlatform-rc-20261129.1",
       "recorded_at": "2026-11-29",
       "recorded_note": "含通信轮次报表与可靠性加固的新包；GUI 实测持续运行，离线自检 0 失败，DeepOCR 合成图识别通过，exe 内嵌 HEAD 版本 yes。"
+    },
+    {
+      "tag": "rc-20261224.1",
+      "commit": "bfc6fafbba54f7a43ad356a4f86f6a9e6c422616",
+      "exe_md5": "b1d5d83ef74e4f63f679a8bf0aefdfe9",
+      "exe_bytes": 13574656,
+      "package_dir": "dist/VisionFlowPlatform-rc-20261224.1",
+      "recorded_at": "2026-12-24",
+      "recorded_note": "含外部审核离线项（EXEC-191..193：8 位契约、触发同步与生产 FIFO 接线）与 DeepOCR 插件随包修复的新包；离线自检 76 PASS / 0 FAIL / 3 SKIP，DeepOCR 合成图识别通过，exe 内嵌 HEAD 版本 yes。同日 rc-20261224 标签（9ae458d）因部署脚本漏拷 vfp_deepocr_halcon.dll 未出包，由本包取代。"
     }
   ],
   "legacy_backfilled": [
