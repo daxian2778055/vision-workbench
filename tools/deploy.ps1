@@ -165,6 +165,20 @@ if (Test-Path $HalconBin) {
     Write-Warning "未找到 HALCON 运行时目录: $HalconBin"
 }
 
+# ============================================================
+# Step 3b: DeepOCR 可选插件（ADR-20261223：HALCON 只由插件按需加载）
+# ============================================================
+# 主程序零 HALCON 链接，DeepOCR 经 QLibrary 加载同目录的 vfp_deepocr_halcon.dll；
+# 不随包拷贝时 --selftest-deepocr 会报「未找到 DeepOCR 插件」，现场 DeepOCR 不可用。
+Step "拷贝 DeepOCR 插件 (vfp_deepocr_halcon.dll)"
+$deepOcrPlugin = Join-Path (Split-Path -Parent $SourceExe) "vfp_deepocr_halcon.dll"
+if (Test-Path -LiteralPath $deepOcrPlugin) {
+    Copy-Item -LiteralPath $deepOcrPlugin -Destination $OutDir -Force
+    Write-Host "  -> vfp_deepocr_halcon.dll 已拷贝" -ForegroundColor Green
+} else {
+    $problems += "找不到 DeepOCR 插件 vfp_deepocr_halcon.dll（$deepOcrPlugin）—— DeepOCR 算子不可用（先构建 vfp_deepocr_halcon 目标）"
+}
+
 # DeepOCR 预训练模型（.hdl）：CreateDeepOcr 从 %HALCONROOT%/dl 查找。
 # 只拷 DLL 不拷模型时，目标机即使能加载 halconcpp.dll，DeepOCR 仍会报
 # 「需 HALCONROOT/dl 下的官方预训练模型」。程序启动时已把 HALCONROOT 自举到
@@ -406,6 +420,7 @@ VisionFlowPlatform 部署说明
         a. **无需安装 HALCON**：包内自带白名单 8 个 HALCON DLL（halcon/halconcpp/
           halcondl/halconc/libiomp5md/libcrypto/libssl/d3dcompiler_47），程序启动时把 HALCONROOT
            自举到 exe 目录，从 <包>/dl/ 加载 DeepOCR 预训练模型；
+           DeepOCR 由同目录的可选插件 vfp_deepocr_halcon.dll 按需加载（主程序不链接 HALCON）；
         b. 包内已带 dl/ 下的 DeepOCR 模型（约 214 MB，部署脚本负责拷贝，自检会校验）；
         c. License 为可选：本机实测无 license 文件时 DeepOCR 仍可运行；若现场有正式
            License，放进 <包>/license/ 即可（HALCON 会优先读取）。
@@ -440,7 +455,8 @@ if (-not $SkipVerify) {
     # Qt6Charts.dll: 统计报表（P1-11）用 Qt Charts 画趋势/分布图，缺它则报表打不开
     $mustHave = @('VisionFlowPlatform.exe', 'platforms\qwindows.dll', 'sqldrivers\qsqlite.dll',
                   'Qt6Core.dll', 'Qt6Sql.dll', 'Qt6Widgets.dll', 'Qt6Charts.dll', $OpenCvDllName,
-                  'halconcpp.dll', 'halcondl.dll', 'MvCameraControl.dll', 'vcruntime140.dll', 'msvcp140.dll',
+                  'halconcpp.dll', 'halcondl.dll', 'vfp_deepocr_halcon.dll',
+                  'MvCameraControl.dll', 'vcruntime140.dll', 'msvcp140.dll',
                   # dl 是 DeepOCR 预训练模型目录：只拷 DLL 不拷模型时，目标机 DeepOCR 会
                   # 报「需 HALCONROOT/dl 下的官方预训练模型」，而开发机永远复现不了。
                   'tessdata', 'dl', 'data', 'logs', 'schemes', 'translations/visionflow_en.qm')
