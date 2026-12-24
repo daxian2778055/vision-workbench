@@ -44,6 +44,7 @@
 #include "FlowExecutor.h"
 #include "RoundResult.h"
 #include "ProductionCaptureAdapter.h"
+#include "ProductionCapturePort.h"
 #include "FlowExecutorToken.h"
 #include "BlurNode.h"
 #include "FlowScene.h"
@@ -160,6 +161,11 @@ private slots:
     void roundSummaryGoesThroughInjectedStoragePort();
     void executorCapturePortSettlesEachRound();
     void executorCaptureFailureMakesFinalNg();
+    void productionPortHealthyRoundKeepsOk();
+    void productionPortOverflowForbidsOk();
+    void productionPortMissingFrameForbidsOk();
+    void productionPortWrongAssociationForbidsOk();
+    void productionPortSkippedCameraRoundKeepsOk();
     void executorCaptureAbortCancelsWithoutFinish();
     void executorCaptureAbandonCancelsWithoutFinish();
     void roundConfigurationVersionIsPublished();
@@ -408,6 +414,96 @@ private:
     quint64 m_deliveredFrames = 1;
     quint64 m_sequence = 0;
 };
+
+/// 模拟相机节点：按真实 MVS 节点的接线方式，在轮内取图前声明应到帧、取图后经采集端口
+/// 发布并取回帧（不依赖相机 SDK）。
+class SimulatedCameraNode final : public HalconNode {
+public:
+    struct Behavior {
+        int framesPerRound = 1;
+        quint64 firstSequence = 1;
+        bool skipRound = false;          ///< 本轮不取图（模拟条件分支跳过/节点禁用）
+        bool skipPublish = false;        ///< 声明应到帧后不发布（模拟取图失败）
+        bool dropIdentity = false;       ///< 发布时清空 runId（模拟错关联）
+        bool takeFrames = true;          ///< 发布后立即取回（false 模拟消费滞后）
+        bool failOnReject = true;        ///< 入队被拒时算法侧判红（真实 MVS 节点同样 failLocked）
+    };
+
+    SimulatedCameraNode(std::shared_ptr<vfp::domain::ProductionCapturePort> port,
+                        QString cameraId, Behavior behavior)
+        : m_port(std::move(port)), m_cameraId(std::move(cameraId)),
+          m_behavior(std::move(behavior)), m_sequence(m_behavior.firstSequence)
+    {
+    }
+
+    void init() override { addOutputPort(QStringLiteral("图像"), PortDataType::Image); }
+    bool process() override { return processDataOutputs(); }
+    void run(bool = true) override
+    {
+        m_rejections.clear();
+        if (m_behavior.skipRound) {
+            m_params[QStringLiteral("moduleStatus")] = true;
+            return;
+        }
+        const auto ctx = ownerContext();
+        const auto identity = ctx ? ctx->roundIdentity() : FlowRunContext::RoundIdentity{};
+        bool ok = true;
+        for (int i = 0; i < m_behavior.framesPerRound; ++i) {
+            m_port->beginCameraFrame(m_cameraId, QStringLiteral("sim-camera"));
+            if (m_behavior.skipPublish)
+                continue;
+            ProductionFrame frame;
+            frame.sequence = m_sequence++;
+            frame.runId = m_behavior.dropIdentity ? QString() : identity.runId;
+            frame.roundId = identity.roundId;
+            frame.width = 4;
+            frame.height = 2;
+            frame.pixelType = 1;
+            frame.bytes = QByteArray(8, static_cast<char>(frame.sequence));
+            QString why;
+            if (!m_port->publishCameraFrame(m_cameraId, frame, &why)) {
+                m_rejections.append(why);
+                ok = false;
+                continue;
+            }
+            if (!m_behavior.takeFrames)
+                continue;
+            ProductionFrame taken;
+            if (!m_port->takeCameraFrame(m_cameraId, &taken)) {
+                m_rejections.append(QStringLiteral("take failed"));
+                ok = false;
+            }
+        }
+        m_params[QStringLiteral("moduleStatus")] = ok || !m_behavior.failOnReject;
+        auto data = QSharedPointer<DataObject>::create();
+        data->setData(QVariant(1));
+        setOutputData(0, data);
+    }
+
+    QStringList rejections() const { return m_rejections; }
+    quint64 sequence() const { return m_sequence; }
+    void setBehaviorSkipRound(bool skip) { m_behavior.skipRound = skip; }
+
+private:
+    std::shared_ptr<vfp::domain::ProductionCapturePort> m_port;
+    QString m_cameraId;
+    Behavior m_behavior;
+    quint64 m_sequence = 0;
+    QStringList m_rejections;
+};
+
+SimulatedCameraNode *addSimulatedCamera(FlowScene &scene, int moduleId,
+                                        std::shared_ptr<vfp::domain::ProductionCapturePort> port,
+                                        const QString &cameraId,
+                                        SimulatedCameraNode::Behavior behavior)
+{
+    auto *node = new SimulatedCameraNode(std::move(port), cameraId, std::move(behavior));
+    node->setModuleId(moduleId);
+    node->setName(QStringLiteral("模拟相机"));
+    node->init();
+    scene.adoptNode(node, QPointF(moduleId * 100, 0));
+    return node;
+}
 }
 
 void ReliabilityRegressionTest::executorCapturePortSettlesEachRound()
@@ -482,6 +578,208 @@ void ReliabilityRegressionTest::executorCaptureFailureMakesFinalNg()
     QVERIFY(!sink.rounds.first().finalPassed);
     QCOMPARE(sink.batches.first().last().nodeName, kRoundSummaryNodeName);
     QCOMPARE(sink.batches.first().last().value, QStringLiteral("NG"));
+
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::productionPortHealthyRoundKeepsOk()
+{
+    // OP-041 生产 FIFO 接线：模拟相机节点在真实轮次内经采集端口入队/取回，健康轮保持 OK。
+    FlowScene scene;
+    auto port = std::make_shared<vfp::domain::ProductionCapturePort>(4);
+    port->setRequireTriggerAssociation(true);
+    SimulatedCameraNode::Behavior behavior;
+    behavior.firstSequence = 100;
+    SimulatedCameraNode *camera = addSimulatedCamera(scene, 71, port, QStringLiteral("CAM_E2E"),
+                                                     behavior);
+    MemoryRoundSink sink;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("production-port-healthy"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(port);
+
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(finished.count(), 1);
+    const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(snapshot.algorithmPassed);
+    QVERIFY(snapshot.roundResult.passed);
+    QVERIFY(snapshot.roundResult.finalPassed);
+    QVERIFY(snapshot.passed);
+    QVERIFY(snapshot.roundResult.diagnostics.isEmpty());
+    QCOMPARE(camera->rejections().size(), 0);
+    QCOMPARE(camera->sequence(), quint64(101));
+    QCOMPARE(port->channelCount(), 1);
+    QCOMPARE(sink.rounds.size(), 1);
+    QVERIFY(sink.rounds.first().finalPassed);
+    QCOMPARE(sink.batches.first().last().value, QStringLiteral("OK"));
+
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::productionPortOverflowForbidsOk()
+{
+    // 容量 1 + 同轮 2 帧且消费滞后：第 2 帧被拒；算法侧仍通过，只靠采集结算禁止 OK。
+    FlowScene scene;
+    auto port = std::make_shared<vfp::domain::ProductionCapturePort>(1);
+    port->setRequireTriggerAssociation(true);
+    SimulatedCameraNode::Behavior behavior;
+    behavior.framesPerRound = 2;
+    behavior.firstSequence = 200;
+    behavior.takeFrames = false;
+    behavior.failOnReject = false;
+    SimulatedCameraNode *camera = addSimulatedCamera(scene, 72, port, QStringLiteral("CAM_OVF"),
+                                                     behavior);
+    MemoryRoundSink sink;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("production-port-overflow"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(port);
+
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(finished.count(), 1);
+    const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(snapshot.algorithmPassed);
+    QVERIFY(snapshot.roundResult.passed);
+    QVERIFY(!snapshot.roundResult.finalPassed);
+    QVERIFY(!snapshot.passed);
+    QVERIFY(!snapshot.roundResult.diagnostics.filter(QStringLiteral("被拒绝")).isEmpty());
+    QCOMPARE(camera->rejections().size(), 1);
+    QVERIFY(camera->rejections().first().contains(QStringLiteral("已满")));
+    QCOMPARE(sink.rounds.size(), 1);
+    QVERIFY(sink.rounds.first().passed);
+    QVERIFY(!sink.rounds.first().finalPassed);
+    QCOMPARE(sink.batches.first().last().value, QStringLiteral("NG"));
+
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::productionPortMissingFrameForbidsOk()
+{
+    // 声明应到 1 帧但取图失败未发布：算法侧仍通过，采集结算必须判 NG。
+    FlowScene scene;
+    auto port = std::make_shared<vfp::domain::ProductionCapturePort>(4);
+    port->setRequireTriggerAssociation(true);
+    SimulatedCameraNode::Behavior behavior;
+    behavior.firstSequence = 300;
+    behavior.skipPublish = true;
+    addSimulatedCamera(scene, 73, port, QStringLiteral("CAM_MISS"), behavior);
+    MemoryRoundSink sink;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("production-port-missing"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(port);
+
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(finished.count(), 1);
+    const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(snapshot.algorithmPassed);
+    QVERIFY(snapshot.roundResult.passed);
+    QVERIFY(!snapshot.roundResult.finalPassed);
+    QVERIFY(!snapshot.passed);
+    QVERIFY(!snapshot.roundResult.diagnostics.filter(QStringLiteral("少收到有效关联帧")).isEmpty());
+    QCOMPARE(sink.batches.first().last().value, QStringLiteral("NG"));
+
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::productionPortWrongAssociationForbidsOk()
+{
+    // 帧缺少轮次身份：按错关联拒绝，算法侧仍通过，采集结算必须判 NG。
+    FlowScene scene;
+    auto port = std::make_shared<vfp::domain::ProductionCapturePort>(4);
+    port->setRequireTriggerAssociation(true);
+    SimulatedCameraNode::Behavior behavior;
+    behavior.firstSequence = 400;
+    behavior.dropIdentity = true;
+    behavior.failOnReject = false;
+    SimulatedCameraNode *camera = addSimulatedCamera(scene, 74, port, QStringLiteral("CAM_ASSOC"),
+                                                     behavior);
+    MemoryRoundSink sink;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("production-port-association"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(port);
+
+    QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+    QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(ex->wait(10000));
+    QTRY_COMPARE(finished.count(), 1);
+    const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+    QVERIFY(snapshot.algorithmPassed);
+    QVERIFY(snapshot.roundResult.passed);
+    QVERIFY(!snapshot.roundResult.finalPassed);
+    QVERIFY(!snapshot.passed);
+    QVERIFY(!snapshot.roundResult.diagnostics.filter(QStringLiteral("错关联")).isEmpty());
+    QCOMPARE(camera->rejections().size(), 1);
+    QVERIFY(camera->rejections().first().contains(QStringLiteral("错关联")));
+    QCOMPARE(sink.batches.first().last().value, QStringLiteral("NG"));
+
+    ex->setFlowScene(nullptr);
+    ex->setRoundCapturePort(nullptr);
+    ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::productionPortSkippedCameraRoundKeepsOk()
+{
+    // 第二轮相机节点未取图（条件分支跳过）：通道未声明应到帧，不得误报缺帧。
+    FlowScene scene;
+    auto port = std::make_shared<vfp::domain::ProductionCapturePort>(4);
+    port->setRequireTriggerAssociation(true);
+    SimulatedCameraNode::Behavior behavior;
+    behavior.firstSequence = 500;
+    SimulatedCameraNode *camera = addSimulatedCamera(scene, 75, port, QStringLiteral("CAM_SKIP"),
+                                                     behavior);
+    MemoryRoundSink sink;
+    auto token = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor *ex = token->executor();
+    ex->setFlowScene(&scene);
+    ex->setFlowName(QStringLiteral("production-port-skip"));
+    ex->setStatsLogIntervalMs(0);
+    ex->setInspectionSink(&sink);
+    ex->setRoundCapturePort(port);
+
+    for (int round = 1; round <= 2; ++round) {
+        camera->setBehaviorSkipRound(round == 2);
+        QSignalSpy finished(ex, &FlowExecutor::roundFinished);
+        QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(ex->wait(10000));
+        QTRY_COMPARE(finished.count(), 1);
+        const auto snapshot = finished.at(0).at(0).value<FlowRoundSnapshot>();
+        QVERIFY(snapshot.algorithmPassed);
+        QVERIFY(snapshot.roundResult.passed);
+        QVERIFY(snapshot.roundResult.finalPassed);
+        QVERIFY(snapshot.roundResult.diagnostics.isEmpty());
+    }
+    QCOMPARE(camera->sequence(), quint64(501));
+    QCOMPARE(sink.batches.size(), 2);
+    QCOMPARE(sink.batches.first().last().value, QStringLiteral("OK"));
+    QCOMPARE(sink.batches.last().last().value, QStringLiteral("OK"));
 
     ex->setFlowScene(nullptr);
     ex->setRoundCapturePort(nullptr);

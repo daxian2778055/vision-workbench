@@ -125,6 +125,19 @@ void OpencvDefectNode::run(bool)
             m_params["moduleStatus"] = false;
             return;
         }
+        // 非 8 位输入的显式拒绝（与卡尺同口径）：差影阈值/形态学/连通域都按 8 位写死。
+        {
+            QString depthWhy;
+            if (!OpencvUtil::requireGray8(gray, &depthWhy)) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("缺陷检测：") + depthWhy;
+                m_params["moduleStatus"] = false;
+                setResultNg(false);
+                m_outputImage.Clear();
+                setOutputData(1, QSharedPointer<DataObject>());
+                return;
+            }
+        }
         if (gray.channels() == 3)
             cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
 
@@ -174,8 +187,18 @@ void OpencvDefectNode::run(bool)
             setOutputData(1, QSharedPointer<DataObject>());
             return;
         }
-        if (golden.size() != inspect.size())
-            cv::resize(golden, golden, inspect.size(), 0, 0, cv::INTER_LINEAR);
+        if (golden.size() != inspect.size()) {
+            // 尺寸不符不得静默 resize：拉伸后的黄金图与当前 ROI 已不是同一像素栅格，
+            // 差影会把整幅错位算成缺陷（或把真缺陷抹平），必须判红并说清两边尺寸。
+            m_params[QStringLiteral("lastError")] = QStringLiteral(
+                "缺陷检测：黄金图尺寸（%1×%2）与当前 ROI（%3×%4）不符，请重新教学或调整 ROI")
+                .arg(golden.cols).arg(golden.rows).arg(inspect.cols).arg(inspect.rows);
+            m_params["moduleStatus"] = false;
+            setResultNg(false);
+            m_outputImage.Clear();
+            setOutputData(1, QSharedPointer<DataObject>());
+            return;
+        }
 
         // ── 对齐归一化（P1-1 补完）──────────────────────────────────────────────────
         // 为什么必须做：黄金差影对位置极敏感——工件在新图里偏 1 像素，整圈轮廓就会被判成缺陷，

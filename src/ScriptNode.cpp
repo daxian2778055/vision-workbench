@@ -524,6 +524,23 @@ QWidget *ScriptNode::createParamPanel()
     });
     layout->addWidget(sandboxChk);
 
+    // 管理员身份运行时拒绝执行（默认开启）：提权进程执行任意脚本风险过高，需显式关闭才放行。
+    auto *elevatedChk = new QCheckBox(QStringLiteral("管理员身份运行时拒绝执行脚本（推荐）"));
+    elevatedChk->setToolTip(QStringLiteral("以管理员（提权）身份运行本程序时拒绝执行任意脚本；"
+                                           "关闭后提权进程仍可执行脚本，仅建议在受控调试环境关闭。"));
+    elevatedChk->setChecked(ScriptSecurityPolicy::instance().blockWhenElevated());
+    elevatedChk->setEnabled(policyEditable);
+    connect(elevatedChk, &QCheckBox::toggled, this, [elevatedChk](bool on) {
+        if (!scriptPolicyRefusal().isEmpty()) {
+            const QSignalBlocker blocker(elevatedChk);
+            elevatedChk->setChecked(ScriptSecurityPolicy::instance().blockWhenElevated());
+            return;
+        }
+        ScriptSecurityPolicy::instance().setBlockWhenElevated(on);
+        ScriptSecurityPolicy::instance().save();
+    });
+    layout->addWidget(elevatedChk);
+
     // 沙箱强度：决定子进程以「受限令牌」还是「AppContainer 容器」启动。
     auto *modeCombo = new QComboBox();
     modeCombo->setObjectName(QStringLiteral("scriptSandboxMode"));

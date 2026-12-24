@@ -1665,6 +1665,25 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             return;
         }
         cv::Mat gray = OpencvUtil::imageToMat(input);
+        if (gray.empty()) {
+            // 2/4 通道等桥接不支持的输入：必须写原因并清场（原来要等裁剪后才报"搜索区域为空"）。
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("模板匹配：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
+            return;
+        }
+        // 非 8 位输入的显式拒绝（与卡尺同口径）：matchTemplate/掩膜/阈值都按 8 位写死。
+        {
+            QString depthWhy;
+            if (!OpencvUtil::requireGray8(gray, &depthWhy)) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("模板匹配：") + depthWhy;
+                m_params[QStringLiteral("moduleStatus")] = false;
+                m_outputImage.Clear();
+                return;
+            }
+        }
 
         // 只在搜索区域内搜（r19 批 A 第 2 步）：0 = 整图；裁剪后坐标再换算回原图
         // 未裁剪原图（r19 P1-14 ③）：训练抠模板必须用原图坐标，不能用裁过的 gray

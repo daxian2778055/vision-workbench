@@ -104,6 +104,7 @@ private slots:
     void testCircleRejectionCannotBypassMinPoints();
     void testLineRejectionCannotBypassMinPoints();
     void testInputModeConflictsAreReported();
+    void testImageModeRejectsNonGray8();
 };
 
 void FitPointSourcingTest::testPointSlotIsDeclaredOnBothNodes()
@@ -539,6 +540,54 @@ void FitPointSourcingTest::testLineRejectionCannotBypassMinPoints()
     QVERIFY2(node.getParam(QStringLiteral("fitPointCount")).toInt() >= 45,
              "剔除后参与拟合的点数不能低于 minPoints");
     QCOMPARE(node.getParam(QStringLiteral("fitStatus")).toInt(), 1);
+}
+
+void FitPointSourcingTest::testImageModeRejectsNonGray8()
+{
+    // 图像模式（未订阅点集）的非 8 位输入必须显式判红并给可读原因：
+    // 16 位图直接进 findContours 会抛 OpenCV 异常（报错不可读），阈值 1..255 也按 8 位写死。
+    auto make16Bit = []() {
+        cv::Mat img(120, 160, CV_16UC1, cv::Scalar(0));
+        cv::line(img, cv::Point(20, 60), cv::Point(140, 60), cv::Scalar(4000), 2);
+        auto data = QSharedPointer<DataObject>::create();
+        data->setImage(OpencvUtil::matToImage(img));
+        return data;
+    };
+
+    {
+        OpencvFitLineNode node;
+        node.init();
+        node.setParam(QStringLiteral("minPoints"), 5);
+        node.setInputData(0, make16Bit());
+        QVERIFY2(!node.execute(), "直线拟合：16 位图必须显式失败");
+        QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "直线拟合：16 位必须判红");
+        const QString why = node.getParam(QStringLiteral("lastError")).toString();
+        QVERIFY2(why.contains(QStringLiteral("8 位")), qPrintable(why));
+        QCOMPARE(node.getParam(QStringLiteral("fitPointCount")).toInt(), 0);
+        QVERIFY(!node.getOutputData(0));
+    }
+    {
+        OpencvFitCircleNode node;
+        node.init();
+        node.setParam(QStringLiteral("minPoints"), 5);
+        node.setInputData(0, make16Bit());
+        QVERIFY2(!node.execute(), "圆拟合：16 位图必须显式失败");
+        QVERIFY2(!node.getParam(QStringLiteral("moduleStatus")).toBool(), "圆拟合：16 位必须判红");
+        const QString why = node.getParam(QStringLiteral("lastError")).toString();
+        QVERIFY2(why.contains(QStringLiteral("8 位")), qPrintable(why));
+        QCOMPARE(node.getParam(QStringLiteral("fitPointCount")).toInt(), 0);
+        QVERIFY(!node.getOutputData(0));
+    }
+    // 对照：8 位灰度图仍能正常拟合（拒绝不得误伤正常路径）
+    {
+        OpencvFitLineNode node;
+        node.init();
+        node.setParam(QStringLiteral("minPoints"), 5);
+        node.setInputData(0, makeHorizontalLineImage());
+        QVERIFY2(node.execute(), "直线拟合：8 位灰度图应成功");
+        QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
+        QVERIFY(node.getParam(QStringLiteral("fitPointCount")).toInt() >= 5);
+    }
 }
 
 QTEST_MAIN(FitPointSourcingTest)

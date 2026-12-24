@@ -559,6 +559,7 @@ set(HEADERS
     include/RoundCapturePort.h
     include/ProductionFrameQueue.h
     include/ProductionCaptureAdapter.h
+    include/ProductionCapturePort.h
     include/CameraOwnerContract.h
     include/RoundResultOutput.h
     include/CommunicationRoundOutputPort.h

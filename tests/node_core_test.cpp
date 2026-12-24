@@ -163,6 +163,9 @@ private slots:
     void testMvsImageSourceStateCleanupContract();
     void testMvsLocalImageJsonRelPath();
     void testMvsSetFilePathSwitchesToLocalMode();
+    void testMvsPixelFormatMapping();
+    void testMvsProductionFrameMapping();
+    void testMvsFlowModeTriggerSync();
     void testChannelSplitAndMergeRoundtrip();
     void testFailedRoundClearsStaleModuleStatus();
     void testOutputImageSavesByRule();
@@ -2160,6 +2163,140 @@ void NodeCoreTest::testMvsLocalImageJsonRelPath()
     QCOMPARE(dst.localImageFiles().size(), 1);
     QCOMPARE(dst.localImageFiles().at(0), newImg);
     ProjectPaths::setCurrentSchemeFilePath(QString());   // 腿尾净态
+}
+
+void NodeCoreTest::testMvsPixelFormatMapping()
+{
+    // 像素格式映射：已知格式按真实深度/通道构造，未知格式（如 Bayer）显式失败并给格式码，
+    // 不再按 Mono8 后备解释（Bayer/打包格式按 Mono8 读会静默错图）。
+    const unsigned char mono8[4] = {10, 20, 30, 40};
+    cv::Mat m8;
+    QString why;
+    QVERIFY2(MvsImageSourceNode::buildFrameMatFromPixelType(PixelType_Gvsp_Mono8, 2, 2, mono8,
+                                                            &m8, &why),
+             qPrintable(why));
+    QCOMPARE(m8.type(), CV_8UC1);
+    QCOMPARE(int(m8.at<uchar>(0, 0)), 10);
+    QCOMPARE(int(m8.at<uchar>(1, 1)), 40);
+
+    const unsigned char mono16[8] = {0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00};
+    cv::Mat m16;
+    QVERIFY2(MvsImageSourceNode::buildFrameMatFromPixelType(PixelType_Gvsp_Mono16, 2, 2, mono16,
+                                                            &m16, &why),
+             qPrintable(why));
+    QCOMPARE(m16.type(), CV_16UC1);
+    QCOMPARE(int(m16.at<ushort>(0, 0)), 1);
+    QCOMPARE(int(m16.at<ushort>(1, 1)), 4);
+
+    // RGB8_Packed：像素字节序 R,G,B → 输出 BGR
+    const unsigned char rgb[3] = {200, 100, 50};
+    cv::Mat mRgb;
+    QVERIFY2(MvsImageSourceNode::buildFrameMatFromPixelType(PixelType_Gvsp_RGB8_Packed, 1, 1, rgb,
+                                                            &mRgb, &why),
+             qPrintable(why));
+    QCOMPARE(mRgb.type(), CV_8UC3);
+    const cv::Vec3b bgr = mRgb.at<cv::Vec3b>(0, 0);
+    QCOMPARE(int(bgr[0]), 50);
+    QCOMPARE(int(bgr[1]), 100);
+    QCOMPARE(int(bgr[2]), 200);
+
+    // 未知格式：BayerRG8 必须显式失败并带格式码
+    cv::Mat bad;
+    QString badWhy;
+    QVERIFY2(!MvsImageSourceNode::buildFrameMatFromPixelType(PixelType_Gvsp_BayerRG8, 2, 2, mono8,
+                                                             &bad, &badWhy),
+             "未知像素格式不得按 Mono8 后备成功");
+    QVERIFY(bad.empty());
+    QVERIFY2(badWhy.contains(QStringLiteral("0x")), qPrintable(badWhy));
+    QVERIFY2(badWhy.contains(QStringLiteral("不受支持")), qPrintable(badWhy));
+}
+
+void NodeCoreTest::testMvsProductionFrameMapping()
+{
+    // 生产 FIFO 帧映射：sequence=SDK 帧号、像素格式/尺寸/时间戳原样带入、字节为自有副本；
+    // 未知格式/帧长度不足/尺寸无效显式失败并给可读原因。
+    const unsigned char mono8[4] = {10, 20, 30, 40};
+    ProductionFrame frame;
+    QString why;
+    QVERIFY2(MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_Mono8, 2, 2, mono8,
+                                                      123456, 987654321, 4, &frame, &why),
+             qPrintable(why));
+    QCOMPARE(frame.sequence, quint64(123456));
+    QCOMPARE(frame.width, 2);
+    QCOMPARE(frame.height, 2);
+    QCOMPARE(frame.pixelType, static_cast<int>(PixelType_Gvsp_Mono8));
+    QCOMPARE(frame.timestampMs, qint64(987654321));
+    QCOMPARE(frame.bytes.size(), 4);
+    QCOMPARE(static_cast<unsigned char>(frame.bytes.at(3)), static_cast<unsigned char>(40));
+    QCOMPARE(frame.triggerId, quint64(0));   // 触发令牌由采集端口盖章，映射层不伪造
+    QVERIFY(frame.runId.isEmpty());
+    QCOMPARE(frame.roundId, quint64(0));
+
+    // Mono16：2 字节/像素
+    const unsigned char mono16[8] = {0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00};
+    ProductionFrame frame16;
+    QVERIFY2(MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_Mono16, 2, 2, mono16,
+                                                      7, 0, 8, &frame16, &why),
+             qPrintable(why));
+    QCOMPARE(frame16.bytes.size(), 8);
+    QCOMPARE(frame16.pixelType, static_cast<int>(PixelType_Gvsp_Mono16));
+
+    // RGB8_Packed：3 字节/像素；frameLen=0 时按像素格式推算长度
+    const unsigned char rgb[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    ProductionFrame frameRgb;
+    QVERIFY2(MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_RGB8_Packed, 2, 2, rgb,
+                                                      9, 0, 0, &frameRgb, &why),
+             qPrintable(why));
+    QCOMPARE(frameRgb.bytes.size(), 12);
+
+    // 未知像素格式：显式失败并带格式码
+    ProductionFrame bad;
+    QString badWhy;
+    QVERIFY2(!MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_BayerRG8, 2, 2, mono8,
+                                                       1, 0, 4, &bad, &badWhy),
+             "未知像素格式不得进入生产帧队列");
+    QVERIFY2(badWhy.contains(QStringLiteral("0x")), qPrintable(badWhy));
+    QVERIFY2(badWhy.contains(QStringLiteral("不受支持")), qPrintable(badWhy));
+    QVERIFY(bad.bytes.isEmpty());
+
+    // 帧长度小于像素格式所需：显式失败
+    ProductionFrame shortFrame;
+    QString shortWhy;
+    QVERIFY2(!MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_Mono8, 2, 2, mono8,
+                                                       1, 0, 3, &shortFrame, &shortWhy),
+             "帧长度不足不得截断入队");
+    QVERIFY2(shortWhy.contains(QStringLiteral("帧长度")), qPrintable(shortWhy));
+
+    // 尺寸无效：显式失败
+    ProductionFrame noSize;
+    QString sizeWhy;
+    QVERIFY(!MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_Mono8, 0, 2, mono8,
+                                                      1, 0, 4, &noSize, &sizeWhy));
+    QVERIFY(!sizeWhy.isEmpty());
+}
+
+void NodeCoreTest::testMvsFlowModeTriggerSync()
+{
+    // FlowMode → 相机触发模式映射：连续=自由运行、软触发=软触发、硬触发=硬触发；越界按自由运行。
+    QCOMPARE(MvsImageSourceNode::triggerModeForFlowMode(0), MvsImageSourceNode::FREE_RUN);
+    QCOMPARE(MvsImageSourceNode::triggerModeForFlowMode(1), MvsImageSourceNode::SOFTWARE_TRIGGER);
+    QCOMPARE(MvsImageSourceNode::triggerModeForFlowMode(2), MvsImageSourceNode::HARDWARE_TRIGGER);
+    QCOMPARE(MvsImageSourceNode::triggerModeForFlowMode(7), MvsImageSourceNode::FREE_RUN);
+
+    // 工具栏切换 FlowMode 时节点触发模式跟着切（相机未开时只改参数，不碰 SDK）
+    MvsImageSourceNode node;
+    node.init();
+    QCOMPARE(node.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::FREE_RUN));
+    node.syncTriggerModeFromFlowMode(2);
+    QCOMPARE(node.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::HARDWARE_TRIGGER));
+    node.syncTriggerModeFromFlowMode(1);
+    QCOMPARE(node.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::SOFTWARE_TRIGGER));
+    node.syncTriggerModeFromFlowMode(0);
+    QCOMPARE(node.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::FREE_RUN));
 }
 
 // VM Blob 形状度量：数值腿。守三条曾出错的契约：

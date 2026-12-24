@@ -106,6 +106,12 @@ public:
         QMutexLocker locker(&m_capturePortMutex);
         m_roundCapturePort = std::move(port);
     }
+    /// OP-041：取当前注入的采集会话端口（强引用，调用期间端口存活）。
+    /// 相机节点经它把轮内取到的帧交给生产 FIFO；未注入时返回空。
+    std::shared_ptr<vfp::domain::IRoundCapturePort> roundCapturePort() const {
+        QMutexLocker locker(&m_capturePortMutex);
+        return m_roundCapturePort;
+    }
 
     /// 落库失败兜底（2026-10-30 r19 P1-1）：批次绝不静默丢——重试后仍失败就落 JSONL。
     /// 落盘路径与库同目录（inspection-spill.jsonl），现场可直接发回开发。
@@ -647,7 +653,7 @@ private:
     quint64 m_currentRoundId = 0;
     Qt::HANDLE m_currentRoundThreadId = nullptr;
     QMutex m_reportHandlerMutex;
-    QMutex m_capturePortMutex;
+    mutable QMutex m_capturePortMutex;
     std::shared_ptr<vfp::domain::IRoundCapturePort> m_roundCapturePort;
     RoundReportHandler m_roundReportHandler;
     /// OP-022：轮末输出端口；非空时轮末只走它（与 handler 不并行，单副作用入口）。

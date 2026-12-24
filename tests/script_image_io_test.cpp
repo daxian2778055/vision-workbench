@@ -37,6 +37,9 @@ void ScriptImageIoTest::initTestCase()
 {
     // 自测里不弹确认框（与 --selftest-nodes 同口径）
     ScriptSecurityPolicy::instance().setRequireConfirmation(false);
+    // 本套件验证脚本节点的图像 I/O 契约，需要脚本真的跑起来；测试进程可能以管理员身份运行
+    // （CI/开发机常见），显式关闭"提权拒绝执行"这一策略项，避免测到策略而不是 I/O 契约。
+    ScriptSecurityPolicy::instance().setBlockWhenElevated(false);
 }
 
 void ScriptImageIoTest::scriptCanReturnAnImage()

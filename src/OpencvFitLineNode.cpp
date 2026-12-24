@@ -300,6 +300,17 @@ void OpencvFitLineNode::run(bool /*autoSwitch*/)
                 m_params["moduleStatus"] = false;
                 return;
             }
+            // 非 8 位输入的显式拒绝（与卡尺同口径）：阈值 1..255 与 findContours 都按 8 位写死，
+            // 16 位图直接进 findContours 会抛异常、报错是 OpenCV 原文而非可读原因。
+            {
+                QString depthWhy;
+                if (!OpencvUtil::requireGray8(mat, &depthWhy)) {
+                    m_params[QStringLiteral("lastError")] =
+                        QStringLiteral("直线拟合：") + depthWhy;
+                    m_params[QStringLiteral("moduleStatus")] = false;
+                    return;
+                }
+            }
             if (mat.channels() == 3) {
                 cv::cvtColor(mat, mat, cv::COLOR_BGR2GRAY);
             }

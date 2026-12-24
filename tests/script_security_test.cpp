@@ -61,6 +61,7 @@ private slots:
     // 174 行（146 行预留的同粒度拍板兑现）：确认默认翻转 + 会话级一次同意缓存。
     // 放在套件末尾：defaults 腿要 load() 重灌全局状态，重灌面只对来到它后面的腿负责。
     void requireConfirmation_defaultsOn();
+    void blockWhenElevated_defaultsOn();
     void approvalProof_sessionOncePerContent();
     // 2026-11-12：GUI 线程阻塞时审批必须有界返回（旧版 BlockingQueuedConnection 会互等挂死）
     void approvalFailsClosedWhenGuiThreadBlocked();
@@ -76,6 +77,10 @@ void ScriptSecurityPolicyTest::initTestCase()
     //   - 独立的应用名确保测试不会写进正式应用（VisionFlowPlatform）的设置里。
     QCoreApplication::setOrganizationName(QStringLiteral("VisionFlowPlatform"));
     QCoreApplication::setApplicationName(QStringLiteral("VisionFlowPlatform-Test"));
+    // 本套件测 evaluate/白名单/沙箱等策略语义，需要脚本在测试进程里能通过策略判定；
+    // 测试进程可能以管理员身份运行，显式关闭「提权拒绝执行」这一项（默认值由
+    // blockWhenElevated_defaultsOn 单独钉住）。
+    ScriptSecurityPolicy::instance().setBlockWhenElevated(false);
 }
 
 void ScriptSecurityPolicyTest::languageWhitelist_blocksUnknown()
@@ -393,6 +398,23 @@ void ScriptSecurityPolicyTest::requireConfirmation_defaultsOn()
     p.load();
     QVERIFY2(p.requireConfirmation(),
              "脚本执行确认须默认开启：出厂/未配置设备不得静默执行任意脚本");
+}
+
+void ScriptSecurityPolicyTest::blockWhenElevated_defaultsOn()
+{
+    // 提权进程默认拒绝执行脚本（安全默认）：卸掉持久键再 load()，确认默认值为 true。
+    // 与 requireConfirmation_defaultsOn 同口径：默认值以成员初始化器为源，机上旧配置不进判定。
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("scriptSecurity"));
+    settings.remove(QStringLiteral("blockWhenElevated"));
+    settings.endGroup();
+    settings.sync();
+    ScriptSecurityPolicy &p = ScriptSecurityPolicy::instance();
+    p.load();
+    QVERIFY2(p.blockWhenElevated(),
+             "提权进程默认必须拒绝执行脚本（可在脚本节点面板显式关闭）");
+    p.setBlockWhenElevated(true);
+    p.save();
 }
 
 void ScriptSecurityPolicyTest::approvalProof_sessionOncePerContent()

@@ -7,6 +7,7 @@
 //   ④ 空库/无命中给出可读错误（与"识别不到内容判红"同口径）。
 #include "FeatureIndex.h"
 #include "AppDatabase.h"
+#include "SessionManager.h"
 #include "OpencvFeatureMatchNode.h"
 #include "OpencvUtil.h"
 
@@ -29,6 +30,7 @@ private slots:
     void searchAnnotatesTop1();
     void featureMatchCanUseLibrarySample();
     void truncatedSampleIsRejected();
+    void featureSampleWritesRequireEditRole();
 
 private:
     static cv::Mat pattern(int seed, int w = 320, int h = 240);
@@ -245,6 +247,29 @@ void FeatureIndexTest::truncatedSampleIsRejected()
     const auto lib = AppDatabase::instance()->loadFeatureSamples(QStringLiteral("ORB"));
     QCOMPARE(lib.size(), 1);   // 只有好的那行
     QVERIFY(AppDatabase::instance()->clearFeatureSamples());
+}
+
+void FeatureIndexTest::featureSampleWritesRequireEditRole()
+{
+    // OP-083 同族：特征库落库/删除/清空是配置产物写入，已登录 Operator 必须被拒（不落库），
+    // Engineer 放行；无会话（单测夹具）放行。
+    std::vector<cv::KeyPoint> kps;
+    cv::Mat desc;
+    QVERIFY(FeatureIndex::extract(QStringLiteral("ORB"), pattern(9), kps, desc));
+    FeatureSample s;
+    s.setFrom(QStringLiteral("role-gate"), QStringLiteral("ORB"), kps, desc, QByteArray());
+    QVERIFY(s.isValid());
+
+    SessionManager *sm = SessionManager::instance();
+    sm->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY2(!AppDatabase::instance()->saveFeatureSample(s), "Operator 不得写入特征库");
+    QVERIFY2(!AppDatabase::instance()->deleteFeatureSample(1), "Operator 不得删除特征样本");
+    QVERIFY2(!AppDatabase::instance()->clearFeatureSamples(), "Operator 不得清空特征库");
+
+    sm->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY2(AppDatabase::instance()->saveFeatureSample(s), "Engineer 应可写入特征库");
+    QVERIFY2(AppDatabase::instance()->clearFeatureSamples(), "Engineer 应可清空特征库");
+    sm->logout();
 }
 QTEST_MAIN(FeatureIndexTest)
 #include "feature_index_test.moc"

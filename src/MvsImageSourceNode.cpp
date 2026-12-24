@@ -29,8 +29,10 @@
 #include "AppLog.h"
 #include "VisionWorkbenchStyle.h"
 #include <vector>
+#include <limits>
 #include <QFileInfo>
 #include "FlowExecutor.h"
+#include "FlowExecutorToken.h"
 #include "OpencvUtil.h"
 #include <opencv2/imgproc.hpp>
 
@@ -549,8 +551,13 @@ bool MvsImageSourceNode::process()
 
         const bool ret = grabImage();
         QMutexLocker locker(&m_mutex);
-        if (!ret)
-            return failLocked(QStringLiteral("相机取图失败（设备未连接、取流超时或缓冲不可用）"));
+        if (!ret) {
+            const QString why = m_lastGrabError;
+            m_lastGrabError.clear();
+            return failLocked(why.isEmpty()
+                                  ? QStringLiteral("相机取图失败（设备未连接、取流超时或缓冲不可用）")
+                                  : why);
+        }
         // 取图成功：grabImage 已回写图像与尺寸/像素格式，这里统一恢复绿灯并清掉旧原因。
         markSuccessLocked();
         return true;
@@ -582,6 +589,135 @@ void MvsImageSourceNode::updateOutputInfo()
     }
 }
 
+bool MvsImageSourceNode::buildFrameMatFromPixelType(unsigned int pixelType, int width, int height,
+                                                    const unsigned char *data, cv::Mat *out,
+                                                    QString *why)
+{
+    if (!out)
+        return false;
+    out->release();
+    if (!data || width <= 0 || height <= 0) {
+        if (why)
+            *why = QStringLiteral("相机帧缓冲为空或尺寸无效（%1×%2）").arg(width).arg(height);
+        return false;
+    }
+    unsigned char *bytes = const_cast<unsigned char *>(data);
+    switch (pixelType) {
+    case PixelType_Gvsp_Mono8:
+        *out = cv::Mat(height, width, CV_8UC1, bytes).clone();
+        return true;
+    case PixelType_Gvsp_Mono10:
+    case PixelType_Gvsp_Mono12:
+    case PixelType_Gvsp_Mono16:
+        *out = cv::Mat(height, width, CV_16UC1, bytes).clone();
+        return true;
+    case PixelType_Gvsp_RGB8_Packed: {
+        const cv::Mat rgb(height, width, CV_8UC3, bytes);
+        cv::cvtColor(rgb, *out, cv::COLOR_RGB2BGR);
+        return true;
+    }
+    case PixelType_Gvsp_BGR8_Packed:
+        *out = cv::Mat(height, width, CV_8UC3, bytes).clone();
+        return true;
+    default:
+        if (why) {
+            *why = QStringLiteral(
+                       "相机像素格式 0x%1 不受支持（仅支持 Mono8/Mono10/Mono12/Mono16/RGB8_Packed/"
+                       "BGR8_Packed），请在相机参数里改像素格式或先做格式转换")
+                       .arg(QString::number(static_cast<int>(pixelType), 16));
+        }
+        return false;
+    }
+}
+
+bool MvsImageSourceNode::buildProductionFrame(unsigned int pixelType, int width, int height,
+                                              const unsigned char *data, quint64 frameNumber,
+                                              qint64 hostTimestampMs, quint64 frameLen,
+                                              ProductionFrame *out, QString *why)
+{
+    if (!out)
+        return false;
+    *out = ProductionFrame();
+    if (!data || width <= 0 || height <= 0) {
+        if (why)
+            *why = QStringLiteral("相机帧缓冲为空或尺寸无效（%1×%2）").arg(width).arg(height);
+        return false;
+    }
+    int bytesPerPixel = 0;
+    switch (pixelType) {
+    case PixelType_Gvsp_Mono8:
+        bytesPerPixel = 1;
+        break;
+    case PixelType_Gvsp_Mono10:
+    case PixelType_Gvsp_Mono12:
+    case PixelType_Gvsp_Mono16:
+        bytesPerPixel = 2;
+        break;
+    case PixelType_Gvsp_RGB8_Packed:
+    case PixelType_Gvsp_BGR8_Packed:
+        bytesPerPixel = 3;
+        break;
+    default:
+        if (why) {
+            *why = QStringLiteral(
+                       "相机像素格式 0x%1 不受支持（仅支持 Mono8/Mono10/Mono12/Mono16/RGB8_Packed/"
+                       "BGR8_Packed），不能进入生产帧队列")
+                       .arg(QString::number(static_cast<int>(pixelType), 16));
+        }
+        return false;
+    }
+    const quint64 requiredLen = quint64(width) * quint64(height) * quint64(bytesPerPixel);
+    if (requiredLen > static_cast<quint64>(std::numeric_limits<int>::max())) {
+        if (why)
+            *why = QStringLiteral("相机帧尺寸 %1×%2 超出生产帧缓冲上限").arg(width).arg(height);
+        return false;
+    }
+    if (frameLen > 0 && frameLen < requiredLen) {
+        if (why) {
+            *why = QStringLiteral("相机帧长度 %1 小于 %2×%3 像素格式所需 %4 字节")
+                       .arg(frameLen)
+                       .arg(width)
+                       .arg(height)
+                       .arg(requiredLen);
+        }
+        return false;
+    }
+    out->sequence = frameNumber;
+    out->width = width;
+    out->height = height;
+    out->pixelType = static_cast<int>(pixelType);
+    out->timestampMs = hostTimestampMs;
+    out->bytes = QByteArray(reinterpret_cast<const char *>(data),
+                            static_cast<int>(requiredLen));
+    return true;
+}
+
+std::shared_ptr<vfp::domain::IProductionFrameSink> MvsImageSourceNode::productionFrameSink() const
+{
+    auto ctx = ownerContext();
+    if (!ctx)
+        ctx = FlowExecutor::currentContext();
+    if (!ctx || !ctx->roundIdentity().valid())
+        return {};   // 局部/手工执行没有轮次身份，不进入生产采集结算
+    std::shared_ptr<FlowExecutorToken> token = ownerToken();
+    if (!token)
+        return {};
+    FlowExecutor *ex = token->executor();
+    if (!ex)
+        return {};
+    return std::dynamic_pointer_cast<vfp::domain::IProductionFrameSink>(ex->roundCapturePort());
+}
+
+QString MvsImageSourceNode::productionCameraId() const
+{
+    QMutexLocker locker(&m_mutex);
+    if (!m_globalCameraName.isEmpty())
+        return m_globalCameraName;
+    if (!m_cameraName.isEmpty())
+        return m_cameraName;
+    return m_cameraConsumerId;
+}
+
 bool MvsImageSourceNode::grabImage()
 {
     VFP_DEBUG << "MvsImageSourceNode::grabImage - 开始真实取图";
@@ -594,6 +730,7 @@ bool MvsImageSourceNode::grabImage()
         QMutexLocker locker(&m_mutex);
         guardCameraName = m_globalCameraName;
         guardHandle = m_hCamera;
+        m_lastGrabError.clear();
     }
     const auto handleCurrent = [this, &guardCameraName, guardHandle]() -> bool {
         if (guardCameraName.isEmpty())
@@ -630,7 +767,27 @@ bool MvsImageSourceNode::grabImage()
         unsigned char *imgBuf = m_frameBuffer.data();
         unsigned int nDataSize = payload;
 
-        // 软触发模式：取图前下发软件触发命令
+        // 运行模式（FlowMode）是相机触发模式的权威来源：工具栏切到硬触发/软触发/连续时，
+        // 相机寄存器必须跟着切，否则自由运行相机 + 硬触发流程会把连续帧当成触发件。
+        auto ctx = ownerContext() ? ownerContext() : FlowExecutor::currentContext();
+        TriggerMode effectiveTrigger = FREE_RUN;
+        {
+            QMutexLocker locker(&m_mutex);
+            effectiveTrigger = m_triggerMode;
+        }
+        if (ctx)
+            effectiveTrigger = triggerModeForFlowMode(static_cast<int>(ctx->flowMode()));
+        {
+            bool needApply = false;
+            {
+                QMutexLocker locker(&m_mutex);
+                needApply = !m_triggerConfigApplied || m_appliedTriggerMode != effectiveTrigger;
+            }
+            if (needApply)
+                applyTriggerConfigFor(effectiveTrigger);
+        }
+
+        // 软触发模式：取图前清空 SDK 缓冲再下发软件触发命令（残留帧不得当成本轮工件图）
         {
             // 同一句柄的 SDK 调用必须串行（r19 P1-4）：两个节点共用一个全局相机时，
             // 并发调 MVS SDK 是 UB。取图/软触发都进这把按句柄的锁。
@@ -639,17 +796,21 @@ bool MvsImageSourceNode::grabImage()
             QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));
             if (!handleCurrent())
                 return false;
-            if (m_triggerMode == SOFTWARE_TRIGGER) {
+            if (effectiveTrigger == SOFTWARE_TRIGGER) {
+                MV_CC_ClearImageBuffer(m_hCamera);
                 MV_CC_SetCommandValue(m_hCamera, "TriggerSoftware");
             }
         }
 
+        // OP-041 生产 FIFO 接线：真实轮次内取图前先声明本轮应到 1 帧（同一节点同轮只声明一次），
+        // 取图成功后把帧发布进采集端口队列并取回；队列满/错关联/无会话都判红本轮。
+        auto productionSink = productionFrameSink();
+        const QString productionCamera = productionSink ? productionCameraId() : QString();
+        if (productionSink)
+            productionSink->beginCameraFrame(productionCamera, m_cameraConsumerId);
+
         // 硬触发模式：一直等待相机触发源生效产生帧（期间每 1s 检查一次流程是否停止）
-        auto ctx = ownerContext() ? ownerContext() : FlowExecutor::currentContext();
-        bool hardwareWait = false;
-        if (ctx) {
-            hardwareWait = (ctx->flowMode() == FlowMode::HardwareTrigger);
-        }
+        const bool hardwareWait = (effectiveTrigger == HARDWARE_TRIGGER);
 
         int nRet = MV_OK;
         {
@@ -698,30 +859,59 @@ bool MvsImageSourceNode::grabImage()
 
         // ADR-20261223：直接构造 ImageFrame/cv::Mat，不再经过 HALCON。
         // 相机缓冲会被复用，必须 clone 一份交给下游。
+        // 未知像素格式显式失败（不再按 Mono8 后备解释）：Bayer/打包格式按 Mono8 读会静默错图。
         cv::Mat frameMat;
-        switch (frameInfo.enPixelType) {
-        case PixelType_Gvsp_Mono8:
-            frameMat = cv::Mat(height, width, CV_8UC1, imgPtr).clone();
-            break;
-        case PixelType_Gvsp_Mono10:
-        case PixelType_Gvsp_Mono12:
-        case PixelType_Gvsp_Mono16:
-            frameMat = cv::Mat(height, width, CV_16UC1, imgPtr).clone();
-            break;
-        case PixelType_Gvsp_RGB8_Packed: {
-            const cv::Mat rgb(height, width, CV_8UC3, imgPtr);
-            cv::cvtColor(rgb, frameMat, cv::COLOR_RGB2BGR);
-            break;
-        }
-        case PixelType_Gvsp_BGR8_Packed:
-            frameMat = cv::Mat(height, width, CV_8UC3, imgPtr).clone();
-            break;
-        default:
-            VFP_DEBUG << "不支持的像素格式 0x"
-                      << QString::number(static_cast<int>(frameInfo.enPixelType), 16)
-                      << "，按 Mono8 后备处理";
-            frameMat = cv::Mat(height, width, CV_8UC1, imgPtr).clone();
-            break;
+        QString pixelWhy;
+        if (productionSink) {
+            // OP-041：帧先进入生产 FIFO（自有字节副本），再按 FIFO 交付的帧构造图像；
+            // 入队被拒（满/关闭/错关联）或取帧失败都不得静默放过。
+            const auto identity = ctx ? ctx->roundIdentity() : FlowRunContext::RoundIdentity{};
+            ProductionFrame frame;
+            QString frameWhy;
+            const qint64 hostTimestamp = frameInfo.nHostTimeStamp > 0
+                ? static_cast<qint64>(frameInfo.nHostTimeStamp)
+                : QDateTime::currentMSecsSinceEpoch();
+            if (!buildProductionFrame(frameInfo.enPixelType, width, height, imgPtr,
+                                      frameInfo.nFrameNum, hostTimestamp, frameInfo.nFrameLen,
+                                      &frame, &frameWhy)) {
+                VFP_DEBUG << "取图失败:" << frameWhy;
+                QMutexLocker locker(&m_mutex);
+                m_lastGrabError = frameWhy;
+                return false;
+            }
+            frame.runId = identity.runId;
+            frame.roundId = identity.roundId;
+            QString publishWhy;
+            if (!productionSink->publishCameraFrame(productionCamera, frame, &publishWhy)) {
+                VFP_DEBUG << "生产帧入队失败:" << publishWhy;
+                QMutexLocker locker(&m_mutex);
+                m_lastGrabError = publishWhy;
+                return false;
+            }
+            ProductionFrame taken;
+            if (!productionSink->takeCameraFrame(productionCamera, &taken)) {
+                VFP_DEBUG << "生产帧取回失败";
+                QMutexLocker locker(&m_mutex);
+                m_lastGrabError = QStringLiteral("生产帧队列未交付本轮相机帧（相机 %1）")
+                                      .arg(productionCamera);
+                return false;
+            }
+            if (!buildFrameMatFromPixelType(static_cast<unsigned int>(taken.pixelType),
+                                            taken.width, taken.height,
+                                            reinterpret_cast<const unsigned char *>(
+                                                taken.bytes.constData()),
+                                            &frameMat, &pixelWhy)) {
+                VFP_DEBUG << "取图失败:" << pixelWhy;
+                QMutexLocker locker(&m_mutex);
+                m_lastGrabError = pixelWhy;
+                return false;
+            }
+        } else if (!buildFrameMatFromPixelType(frameInfo.enPixelType, width, height, imgPtr,
+                                               &frameMat, &pixelWhy)) {
+            VFP_DEBUG << "取图失败:" << pixelWhy;
+            QMutexLocker locker(&m_mutex);
+            m_lastGrabError = pixelWhy;
+            return false;
         }
         if (frameMat.empty()) {
             VFP_DEBUG << "取图失败：像素缓冲构造为空";
@@ -1074,14 +1264,47 @@ void MvsImageSourceNode::closeCamera()
     emit cameraStatusChanged(false);
 }
 
+MvsImageSourceNode::TriggerMode MvsImageSourceNode::triggerModeForFlowMode(int flowMode)
+{
+    switch (static_cast<FlowMode>(flowMode)) {
+    case FlowMode::SoftwareTrigger:
+        return SOFTWARE_TRIGGER;
+    case FlowMode::HardwareTrigger:
+        return HARDWARE_TRIGGER;
+    case FlowMode::Continuous:
+    default:
+        return FREE_RUN;
+    }
+}
+
+void MvsImageSourceNode::syncTriggerModeFromFlowMode(int flowMode)
+{
+    const TriggerMode mode = triggerModeForFlowMode(flowMode);
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_triggerMode == mode)
+            return;
+        m_triggerMode = mode;
+    }
+    applyTriggerConfig();
+}
+
 void MvsImageSourceNode::applyTriggerConfig()
 {
-    void *hCamera = nullptr;
     TriggerMode mode = FREE_RUN;
     {
         QMutexLocker locker(&m_mutex);
-        hCamera = m_hCamera;
         mode = m_triggerMode;
+    }
+    applyTriggerConfigFor(mode);
+}
+
+void MvsImageSourceNode::applyTriggerConfigFor(TriggerMode mode)
+{
+    void *hCamera = nullptr;
+    {
+        QMutexLocker locker(&m_mutex);
+        hCamera = m_hCamera;
     }
     if (!hCamera) return;
     QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(hCamera));
@@ -1090,12 +1313,15 @@ void MvsImageSourceNode::applyTriggerConfig()
         // 硬件触发：外部信号（默认 Line0）驱动帧
         MV_CC_SetEnumValue(hCamera, "TriggerMode", MV_TRIGGER_MODE_ON);
         MV_CC_SetEnumValue(hCamera, "TriggerSource", MV_TRIGGER_SOURCE_LINE0);
+        // 连续→触发切换后清掉历史帧：否则 GetOneFrameTimeout 会把旧帧当成本轮工件图。
+        MV_CC_ClearImageBuffer(hCamera);
         VFP_DEBUG << "相机已配置为硬触发 (Line0)";
         break;
     case SOFTWARE_TRIGGER:
         // 软触发：流程执行时下发软件触发命令（见 grabImage）
         MV_CC_SetEnumValue(hCamera, "TriggerMode", MV_TRIGGER_MODE_ON);
         MV_CC_SetEnumValue(hCamera, "TriggerSource", MV_TRIGGER_SOURCE_SOFTWARE);
+        MV_CC_ClearImageBuffer(hCamera);
         VFP_DEBUG << "相机已配置为软触发";
         break;
     case FREE_RUN:
@@ -1104,6 +1330,11 @@ void MvsImageSourceNode::applyTriggerConfig()
         MV_CC_SetEnumValue(hCamera, "TriggerMode", MV_TRIGGER_MODE_OFF);
         VFP_DEBUG << "相机已配置为自由运行";
         break;
+    }
+    {
+        QMutexLocker locker(&m_mutex);
+        m_appliedTriggerMode = mode;
+        m_triggerConfigApplied = true;
     }
 }
 

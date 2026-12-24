@@ -84,7 +84,8 @@ void ScriptSecurityPolicy::load()
     m_stripEnvironment = settings.value(QStringLiteral("stripEnvironment"), m_stripEnvironment).toBool();
     m_auditLogEnabled = settings.value(QStringLiteral("auditLogEnabled"), m_auditLogEnabled).toBool();
     m_auditLogPath = settings.value(QStringLiteral("auditLogPath"), m_auditLogPath).toString();
-    m_blockWhenElevated = settings.value(QStringLiteral("blockWhenElevated"), m_blockWhenElevated).toBool();
+    // 默认拒绝（true）：未配置过的设备以提权身份运行时不得执行任意脚本；显式关闭才放行。
+    m_blockWhenElevated = settings.value(QStringLiteral("blockWhenElevated"), true).toBool();
     m_sandboxEnabled = settings.value(QStringLiteral("sandboxEnabled"), m_sandboxEnabled).toBool();
     // 沙箱强度：以字符串持久化，避免将来枚举顺序变化导致误读
     const QString sandboxModeName =

@@ -1363,8 +1363,14 @@ int AppDatabase::purgeOldRecords(int retainDays, bool *complete)
 bool AppDatabase::saveFeatureSample(const FeatureSample &sample)
 {
     WriteLock locker(&s_writeMutex);
-    if (const QString refusal = SessionManager::instance()->writeGateRefusal(); !refusal.isEmpty()) {
+    SessionManager *sm = SessionManager::instance();
+    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty()) {
         VFP_DEBUG << "特征样本保存被写操作闸拒绝:" << sample.name << refusal;
+        return false;
+    }
+    // OP-083 同族：特征库落库是配置产物写入，已登录 Operator 角色必须拒绝（无会话的单测夹具放行）。
+    if (sm->isLoggedIn() && !sm->canEditScheme()) {
+        VFP_DEBUG << "特征样本保存被角色判据拒绝（需 Engineer 以上）:" << sample.name;
         return false;
     }
     const QSqlDatabase db = threadDatabase();
@@ -1467,8 +1473,13 @@ QList<FeatureSample> AppDatabase::loadFeatureSamplesMeta(const QString &detector
 bool AppDatabase::deleteFeatureSample(int id)
 {
     WriteLock locker(&s_writeMutex);
-    if (const QString refusal = SessionManager::instance()->writeGateRefusal(); !refusal.isEmpty()) {
+    SessionManager *sm = SessionManager::instance();
+    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty()) {
         VFP_DEBUG << "特征样本删除被写操作闸拒绝:" << id << refusal;
+        return false;
+    }
+    if (sm->isLoggedIn() && !sm->canEditScheme()) {
+        VFP_DEBUG << "特征样本删除被角色判据拒绝（需 Engineer 以上）:" << id;
         return false;
     }
     const QSqlDatabase db = threadDatabase();
@@ -1485,8 +1496,13 @@ bool AppDatabase::deleteFeatureSample(int id)
 bool AppDatabase::clearFeatureSamples()
 {
     WriteLock locker(&s_writeMutex);
-    if (const QString refusal = SessionManager::instance()->writeGateRefusal(); !refusal.isEmpty()) {
+    SessionManager *sm = SessionManager::instance();
+    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty()) {
         VFP_DEBUG << "特征库清空被写操作闸拒绝:" << refusal;
+        return false;
+    }
+    if (sm->isLoggedIn() && !sm->canEditScheme()) {
+        VFP_DEBUG << "特征库清空被角色判据拒绝（需 Engineer 以上）";
         return false;
     }
     const QSqlDatabase db = threadDatabase();

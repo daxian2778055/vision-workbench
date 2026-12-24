@@ -43,6 +43,7 @@
 #include "ColorConversionNode.h"
 #include "DataObject.h"
 #include "FlowExecutor.h"
+#include "ProductionCapturePort.h"
 #include "ExecutionControlPolicy.h"   // 切片 B 首抽：四控制槽的判定核（判据见头件）
 #include <QDialog>
 #include <QFormLayout>
@@ -642,6 +643,17 @@ QIcon toolbarGlyph(ToolGlyph glyph, const QColor &ink = QColor(0xc8, 0xc8, 0xc8)
     }
     }
     return QIcon(canvas.finish());
+}
+
+/// OP-041：给执行器注入生产采集端口（每流程一个），并按当前运行模式决定触发关联要求。
+/// 相机节点在真实轮次内取图后经该端口入队/取回；队列满/缺帧/错关联在轮末结算为 finalPassed=false。
+void installProductionCapturePort(FlowExecutor *ex)
+{
+    if (!ex)
+        return;
+    auto port = std::make_shared<vfp::domain::ProductionCapturePort>();
+    port->setRequireTriggerAssociation(ex->getFlowMode() != FlowMode::Continuous);
+    ex->setRoundCapturePort(port);
 }
 
 }   // namespace
@@ -1311,6 +1323,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
         // 本体的删除只有令牌件这一处；界面侧此后只借出裸指针（token->executor()）。
         m_flowExecutors.insert(nullptr, FlowExecutorToken::create(new FlowExecutor()));
         m_executor = m_flowExecutors.value(nullptr)->executor();  // 占位：首个流程创建时复用
+        installProductionCapturePort(m_executor);
         // 应用失败中断策略（setupDockWidgets 早于此处调用，故在此真正生效）
         {
             QSettings settings;
@@ -2155,6 +2168,7 @@ FlowExecutor *MainWindow::executorForScene(FlowScene *scene)
     if (m_planDrivenAction)
         ex->setPlanDrivenEnabled(m_planDrivenAction->isChecked());
     connectExecutorSignals(ex);
+    installProductionCapturePort(ex);
     m_flowExecutors.insert(scene, token);
     return ex;
 }
@@ -2399,12 +2413,23 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
         reportIdle();   // 终局撤除同样要回到 IDLE
     });
 
-    // ── 全局 UI：运行模式变更 → 刷新所有场景 MVS 节点的像素格式可用性 ──
+    // ── 全局 UI：运行模式变更 → 同步相机触发模式 + 刷新所有场景 MVS 节点的像素格式可用性 ──
     // （⑤a：旧实现在构造函数只内联连首执行器，新/后台流程的模式切换不刷新；
     // 统一在此连接，按 ex == m_executor 门槛，保证仅当前激活流程刷新 UI。）
+    // 触发模式同步按执行器自己的场景做、不限于当前激活流程：载入方案时每个流程的
+    // setFlowMode 都要把相机寄存器切到对应模式（否则自由运行相机 + 硬触发流程会把连续帧当触发件）。
     connect(ex, &FlowExecutor::flowModeChanged, this, [this, exGuard](int mode) {
-        Q_UNUSED(mode)
         if (!exGuard) return;
+        if (auto port = std::dynamic_pointer_cast<vfp::domain::ProductionCapturePort>(
+                exGuard->roundCapturePort())) {
+            port->setRequireTriggerAssociation(mode != static_cast<int>(FlowMode::Continuous));
+        }
+        if (FlowScene *ownScene = exGuard->flowScene()) {
+            for (NodeBase *node : ownScene->nodes()) {
+                if (auto *mvs = qobject_cast<MvsImageSourceNode *>(node))
+                    mvs->syncTriggerModeFromFlowMode(mode);
+            }
+        }
         if (exGuard.data() != m_executor)
             return;
         for (FlowScene *scene : m_flowScenes) {

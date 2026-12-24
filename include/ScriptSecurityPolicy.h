@@ -19,7 +19,7 @@ class QProcess;
 ///   - 解释器隔离（isolatedPython）：Python 以 -I -E 隔离模式运行（忽略用户 site / 环境变量）
 ///   - 环境清理（stripEnvironment）：剥离可注入解释器的危险环境变量
 ///   - 执行超时（maxExecutionMs）：防止脚本挂死（沿用既有 30s 上限）
-///   - 管理员降权提示（blockWhenElevated）：以管理员身份运行时拒绝执行（默认仅告警）
+///   - 管理员降权（blockWhenElevated）：以管理员身份运行时拒绝执行（默认拒绝，可在脚本节点面板关闭）
 ///   - 审计日志（auditLogEnabled）：记录每次执行的脚本哈希、语言、允许/拒绝原因，便于溯源
 ///   - 交互确认（requireConfirmation）：执行前向用户弹窗确认（174 行拍板默认开启——
 ///     会话内同「语言+内容」的脚本首次执行前确认一次，同意后不再每轮重复，内容一变重新确认；
@@ -204,7 +204,7 @@ private:
     bool m_stripEnvironment = true;
     bool m_auditLogEnabled = true;
     QString m_auditLogPath;
-    bool m_blockWhenElevated = false;
+    bool m_blockWhenElevated = true;
 #if defined(Q_OS_WIN)
     bool m_sandboxEnabled = true;
 #else

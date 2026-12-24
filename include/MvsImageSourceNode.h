@@ -6,6 +6,7 @@
 #include "VisionIntegrationPolicy.h"
 #include "HalconNode.h"
 #include "ImageFrame.h"
+#include "ProductionCapturePort.h"
 #include <QStringList>
 #include <QMutex>
 #include <QRecursiveMutex>
@@ -67,6 +68,21 @@ public:
     void applyCameraParamsInThread();
     /// 按本节点触发模式配置相机寄存器（TriggerMode/TriggerSource），本地相机打开后调用
     void applyTriggerConfig();
+    /// FlowMode（0=连续 1=软触发 2=硬触发）→ 相机触发模式；越界按自由运行。
+    static TriggerMode triggerModeForFlowMode(int flowMode);
+    /// 按流程运行模式同步相机触发模式（工具栏切换 FlowMode 时调用）；相机已开则立即改寄存器。
+    void syncTriggerModeFromFlowMode(int flowMode);
+    /// 把 MVS 帧缓冲按像素格式构造成 cv::Mat；未知格式显式失败（不再按 Mono8 后备解释）。
+    /// 返回 false 时 why 给出格式码与支持列表。静态纯函数，供离线单测钉住格式映射。
+    static bool buildFrameMatFromPixelType(unsigned int pixelType, int width, int height,
+                                           const unsigned char *data, cv::Mat *out,
+                                           QString *why);
+    /// 把一帧 SDK 缓冲映射成生产 FIFO 帧（sequence=SDK 帧号、像素格式、主机时间戳、自有字节副本）。
+    /// 未知像素格式/尺寸无效/帧长度不足返回 false 并给出可读原因。静态纯函数，供离线单测钉住映射。
+    static bool buildProductionFrame(unsigned int pixelType, int width, int height,
+                                     const unsigned char *data, quint64 frameNumber,
+                                     qint64 hostTimestampMs, quint64 frameLen,
+                                     ProductionFrame *out, QString *why);
     void readGlobalCamerasInThread();
 
     // 文件路径设置
@@ -168,6 +184,11 @@ private:
     int m_consecutiveGrabFailures = 0;
     /// 上次自动重连时间戳（节流，避免频繁重连）
     qint64 m_lastReconnectMs = 0;
+    /// 最近一次取图失败的具体原因（如未知像素格式）；空 = 用通用取图失败文案。受 m_mutex 保护。
+    QString m_lastGrabError;
+    /// 已写入相机的触发模式（用于运行模式切换时判断是否需要重配寄存器）。受 m_mutex 保护。
+    TriggerMode m_appliedTriggerMode = FREE_RUN;
+    bool m_triggerConfigApplied = false;
 
     // 图像信息
     int m_imageWidth; // 图像宽度（输入参数）
@@ -196,6 +217,8 @@ private:
 
     // 私有方法
     bool openCamera();
+    /// 把指定触发模式写入相机寄存器（TriggerMode/TriggerSource）并清掉切换前的残留帧。
+    void applyTriggerConfigFor(TriggerMode mode);
     bool grabImage();
     bool loadImageFromFile();
     /// 失败轮统一清场（调用方须持 m_mutex）：写原因/状态并清输出与派生结果字段，
@@ -208,6 +231,10 @@ private:
     void readCameraParams();
     /// 取图失败时尝试自动重连（节流 3s，最多连续重连 3 次）
     bool tryAutoReconnect();
+    /// 当前轮次的生产采集帧发布面（无轮次身份或未注入端口时为空：局部/手工执行不进入生产结算）。
+    std::shared_ptr<vfp::domain::IProductionFrameSink> productionFrameSink() const;
+    /// 生产采集通道标识：全局相机名优先，其次本地相机名，最后本节点消费者 ID。
+    QString productionCameraId() const;
 };
 
 #endif // MVSIMAGESOURCENODE_H

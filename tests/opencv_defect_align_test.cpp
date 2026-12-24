@@ -28,6 +28,8 @@ private slots:
     void testEdgeGuardSuppressesShiftSlivers(); // 边缘抑制：1 像素错位产生的细线假缺陷
     void testAlignRotation();                  // 旋转对齐：角度估计 + 残差下降
     void testSerialization();
+    void testGoldenSizeMismatchFails();        // 黄金图尺寸不符必须判红，不得静默 resize
+    void testRejectsNonGray8Input();           // 非 8 位输入必须显式判红并给可读原因
 };
 
 namespace {
@@ -316,6 +318,66 @@ void OpencvDefectAlignTest::testSerialization()
     QCOMPARE(n2.getParam(QStringLiteral("alignMinResponse")).toDouble(), 0.2);
     QCOMPARE(n2.getParam(QStringLiteral("edgeGuard")).toInt(), 5);
     QCOMPARE(n2.getParam(QStringLiteral("edgeThresh")).toInt(), 77);
+}
+
+void OpencvDefectAlignTest::testGoldenSizeMismatchFails()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const cv::Mat golden = makePartImage(128, 128);
+    const QString goldenPath = writePng(dir.filePath(QStringLiteral("golden.png")), golden);
+    QVERIFY2(!goldenPath.isEmpty(), "黄金图落盘失败");
+
+    OpencvDefectNode node;
+    node.init();
+    node.setParam(QStringLiteral("goldenPath"), goldenPath);
+    node.setParam(QStringLiteral("trainGolden"), false);
+    node.setParam(QStringLiteral("alignMode"), 0);
+    node.setParam(QStringLiteral("edgeGuard"), 0);
+
+    // 尺寸不符不得静默 resize：必须判红、写清两边尺寸、清缺陷读数与输出
+    const cv::Mat smaller = makePartImage(96, 96);
+    const RunResult r = runOnce(node, smaller);
+    QVERIFY2(!r.status, "黄金图尺寸不符却判了成功");
+    QCOMPARE(r.count, 0);
+    QCOMPARE(r.area, 0.0);
+    const QString why = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(why.contains(QStringLiteral("尺寸")), qPrintable(why));
+    QVERIFY2(why.contains(QStringLiteral("128")) && why.contains(QStringLiteral("96")),
+             qPrintable(why));
+    QVERIFY(!node.getOutputData(0));
+    QVERIFY(!node.getOutputData(1));
+
+    // 对照：尺寸一致仍正常比对
+    const RunResult ok = runOnce(node, golden);
+    QVERIFY2(ok.status, "尺寸一致时应恢复成功");
+    QCOMPARE(ok.count, 0);
+}
+
+void OpencvDefectAlignTest::testRejectsNonGray8Input()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const cv::Mat golden = makePartImage();
+    const QString goldenPath = writePng(dir.filePath(QStringLiteral("golden.png")), golden);
+    QVERIFY2(!goldenPath.isEmpty(), "黄金图落盘失败");
+
+    OpencvDefectNode node;
+    node.init();
+    node.setParam(QStringLiteral("goldenPath"), goldenPath);
+    node.setParam(QStringLiteral("trainGolden"), false);
+    node.setParam(QStringLiteral("alignMode"), 0);
+    node.setParam(QStringLiteral("edgeGuard"), 0);
+
+    cv::Mat img16(128, 128, CV_16UC1, cv::Scalar(0));
+    const RunResult r = runOnce(node, img16);
+    QVERIFY2(!r.status, "缺陷检测：16 位输入必须判红");
+    const QString why = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(why.contains(QStringLiteral("8 位")), qPrintable(why));
+    QCOMPARE(r.count, 0);
+    QCOMPARE(r.area, 0.0);
+    QVERIFY(!node.getOutputData(0));
+    QVERIFY(!node.getOutputData(1));
 }
 
 QTEST_MAIN(OpencvDefectAlignTest)

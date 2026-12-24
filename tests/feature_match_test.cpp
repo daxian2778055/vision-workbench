@@ -162,6 +162,8 @@ private slots:
     void templatePositionCorrectionMovesSearchRegion();
     // VM 模块分类：本节点=高精度匹配（默认 method=2），旧名「模板匹配」保留别名
     void templateVmModuleIdentityMatchesHelp();
+    // 输入契约：非 8 位 / 2、4 通道必须显式判红并给可读原因
+    void templateMatchRejectsNonGray8Input();
 };
 
 namespace {
@@ -4747,6 +4749,39 @@ void FeatureMatchTest::templateImageTypeRoiAccepts16BitMask()
                  cv::Mat(10, 10, CV_8UC4, cv::Scalar::all(0))).empty(),
              "不支持的通道数应返回空，交给调用方按无掩膜处理");
     QVERIFY(OpencvTemplateMatchNode::normalizeMaskTo8U(cv::Mat()).empty());
+}
+
+void FeatureMatchTest::templateMatchRejectsNonGray8Input()
+{
+    // 模板匹配的图像输入契约：非 8 位（16 位）与 2/4 通道必须显式判红并给可读原因，
+    // 不能把 16 位图直接送进 matchTemplate（OpenCV 抛异常，报错不可读）。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString tplPath = dir.filePath(QStringLiteral("tmpl.png"));
+    QVERIFY2(cv::imwrite(tplPath.toStdString(), makePatch()), "模板落盘失败");
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setParam(QStringLiteral("angleMin"), 0.0);
+    node.setParam(QStringLiteral("angleMax"), 0.0);
+    node.setParam(QStringLiteral("angleStep"), 1.0);
+    node.setParam(QStringLiteral("scaleMin"), 1.0);
+    node.setParam(QStringLiteral("scaleMax"), 1.0);
+    node.setParam(QStringLiteral("templatePath"), tplPath);
+
+    cv::Mat img16(kCanvasSize, kCanvasSize, CV_16UC1, cv::Scalar(0));
+    cv::rectangle(img16, cv::Rect(100, 100, 60, 60), cv::Scalar(4000), cv::FILLED);
+    const Outcome o16 = runOpenCVTemplate(node, img16);
+    QVERIFY2(!o16.status, "模板匹配：16 位输入必须判红");
+    const QString why16 = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(why16.contains(QStringLiteral("8 位")), qPrintable(why16));
+    QVERIFY(!node.getOutputData(1));
+
+    cv::Mat img4(kCanvasSize, kCanvasSize, CV_8UC4, cv::Scalar::all(0));
+    const Outcome o4 = runOpenCVTemplate(node, img4);
+    QVERIFY2(!o4.status, "模板匹配：4 通道输入必须判红");
+    const QString why4 = node.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(why4.contains(QStringLiteral("通道")), qPrintable(why4));
 }
 
 QTEST_MAIN(FeatureMatchTest)

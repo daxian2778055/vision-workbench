@@ -2,6 +2,7 @@
 #include <QtTest/QtTest>
 
 #include "ProductionCaptureAdapter.h"
+#include "ProductionCapturePort.h"
 #include "LatestFrameQueue.h"
 #include "RoundSummaryRecord.h"
 
@@ -51,6 +52,17 @@ private slots:
     void closeRacingAtEnqueueIsRejectedWithoutDelivery();
     void captureRoundGuardsRejectInvalidUse();
     void unconsumedFramesDoNotLeakAcrossRounds();
+    void productionPortSettlesHealthyRound();
+    void productionPortOverflowForbidsOk();
+    void productionPortMissingFrameForbidsOk();
+    void productionPortWrongAssociationForbidsOk();
+    void productionPortRejectsStaleLateFrame();
+    void productionPortUnarmedChannelIsNotSettled();
+    void productionPortCancelDiscardsPending();
+    void productionPortGapRuleFollowsTriggerAssociation();
+    void productionPortRejectsPublishOutsideRound();
+    void productionPortBeginGuards();
+    void productionPortPublishWithoutArmStillSettles();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -862,6 +874,317 @@ void ProductionFrameQueueTest::unconsumedFramesDoNotLeakAcrossRounds()
     QCOMPARE(queue.stats().depth, 0);
     QVERIFY2(!capture.takeFrame(&out), "上一轮结算后未消费帧泄漏进下一轮");
     capture.cancelRound();
+}
+
+void ProductionFrameQueueTest::productionPortSettlesHealthyRound()
+{
+    // OP-041：真实接线用的采集端口——轮内声明应到帧、发布并取回、轮末健康结算。
+    vfp::domain::ProductionCapturePort port(4);
+    QVERIFY(port.requireTriggerAssociation());   // 默认按触发流程要求关联
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_PORT");
+    context.roundId = 7;
+    context.flowName = QStringLiteral("flow");
+    QString detail;
+    QVERIFY2(port.beginCaptureRound(context, &detail), qPrintable(detail));
+
+    port.beginCameraFrame(QStringLiteral("CAM_A"), QStringLiteral("node-1"));
+    port.beginCameraFrame(QStringLiteral("CAM_A"), QStringLiteral("node-1"));   // 同节点同轮重复声明只算一次
+    ProductionFrame published = frame(100, 0);
+    published.runId = context.runId;
+    published.roundId = context.roundId;
+    QVERIFY2(port.publishCameraFrame(QStringLiteral("CAM_A"), published, &detail),
+             qPrintable(detail));
+    ProductionFrame taken;
+    QVERIFY(port.takeCameraFrame(QStringLiteral("CAM_A"), &taken));
+    QCOMPARE(taken.sequence, quint64(100));
+    QVERIFY(taken.triggerId != 0);   // 端口盖章的轮级关联令牌
+    QCOMPARE(taken.runId, context.runId);
+    QCOMPARE(taken.roundId, context.roundId);
+    QCOMPARE(taken.bytes, published.bytes);
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(port.finishCaptureRound(result));
+    QVERIFY(result.passed);
+    QVERIFY(result.finalPassed);
+    QVERIFY(result.diagnostics.isEmpty());
+    QCOMPARE(port.channelCount(), 1);
+}
+
+void ProductionFrameQueueTest::productionPortOverflowForbidsOk()
+{
+    // 容量 1：同轮第二帧入队被拒；算法 passed 不被改写，finalPassed 必须判 NG。
+    vfp::domain::ProductionCapturePort port(1);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_OVERFLOW");
+    context.roundId = 3;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_OVF"), QStringLiteral("node-1"));
+    ProductionFrame first = frame(1, 0);
+    first.runId = context.runId;
+    first.roundId = context.roundId;
+    QVERIFY(port.publishCameraFrame(QStringLiteral("CAM_OVF"), first, &detail));
+    ProductionFrame second = frame(2, 0);
+    second.runId = context.runId;
+    second.roundId = context.roundId;
+    QVERIFY(!port.publishCameraFrame(QStringLiteral("CAM_OVF"), second, &detail));
+    QVERIFY2(detail.contains(QStringLiteral("已满")), qPrintable(detail));
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(!port.finishCaptureRound(result));
+    QVERIFY(result.passed);
+    QVERIFY(!result.finalPassed);
+    QVERIFY(!result.diagnostics.filter(QStringLiteral("被拒绝")).isEmpty());
+}
+
+void ProductionFrameQueueTest::productionPortMissingFrameForbidsOk()
+{
+    // 声明应到 1 帧但本轮没有发布：缺帧必须判 NG。
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_MISS");
+    context.roundId = 2;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_MISS"), QStringLiteral("node-1"));
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(!port.finishCaptureRound(result));
+    QVERIFY(result.passed);
+    QVERIFY(!result.finalPassed);
+    QVERIFY(!result.diagnostics.filter(QStringLiteral("少收到有效关联帧")).isEmpty());
+}
+
+void ProductionFrameQueueTest::productionPortWrongAssociationForbidsOk()
+{
+    // 缺轮次身份的帧无法证明属于本轮：按错关联拒绝并判 NG。
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_ASSOC");
+    context.roundId = 5;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_ASSOC"), QStringLiteral("node-1"));
+    ProductionFrame missingIdentity = frame(9, 0);
+    missingIdentity.runId.clear();
+    missingIdentity.roundId = context.roundId;
+    QVERIFY(!port.publishCameraFrame(QStringLiteral("CAM_ASSOC"), missingIdentity, &detail));
+    QVERIFY2(detail.contains(QStringLiteral("错关联")), qPrintable(detail));
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(!port.finishCaptureRound(result));
+    QVERIFY(result.passed);
+    QVERIFY(!result.finalPassed);
+    QVERIFY(!result.diagnostics.filter(QStringLiteral("错关联")).isEmpty());
+}
+
+void ProductionFrameQueueTest::productionPortRejectsStaleLateFrame()
+{
+    // 其他 run 的迟到帧被拒绝但不计错关联；本轮因缺帧仍判 NG。
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_STALE");
+    context.roundId = 6;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_STALE"), QStringLiteral("node-1"));
+    ProductionFrame stale = frame(9, 0);
+    stale.runId = QStringLiteral("RUN_OLD");
+    stale.roundId = context.roundId;
+    QVERIFY(!port.publishCameraFrame(QStringLiteral("CAM_STALE"), stale, &detail));
+    QVERIFY2(detail.contains(QStringLiteral("迟到帧")), qPrintable(detail));
+
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(!port.finishCaptureRound(result));
+    QVERIFY(!result.finalPassed);
+    QVERIFY(result.diagnostics.filter(QStringLiteral("错关联")).isEmpty());
+    QVERIFY(!result.diagnostics.filter(QStringLiteral("少收到有效关联帧")).isEmpty());
+}
+
+void ProductionFrameQueueTest::productionPortUnarmedChannelIsNotSettled()
+{
+    // 条件分支跳过相机节点（本轮未声明应到帧）：不得误报缺帧，也不得沿用上一轮会话。
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext first;
+    first.runId = QStringLiteral("RUN_SKIP");
+    first.roundId = 1;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(first, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_SKIP"), QStringLiteral("node-1"));
+    ProductionFrame published = frame(1, 0);
+    published.runId = first.runId;
+    published.roundId = first.roundId;
+    QVERIFY(port.publishCameraFrame(QStringLiteral("CAM_SKIP"), published, &detail));
+    ProductionFrame taken;
+    QVERIFY(port.takeCameraFrame(QStringLiteral("CAM_SKIP"), &taken));
+    vfp::domain::RoundResult firstResult;
+    firstResult.runId = first.runId;
+    firstResult.roundId = first.roundId;
+    firstResult.passed = true;
+    firstResult.finalPassed = true;
+    QVERIFY(port.finishCaptureRound(firstResult));
+    QVERIFY(firstResult.finalPassed);
+
+    vfp::domain::RoundCaptureContext second;
+    second.runId = first.runId;
+    second.roundId = 2;
+    QVERIFY(port.beginCaptureRound(second, &detail));
+    vfp::domain::RoundResult secondResult;
+    secondResult.runId = second.runId;
+    secondResult.roundId = second.roundId;
+    secondResult.passed = true;
+    secondResult.finalPassed = true;
+    QVERIFY(port.finishCaptureRound(secondResult));
+    QVERIFY(secondResult.finalPassed);
+    QVERIFY(secondResult.diagnostics.isEmpty());
+}
+
+void ProductionFrameQueueTest::productionPortCancelDiscardsPending()
+{
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_CANCEL");
+    context.roundId = 1;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_CANCEL"), QStringLiteral("node-1"));
+    ProductionFrame published = frame(1, 0);
+    published.runId = context.runId;
+    published.roundId = context.roundId;
+    QVERIFY(port.publishCameraFrame(QStringLiteral("CAM_CANCEL"), published, &detail));
+    port.cancelCaptureRound();
+    ProductionFrame taken;
+    QVERIFY(!port.takeCameraFrame(QStringLiteral("CAM_CANCEL"), &taken));
+    vfp::domain::RoundCaptureContext next;
+    next.runId = context.runId;
+    next.roundId = 2;
+    QVERIFY(port.beginCaptureRound(next, &detail));
+    QVERIFY2(!port.takeCameraFrame(QStringLiteral("CAM_CANCEL"), &taken),
+             "取消轮未消费帧泄漏进下一轮");
+    port.cancelCaptureRound();
+}
+
+void ProductionFrameQueueTest::productionPortGapRuleFollowsTriggerAssociation()
+{
+    // 触发流程：同轮帧号跳号按缺口判红；连续模式：自由运行跳号不算缺口。
+    auto runGapRound = [](bool requireAssociation) {
+        vfp::domain::ProductionCapturePort port(4);
+        port.setRequireTriggerAssociation(requireAssociation);
+        vfp::domain::RoundCaptureContext context;
+        context.runId = QStringLiteral("RUN_GAP");
+        context.roundId = 1;
+        QString detail;
+        vfp::domain::RoundResult result;
+        if (!port.beginCaptureRound(context, &detail))
+            return result;
+        port.beginCameraFrame(QStringLiteral("CAM_GAP"), QStringLiteral("node-1"));
+        ProductionFrame first = frame(10, 0);
+        first.runId = context.runId;
+        first.roundId = context.roundId;
+        ProductionFrame second = frame(15, 0);   // 跳号 4 帧
+        second.runId = context.runId;
+        second.roundId = context.roundId;
+        if (!port.publishCameraFrame(QStringLiteral("CAM_GAP"), first, &detail))
+            return result;
+        if (!port.publishCameraFrame(QStringLiteral("CAM_GAP"), second, &detail))
+            return result;
+        result.runId = context.runId;
+        result.roundId = context.roundId;
+        result.passed = true;
+        result.finalPassed = true;
+        port.finishCaptureRound(result);
+        return result;
+    };
+    const auto triggerResult = runGapRound(true);
+    QVERIFY(triggerResult.passed);
+    QVERIFY(!triggerResult.finalPassed);
+    QVERIFY(!triggerResult.diagnostics.filter(QStringLiteral("缺口")).isEmpty());
+
+    const auto freeResult = runGapRound(false);
+    QVERIFY(freeResult.passed);
+    QVERIFY(freeResult.finalPassed);
+    QVERIFY(freeResult.diagnostics.isEmpty());
+}
+
+void ProductionFrameQueueTest::productionPortRejectsPublishOutsideRound()
+{
+    vfp::domain::ProductionCapturePort port(4);
+    ProductionFrame published = frame(1, 0);
+    published.runId = QStringLiteral("RUN_NONE");
+    published.roundId = 1;
+    QString detail;
+    QVERIFY(!port.publishCameraFrame(QStringLiteral("CAM_NONE"), published, &detail));
+    QVERIFY2(detail.contains(QStringLiteral("未开始")), qPrintable(detail));
+    port.beginCameraFrame(QStringLiteral("CAM_NONE"), QStringLiteral("node-1"));
+    QCOMPARE(port.channelCount(), 0);   // 无活动轮次不建通道
+    vfp::domain::RoundResult result;
+    result.runId = published.runId;
+    result.roundId = published.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(!port.finishCaptureRound(result));   // 未开始就结算不得伪造健康
+    QVERIFY(!result.finalPassed);
+    QVERIFY(!result.diagnostics.isEmpty());
+}
+
+void ProductionFrameQueueTest::productionPortBeginGuards()
+{
+    vfp::domain::ProductionCapturePort port(4);
+    QString detail;
+    vfp::domain::RoundCaptureContext empty;
+    QVERIFY(!port.beginCaptureRound(empty, &detail));
+    QVERIFY(!detail.isEmpty());
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_GUARD");
+    context.roundId = 1;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    QVERIFY(!port.beginCaptureRound(context, &detail));   // 重复开始拒绝
+    port.cancelCaptureRound();
+    QVERIFY(port.beginCaptureRound(context, &detail));    // 取消后可重新开始
+    port.cancelCaptureRound();
+}
+
+void ProductionFrameQueueTest::productionPortPublishWithoutArmStillSettles()
+{
+    // 未显式声明应到帧就发布：按本通道本轮已激活处理，入队帧不得逃过轮末结算。
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_AUTO_ARM");
+    context.roundId = 1;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    ProductionFrame published = frame(5, 0);
+    published.runId = context.runId;
+    published.roundId = context.roundId;
+    QVERIFY(port.publishCameraFrame(QStringLiteral("CAM_AUTO"), published, &detail));
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(port.finishCaptureRound(result));
+    QVERIFY(result.finalPassed);
+    QVERIFY(result.diagnostics.isEmpty());
 }
 
 QTEST_MAIN(ProductionFrameQueueTest)
