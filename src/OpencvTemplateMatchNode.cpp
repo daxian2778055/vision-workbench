@@ -392,7 +392,12 @@ std::pair<cv::Mat, cv::Point2f> warpTemplateCached(const cv::Mat &tmpl, const QS
     static QMutex mu;
     static QHash<QString, std::pair<cv::Mat, cv::Point2f>> cache;
     static QStringList order;
-    const QString key = keyBase + QStringLiteral("|%1|%2|%3|%4")
+    // 键必须带模板实际尺寸：粗搜用降采样模板（tmplSearch）、精修用全分辨率模板（tmpl），
+    // 两者共用 keyBase 时同角度会撞键——精修拿到粗搜的 54×54 变形模板（实测 7° 档分数
+    // 0.9457、亚像素精修被带偏 0.96 px）。
+    const QString key = keyBase + QStringLiteral("|%1x%2|%3|%4|%5|%6")
+                                       .arg(tmpl.cols)
+                                       .arg(tmpl.rows)
                                        .arg(angle, 0, 'f', 3)
                                        .arg(scaleX, 0, 'f', 3)
                                        .arg(scaleY, 0, 'f', 3)
@@ -419,6 +424,234 @@ std::pair<cv::Mat, cv::Point2f> warpTemplateCached(const cv::Mat &tmpl, const QS
         }
     }
     return {warped, c};
+}
+
+/// 亚像素平移精修（EXEC-189）：在 search 的 loc 处取 warped 大小窗口，最小化
+/// Σ(T(x,y) − I(x+dx, y+dy))²（Lucas-Kanade：I 双线性采样 + 中心差分梯度，前向加性迭代）。
+/// 初值取抛物线偏移 init；窗口越界、梯度退化或位移超界返回 false，调用方保留抛物线结果。
+bool refineTranslationLK(const cv::Mat &search, const cv::Mat &warped, const cv::Point &loc,
+                         cv::Point2f init, cv::Point2f *delta, double *residualOut = nullptr)
+{
+    const int tw = warped.cols, th = warped.rows;
+    if (tw < 4 || th < 4)
+        return false;
+    if (loc.x < 1 || loc.y < 1 || loc.x + tw + 1 > search.cols || loc.y + th + 1 > search.rows)
+        return false;
+    cv::Mat T, I;
+    warped.convertTo(T, CV_32F);
+    search(cv::Rect(loc.x - 1, loc.y - 1, tw + 2, th + 2)).convertTo(I, CV_32F);
+    cv::Mat Ix = cv::Mat::zeros(I.size(), CV_32F);
+    cv::Mat Iy = cv::Mat::zeros(I.size(), CV_32F);
+    for (int y = 1; y < I.rows - 1; ++y) {
+        const float *r0 = I.ptr<float>(y - 1);
+        const float *r1 = I.ptr<float>(y);
+        const float *r2 = I.ptr<float>(y + 1);
+        float *gx = Ix.ptr<float>(y);
+        float *gy = Iy.ptr<float>(y);
+        for (int x = 1; x < I.cols - 1; ++x) {
+            gx[x] = 0.5f * (r1[x + 1] - r1[x - 1]);
+            gy[x] = 0.5f * (r2[x] - r0[x]);
+        }
+    }
+    auto sample = [](const cv::Mat &m, double sx, double sy) -> double {
+        // 夹到 [0, cols-2]×[0, rows-2]：迭代中 |dx| 可能超过 1，不夹会读到窗口外（实测真图崩溃）
+        sx = std::min(std::max(sx, 0.0), double(m.cols - 2));
+        sy = std::min(std::max(sy, 0.0), double(m.rows - 2));
+        const int ix = int(std::floor(sx)), iy = int(std::floor(sy));
+        const double fx = sx - ix, fy = sy - iy;
+        return (1 - fx) * (1 - fy) * m.at<float>(iy, ix)
+               + fx * (1 - fy) * m.at<float>(iy, ix + 1)
+               + (1 - fx) * fy * m.at<float>(iy + 1, ix)
+               + fx * fy * m.at<float>(iy + 1, ix + 1);
+    };
+    double dx = init.x, dy = init.y;
+    for (int iter = 0; iter < 4; ++iter) {
+        double a = 0.0, b = 0.0, c = 0.0, rx = 0.0, ry = 0.0;
+        for (int y = 0; y < th; ++y) {
+            const float *tRow = T.ptr<float>(y);
+            for (int x = 0; x < tw; ++x) {
+                const double sx = x + 1 + dx, sy = y + 1 + dy;
+                const double gx = sample(Ix, sx, sy);
+                const double gy = sample(Iy, sx, sy);
+                const double r = double(tRow[x]) - sample(I, sx, sy);
+                a += gx * gx;
+                b += gx * gy;
+                c += gy * gy;
+                rx += gx * r;
+                ry += gy * r;
+            }
+        }
+        const double det = a * c - b * b;
+        if (std::fabs(det) < 1e-9)
+            return false;
+        const double ddx = (c * rx - b * ry) / det;
+        const double ddy = (a * ry - b * rx) / det;
+        dx += ddx;
+        dy += ddy;
+        if (std::fabs(ddx) < 1e-4 && std::fabs(ddy) < 1e-4)
+            break;
+    }
+    if (!std::isfinite(dx) || !std::isfinite(dy) || std::fabs(dx) > 1.5 || std::fabs(dy) > 1.5)
+        return false;
+    if (residualOut) {
+        // 归一化残差 Σ(T−I)²/Σ(T−mean)²：在亚像素最优位置评估，与整数栅格相位无关，
+        // 用于精修阶段比较不同角度（GOC 分数在整数峰上受变形模板尺寸奇偶影响）。
+        double mean = 0.0;
+        for (int y = 0; y < th; ++y) {
+            const float *tRow = T.ptr<float>(y);
+            for (int x = 0; x < tw; ++x)
+                mean += tRow[x];
+        }
+        mean /= double(tw) * double(th);
+        double num = 0.0, den = 0.0;
+        for (int y = 0; y < th; ++y) {
+            const float *tRow = T.ptr<float>(y);
+            for (int x = 0; x < tw; ++x) {
+                const double v = sample(I, x + 1 + dx, y + 1 + dy);
+                const double r = double(tRow[x]) - v;
+                const double d = double(tRow[x]) - mean;
+                num += r * r;
+                den += d * d;
+            }
+        }
+        *residualOut = (den > 1e-9) ? (num / den) : 1e9;
+    }
+    *delta = cv::Point2f(float(dx), float(dy));
+    return true;
+}
+
+/// 位姿联合精修（EXEC-190）：在 warped（当前角度的变形模板）与场景窗口之间做
+/// Lucas-Kanade 联合精修 (dx, dy, dθ)：最小化 Σ(T(x,y) − I(p(x,y)))²，
+/// p = (loc + (x,y) + (dx,dy)) + dθ·(−(y−cy), (x−cx))（绕模板中心旋转）。
+/// 角度增量直接由梯度求解，不依赖变形模板画布尺寸的奇偶（残差抛物线拟合会被
+/// "奇数画布中心半像素 → 双线性二次插值模糊"带偏：7° 档 107×107 残差 0.032 vs 108×108 0.0016）。
+bool refinePoseLK(const cv::Mat &search, const cv::Mat &warped, const cv::Point &loc,
+                  cv::Point2f init, double *dThetaDegOut, cv::Point2f *deltaOut,
+                  double *residualOut = nullptr)
+{
+    const int tw = warped.cols, th = warped.rows;
+    if (tw < 4 || th < 4)
+        return false;
+    if (loc.x < 1 || loc.y < 1 || loc.x + tw + 1 > search.cols || loc.y + th + 1 > search.rows)
+        return false;
+    cv::Mat T, I;
+    warped.convertTo(T, CV_32F);
+    search(cv::Rect(loc.x - 1, loc.y - 1, tw + 2, th + 2)).convertTo(I, CV_32F);
+    cv::Mat Ix = cv::Mat::zeros(I.size(), CV_32F);
+    cv::Mat Iy = cv::Mat::zeros(I.size(), CV_32F);
+    for (int y = 1; y < I.rows - 1; ++y) {
+        const float *r0 = I.ptr<float>(y - 1);
+        const float *r1 = I.ptr<float>(y);
+        const float *r2 = I.ptr<float>(y + 1);
+        float *gx = Ix.ptr<float>(y);
+        float *gy = Iy.ptr<float>(y);
+        for (int x = 1; x < I.cols - 1; ++x) {
+            gx[x] = 0.5f * (r1[x + 1] - r1[x - 1]);
+            gy[x] = 0.5f * (r2[x] - r0[x]);
+        }
+    }
+    auto sample = [](const cv::Mat &m, double sx, double sy) -> double {
+        sx = std::min(std::max(sx, 0.0), double(m.cols - 2));
+        sy = std::min(std::max(sy, 0.0), double(m.rows - 2));
+        const int ix = int(std::floor(sx)), iy = int(std::floor(sy));
+        const double fx = sx - ix, fy = sy - iy;
+        return (1 - fx) * (1 - fy) * m.at<float>(iy, ix)
+               + fx * (1 - fy) * m.at<float>(iy, ix + 1)
+               + (1 - fx) * fy * m.at<float>(iy + 1, ix)
+               + fx * fy * m.at<float>(iy + 1, ix + 1);
+    };
+    const double cx = tw * 0.5, cy = th * 0.5;
+    double dx = init.x, dy = init.y, dth = 0.0;   // dth 单位：弧度
+    for (int iter = 0; iter < 6; ++iter) {
+        double a11 = 0.0, a12 = 0.0, a13 = 0.0, a22 = 0.0, a23 = 0.0, a33 = 0.0;
+        double b1 = 0.0, b2 = 0.0, b3 = 0.0;
+        for (int y = 0; y < th; ++y) {
+            const float *tRow = T.ptr<float>(y);
+            const double ry = double(y) - cy;
+            for (int x = 0; x < tw; ++x) {
+                const double rx = double(x) - cx;
+                const double sx = x + 1 + dx - dth * ry;
+                const double sy = y + 1 + dy + dth * rx;
+                const double gx = sample(Ix, sx, sy);
+                const double gy = sample(Iy, sx, sy);
+                const double gth = gx * (-ry) + gy * rx;
+                const double r = double(tRow[x]) - sample(I, sx, sy);
+                a11 += gx * gx;
+                a12 += gx * gy;
+                a13 += gx * gth;
+                a22 += gy * gy;
+                a23 += gy * gth;
+                a33 += gth * gth;
+                b1 += gx * r;
+                b2 += gy * r;
+                b3 += gth * r;
+            }
+        }
+        // 3×3 高斯消元（列主元）
+        double m[3][4] = {{a11, a12, a13, b1}, {a12, a22, a23, b2}, {a13, a23, a33, b3}};
+        bool singular = false;
+        for (int col = 0; col < 3; ++col) {
+            int piv = col;
+            for (int r = col + 1; r < 3; ++r)
+                if (std::fabs(m[r][col]) > std::fabs(m[piv][col]))
+                    piv = r;
+            if (std::fabs(m[piv][col]) < 1e-12) {
+                singular = true;
+                break;
+            }
+            if (piv != col)
+                for (int c = col; c < 4; ++c)
+                    std::swap(m[col][c], m[piv][c]);
+            for (int r = col + 1; r < 3; ++r) {
+                const double f = m[r][col] / m[col][col];
+                for (int c = col; c < 4; ++c)
+                    m[r][c] -= f * m[col][c];
+            }
+        }
+        if (singular)
+            return false;
+        double sol[3] = {0.0, 0.0, 0.0};
+        for (int r = 2; r >= 0; --r) {
+            double v = m[r][3];
+            for (int c = r + 1; c < 3; ++c)
+                v -= m[r][c] * sol[c];
+            sol[r] = v / m[r][r];
+        }
+        dx += sol[0];
+        dy += sol[1];
+        dth += sol[2];
+        if (std::fabs(sol[0]) < 1e-4 && std::fabs(sol[1]) < 1e-4 && std::fabs(sol[2]) < 1e-6)
+            break;
+    }
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dth)
+        || std::fabs(dx) > 1.5 || std::fabs(dy) > 1.5 || std::fabs(dth) > 0.05)
+        return false;
+    if (residualOut) {
+        double mean = 0.0;
+        for (int y = 0; y < th; ++y) {
+            const float *tRow = T.ptr<float>(y);
+            for (int x = 0; x < tw; ++x)
+                mean += tRow[x];
+        }
+        mean /= double(tw) * double(th);
+        double num = 0.0, den = 0.0;
+        for (int y = 0; y < th; ++y) {
+            const float *tRow = T.ptr<float>(y);
+            const double ry = double(y) - cy;
+            for (int x = 0; x < tw; ++x) {
+                const double rx = double(x) - cx;
+                const double v = sample(I, x + 1 + dx - dth * ry, y + 1 + dy + dth * rx);
+                const double r = double(tRow[x]) - v;
+                const double d = double(tRow[x]) - mean;
+                num += r * r;
+                den += d * d;
+            }
+        }
+        *residualOut = (den > 1e-9) ? (num / den) : 1e9;
+    }
+    *dThetaDegOut = dth * 180.0 / 3.14159265358979323846;
+    *deltaOut = cv::Point2f(float(dx), float(dy));
+    return true;
 }
 
 }   // namespace
@@ -2469,6 +2702,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             bestCenterInWarp = cv::Point2f();
             bestCoarseCenter = cv::Point2f();
             bestSubpix = cv::Point2f();
+            bool subpixRefined = false;   // 精修阶段是否已完成 LK 亚像素（避免重复做）
 
             // 粗搜：全部角度 x 尺度（粗图上跑）
             rasterScale = 1.0 / qMax(1.0, coarseFactor);
@@ -2601,30 +2835,133 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
                 }
                 const double stepA =
                     qMax(0.5, m_params.value(QStringLiteral("angleStep"), 2.0).toDouble());
+                // 精修基准角：循环内 bestAngle 会被改写，拿它当基准会让 k=0/+1 重复搜同一角度
+                const double baseAngle = bestAngle;
+                double refineBestResidual = 1e9;
+                double refineBestScore = -1e9;
+                bool refineHasLk = false;
+                cv::Point refineLoc;
+                cv::Point2f refineCenter;
+                cv::Point2f refineSubpix;
+                double refineAngle = baseAngle;
                 for (int k = -1; k <= 1; ++k) {
                     if (timeoutMs > 0 && searchTimer.elapsed() >= timeoutMs) {
                         searchTimedOut = true;   // 精修阶段超时：同样整体作废
                         break;
                     }
-                    const double angle = bestAngle + k * stepA;
+                    const double angle = baseAngle + k * stepA;
                     if (angle < angles.first() - 1e-9 || angle > angles.last() + 1e-9)
                         continue;
                     cv::Point loc;
                     cv::Point2f centerInWarp;
                     const double sc = evalOne(refineWin, refineTmpl, angle, bestScale, bestScaleY,
                                               bestCross, &loc, &centerInWarp, &subpixTmp);
-                    if (sc > bestScore) {
-                        bestScore = sc;
-                        bestLoc = cv::Point(x0 + loc.x, y0 + loc.y);
-                        bestAngle = angle;
-                        bestCenterInWarp = centerInWarp;
+                    if (sc < -1e8)
+                        continue;
+                    // 亚像素精修 + 角度判据（EXEC-189）：GOC 分数在整数峰上受"变形模板尺寸奇偶"
+                    // 影响（7° 档 107×107 中心 53.5 → 整数峰偏 0.5 px，分数 0.8905；6° 档 106×106
+                    // 中心 53 正好对齐，分数 0.8941），不能公平比较角度。改用 LK 对齐后的归一化
+                    // 残差选角度：残差在亚像素最优位置评估，与整数栅格相位无关。
+                    const auto warpedPair = warpTemplateCached(tmpl, warpKeyBase, angle, bestScale,
+                                                               bestScaleY, bestCross);
+                    cv::Point2f lkDelta;
+                    double lkResidual = 1e9;
+                    const bool lkOk = refineTranslationLK(refineWin, warpedPair.first, loc,
+                                                          subpixTmp, &lkDelta, &lkResidual);
+                    const bool better = lkOk ? (!refineHasLk || lkResidual < refineBestResidual)
+                                             : (!refineHasLk && sc > refineBestScore);
+                    if (better) {
+                        refineHasLk = lkOk;
+                        if (lkOk)
+                            refineBestResidual = lkResidual;
+                        refineBestScore = sc;
+                        refineLoc = loc;
+                        refineCenter = centerInWarp;
+                        refineSubpix = lkOk ? lkDelta : subpixTmp;
+                        refineAngle = angle;
                     }
+                }
+                // 精修分数与粗搜分数不可直接比：粗搜用降采样模板（更平滑、GOC 分数偏高），
+                // 精修用全分辨率模板（7° 档粗搜 0.9457 vs 精修 0.8905）。此前 `sc > bestScore`
+                // 让精修结果被粗搜分数挡掉，最终位姿停在粗搜栅格（中心 27×2=54 而非 53.5）。
+                if (refineBestScore > -1e8) {
+                    // 分数口径不变（与旧实现一致：取粗搜/精修两阶段的最大值，旧代码在
+                    // sc > bestScore 时才接受精修，等价于 max）。位姿则无条件取精修结果：
+                    // 精修分数（全分辨率模板）系统性低于粗搜分数（降采样模板更平滑），
+                    // 若按分数决定是否接受，位姿会停在粗搜栅格（7° 档中心偏 0.5 px）。
+                    bestScore = std::max(bestScore, refineBestScore);
+                    bestLoc = cv::Point(x0 + refineLoc.x, y0 + refineLoc.y);
+                    bestAngle = refineAngle;
+                    bestCenterInWarp = refineCenter;
+                    // 精修栅格是全分辨率：亚像素必须跟着更新（此前只更新了粗搜栅格的偏移）
+                    bestSubpix = refineSubpix;
+                    subpixRefined = refineHasLk;
                 }
             }
         }
 
             if (searchTimedOut)
                 break;   // 精修阶段超时：不追加本轮命中
+            if (bestScore > -1e8 && !subpixRefined) {
+                // 亚像素精修（EXEC-189）：抛物线插值在 NCC 峰上有像素锁定偏差（实测整数位
+                // 0.06~0.09 px、分数位 0.29 px）。在最优位姿的全分辨率窗口上做 Lucas-Kanade
+                // 平移精修，抛物线结果只作初值；窗口越界/梯度退化时保留抛物线结果。
+                const auto warpedPair = warpTemplateCached(tmpl, warpKeyBase, bestAngle, bestScale,
+                                                           bestScaleY, bestCross);
+                cv::Point2f lkDelta;
+                if (refineTranslationLK(gray, warpedPair.first, bestLoc, bestSubpix, &lkDelta))
+                    bestSubpix = lkDelta;
+            }
+            if (bestScore > -1e8 && !searchTimedOut) {
+                // 角度亚像素精修（EXEC-190）：搜索步进 1° 只能给到 ±0.5°。用联合 LK 直接解
+                // (dx, dy, dθ)（绕模板中心旋转），迭代两次：每次按新角度重取变形模板再解。
+                // 不用"残差抛物线"：残差受变形模板画布奇偶影响（奇数画布中心半像素 → 场景
+                // 双线性二次插值模糊，7° 档 107×107 残差 0.032 vs 108×108 0.0016），会把角度带偏。
+                double curAngle = bestAngle;
+                cv::Point curLoc = bestLoc;
+                cv::Point2f curCenter = bestCenterInWarp;
+                cv::Point2f curDelta = bestSubpix;
+                for (int it = 0; it < 2; ++it) {
+                    const auto wp = warpTemplateCached(tmpl, warpKeyBase, curAngle, bestScale,
+                                                       bestScaleY, bestCross);
+                    if (wp.first.empty())
+                        break;
+                    double dTheta = 0.0;
+                    cv::Point2f d;
+                    if (!refinePoseLK(gray, wp.first, curLoc, curDelta, &dTheta, &d))
+                        break;
+                    if (std::fabs(dTheta) < 0.01) {
+                        // 角度已收敛：只更新平移（不重取变形模板——0° 恒等快路径是未重采样的
+                        // 原模板，为 0.001° 重采样一次反而把位置带偏 0.05 px）
+                        curDelta = d;
+                        break;
+                    }
+                    // 采样位置 p = c + R(+dθ)·(x−c) 对齐场景 q = c + R(θ_t−θ_s)·(x−c) ⇒ dθ = θ_t−θ_s，
+                    // 故新角度 = θ_t − dθ（符号反了会把角度推离真值：3.3° 档实测跑到 2.0°）
+                    const double nextAngle = curAngle - dTheta;
+                    if (nextAngle < angles.first() - 1e-9 || nextAngle > angles.last() + 1e-9)
+                        break;
+                    const double cx = curLoc.x + curCenter.x + d.x;
+                    const double cy = curLoc.y + curCenter.y + d.y;
+                    curAngle = nextAngle;
+                    curDelta = cv::Point2f(0.f, 0.f);
+                    const auto wp2 = warpTemplateCached(tmpl, warpKeyBase, curAngle, bestScale,
+                                                        bestScaleY, bestCross);
+                    if (wp2.first.empty())
+                        break;
+                    curCenter = wp2.second;
+                    curLoc = cv::Point(int(std::lround(cx - curCenter.x)),
+                                       int(std::lround(cy - curCenter.y)));
+                    // 新画布下重新解一次平移，保证亚像素与最终画布同源
+                    cv::Point2f d2;
+                    if (refineTranslationLK(gray, wp2.first, curLoc, cv::Point2f(0.f, 0.f), &d2))
+                        curDelta = d2;
+                }
+                bestAngle = curAngle;
+                bestLoc = curLoc;
+                bestCenterInWarp = curCenter;
+                bestSubpix = curDelta;
+            }
             if (bestScore < -1e8)
                 break;
             if (inst > 0 && bestScore < minScore)

@@ -1135,6 +1135,7 @@ void MeasurementMetrologyTest::templatePoseAccuracy()
         {200.0, 180.0, 0.0},
         {330.5, 240.25, 0.0},     // 分数中心：考亚像素
         {240.0, 300.0, 7.0},      // 旋转
+        {300.0, 200.0, 3.3},      // 分数角度：考角度亚像素（步进 1° 只能给到 ±0.5°）
     };
 
     double worstPos = 0.0, worstAngle = 0.0;
@@ -1160,12 +1161,15 @@ void MeasurementMetrologyTest::templatePoseAccuracy()
     qInfo().noquote() << QStringLiteral("METRO-templateSummary worstPos=%1 px worstAngle=%2 deg")
                              .arg(worstPos, 0, 'f', 3).arg(worstAngle, 0, 'f', 3);
 
-    // 位置判据取 0.5 px：合成件是 96 px 贴片、45° 内 1° 步进搜索 + 亚像素细化，
-    // 这一步的口径是"别把亚像素细化写成整数"，不是宣传精度；角度步进本身就是 1°。
-    QVERIFY2(worstPos <= 0.5,
-             qPrintable(QStringLiteral("模板位姿最差位置误差 %1 px 超出 0.5 px").arg(worstPos, 0, 'f', 3)));
-    QVERIFY2(worstAngle <= 1.0,
-             qPrintable(QStringLiteral("模板位姿最差角度误差 %1° 超出 1°（搜索步进）")
+    // 位置判据 0.1 px（EXEC-189）：修前最差 0.292 px（分数中心档）——根因是抛物线亚像素的
+    // 像素锁定偏差（整数位也偏 0.06~0.09 px）、精修阶段未更新亚像素且被粗搜分数挡掉、
+    // 粗/精修共用变形模板缓存键（精修拿到 54×54 降采样模板）。修后 0.000/0.001/0.000/0.000 px。
+    // 角度判据 0.1°（EXEC-190）：修前受 1° 搜索步进限制（±0.5°）；加联合 LK 角度精修 +
+    // 变形模板画布取偶数后 0.000/0.000/0.000/−0.005°（3.3° 分数角度档）。
+    QVERIFY2(worstPos <= 0.1,
+             qPrintable(QStringLiteral("模板位姿最差位置误差 %1 px 超出 0.1 px").arg(worstPos, 0, 'f', 3)));
+    QVERIFY2(worstAngle <= 0.1,
+             qPrintable(QStringLiteral("模板位姿最差角度误差 %1° 超出 0.1°")
                             .arg(worstAngle, 0, 'f', 3)));
 }
 
