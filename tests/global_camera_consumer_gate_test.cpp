@@ -37,12 +37,24 @@ private slots:
     void leaseIsSingleOwnerAndReleasesOnDemand();
     void leaseWaitWakesOnReleaseAndHonoursCancel();
     void leaseConcurrentAcquireHasSingleWinner();
+    void globalFrameDispatchIsSingleOwnerAndQueuesSecondFrame();
 };
 
 namespace {
 // 用管理器构造时自带的默认相机名（Camera1..8 已在 initializeDefaultCameras 注册）；
 // 自造的名字会先被"相机不存在"分支拒掉，验不出消费者闸。
 const QString kCam = QStringLiteral("Camera1");
+
+struct RecordingSink : IGlobalCameraFrameSink
+{
+    int count = 0;
+    quint64 lastFrame = 0;
+    void onGlobalFrame(const QString &, const GlobalCameraFrame &frame) override
+    {
+        ++count;
+        lastFrame = frame.frameNum;
+    }
+};
 }
 
 void GlobalCameraConsumerGateTest::init()
@@ -309,6 +321,47 @@ void GlobalCameraConsumerGateTest::leaseConcurrentAcquireHasSingleWinner()
     QCOMPARE(int(overlaps), 0);   // 同一时刻只有一个 owner 在采集临界区
     QCOMPARE(int(winners), kOwners);
     QVERIFY(m->cameraLeaseOwner(cam).isEmpty());
+}
+
+void GlobalCameraConsumerGateTest::globalFrameDispatchIsSingleOwnerAndQueuesSecondFrame()
+{
+    // OP-040/EXEC-204：回调帧单播归属——有租约投持有者，无租约（算法阶段）投给最近
+    // 持有者接住第二帧，绝不广播给另一流程造成同一工件重复处理。
+    auto *m = GlobalCameraManager::instance();
+    const QString cam = QStringLiteral("Camera7");
+    RecordingSink sinkA, sinkB;
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-A"), &sinkA);
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-B"), &sinkB);
+
+    GlobalCameraFrame frame;
+    frame.frameNum = 1;
+    QVERIFY(m->acquireCameraLease(cam, QStringLiteral("owner-A"), 50));
+    m->dispatchGlobalFrame(cam, frame);
+    QCOMPARE(sinkA.count, 1);
+    QCOMPARE(sinkA.lastFrame, quint64(1));
+    QCOMPARE(sinkB.count, 0);
+    m->releaseCameraLease(cam, QStringLiteral("owner-A"));
+
+    // 算法执行期间（无租约）到达的第二帧：必须入队，不得丢、也不得广播给 B。
+    frame.frameNum = 2;
+    m->dispatchGlobalFrame(cam, frame);
+    QCOMPARE(sinkA.count, 2);
+    QCOMPARE(sinkA.lastFrame, quint64(2));
+    QCOMPARE(sinkB.count, 0);
+
+    // 单消费者且从未有过租约：无租约帧也入队（接住算法期间的第二帧）。
+    const QString soloCam = QStringLiteral("Camera8");
+    RecordingSink solo;
+    m->injectGlobalFrameBindingForTest(soloCam, QStringLiteral("owner-C"), &solo);
+    GlobalCameraFrame third;
+    third.frameNum = 3;
+    m->dispatchGlobalFrame(soloCam, third);
+    QCOMPARE(solo.count, 1);
+    QCOMPARE(solo.lastFrame, quint64(3));
+
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-A"), nullptr);
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-B"), nullptr);
+    m->injectGlobalFrameBindingForTest(soloCam, QStringLiteral("owner-C"), nullptr);
 }
 
 QTEST_MAIN(GlobalCameraConsumerGateTest)

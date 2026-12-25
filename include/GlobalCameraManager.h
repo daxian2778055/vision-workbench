@@ -166,8 +166,12 @@ public:
                                  IGlobalCameraFrameSink *sink, QString *why = nullptr);
     void unregisterGlobalFrameSink(const QString &cameraName, const QString &ownerId);
     bool hasGlobalFrameSink(const QString &cameraName) const;
-    /// 回调帧分发入口（SDK 回调线程与离线单测共用）：仅投递给当前租约持有者。
+    /// 回调帧分发入口（SDK 回调线程与离线单测共用）：有租约投给持有者；
+    /// 无租约投给最近租约持有者（单消费者时投给它），绝不广播给多个消费者。
     void dispatchGlobalFrame(const QString &cameraName, const GlobalCameraFrame &frame);
+    /// 仅供离线单测注入绑定与最近租约持有者（不操作 SDK 句柄）；生产路径用 registerGlobalFrameSink。
+    void injectGlobalFrameBindingForTest(const QString &cameraName, const QString &ownerId,
+                                         IGlobalCameraFrameSink *sink);
     /// SDK 回调跳板用在飞计数进出（供匿名命名空间跳板访问，避免暴露 MVS 头到本头文件）。
     void enterGlobalCallback();
     void leaveGlobalCallback();
@@ -250,6 +254,8 @@ private:
 
     /// 全局相机名 -> 采集租约持有者（消费者实例 ID）；m_cameraLeaseMutex 保护
     QHash<QString, QString> m_cameraLeases;
+    /// 相机名 → 最近持有采集租约的 ownerId（无租约期间回调帧归属依据）；m_cameraLeaseMutex 保护
+    QHash<QString, QString> m_lastLeaseOwners;
     mutable QMutex m_cameraLeaseMutex;
     QWaitCondition m_cameraLeaseCond;
 

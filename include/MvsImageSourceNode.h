@@ -93,7 +93,7 @@ public:
     /// OP-040 SDK 回调入口（回调线程调用；公开供离线单测直接驱动）：把借来的 SDK 缓冲
     /// 复制成自有 ProductionFrame 并入队 m_ingressQueue；无效帧只计数不入队。
     void onSdkFrame(const unsigned char *pData, const MV_FRAME_OUT_INFO_EX *pFrameInfo);
-    /// IGlobalCameraFrameSink：由 GlobalCameraManager 按采集租约 owner 分发的全局相机回调帧。
+    /// IGlobalCameraFrameSink：由 GlobalCameraManager 按租约 owner / 最近持有者单播的全局相机回调帧。
     void onGlobalFrame(const QString &cameraName, const GlobalCameraFrame &frame) override;
     /// 回调入口队列统计快照（诊断/测试用）。
     ProductionFrameQueue::Stats ingressQueueStats() const;
@@ -178,7 +178,8 @@ private:
     TriggerMode m_triggerMode;
     /// 是否跟随流程运行模式（FlowMode）决定相机触发模式；旧方案 fromJson 缺键时置 false。
     bool m_followFlowMode = true;
-    /// 采集模式：0=同步拉帧（默认，GetOneFrameTimeout），1=SDK 回调入队（本地相机）。
+    /// 采集模式：0=同步拉帧（GetOneFrameTimeout），1=SDK 回调入队（本地与全局相机；新节点默认 1，
+    /// 旧方案缺键默认 0）。
     int m_acquisitionMode = 1;
     double m_exposureTime;
     double m_gain;

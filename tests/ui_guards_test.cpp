@@ -1515,19 +1515,27 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     const QString globalCallbackMvsSrc = x2src("src/MvsImageSourceNode.cpp");
     const int dispatchPos = globalCallbackGcmSrc.indexOf(
         QStringLiteral("void GlobalCameraManager::dispatchGlobalFrame"));
-    QString dispatchSrc = dispatchPos >= 0 ? globalCallbackGcmSrc.mid(dispatchPos, 1200) : QString();
-    dispatchSrc.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    const int noLeaseLoop = dispatchSrc.indexOf(QStringLiteral("for (auto it = sinks.constBegin();"));
-    const QString noLeasePrefix = noLeaseLoop > 0 ? dispatchSrc.left(noLeaseLoop) : QString();
+    const QString dispatchSrc = dispatchPos >= 0 ? globalCallbackGcmSrc.mid(dispatchPos, 1200) : QString();
     QVERIFY2(globalCallbackGcmSrc.contains(QStringLiteral("m_globalFrameBindings[cameraName].insert(ownerId, sink)"))
-             && globalCallbackGcmSrc.contains(QStringLiteral("if (!leaseOwner.isEmpty())"))
-             && noLeaseLoop > 0
-             && !noLeasePrefix.contains(QStringLiteral("\n    return;"))
-             && globalCallbackGcmSrc.contains(QStringLiteral("for (auto it = sinks.constBegin(); it != sinks.constEnd(); ++it)"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("m_lastLeaseOwners.value(cameraName)"))
+             && dispatchSrc.contains(QStringLiteral("it.value()->onGlobalFrame(cameraName, frame)"))
+             && !dispatchSrc.contains(QStringLiteral("for (auto it = sinks.constBegin();"))
              && globalCallbackGcmSrc.contains(QStringLiteral("MV_CC_RegisterImageCallBackEx(hCamera, &globalSdkFrameCallback"))
              && globalCallbackMvsSrc.contains(QStringLiteral("registerGlobalFrameSink("))
              && !globalCallbackMvsSrc.contains(QStringLiteral("回调采集仅支持本地相机")),
-             "全局相机回调须支持多消费者登记、有租约按 owner 分发、无租约入所有已登记入口队列（不静默丢帧）");
+             "全局相机回调须支持多消费者登记并按租约/最近持有者单播，绝不广播同一帧给多个流程");
+    const int localClosePos = globalCallbackMvsSrc.indexOf(
+        QStringLiteral("void MvsImageSourceNode::closeCamera()"));
+    QString localCloseSrc = localClosePos >= 0 ? globalCallbackMvsSrc.mid(localClosePos, 2600) : QString();
+    localCloseSrc.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    const int localDrainPos = localCloseSrc.indexOf(QStringLiteral("SDK 回调未在 2000 ms 内排空"));
+    const QString localDrainBlock = localDrainPos >= 0 ? localCloseSrc.mid(localDrainPos, 420) : QString();
+    QVERIFY2(localDrainPos >= 0
+             && localDrainBlock.contains(QStringLiteral("MV_CC_StartGrabbing"))
+             && localDrainBlock.contains(QStringLiteral("m_ingressQueue.open()"))
+             && localDrainBlock.contains(QStringLiteral("closedCleanly = false"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("跳过拆句柄并恢复同步拉帧")),
+             "本地/全局相机排空超时须恢复采集与入口队列并保持打开状态，避免半关闭");
     // Y1：图像运算第二输入槽、中值滤波 8 位门闸
     QVERIFY2(x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("addInputSlot(QStringLiteral(\"图像2\"), PortDataType::Image)"))
              && x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("除数图像含 0 像素")),

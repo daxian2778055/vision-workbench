@@ -1560,6 +1560,7 @@ void MvsImageSourceNode::closeCamera()
     }
 
     QMutexLocker locker(&m_mutex);
+    bool closedCleanly = true;
 
     if (m_hCamera && m_globalCameraName.isEmpty()) {
         // 仅关闭本地相机（非全局相机）
@@ -1576,11 +1577,14 @@ void MvsImageSourceNode::closeCamera()
         m_ingressQueue.close();
         m_callbackFailedHandle.store(nullptr, std::memory_order_release);
         // 在飞回调未归零时绝不能拆句柄：否则回调线程可能继续访问已销毁的 SDK 资源。
-        // 保留句柄与 m_hCamera（析构兜底会再撤回调/等待），并统一走到尾部撤闸
-        // m_closing=false + cameraStatusChanged(false)，避免相机永久卡在 closing。
+        // 半关闭比不关闭更危险：已 StopGrabbing 且关了入口队列但界面收到"已关闭"，
+        // 因此须恢复同步拉帧与入口队列、保持 m_cameraOpened=true 且不发 cameraStatusChanged(false)。
         if (m_callbacksInFlight.load(std::memory_order_acquire) > 0) {
-            VFP_DEBUG << "SDK 回调未在 2000 ms 内排空，跳过拆句柄（句柄留给进程退出时回收）";
-            // 旧句柄仍在：m_cameraOpened 保持 true，openCamera() 入口复用而不重复 CreateHandle。
+            VFP_DEBUG << "SDK 回调未在 2000 ms 内排空，跳过拆句柄并恢复同步拉帧（句柄留给进程退出时回收）";
+            MV_CC_StartGrabbing(m_hCamera);
+            m_ingressQueue.open();
+            m_cameraOpened = true;
+            closedCleanly = false;
         } else {
             MV_CC_CloseDevice(m_hCamera);
             MV_CC_DestroyHandle(m_hCamera);
@@ -1601,7 +1605,8 @@ void MvsImageSourceNode::closeCamera()
     // 关闭完成（成功拆句柄）→ 撤闸（P3-3）：m_closing 的语义是"关闭进行中"，
     // 由 closeCamera 成对置/清；打开动作不碰它。这样"关闭后再打开"在结构上可达。
     m_closing.store(false, std::memory_order_relaxed);
-    emit cameraStatusChanged(false);
+    if (closedCleanly)
+        emit cameraStatusChanged(false);
 }
 
 MvsImageSourceNode::TriggerMode MvsImageSourceNode::triggerModeForFlowMode(int flowMode)
@@ -2483,7 +2488,8 @@ QWidget *MvsImageSourceNode::createParamPanel()
     followFlowModeCheck->setChecked(getParam("followFlowMode").toBool());
     layout->addWidget(followFlowModeCheck);
 
-    // OP-040：采集方式（默认同步拉帧；SDK 回调入队仅本地相机支持，全局相机回退同步拉帧）
+    // OP-040/EXEC-204：采集方式（新节点默认 SDK 回调入队，本地与全局相机均支持；
+    // 旧方案缺 acquisitionMode 键时保持同步拉帧；同步拉帧为可回退选项）
     QLabel *acquisitionModeLabel = new QLabel(QStringLiteral("采集方式:"));
     QComboBox *acquisitionModeCombo = new QComboBox();
     acquisitionModeCombo->setObjectName("acquisitionModeCombo");
