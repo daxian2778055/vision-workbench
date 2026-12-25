@@ -19,6 +19,8 @@
 #include <QJsonArray>
 #include <QDataStream>
 #include <QMutexLocker>
+#include <QSet>
+#include <QStringList>
 #include <cmath>
 #include <limits>
 
@@ -106,10 +108,30 @@ QString validateDeviceConfig(const QString &type, const QJsonObject &config)
         if (!regsValue.isArray())
             return QStringLiteral("registers 不是数组");
         const QJsonArray regs = regsValue.toArray();
+        if (regs.size() > 1024)
+            return QStringLiteral("registers 条目数超过上限 1024");
         static const CfgField regFields[] = {
             {"area", CfgKind::Str},          {"dataType", CfgKind::Str},
             {"byteOrder", CfgKind::Str},     {"accessMode", CfgKind::Str},
             {"enabled", CfgKind::Bool},      {"description", CfgKind::Str}};
+        // 取值域与配置对话框/节点消费端一一对应：FINS 才有 uint32 与 area，
+        // byteOrder 仅 Modbus/PLC 使用。
+        const bool fins = type.compare(QStringLiteral("FINS TCP"), Qt::CaseInsensitive) == 0;
+        const QStringList dataTypes = fins
+            ? QStringList{QStringLiteral("int16"), QStringLiteral("uint16"),
+                          QStringLiteral("int32"), QStringLiteral("uint32"),
+                          QStringLiteral("float")}
+            : QStringList{QStringLiteral("int16"), QStringLiteral("uint16"),
+                          QStringLiteral("int32"), QStringLiteral("float")};
+        static const QStringList kByteOrders = {QStringLiteral("ABCD"), QStringLiteral("CDAB"),
+                                                QStringLiteral("BADC"), QStringLiteral("DCBA")};
+        static const QStringList kAccessModes = {QStringLiteral("Read"),
+                                                 QStringLiteral("ReadWrite"),
+                                                 QStringLiteral("Write")};
+        static const QStringList kFinsAreas = {QStringLiteral("DM"), QStringLiteral("CIO"),
+                                               QStringLiteral("WR"), QStringLiteral("HR"),
+                                               QStringLiteral("AR")};
+        QSet<int> seenAddresses;   // 仅统计 enabled 条目：重复地址会让按地址查找产生歧义
         for (int i = 0; i < regs.size(); ++i) {
             if (!regs.at(i).isObject())
                 return QStringLiteral("registers 第 %1 项不是对象").arg(i);
@@ -126,6 +148,37 @@ QString validateDeviceConfig(const QString &type, const QJsonObject &config)
                                                          : integerValue(rv);
                 if (!rOk)
                     return QStringLiteral("registers 第 %1 项 %2 类型不符").arg(i).arg(rk);
+            }
+            // 语义校验（OP-081）：地址 0..65535、宽类型不得越过 65535、枚举合法、
+            // enabled 条目不得重复地址，避免静默跳过或按首个匹配读错寄存器。
+            const int address = reg.value(QStringLiteral("address")).toInt();
+            const QString dataType =
+                reg.value(QStringLiteral("dataType")).toString(QStringLiteral("int16"));
+            const int words = (dataType.compare(QStringLiteral("int32"), Qt::CaseInsensitive) == 0
+                               || dataType.compare(QStringLiteral("uint32"), Qt::CaseInsensitive) == 0
+                               || dataType.compare(QStringLiteral("float"), Qt::CaseInsensitive) == 0) ? 2 : 1;
+            if (address < 0 || address + words - 1 > 65535)
+                return QStringLiteral("registers 第 %1 项 address 或宽类型越界（0..65535）").arg(i);
+            // 配置对话框用 setCurrentText 大小写不敏感匹配，故枚举比较同样不区分大小写。
+            if (!dataTypes.contains(dataType, Qt::CaseInsensitive))
+                return QStringLiteral("registers 第 %1 项 dataType「%2」不在支持列表").arg(i).arg(dataType);
+            if (reg.contains(QStringLiteral("byteOrder"))
+                && !fins && !kByteOrders.contains(reg.value(QStringLiteral("byteOrder")).toString(),
+                                                  Qt::CaseInsensitive))
+                return QStringLiteral("registers 第 %1 项 byteOrder 不在支持列表").arg(i);
+            if (reg.contains(QStringLiteral("accessMode"))
+                && !kAccessModes.contains(reg.value(QStringLiteral("accessMode")).toString(),
+                                          Qt::CaseInsensitive))
+                return QStringLiteral("registers 第 %1 项 accessMode 不在支持列表").arg(i);
+            if (fins && reg.contains(QStringLiteral("area"))
+                && !kFinsAreas.contains(reg.value(QStringLiteral("area")).toString(),
+                                        Qt::CaseInsensitive))
+                return QStringLiteral("registers 第 %1 项 area 不在支持列表").arg(i);
+            if (reg.value(QStringLiteral("enabled")).toBool(true)) {
+                if (seenAddresses.contains(address))
+                    return QStringLiteral("registers 第 %1 项 address %2 与前面启用的条目重复")
+                        .arg(i).arg(address);
+                seenAddresses.insert(address);
             }
         }
     }

@@ -1315,6 +1315,31 @@ void ProjectPathsTest::loadProjectRejectsNonObjectGlobalSections()
             {QStringLiteral("flowControl"),
              QJsonObject{{QStringLiteral("enabled"), QStringLiteral("yes")}}}};
         badInnerSections.append({QStringLiteral("communication"), respBadField});
+        // responseConfig 语义：启用段指向未声明设备 / delaySec 越界（负数或过大）
+        QJsonObject respGhostDevice;
+        respGhostDevice[QStringLiteral("devices")] =
+            QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("d")},
+                                   {QStringLiteral("type"), QStringLiteral("TCP")},
+                                   {QStringLiteral("config"), QJsonObject{}}}};
+        respGhostDevice[QStringLiteral("receiveEvents")] = QJsonArray{};
+        respGhostDevice[QStringLiteral("sendEvents")] = QJsonArray{};
+        respGhostDevice[QStringLiteral("responseConfig")] = QJsonObject{
+            {QStringLiteral("schemeLoad"),
+             QJsonObject{{QStringLiteral("enabled"), true},
+                         {QStringLiteral("device"), QStringLiteral("GHOST_DEVICE")}}}};
+        badInnerSections.append({QStringLiteral("communication"), respGhostDevice});
+        QJsonObject respBadDelay;
+        respBadDelay[QStringLiteral("devices")] =
+            QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("d")},
+                                   {QStringLiteral("type"), QStringLiteral("TCP")},
+                                   {QStringLiteral("config"), QJsonObject{}}}};
+        respBadDelay[QStringLiteral("receiveEvents")] = QJsonArray{};
+        respBadDelay[QStringLiteral("sendEvents")] = QJsonArray{};
+        respBadDelay[QStringLiteral("responseConfig")] = QJsonObject{
+            {QStringLiteral("schemeLoad"),
+             QJsonObject{{QStringLiteral("enabled"), false},
+                         {QStringLiteral("delaySec"), 9999}}}};
+        badInnerSections.append({QStringLiteral("communication"), respBadDelay});
 
         // 心跳/接收事件指向未声明设备：永远发不出去/收不到
         QJsonObject hbGhost;

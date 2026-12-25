@@ -891,6 +891,26 @@ bool ProjectManager::applyGlobalsFromJson(const QJsonObject &root)
                         return false;
                     }
                 }
+                // 语义收口（OP-081）：启用段必须指向已声明通信设备（否则 sendResponse 静默跳过）；
+                // delaySec 须为 0..3600 的整数（消费端 qMax(0,...) 会把负数静默当 0，
+                // delaySec*1000 过大还会溢出定时器）。
+                const bool enabled = respObj.value(QStringLiteral("enabled")).toBool(false);
+                const QString device = respObj.value(QStringLiteral("device")).toString();
+                if (enabled && !declaredDeviceNames.contains(device)) {
+                    reportLoadNote(
+                        QStringLiteral("方案载入失败：responseConfig.%1 启用了未声明的通信设备「%2」，已拒绝应用并回滚")
+                            .arg(respKey, device));
+                    return false;
+                }
+                if (respObj.contains(QStringLiteral("delaySec"))) {
+                    const double delaySec = respObj.value(QStringLiteral("delaySec")).toDouble(-1.0);
+                    if (delaySec < 0.0 || delaySec > 3600.0 || delaySec != std::floor(delaySec)) {
+                        reportLoadNote(
+                            QStringLiteral("方案载入失败：responseConfig.%1.delaySec 须为 0..3600 的整数，已拒绝应用并回滚")
+                                .arg(respKey));
+                        return false;
+                    }
+                }
             }
         }
     }

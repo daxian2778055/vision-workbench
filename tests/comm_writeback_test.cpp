@@ -159,6 +159,7 @@ private slots:
     void testCommDialogGtdRefusedByGateAndRole();
     void testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss();
     void addDeviceRejectsWrongConfigTypes();
+    void addDeviceRejectsInvalidRegisterSemantics();
     void testRecipeSaveAndLoad();
     void testRecipeMutationsRefusedWhileWritesBlocked();
     void testRecipeStorageWriteFailureIsReportedAndRollsBack();
@@ -7921,6 +7922,74 @@ void CommWritebackTest::addDeviceRejectsWrongConfigTypes()
     const QJsonObject good{{QStringLiteral("serverIp"), QStringLiteral("127.0.0.1")},
                            {QStringLiteral("port"), 0}};
     QVERIFY2(comm->addDevice(name, QStringLiteral("TCP"), good), "合法配置应接受");
+    QVERIFY(comm->hasDevice(name));
+}
+
+// OP-081：寄存器表语义（地址范围、宽类型越界、枚举取值、重复地址、数量上限）必须拒载
+void CommWritebackTest::addDeviceRejectsInvalidRegisterSemantics()
+{
+    auto *comm = CommunicationManager::instance();
+    const QString name = QStringLiteral("OP205_BAD_REG");
+    comm->removeDevice(name, true);
+    const auto cleanup = qScopeGuard([comm, name] { comm->removeDevice(name, true); });
+    const auto rejects = [&](const QString &type, const QJsonArray &regs, const char *why) {
+        QVERIFY2(!comm->addDevice(name, type,
+                                  QJsonObject{{QStringLiteral("registers"), regs}}), why);
+        QVERIFY2(!comm->hasDevice(name), "被拒绝的设备不得登记");
+    };
+
+    rejects(QStringLiteral("Modbus"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 65536}}},
+            "address 越界仍被接受");
+    rejects(QStringLiteral("Modbus"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 65535},
+                                   {QStringLiteral("dataType"), QStringLiteral("float")}}},
+            "float 宽类型越过 65535 仍被接受");
+    rejects(QStringLiteral("Modbus"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("dataType"), QStringLiteral("uint64")}}},
+            "非法 dataType 仍被接受");
+    rejects(QStringLiteral("Modbus"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("byteOrder"), QStringLiteral("XYZW")}}},
+            "非法 byteOrder 仍被接受");
+    rejects(QStringLiteral("Modbus"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("accessMode"), QStringLiteral("Deny")}}},
+            "非法 accessMode 仍被接受");
+    rejects(QStringLiteral("Modbus"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("enabled"), true}},
+                       QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("enabled"), true}}},
+            "重复启用地址仍被接受");
+    rejects(QStringLiteral("FINS TCP"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("area"), QStringLiteral("BAD")}}},
+            "FINS 非法 area 仍被接受");
+    rejects(QStringLiteral("FINS TCP"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("dataType"), QStringLiteral("uint64")}}},
+            "FINS 非法 dataType 仍被接受");
+    QJsonArray tooMany;
+    for (int i = 0; i < 1025; ++i)
+        tooMany.append(QJsonObject{{QStringLiteral("address"), i}});
+    rejects(QStringLiteral("Modbus"), tooMany, "寄存器条目超过 1024 仍被接受");
+
+    // 合法表：禁用条目地址重复不冲突、uint16 在 65535 合法
+    QJsonArray goodRegs{
+        QJsonObject{{QStringLiteral("address"), 0},
+                    {QStringLiteral("dataType"), QStringLiteral("int16")},
+                    {QStringLiteral("byteOrder"), QStringLiteral("ABCD")},
+                    {QStringLiteral("accessMode"), QStringLiteral("Read")},
+                    {QStringLiteral("enabled"), true}},
+        QJsonObject{{QStringLiteral("address"), 0},
+                    {QStringLiteral("enabled"), false}},
+        QJsonObject{{QStringLiteral("address"), 65535},
+                    {QStringLiteral("dataType"), QStringLiteral("uint16")}}};
+    QVERIFY2(comm->addDevice(name, QStringLiteral("Modbus"),
+                             QJsonObject{{QStringLiteral("registers"), goodRegs}}),
+             "合法寄存器表应接受");
     QVERIFY(comm->hasDevice(name));
 }
 
