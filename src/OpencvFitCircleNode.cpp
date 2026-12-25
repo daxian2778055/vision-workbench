@@ -630,8 +630,21 @@ void OpencvFitCircleNode::run(bool /*autoSwitch*/)
                 }
             }
 
+            // OP-051：图像模式用 Otsu 自动阈值——0/255 二值图与旧 threshold(...,1) 等价，
+            // 而非零背景灰度图不再整图成前景（否则整图外框会被当成一个假圆拟合）；
+            // 均匀灰图下 Otsu 阈值退化为 0、整图反成前景，须先显式判红。
+            {
+                double minVal = 0.0, maxVal = 0.0;
+                cv::minMaxLoc(mat, &minVal, &maxVal);
+                if (minVal == maxVal) {
+                    m_params[QStringLiteral("lastError")] =
+                        QStringLiteral("圆拟合：输入图像灰度均一，无可拟合前景");
+                    m_params["moduleStatus"] = false;
+                    return;
+                }
+            }
             cv::Mat bin;
-            cv::threshold(mat, bin, 1, 255, cv::THRESH_BINARY);
+            cv::threshold(mat, bin, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
 
             std::vector<std::vector<cv::Point>> contours;
             cv::findContours(bin, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);

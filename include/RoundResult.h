@@ -22,6 +22,9 @@ struct RoundResult {
     QString runId;
     /// 本次 run 内从 1 开始的轮序号；与 executorSequence 是不同维度。
     quint64 roundId = 0;
+    /// 外部触发号（GlobalTriggerManager 单调序号）；0 = 非外部触发/未提供。
+    /// 与 roundId 一起用于和 PLC 触发计数对账。
+    quint64 triggerId = 0;
     /// 执行器生命周期内单调递增的序号，供 FlowRoundSnapshot.sequence 和既有
     /// {round.sequence} 通信字段使用；0 表示手工构造未提供，machineValues 回退 roundId。
     quint64 executorSequence = 0;
@@ -161,6 +164,7 @@ inline RoundResult makeRoundResultFromPayload(const QString &runId, quint64 roun
     result.moduleVars = moduleVars;
     result.configurationVersion =
         payload.value(QStringLiteral("round.configurationVersion")).toULongLong();
+    result.triggerId = payload.value(QStringLiteral("round.triggerId")).toULongLong();
     for (auto it = payload.constBegin(); it != payload.constEnd(); ++it) {
         if (!it.value().isValid() || it.value().isNull())
             continue;
@@ -168,6 +172,7 @@ inline RoundResult makeRoundResultFromPayload(const QString &runId, quint64 roun
             || it.key() == QStringLiteral("round.sequence")
             || it.key() == QStringLiteral("round.runId")
             || it.key() == QStringLiteral("round.roundId")
+            || it.key() == QStringLiteral("round.triggerId")
             || it.key() == QStringLiteral("round.configurationVersion")
             || it.key() == QStringLiteral("round.algorithmPassed"))
             continue;   // 由 machineValues 统一生成，不允许 payload 覆盖轮次元数据
@@ -196,6 +201,10 @@ inline QVariantMap machineValues(const RoundResult &result)
         values.insert(QStringLiteral("round.roundId"),
                       QVariant::fromValue<quint64>(result.roundId));
     }
+    // 外部触发号只在真实提供时发布（0 = 非外部触发/旧调用，不伪造触发号）。
+    if (result.triggerId > 0)
+        values.insert(QStringLiteral("round.triggerId"),
+                      QVariant::fromValue<quint64>(result.triggerId));
     return values;
 }
 

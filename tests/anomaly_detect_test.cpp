@@ -138,6 +138,7 @@ private slots:
     void testRoiAndMaskScope();
     void testAlignSuppressesShiftFalsePositives();
     void testPcaBackendCatchesWhatPixelBaselineMisses();
+    void testRejectsNonGray8Input();
 };
 
 void AnomalyDetectTest::testWelfordStats()
@@ -709,6 +710,29 @@ void AnomalyDetectTest::testPcaBackendCatchesWhatPixelBaselineMisses()
     QVERIFY2(!rd.status, "拿统计基线文件当 PCA 模型用却没报错");
     QVERIFY2(rd.baselineStatus.contains(QStringLiteral("PCA")),
              qPrintable(QStringLiteral("报错没说明是模型类型不匹配：%1").arg(rd.baselineStatus)));
+}
+
+void AnomalyDetectTest::testRejectsNonGray8Input()
+{
+    // 8 位契约：16 位图进异常检测必须显式判红并写可读原因，不得按 8 位基线静默算分
+    // （16 位图对 8 位基线会得到近零分数 → 假 OK）。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    AnomalyDetectNode n;
+    configure(n, dir.filePath(QStringLiteral("depth.vab")));
+    const cv::Mat clean = makePart(128, 128);
+    teach(n, clean, 10, 4.0);
+
+    cv::Mat deep;
+    clean.convertTo(deep, CV_16U, 257.0);   // 8 位 → 16 位（0..65535）
+    const NodeRun r = runOnce(n, deep);
+    QVERIFY2(!r.status, "16 位输入不得继续出判定结果");
+    const QString why = n.getParam(QStringLiteral("lastError")).toString();
+    QVERIFY2(why.contains(QStringLiteral("8 位")), qPrintable(why));
+
+    // 8 位对照仍正常
+    const NodeRun ok = runOnce(n, addNoise(clean, 4.0));
+    QVERIFY2(ok.status, "8 位输入被误拒");
 }
 
 QTEST_MAIN(AnomalyDetectTest)

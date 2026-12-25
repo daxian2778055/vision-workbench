@@ -16,6 +16,7 @@
 #include <QLabel>
 #include <QSignalBlocker>
 #include <QLineEdit>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QPushButton>
 #include <QFileDialog>
@@ -101,6 +102,8 @@ MvsImageSourceNode::MvsImageSourceNode(QObject *parent) : HalconNode(parent)
     , m_cameraName("")
     , m_globalCameraName("")
     , m_triggerMode(FREE_RUN)
+    , m_followFlowMode(true)
+    , m_acquisitionMode(1)
     , m_exposureTime(10000.0)
     , m_gain(0.0)
     , m_frameRate(30.0)
@@ -136,7 +139,21 @@ MvsImageSourceNode::~MvsImageSourceNode()
     
     // 释放本地相机的 MVS SDK 资源，全局相机由GlobalCameraManager管理
     if (m_hCamera && m_globalCameraName.isEmpty()) {
-        // 模拟释放 MVS SDK 资源，避免因缺少 MVS SDK 而崩溃
+        // 关闭排空超时（句柄留给进程退出回收）时仍要撤掉回调、停流、关闭入口队列并
+        // 尽量等在飞回调归零：否则泄漏句柄上的 SDK 回调会在本节点析构后继续以 this
+        // 为 pUser 触发（UAF）。
+        QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(m_hCamera));
+        if (m_callbackRegistered.exchange(false, std::memory_order_acq_rel))
+            MV_CC_RegisterImageCallBackEx(m_hCamera, nullptr, nullptr);
+        MV_CC_StopGrabbing(m_hCamera);
+        for (int waited = 0;
+             m_callbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 2000;
+             waited += 10) {
+            QThread::msleep(10);
+        }
+        m_ingressQueue.close();
+        if (m_callbacksInFlight.load(std::memory_order_acquire) > 0)
+            VFP_DEBUG << "析构时 SDK 回调仍未归零（等待 2000 ms 超时）";
         VFP_DEBUG << "Releasing local camera MVS SDK resources";
         m_hCamera = nullptr;
     }
@@ -152,6 +169,7 @@ void MvsImageSourceNode::init()
             // process() 会重新 getCameraHandle，留着旧句柄就是悬垂值。
             m_cameraOpened = false;
             m_hCamera = nullptr;
+            m_callbackRegistered.store(false, std::memory_order_release);
             emit cameraStatusChanged(false);
         }
     }, Qt::QueuedConnection);
@@ -249,6 +267,7 @@ void MvsImageSourceNode::setParam(const QString &key, const QVariant &value)
         // 重置打开状态，下次process会重新尝试打开
         m_cameraOpened = false;
         m_hCamera = nullptr;
+        m_callbackRegistered.store(false, std::memory_order_release);
     } else if (key == "exposureTime") {
         m_exposureTime = value.toDouble();
     } else if (key == "gain") {
@@ -259,6 +278,10 @@ void MvsImageSourceNode::setParam(const QString &key, const QVariant &value)
         m_pixelFormat = value.toString();
     } else if (key == "triggerMode") {
         m_triggerMode = static_cast<TriggerMode>(value.toInt());
+    } else if (key == "followFlowMode") {
+        m_followFlowMode = value.toBool();
+    } else if (key == "acquisitionMode") {
+        m_acquisitionMode = value.toInt() == 1 ? 1 : 0;
     } else if (key == "filePath") {
         m_filePath = value.toString().trimmed();
         // P10 补齐：写文件路径即视为选择"本地文件"图像源（与 ImageReadNode 行为等价——
@@ -313,6 +336,10 @@ QVariant MvsImageSourceNode::getParam(const QString &key) const
         return m_pixelFormat;
     if (key == "triggerMode")
         return static_cast<int>(m_triggerMode);
+    if (key == "followFlowMode")
+        return m_followFlowMode;
+    if (key == "acquisitionMode")
+        return m_acquisitionMode;
     if (key == "filePath")
         return m_filePath;
     if (key == "imageWidth")
@@ -355,6 +382,8 @@ QJsonObject MvsImageSourceNode::toJson() const
     json["frameRate"] = m_frameRate;
     json["pixelFormat"] = m_pixelFormat;
     json["triggerMode"] = static_cast<int>(m_triggerMode);
+    json["followFlowMode"] = m_followFlowMode;
+    json["acquisitionMode"] = m_acquisitionMode;
     json["filePath"] = m_filePath;
     json["imageWidth"] = m_imageWidth;
     json["imageHeight"] = m_imageHeight;
@@ -392,6 +421,10 @@ void MvsImageSourceNode::fromJson(const QJsonObject &json)
     m_frameRate = json["frameRate"].toDouble(30.0);
     m_pixelFormat = json["pixelFormat"].toString("Mono8");
     m_triggerMode = static_cast<TriggerMode>(json["triggerMode"].toInt(static_cast<int>(FREE_RUN)));
+    // OP-040 兼容开关：旧方案没有 followFlowMode 键 → 保持节点自身触发模式（不跟随 FlowMode）；
+    // 新方案显式写入 true/false。acquisitionMode 缺省 1（SDK 回调入队，EXEC-201 默认开启）。
+    m_followFlowMode = json.contains("followFlowMode") ? json["followFlowMode"].toBool(true) : false;
+    m_acquisitionMode = json["acquisitionMode"].toInt(1) == 1 ? 1 : 0;
     m_filePath = json["filePath"].toString("");
     m_imageWidth = json["imageWidth"].toInt(0);
     m_imageHeight = json["imageHeight"].toInt(0);
@@ -767,16 +800,22 @@ bool MvsImageSourceNode::grabImage()
         unsigned char *imgBuf = m_frameBuffer.data();
         unsigned int nDataSize = payload;
 
-        // 运行模式（FlowMode）是相机触发模式的权威来源：工具栏切到硬触发/软触发/连续时，
-        // 相机寄存器必须跟着切，否则自由运行相机 + 硬触发流程会把连续帧当成触发件。
+        // 运行模式（FlowMode）是相机触发模式的权威来源（followFlowMode=true 时）：工具栏切到
+        // 硬触发/软触发/连续时，相机寄存器必须跟着切，否则自由运行相机 + 硬触发流程会把连续帧
+        // 当成触发件。followFlowMode=false 的旧方案保持节点自身 triggerMode（兼容开关）。
         auto ctx = ownerContext() ? ownerContext() : FlowExecutor::currentContext();
         TriggerMode effectiveTrigger = FREE_RUN;
+        bool followFlowMode = true;
+        int acquisitionMode = 0;
         {
             QMutexLocker locker(&m_mutex);
             effectiveTrigger = m_triggerMode;
+            followFlowMode = m_followFlowMode;
+            acquisitionMode = m_acquisitionMode;
         }
         if (ctx)
-            effectiveTrigger = triggerModeForFlowMode(static_cast<int>(ctx->flowMode()));
+            effectiveTrigger = resolveEffectiveTrigger(static_cast<int>(ctx->flowMode()),
+                                                       effectiveTrigger, followFlowMode);
         {
             bool needApply = false;
             {
@@ -787,21 +826,6 @@ bool MvsImageSourceNode::grabImage()
                 applyTriggerConfigFor(effectiveTrigger);
         }
 
-        // 软触发模式：取图前清空 SDK 缓冲再下发软件触发命令（残留帧不得当成本轮工件图）
-        {
-            // 同一句柄的 SDK 调用必须串行（r19 P1-4）：两个节点共用一个全局相机时，
-            // 并发调 MVS SDK 是 UB。取图/软触发都进这把按句柄的锁。
-            // AH7b：统一锁序 m_mutex → sdk（与 readCameraParams 一致），避免 AB-BA 死锁。
-            QMutexLocker locker(&m_mutex);
-            QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));
-            if (!handleCurrent())
-                return false;
-            if (effectiveTrigger == SOFTWARE_TRIGGER) {
-                MV_CC_ClearImageBuffer(m_hCamera);
-                MV_CC_SetCommandValue(m_hCamera, "TriggerSoftware");
-            }
-        }
-
         // OP-041 生产 FIFO 接线：真实轮次内取图前先声明本轮应到 1 帧（同一节点同轮只声明一次），
         // 取图成功后把帧发布进采集端口队列并取回；队列满/错关联/无会话都判红本轮。
         auto productionSink = productionFrameSink();
@@ -809,109 +833,372 @@ bool MvsImageSourceNode::grabImage()
         if (productionSink)
             productionSink->beginCameraFrame(productionCamera, m_cameraConsumerId);
 
-        // 硬触发模式：一直等待相机触发源生效产生帧（期间每 1s 检查一次流程是否停止）
-        const bool hardwareWait = (effectiveTrigger == HARDWARE_TRIGGER);
-
-        int nRet = MV_OK;
+        void *hCamera = nullptr;
         {
-            QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));   // r19 P1-4
-            if (!handleCurrent())
+            QMutexLocker locker(&m_mutex);
+            hCamera = m_hCamera;
+        }
+
+        // OP-040/EXEC-201 SDK 回调采集（acquisitionMode=1，默认开启）：
+        // 本地相机由节点注册回调；全局相机由 GlobalCameraManager 统一管理句柄、回调注册与
+        // 按租约 owner 分发。注册失败显式判红，不静默回退同步拉帧（避免硬触发帧滞留 SDK 缓冲）。
+        bool callbackMode = false;
+        if (acquisitionMode == 1) {
+            if (guardCameraName.isEmpty()) {
+                callbackMode = m_callbackRegistered.load(std::memory_order_acquire);
+                if (!callbackMode
+                    && m_callbackFailedHandle.load(std::memory_order_acquire) != hCamera)
+                    callbackMode = ensureCallbackRegistered(hCamera);
+            } else {
+                QString globalWhy;
+                if (!m_callbackRegistered.load(std::memory_order_acquire)) {
+                    if (GlobalCameraManager::instance()->registerGlobalFrameSink(
+                            guardCameraName, m_cameraConsumerId, this, &globalWhy)) {
+                        m_callbackRegistered.store(true, std::memory_order_release);
+                    }
+                }
+                callbackMode = m_callbackRegistered.load(std::memory_order_acquire);
+                if (!callbackMode) {
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = globalWhy.isEmpty()
+                        ? QStringLiteral("全局相机 SDK 回调注册失败")
+                        : globalWhy;
+                    return false;
+                }
+            }
+        } else if (guardCameraName.isEmpty()
+                   && m_callbackRegistered.load(std::memory_order_acquire)) {
+            // 回调模式切回同步拉帧：SDK 回调与 GetOneFrameTimeout 不能混用，先注销回调再拉帧。
+            if (!ensureCallbackUnregistered(hCamera)) {
+                QMutexLocker locker(&m_mutex);
+                m_lastGrabError = QStringLiteral("切回同步拉帧时注销 SDK 回调失败");
                 return false;
-            nRet = MV_CC_GetOneFrameTimeout(m_hCamera, imgBuf, nDataSize, &frameInfo, 1000);
-        }
-        if (nRet != MV_OK && hardwareWait) {
-            // 超时未取到帧：若流程仍在运行则继续等待下一次硬件触发。
-            // 单次等待用 200ms（而非 1s）：FlowExecutor::stopExecution 只能在节点边界生效，
-            // 缩短单次阻塞可让“停止/退出”在 ~200ms 内响应，避免线程未退出就被销毁。
-            while (nRet != MV_OK) {
-                bool stillRunning = ctx
-                                    && ctx->state() == ExecutionState::Running;
-                if (!stillRunning) {
-                    break;
-                }
-                {
-                    QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(m_hCamera));
-                    if (!handleCurrent())
-                        return false;
-                    nRet = MV_CC_GetOneFrameTimeout(m_hCamera, imgBuf, nDataSize, &frameInfo, 200);
-                }
             }
-        }
-        if (nRet != MV_OK) {
-            VFP_DEBUG << "取图失败，错误码:" << nRet;
-
-            // 取图失败自动重连（连续/软触发模式下相机断开后自动恢复）
-            if (tryAutoReconnect()) {
-                return grabImage();
-            }
-            return false;
+        } else if (!guardCameraName.isEmpty()
+                   && m_callbackRegistered.load(std::memory_order_acquire)) {
+            GlobalCameraManager::instance()->unregisterGlobalFrameSink(
+                guardCameraName, m_cameraConsumerId);
+            m_callbackRegistered.store(false, std::memory_order_release);
         }
 
-        // 取图成功：重置失败计数
-        m_consecutiveGrabFailures = 0;
-        
-        int width = static_cast<int>(frameInfo.nWidth);
-        int height = static_cast<int>(frameInfo.nHeight);
-        unsigned char* imgPtr = imgBuf;
-
-        VFP_DEBUG << "取图成功: " << width << "x" << height
-                  << " pixelType=0x" << QString::number(static_cast<int>(frameInfo.enPixelType), 16);
-
-        // ADR-20261223：直接构造 ImageFrame/cv::Mat，不再经过 HALCON。
-        // 相机缓冲会被复用，必须 clone 一份交给下游。
-        // 未知像素格式显式失败（不再按 Mono8 后备解释）：Bayer/打包格式按 Mono8 读会静默错图。
+        int width = 0;
+        int height = 0;
+        unsigned int pixelType = 0;
         cv::Mat frameMat;
         QString pixelWhy;
-        if (productionSink) {
-            // OP-041：帧先进入生产 FIFO（自有字节副本），再按 FIFO 交付的帧构造图像；
-            // 入队被拒（满/关闭/错关联）或取帧失败都不得静默放过。
-            const auto identity = ctx ? ctx->roundIdentity() : FlowRunContext::RoundIdentity{};
-            ProductionFrame frame;
-            QString frameWhy;
-            const qint64 hostTimestamp = frameInfo.nHostTimeStamp > 0
-                ? static_cast<qint64>(frameInfo.nHostTimeStamp)
-                : QDateTime::currentMSecsSinceEpoch();
-            if (!buildProductionFrame(frameInfo.enPixelType, width, height, imgPtr,
-                                      frameInfo.nFrameNum, hostTimestamp, frameInfo.nFrameLen,
-                                      &frame, &frameWhy)) {
-                VFP_DEBUG << "取图失败:" << frameWhy;
+
+        if (callbackMode) {
+            // 回调线程已把帧复制进 m_ingressQueue；轮内按触发模式取帧。
+            // 触发模式下入口队列的满拒绝/缺口/重复/无效帧都算丢帧，经采集端口上报判红；
+            // 自由运行只取最新帧（旧帧被新帧覆盖不算故障）。
+            const bool reportIngressDrops = (effectiveTrigger != FREE_RUN);
+            ProductionFrameQueue::Stats ingressBaseline;
+            quint64 invalidBaseline = 0;
+            if (reportIngressDrops) {
+                ingressBaseline = m_ingressQueue.stats();
+                invalidBaseline = m_ingressInvalidFrames.load(std::memory_order_relaxed);
+            }
+            const auto reportIngressDropsNow = [&]() {
+                if (!reportIngressDrops || !productionSink)
+                    return;
+                const auto now = m_ingressQueue.stats();
+                const quint64 invalidNow = m_ingressInvalidFrames.load(std::memory_order_relaxed);
+                quint64 dropped = invalidNow >= invalidBaseline ? invalidNow - invalidBaseline : 0;
+                if (now.generation == ingressBaseline.generation) {
+                    if (now.rejectedFull >= ingressBaseline.rejectedFull)
+                        dropped += now.rejectedFull - ingressBaseline.rejectedFull;
+                    if (now.rejectedClosed >= ingressBaseline.rejectedClosed)
+                        dropped += now.rejectedClosed - ingressBaseline.rejectedClosed;
+                    if (now.gaps >= ingressBaseline.gaps)
+                        dropped += now.gaps - ingressBaseline.gaps;
+                    if (now.duplicates >= ingressBaseline.duplicates)
+                        dropped += now.duplicates - ingressBaseline.duplicates;
+                }
+                if (dropped > 0)
+                    productionSink->noteDroppedFrames(productionCamera, dropped);
+            };
+            const auto cancelled = [&ctx]() {
+                // 与同步拉帧硬触发同口径：无运行上下文时不得死等。
+                return !ctx || ctx->state() != ExecutionState::Running;
+            };
+            // 全局相机回调按租约 owner 分发：取帧期间须整段持有租约，否则
+            // GlobalCameraManager::dispatchGlobalFrame 不会把帧投给本消费者。
+            GlobalCameraManager *leaseManager = GlobalCameraManager::instance();
+            bool leaseHeld = false;
+            struct CallbackLeaseGuard {
+                GlobalCameraManager *manager = nullptr;
+                QString camera;
+                QString owner;
+                bool *held = nullptr;
+                ~CallbackLeaseGuard() {
+                    if (held && *held && manager)
+                        manager->releaseCameraLease(camera, owner);
+                }
+            } leaseGuard{leaseManager, guardCameraName, m_cameraConsumerId, &leaseHeld};
+            if (!guardCameraName.isEmpty()) {
+                QString leaseWhy;
+                if (!leaseManager->acquireCameraLease(guardCameraName, m_cameraConsumerId,
+                                                      5000, &leaseWhy, cancelled)) {
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = leaseWhy;
+                    return false;
+                }
+                leaseHeld = true;
+            }
+            ProductionFrame ingressFrame;
+            bool gotFrame = false;
+            QString waitWhy;
+            if (effectiveTrigger == SOFTWARE_TRIGGER) {
+                // 软触发：清 SDK 缓冲 → 丢弃入口队列残留帧 → 下发软触发，三步必须在
+                // 同一把按句柄 SDK 锁内完成；否则回调线程可在 discardPending 与
+                // TriggerSoftware 之间 push 触发前帧，被 waitTake 误当本轮结果交付。
+                int triggerRet = MV_OK;
+                {
+                    QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(hCamera));
+                    if (!handleCurrent())
+                        return false;
+                    MV_CC_ClearImageBuffer(hCamera);
+                    m_ingressQueue.discardPending();
+                    triggerRet = MV_CC_SetCommandValue(hCamera, "TriggerSoftware");
+                }
+                if (triggerRet != MV_OK) {
+                    VFP_DEBUG << "软触发下发失败，错误码:" << triggerRet;
+                    reportIngressDropsNow();
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = QStringLiteral("软触发下发失败（错误码 %1）").arg(triggerRet);
+                    return false;
+                }
+                gotFrame = m_ingressQueue.waitTake(&ingressFrame, 1000, cancelled);
+                if (!gotFrame)
+                    waitWhy = QStringLiteral("软触发后 1000 ms 内未收到 SDK 回调帧");
+            } else if (effectiveTrigger == HARDWARE_TRIGGER) {
+                // 硬触发：分片等待回调帧（200ms），流程停止时退出（与同步拉帧同口径）。
+                while (!gotFrame) {
+                    if (cancelled())
+                        break;
+                    gotFrame = m_ingressQueue.waitTake(&ingressFrame, 200, cancelled);
+                }
+                if (!gotFrame)
+                    waitWhy = QStringLiteral("硬触发等待期间未收到 SDK 回调帧");
+            } else {
+                gotFrame = m_ingressQueue.waitLatest(&ingressFrame, 1000, cancelled);
+                if (!gotFrame)
+                    waitWhy = QStringLiteral("连续采集 1000 ms 内未收到 SDK 回调帧");
+            }
+            reportIngressDropsNow();
+            if (!gotFrame) {
+                VFP_DEBUG << "回调取图失败:" << waitWhy;
                 QMutexLocker locker(&m_mutex);
-                m_lastGrabError = frameWhy;
+                m_lastGrabError = waitWhy;
                 return false;
             }
-            frame.runId = identity.runId;
-            frame.roundId = identity.roundId;
-            QString publishWhy;
-            if (!productionSink->publishCameraFrame(productionCamera, frame, &publishWhy)) {
-                VFP_DEBUG << "生产帧入队失败:" << publishWhy;
-                QMutexLocker locker(&m_mutex);
-                m_lastGrabError = publishWhy;
-                return false;
-            }
-            ProductionFrame taken;
-            if (!productionSink->takeCameraFrame(productionCamera, &taken)) {
-                VFP_DEBUG << "生产帧取回失败";
-                QMutexLocker locker(&m_mutex);
-                m_lastGrabError = QStringLiteral("生产帧队列未交付本轮相机帧（相机 %1）")
-                                      .arg(productionCamera);
-                return false;
-            }
-            if (!buildFrameMatFromPixelType(static_cast<unsigned int>(taken.pixelType),
-                                            taken.width, taken.height,
-                                            reinterpret_cast<const unsigned char *>(
-                                                taken.bytes.constData()),
-                                            &frameMat, &pixelWhy)) {
+            m_consecutiveGrabFailures = 0;
+            width = ingressFrame.width;
+            height = ingressFrame.height;
+            pixelType = static_cast<unsigned int>(ingressFrame.pixelType);
+            VFP_DEBUG << "回调取图成功: " << width << "x" << height
+                      << " pixelType=0x" << QString::number(static_cast<int>(pixelType), 16);
+            if (productionSink) {
+                // 轮次身份由执行器上下文填写；triggerId 由采集端口盖章。
+                const auto identity = ctx ? ctx->roundIdentity() : FlowRunContext::RoundIdentity{};
+                ingressFrame.runId = identity.runId;
+                ingressFrame.roundId = identity.roundId;
+                QString publishWhy;
+                if (!productionSink->publishCameraFrame(productionCamera, ingressFrame, &publishWhy)) {
+                    VFP_DEBUG << "生产帧入队失败:" << publishWhy;
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = publishWhy;
+                    return false;
+                }
+                ProductionFrame taken;
+                if (!productionSink->takeCameraFrame(productionCamera, &taken)) {
+                    VFP_DEBUG << "生产帧取回失败";
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = QStringLiteral("生产帧队列未交付本轮相机帧（相机 %1）")
+                                          .arg(productionCamera);
+                    return false;
+                }
+                if (!buildFrameMatFromPixelType(static_cast<unsigned int>(taken.pixelType),
+                                                taken.width, taken.height,
+                                                reinterpret_cast<const unsigned char *>(
+                                                    taken.bytes.constData()),
+                                                &frameMat, &pixelWhy)) {
+                    VFP_DEBUG << "取图失败:" << pixelWhy;
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = pixelWhy;
+                    return false;
+                }
+            } else if (!buildFrameMatFromPixelType(pixelType, width, height,
+                                                   reinterpret_cast<const unsigned char *>(
+                                                       ingressFrame.bytes.constData()),
+                                                   &frameMat, &pixelWhy)) {
                 VFP_DEBUG << "取图失败:" << pixelWhy;
                 QMutexLocker locker(&m_mutex);
                 m_lastGrabError = pixelWhy;
                 return false;
             }
-        } else if (!buildFrameMatFromPixelType(frameInfo.enPixelType, width, height, imgPtr,
-                                               &frameMat, &pixelWhy)) {
-            VFP_DEBUG << "取图失败:" << pixelWhy;
-            QMutexLocker locker(&m_mutex);
-            m_lastGrabError = pixelWhy;
-            return false;
+        } else {
+            // 同步拉帧路径（默认）：同一句柄的 SDK 调用必须串行（r19 P1-4）：两个节点共用一个
+            // 全局相机时，并发调 MVS SDK 是 UB。取图/软触发都进这把按句柄的锁。
+            // 软触发模式下清缓冲、下发软触发与取帧必须在同一把锁内完成：两个流程共用同一全局相机时，
+            // 若中间释放锁，另一流程的 ClearImageBuffer 会清掉本流程刚触发、尚未取走的帧。
+            // OP-040 共享相机单 owner 仲裁：全局相机的"触发→取帧"整段由采集租约独占，
+            // 另一流程必须等租约释放（超时可见失败），不能插进本流程的触发与取帧之间。
+            struct CameraLeaseGuard {
+                GlobalCameraManager *manager = nullptr;
+                QString camera;
+                QString owner;
+                bool held = false;
+                ~CameraLeaseGuard() { release(); }
+                void release()
+                {
+                    if (held && manager)
+                        manager->releaseCameraLease(camera, owner);
+                    held = false;
+                }
+            } lease;
+            lease.manager = GlobalCameraManager::instance();
+            lease.camera = guardCameraName;
+            lease.owner = m_cameraConsumerId;
+            const auto leaseCancelled = [&ctx]() {
+                return ctx && ctx->state() != ExecutionState::Running;
+            };
+            constexpr int kLeaseWaitMs = 5000;
+            constexpr int kHardwarePollMs = 200;
+            const bool hardwareWait = (effectiveTrigger == HARDWARE_TRIGGER);
+
+            int nRet = MV_OK;
+            if (hardwareWait) {
+                // 硬触发：整段持有采集租约直到取到帧/流程停止，杜绝等待间隙另一流程插入
+                // ClearImageBuffer 或抢帧；代价是共享同一全局相机的另一流程可能等 5s 超时
+                // 判红（显式失败，不静默错帧）。单次 SDK 等待 200ms 保证停止响应 ~200ms。
+                if (!lease.camera.isEmpty()) {
+                    QString leaseWhy;
+                    if (!lease.manager->acquireCameraLease(lease.camera, lease.owner,
+                                                           kLeaseWaitMs, &leaseWhy,
+                                                           leaseCancelled)) {
+                        VFP_DEBUG << "硬触发采集租约获取失败:" << leaseWhy;
+                        QMutexLocker locker(&m_mutex);
+                        m_lastGrabError = leaseWhy;
+                        return false;
+                    }
+                    lease.held = true;
+                }
+                while (nRet != MV_OK) {
+                    if (!ctx || ctx->state() != ExecutionState::Running)
+                        break;
+                    {
+                        QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(hCamera));
+                        if (!handleCurrent())
+                            return false;
+                        nRet = MV_CC_GetOneFrameTimeout(hCamera, imgBuf, nDataSize,
+                                                        &frameInfo, kHardwarePollMs);
+                    }
+                }
+                lease.release();
+            } else {
+                if (!lease.camera.isEmpty()) {
+                    QString leaseWhy;
+                    if (!lease.manager->acquireCameraLease(lease.camera, lease.owner, kLeaseWaitMs,
+                                                           &leaseWhy, leaseCancelled)) {
+                        VFP_DEBUG << "采集租约获取失败:" << leaseWhy;
+                        QMutexLocker locker(&m_mutex);
+                        m_lastGrabError = leaseWhy;
+                        return false;
+                    }
+                    lease.held = true;
+                }
+                if (effectiveTrigger == SOFTWARE_TRIGGER) {
+                    QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(hCamera));
+                    if (!handleCurrent())
+                        return false;
+                    MV_CC_ClearImageBuffer(hCamera);
+                    MV_CC_SetCommandValue(hCamera, "TriggerSoftware");
+                    nRet = MV_CC_GetOneFrameTimeout(hCamera, imgBuf, nDataSize, &frameInfo, 1000);
+                } else {
+                    QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(hCamera));   // r19 P1-4
+                    if (!handleCurrent())
+                        return false;
+                    nRet = MV_CC_GetOneFrameTimeout(hCamera, imgBuf, nDataSize, &frameInfo, 1000);
+                }
+                lease.release();
+            }
+            if (nRet != MV_OK) {
+                VFP_DEBUG << "取图失败，错误码:" << nRet;
+
+                // 取图失败自动重连（连续/软触发模式下相机断开后自动恢复）
+                lease.release();
+                if (tryAutoReconnect()) {
+                    return grabImage();
+                }
+                return false;
+            }
+
+            // 取图成功：重置失败计数
+            m_consecutiveGrabFailures = 0;
+
+            width = static_cast<int>(frameInfo.nWidth);
+            height = static_cast<int>(frameInfo.nHeight);
+            pixelType = frameInfo.enPixelType;
+            unsigned char* imgPtr = imgBuf;
+
+            VFP_DEBUG << "取图成功: " << width << "x" << height
+                      << " pixelType=0x" << QString::number(static_cast<int>(pixelType), 16);
+
+            // ADR-20261223：直接构造 ImageFrame/cv::Mat，不再经过 HALCON。
+            // 相机缓冲会被复用，必须 clone 一份交给下游。
+            // 未知像素格式显式失败（不再按 Mono8 后备解释）：Bayer/打包格式按 Mono8 读会静默错图。
+            if (productionSink) {
+                // OP-041：帧先进入生产 FIFO（自有字节副本），再按 FIFO 交付的帧构造图像；
+                // 入队被拒（满/关闭/错关联）或取帧失败都不得静默放过。
+                const auto identity = ctx ? ctx->roundIdentity() : FlowRunContext::RoundIdentity{};
+                ProductionFrame frame;
+                QString frameWhy;
+                const qint64 hostTimestamp = frameInfo.nHostTimeStamp > 0
+                    ? static_cast<qint64>(frameInfo.nHostTimeStamp)
+                    : QDateTime::currentMSecsSinceEpoch();
+                if (!buildProductionFrame(frameInfo.enPixelType, width, height, imgPtr,
+                                          frameInfo.nFrameNum, hostTimestamp, frameInfo.nFrameLen,
+                                          &frame, &frameWhy)) {
+                    VFP_DEBUG << "取图失败:" << frameWhy;
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = frameWhy;
+                    return false;
+                }
+                frame.runId = identity.runId;
+                frame.roundId = identity.roundId;
+                QString publishWhy;
+                if (!productionSink->publishCameraFrame(productionCamera, frame, &publishWhy)) {
+                    VFP_DEBUG << "生产帧入队失败:" << publishWhy;
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = publishWhy;
+                    return false;
+                }
+                ProductionFrame taken;
+                if (!productionSink->takeCameraFrame(productionCamera, &taken)) {
+                    VFP_DEBUG << "生产帧取回失败";
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = QStringLiteral("生产帧队列未交付本轮相机帧（相机 %1）")
+                                          .arg(productionCamera);
+                    return false;
+                }
+                if (!buildFrameMatFromPixelType(static_cast<unsigned int>(taken.pixelType),
+                                                taken.width, taken.height,
+                                                reinterpret_cast<const unsigned char *>(
+                                                    taken.bytes.constData()),
+                                                &frameMat, &pixelWhy)) {
+                    VFP_DEBUG << "取图失败:" << pixelWhy;
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = pixelWhy;
+                    return false;
+                }
+            } else if (!buildFrameMatFromPixelType(pixelType, width, height, imgPtr,
+                                                   &frameMat, &pixelWhy)) {
+                VFP_DEBUG << "取图失败:" << pixelWhy;
+                QMutexLocker locker(&m_mutex);
+                m_lastGrabError = pixelWhy;
+                return false;
+            }
         }
         if (frameMat.empty()) {
             VFP_DEBUG << "取图失败：像素缓冲构造为空";
@@ -926,7 +1213,7 @@ bool MvsImageSourceNode::grabImage()
             m_outputImageWidth  = width;
             m_outputImageHeight = height;
 
-            QString pfName = GlobalCameraManager::pixelFormatEnumToName(frameInfo.enPixelType);
+            QString pfName = GlobalCameraManager::pixelFormatEnumToName(pixelType);
             m_outputPixelFormat = pfName.isEmpty() ? QStringLiteral("Mono8") : pfName;
             // 相机帧没有本地文件名，切源后不得继续显示上一张本地图的 imageName。
             m_imageName.clear();
@@ -1185,11 +1472,33 @@ void MvsImageSourceNode::openCameraInThread()
             return;
         }
 
+        // OP-040：回调采集模式在 StartGrabbing 前注册 SDK 图像回调（SDK 推荐顺序：
+        // 先注册回调再开始采集；回调模式与 GetOneFrameTimeout 不能混用）。
+        bool wantCallback = false;
+        {
+            QMutexLocker locker(&m_mutex);
+            wantCallback = (m_acquisitionMode == 1);
+        }
+        bool callbackRegistered = false;
+        if (wantCallback) {
+            m_ingressQueue.open();
+            m_ingressQueue.clear();
+            m_ingressInvalidFrames.store(0, std::memory_order_relaxed);
+            nRet = MV_CC_RegisterImageCallBackEx(hCamera, &MvsImageSourceNode::sdkFrameCallback, this);
+            if (nRet == MV_OK) {
+                callbackRegistered = true;
+            } else {
+                VFP_DEBUG << "注册 SDK 图像回调失败，回退同步拉帧，错误码:" << nRet;
+            }
+        }
+
         // 开始采集
         nRet = MV_CC_StartGrabbing(hCamera);
         if (nRet != MV_OK) {
             // 失败就别报"已打开"（r19 P2 同族）：后续每帧取图必失败，还会触发重连风暴
             VFP_DEBUG << "开始采集失败，错误码:" << nRet;
+            if (callbackRegistered)
+                MV_CC_RegisterImageCallBackEx(hCamera, nullptr, nullptr);
             MV_CC_CloseDevice(hCamera);
             MV_CC_DestroyHandle(hCamera);
             emit cameraStatusChanged(false);
@@ -1213,6 +1522,10 @@ void MvsImageSourceNode::openCameraInThread()
             QMutexLocker locker(&m_mutex);
             m_hCamera = hCamera;
             m_cameraOpened = true;
+            m_callbackRegistered.store(callbackRegistered, std::memory_order_release);
+            m_callbackFailedHandle.store(
+                (wantCallback && !callbackRegistered) ? hCamera : nullptr,
+                std::memory_order_release);
         }
         applyTriggerConfig();
 
@@ -1245,14 +1558,35 @@ void MvsImageSourceNode::closeCamera()
     if (m_hCamera && m_globalCameraName.isEmpty()) {
         // 仅关闭本地相机（非全局相机）
         QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(m_hCamera));
+        // OP-040 关闭排空顺序：注销回调 → 停采集 → 等在飞回调归零 → 关闭入口队列 → 拆句柄。
+        if (m_callbackRegistered.exchange(false, std::memory_order_acq_rel))
+            MV_CC_RegisterImageCallBackEx(m_hCamera, nullptr, nullptr);
         MV_CC_StopGrabbing(m_hCamera);
-        MV_CC_CloseDevice(m_hCamera);
-        MV_CC_DestroyHandle(m_hCamera);
-        m_hCamera = nullptr;
-        m_cameraOpened = false;
-        VFP_DEBUG << "本地相机关闭成功";
+        for (int waited = 0;
+             m_callbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 2000;
+             waited += 10) {
+            QThread::msleep(10);
+        }
+        m_ingressQueue.close();
+        m_callbackFailedHandle.store(nullptr, std::memory_order_release);
+        // 在飞回调未归零时绝不能拆句柄：否则回调线程可能继续访问已销毁的 SDK 资源。
+        // 保留句柄与 m_hCamera（析构兜底会再撤回调/等待），并统一走到尾部撤闸
+        // m_closing=false + cameraStatusChanged(false)，避免相机永久卡在 closing。
+        if (m_callbacksInFlight.load(std::memory_order_acquire) > 0) {
+            VFP_DEBUG << "SDK 回调未在 2000 ms 内排空，跳过拆句柄（句柄留给进程退出时回收）";
+            m_cameraOpened = false;
+        } else {
+            MV_CC_CloseDevice(m_hCamera);
+            MV_CC_DestroyHandle(m_hCamera);
+            m_hCamera = nullptr;
+            m_cameraOpened = false;
+            VFP_DEBUG << "本地相机关闭成功";
+        }
     } else if (!m_globalCameraName.isEmpty()) {
-        // 全局相机由 GlobalCameraManager 管理，此处仅清除本地引用
+        // 全局相机由 GlobalCameraManager 管理：注销本消费者的回调登记，仅清除本地引用。
+        if (m_callbackRegistered.exchange(false, std::memory_order_acq_rel))
+            GlobalCameraManager::instance()->unregisterGlobalFrameSink(
+                m_globalCameraName, m_cameraConsumerId);
         m_hCamera = nullptr;
         m_cameraOpened = false;
         VFP_DEBUG << "清除全局相机引用:" << m_globalCameraName;
@@ -1277,16 +1611,161 @@ MvsImageSourceNode::TriggerMode MvsImageSourceNode::triggerModeForFlowMode(int f
     }
 }
 
+MvsImageSourceNode::TriggerMode MvsImageSourceNode::resolveEffectiveTrigger(int flowMode,
+                                                                           TriggerMode nodeMode,
+                                                                           bool followFlowMode)
+{
+    return followFlowMode ? triggerModeForFlowMode(flowMode) : nodeMode;
+}
+
 void MvsImageSourceNode::syncTriggerModeFromFlowMode(int flowMode)
 {
     const TriggerMode mode = triggerModeForFlowMode(flowMode);
     {
         QMutexLocker locker(&m_mutex);
+        if (!m_followFlowMode)
+            return;   // 兼容开关关闭：节点自身 triggerMode 为权威，不被工具栏 FlowMode 覆盖
         if (m_triggerMode == mode)
             return;
         m_triggerMode = mode;
     }
     applyTriggerConfig();
+}
+
+void __stdcall MvsImageSourceNode::sdkFrameCallback(unsigned char *pData,
+                                                    MV_FRAME_OUT_INFO_EX *pFrameInfo,
+                                                    void *pUser)
+{
+    if (!pUser || !pData || !pFrameInfo)
+        return;
+    static_cast<MvsImageSourceNode *>(pUser)->onSdkFrame(pData, pFrameInfo);
+}
+
+void MvsImageSourceNode::onSdkFrame(const unsigned char *pData,
+                                    const MV_FRAME_OUT_INFO_EX *pFrameInfo)
+{
+    if (!pData || !pFrameInfo)
+        return;
+    m_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+    ingestFrameData(pData, pFrameInfo->enPixelType,
+                    static_cast<int>(pFrameInfo->nWidth), static_cast<int>(pFrameInfo->nHeight),
+                    pFrameInfo->nFrameNum,
+                    pFrameInfo->nHostTimeStamp > 0
+                        ? static_cast<qint64>(pFrameInfo->nHostTimeStamp)
+                        : QDateTime::currentMSecsSinceEpoch(),
+                    pFrameInfo->nFrameLen);
+    m_callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void MvsImageSourceNode::onGlobalFrame(const QString &cameraName, const GlobalCameraFrame &frame)
+{
+    Q_UNUSED(cameraName);
+    if (!frame.data)
+        return;
+    m_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+    ingestFrameData(frame.data, frame.pixelType,
+                    static_cast<int>(frame.width), static_cast<int>(frame.height),
+                    frame.frameNum, frame.hostTimestampMs, frame.frameLen);
+    m_callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void MvsImageSourceNode::ingestFrameData(const unsigned char *pData, unsigned int pixelType,
+                                         int width, int height, quint64 frameNumber,
+                                         qint64 hostTimestampMs, unsigned int frameLen)
+{
+    // 回调线程只做"映射成自有字节副本 + 入队"：不碰 GUI、执行器或 m_mutex。
+    ProductionFrame frame;
+    QString why;
+    if (!buildProductionFrame(pixelType, width, height, pData,
+                              frameNumber, hostTimestampMs, frameLen,
+                              &frame, &why)) {
+        m_ingressInvalidFrames.fetch_add(1, std::memory_order_relaxed);
+        VFP_DEBUG << "SDK 回调帧无效:" << why;
+    } else {
+        m_ingressQueue.push(frame);
+    }
+}
+
+ProductionFrameQueue::Stats MvsImageSourceNode::ingressQueueStats() const
+{
+    return m_ingressQueue.stats();
+}
+
+bool MvsImageSourceNode::ensureCallbackRegistered(void *hCamera)
+{
+    if (!hCamera)
+        return false;
+    if (m_callbackRegistered.load(std::memory_order_acquire))
+        return true;
+    QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(hCamera));
+    if (m_callbackRegistered.load(std::memory_order_acquire))
+        return true;
+    // 已打开的相机切到回调模式：SDK 要求回调在 StartGrabbing 前注册，先停流、等在飞回调
+    // 归零，再清入口队列并注册；在飞回调未归零时绝不能注册新回调（避免旧回调与同步拉帧
+    // 混用），直接重启采集回退同步拉帧并记下该句柄不反复重试。
+    MV_CC_StopGrabbing(hCamera);
+    for (int waited = 0;
+         m_callbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 500;
+         waited += 5) {
+        QThread::msleep(5);
+    }
+    if (m_callbacksInFlight.load(std::memory_order_acquire) > 0) {
+        MV_CC_StartGrabbing(hCamera);
+        m_callbackFailedHandle.store(hCamera, std::memory_order_release);
+        VFP_DEBUG << "切到回调模式时 SDK 在飞回调 500 ms 内未归零，已回退同步拉帧";
+        return false;
+    }
+    m_ingressQueue.open();
+    m_ingressQueue.clear();
+    m_ingressInvalidFrames.store(0, std::memory_order_relaxed);
+    int nRet = MV_CC_RegisterImageCallBackEx(hCamera, &MvsImageSourceNode::sdkFrameCallback, this);
+    if (nRet != MV_OK) {
+        MV_CC_StartGrabbing(hCamera);
+        m_callbackFailedHandle.store(hCamera, std::memory_order_release);
+        VFP_DEBUG << "注册 SDK 图像回调失败，回退同步拉帧，错误码:" << nRet;
+        return false;
+    }
+    nRet = MV_CC_StartGrabbing(hCamera);
+    if (nRet != MV_OK) {
+        MV_CC_RegisterImageCallBackEx(hCamera, nullptr, nullptr);
+        m_callbackFailedHandle.store(hCamera, std::memory_order_release);
+        VFP_DEBUG << "回调注册后重启采集失败，回退同步拉帧，错误码:" << nRet;
+        return false;
+    }
+    m_callbackRegistered.store(true, std::memory_order_release);
+    return true;
+}
+
+bool MvsImageSourceNode::ensureCallbackUnregistered(void *hCamera)
+{
+    if (!hCamera || !m_callbackRegistered.load(std::memory_order_acquire))
+        return true;
+    QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(hCamera));
+    if (!m_callbackRegistered.load(std::memory_order_acquire))
+        return true;
+    // 回调模式与 GetOneFrameTimeout 不能混用：先停流、等在飞回调归零，再注销回调并重启采集。
+    // 在飞回调未归零时保留回调注册状态（m_callbackRegistered 不置 false），本轮显式失败
+    // 让下一轮重试切换；绝不在回调仍在访问 this 时注销并切到同步拉帧。
+    MV_CC_StopGrabbing(hCamera);
+    for (int waited = 0;
+         m_callbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 500;
+         waited += 5) {
+        QThread::msleep(5);
+    }
+    if (m_callbacksInFlight.load(std::memory_order_acquire) > 0) {
+        VFP_DEBUG << "切回同步拉帧时 SDK 在飞回调 500 ms 内未归零，暂不注销回调";
+        return false;
+    }
+    if (!m_callbackRegistered.exchange(false, std::memory_order_acq_rel))
+        return true;
+    MV_CC_RegisterImageCallBackEx(hCamera, nullptr, nullptr);
+    m_ingressQueue.close();
+    const int nRet = MV_CC_StartGrabbing(hCamera);
+    if (nRet != MV_OK) {
+        VFP_DEBUG << "注销回调后重启采集失败，错误码:" << nRet;
+        return false;
+    }
+    return true;
 }
 
 void MvsImageSourceNode::applyTriggerConfig()
@@ -1990,6 +2469,23 @@ QWidget *MvsImageSourceNode::createParamPanel()
     pixelFormatCombo->setCurrentText(getParam("pixelFormat").toString());
     layout->addWidget(pixelFormatLabel);
     layout->addWidget(pixelFormatCombo);
+
+    // OP-040：FlowMode 兼容开关（旧方案缺键 → 不跟随，保持节点自身触发模式）
+    QCheckBox *followFlowModeCheck = new QCheckBox(QStringLiteral("跟随流程运行模式（推荐）"));
+    followFlowModeCheck->setObjectName("followFlowModeCheck");
+    followFlowModeCheck->setToolTip(QStringLiteral("勾选：相机触发模式随工具栏流程运行模式（连续/软触发/硬触发）切换；取消：保持本节点自身触发模式（兼容旧方案）"));
+    followFlowModeCheck->setChecked(getParam("followFlowMode").toBool());
+    layout->addWidget(followFlowModeCheck);
+
+    // OP-040：采集方式（默认同步拉帧；SDK 回调入队仅本地相机支持，全局相机回退同步拉帧）
+    QLabel *acquisitionModeLabel = new QLabel(QStringLiteral("采集方式:"));
+    QComboBox *acquisitionModeCombo = new QComboBox();
+    acquisitionModeCombo->setObjectName("acquisitionModeCombo");
+    acquisitionModeCombo->addItem(QStringLiteral("同步拉帧（回退）"), 0);
+    acquisitionModeCombo->addItem(QStringLiteral("SDK 回调入队（默认）"), 1);
+    acquisitionModeCombo->setCurrentIndex(getParam("acquisitionMode").toInt() == 1 ? 1 : 0);
+    layout->addWidget(acquisitionModeLabel);
+    layout->addWidget(acquisitionModeCombo);
     
     QPushButton *applyParamsButton = new QPushButton(QStringLiteral("\u5E94\u7528\u53C2\u6570\u5230\u76F8\u673A\uFF08\u7ECF\u5168\u5C40\u7BA1\u7406\u5668\uFF09"));
     applyParamsButton->setStyleSheet(VisionWorkbenchStyle::buttonSuccessStyle());
@@ -2011,12 +2507,15 @@ QWidget *MvsImageSourceNode::createParamPanel()
 
     // 反向联动
     connect(this, &MvsImageSourceNode::paramChanged, panel,
-            [clearDirty, exposureEdit, gainEdit, frameRateEdit, pixelFormatCombo](
+            [clearDirty, exposureEdit, gainEdit, frameRateEdit, pixelFormatCombo,
+             followFlowModeCheck, acquisitionModeCombo](
                 const QString &name, const QVariant &value) {
         QSignalBlocker b1(exposureEdit);
         QSignalBlocker b2(gainEdit);
         QSignalBlocker b3(frameRateEdit);
         QSignalBlocker b4(pixelFormatCombo);
+        QSignalBlocker b5(followFlowModeCheck);
+        QSignalBlocker b6(acquisitionModeCombo);
         if (name == "exposureTime")
             exposureEdit->setText(QString::number(value.toDouble()));
         else if (name == "gain")
@@ -2026,6 +2525,11 @@ QWidget *MvsImageSourceNode::createParamPanel()
         else if (name == "pixelFormat") {
             const int idx = pixelFormatCombo->findText(value.toString());
             if (idx >= 0) pixelFormatCombo->setCurrentIndex(idx);
+        } else if (name == "followFlowMode") {
+            followFlowModeCheck->setChecked(value.toBool());
+        } else if (name == "acquisitionMode") {
+            const int idx = acquisitionModeCombo->findData(value.toInt() == 1 ? 1 : 0);
+            if (idx >= 0) acquisitionModeCombo->setCurrentIndex(idx);
         }
         clearDirty();
     }, Qt::QueuedConnection);
@@ -2074,6 +2578,17 @@ QWidget *MvsImageSourceNode::createParamPanel()
             m_pixelFormat = pixelFormatCombo->currentText();
         }
         applyCameraParams();
+    });
+
+    // OP-040：FlowMode 兼容开关 / 采集方式
+    connect(followFlowModeCheck, &QCheckBox::toggled, panel, [this, selfGuard](bool checked) {
+        if (!selfGuard) return;
+        setParam("followFlowMode", checked);
+    });
+    connect(acquisitionModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), panel,
+            [this, selfGuard, acquisitionModeCombo](int index) {
+        if (!selfGuard) return;
+        setParam("acquisitionMode", acquisitionModeCombo->itemData(index).toInt());
     });
 
     // 全局相机选择变更
@@ -2248,6 +2763,8 @@ void MvsImageSourceNode::updateParamPanel(QWidget *panel)
     QLineEdit *frameRateEdit = panel->findChild<QLineEdit*>("frameRateEdit");
     QComboBox *pixelFormatCombo = panel->findChild<QComboBox*>("pixelFormatCombo");
     QComboBox *cameraCombo = panel->findChild<QComboBox*>("cameraCombo");
+    QCheckBox *followFlowModeCheck = panel->findChild<QCheckBox*>("followFlowModeCheck");
+    QComboBox *acquisitionModeCombo = panel->findChild<QComboBox*>("acquisitionModeCombo");
 
     if (exposureEdit) exposureEdit->setText(QString::number(m_exposureTime));
     if (gainEdit) gainEdit->setText(QString::number(m_gain));
@@ -2256,6 +2773,15 @@ void MvsImageSourceNode::updateParamPanel(QWidget *panel)
         QSignalBlocker blocker(pixelFormatCombo);
         int idx = pixelFormatCombo->findText(m_pixelFormat);
         if (idx >= 0) pixelFormatCombo->setCurrentIndex(idx);
+    }
+    if (followFlowModeCheck) {
+        QSignalBlocker blocker(followFlowModeCheck);
+        followFlowModeCheck->setChecked(m_followFlowMode);
+    }
+    if (acquisitionModeCombo) {
+        QSignalBlocker blocker(acquisitionModeCombo);
+        const int idx = acquisitionModeCombo->findData(m_acquisitionMode == 1 ? 1 : 0);
+        if (idx >= 0) acquisitionModeCombo->setCurrentIndex(idx);
     }
 
     refreshPixelFormatEnabled();
@@ -2319,11 +2845,14 @@ bool MvsImageSourceNode::tryAutoReconnect()
         QMutexLocker locker(&m_mutex);
         if (m_hCamera) {
             QMutexLocker sdkLock(&GlobalCameraManager::sdkMutexFor(m_hCamera));
+            if (m_callbackRegistered.exchange(false, std::memory_order_acq_rel))
+                MV_CC_RegisterImageCallBackEx(m_hCamera, nullptr, nullptr);
             MV_CC_StopGrabbing(m_hCamera);
             MV_CC_CloseDevice(m_hCamera);
             MV_CC_DestroyHandle(m_hCamera);
             m_hCamera = nullptr;
             m_cameraOpened = false;
+            m_callbackFailedHandle.store(nullptr, std::memory_order_release);
         }
     }
     // 打开流程走后台线程（避免阻塞流程执行线程）

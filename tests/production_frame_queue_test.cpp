@@ -6,6 +6,9 @@
 #include "LatestFrameQueue.h"
 #include "RoundSummaryRecord.h"
 
+#include <QElapsedTimer>
+#include <QThread>
+
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -63,6 +66,10 @@ private slots:
     void productionPortRejectsPublishOutsideRound();
     void productionPortBeginGuards();
     void productionPortPublishWithoutArmStillSettles();
+    void waitTakeWakesOnPushAndTimesOut();
+    void waitLatestDeliversNewestAndKeepsConservation();
+    void productionPortStampsGtmTriggerId();
+    void productionPortNoteDroppedFramesForbidsOk();
 };
 
 void ProductionFrameQueueTest::fifoOrderAndDepth()
@@ -1185,6 +1192,178 @@ void ProductionFrameQueueTest::productionPortPublishWithoutArmStillSettles()
     QVERIFY(port.finishCaptureRound(result));
     QVERIFY(result.finalPassed);
     QVERIFY(result.diagnostics.isEmpty());
+}
+
+void ProductionFrameQueueTest::waitTakeWakesOnPushAndTimesOut()
+{
+    // OP-040：SDK 回调入口队列的阻塞取帧——超时、取消、关闭都必须显式返回 false。
+    ProductionFrameQueue queue(4);
+    ProductionFrame out;
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY2(!queue.waitTake(&out, 60), "空队列等待超时后必须返回 false");
+    QVERIFY2(timer.elapsed() >= 40, "waitTake 未真正等待就返回（忙轮询）");
+
+    // 取消回调立即退出（流程停止时不能卡满超时）。
+    timer.restart();
+    QVERIFY(!queue.waitTake(&out, 2000, []() { return true; }));
+    QVERIFY2(timer.elapsed() < 500, "cancelled 返回 true 后仍等待超时");
+
+    // 另一线程 push 唤醒等待者。
+    std::thread producer([&queue]() {
+        QThread::msleep(30);
+        queue.push(frame(1, 7));
+    });
+    QVERIFY2(queue.waitTake(&out, 2000), "push 未唤醒 waitTake");
+    producer.join();
+    QCOMPARE(out.sequence, quint64(1));
+    QCOMPARE(out.triggerId, quint64(7));
+    QCOMPARE(queue.stats().taken, quint64(1));
+    QCOMPARE(queue.stats().depth, 0);
+
+    // 关闭后等待者立即返回 false，不再交付。
+    queue.push(frame(2, 8));
+    queue.close();
+    QVERIFY(!queue.waitTake(&out, 2000));
+    QCOMPARE(queue.stats().depth, 0);
+}
+
+void ProductionFrameQueueTest::waitLatestDeliversNewestAndKeepsConservation()
+{
+    // 自由运行回调模式：只取最新帧，旧帧被覆盖不算拒绝/缺口，且 taken + depth == pushed。
+    ProductionFrameQueue queue(8);
+    ProductionFrame out;
+    QVERIFY(!queue.waitLatest(&out, 30));
+    QVERIFY(queue.push(frame(1, 0)));
+    QVERIFY(queue.push(frame(2, 0)));
+    QVERIFY(queue.push(frame(3, 0)));
+    QVERIFY(queue.waitLatest(&out, 100));
+    QCOMPARE(out.sequence, quint64(3));
+    auto stats = queue.stats();
+    QCOMPARE(stats.pushed, quint64(3));
+    QCOMPARE(stats.taken, quint64(3));
+    QCOMPARE(stats.depth, 0);
+    QCOMPARE(stats.taken + quint64(stats.depth), stats.pushed);
+    QCOMPARE(stats.rejectedFull, quint64(0));
+    QCOMPARE(stats.gaps, quint64(0));
+
+    // 等待唤醒：空队列时另一线程 push，waitLatest 交付最新帧。
+    std::thread producer([&queue]() {
+        QThread::msleep(20);
+        queue.push(frame(4, 0));
+        queue.push(frame(5, 0));
+    });
+    QVERIFY(queue.waitLatest(&out, 2000));
+    producer.join();
+    QCOMPARE(out.sequence, quint64(5));
+    stats = queue.stats();
+    QCOMPARE(stats.taken + quint64(stats.depth), stats.pushed);
+
+    queue.close();
+    QVERIFY(!queue.waitLatest(&out, 100));
+}
+
+void ProductionFrameQueueTest::productionPortStampsGtmTriggerId()
+{
+    // OP-041/GTM：轮首上下文带外部触发号（GTM 单调序号）时，端口盖章用该触发号，
+    // 不再自行分配轮级令牌；无外部触发号时仍由端口分配非 0 令牌。
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_GTM");
+    context.roundId = 1;
+    context.triggerId = 42;
+    QString detail;
+    QVERIFY2(port.beginCaptureRound(context, &detail), qPrintable(detail));
+    port.beginCameraFrame(QStringLiteral("CAM_GTM"), QStringLiteral("node-1"));
+    ProductionFrame published = frame(10, 0);
+    published.runId = context.runId;
+    published.roundId = context.roundId;
+    QVERIFY2(port.publishCameraFrame(QStringLiteral("CAM_GTM"), published, &detail),
+             qPrintable(detail));
+    ProductionFrame taken;
+    QVERIFY(port.takeCameraFrame(QStringLiteral("CAM_GTM"), &taken));
+    QCOMPARE(taken.triggerId, quint64(42));
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(port.finishCaptureRound(result));
+    QVERIFY(result.finalPassed);
+
+    // 无外部触发号：端口分配轮级令牌（非 0，且不沿用上一轮的外部触发号）。
+    vfp::domain::RoundCaptureContext manual;
+    manual.runId = QStringLiteral("RUN_GTM");
+    manual.roundId = 2;
+    QVERIFY(port.beginCaptureRound(manual, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_GTM"), QStringLiteral("node-1"));
+    ProductionFrame second = frame(11, 0);
+    second.runId = manual.runId;
+    second.roundId = manual.roundId;
+    QVERIFY(port.publishCameraFrame(QStringLiteral("CAM_GTM"), second, &detail));
+    ProductionFrame takenSecond;
+    QVERIFY(port.takeCameraFrame(QStringLiteral("CAM_GTM"), &takenSecond));
+    QVERIFY(takenSecond.triggerId != 0);
+    QVERIFY(takenSecond.triggerId != 42);
+    vfp::domain::RoundResult result2;
+    result2.runId = manual.runId;
+    result2.roundId = manual.roundId;
+    result2.passed = true;
+    result2.finalPassed = true;
+    QVERIFY(port.finishCaptureRound(result2));
+}
+
+void ProductionFrameQueueTest::productionPortNoteDroppedFramesForbidsOk()
+{
+    // OP-040：SDK 回调入口队列在触发模式下丢帧（满拒绝/缺口/重复/无效帧）经端口上报，
+    // 轮末必须判 NG；算法 passed 不被改写，finalPassed 判红并给出诊断。
+    vfp::domain::ProductionCapturePort port(4);
+    vfp::domain::RoundCaptureContext context;
+    context.runId = QStringLiteral("RUN_DROP");
+    context.roundId = 1;
+    QString detail;
+    QVERIFY(port.beginCaptureRound(context, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_DROP"), QStringLiteral("node-1"));
+    ProductionFrame published = frame(1, 0);
+    published.runId = context.runId;
+    published.roundId = context.roundId;
+    QVERIFY(port.publishCameraFrame(QStringLiteral("CAM_DROP"), published, &detail));
+    ProductionFrame taken;
+    QVERIFY(port.takeCameraFrame(QStringLiteral("CAM_DROP"), &taken));
+    port.noteDroppedFrames(QStringLiteral("CAM_DROP"), 0);   // 0 帧不上报
+    port.noteDroppedFrames(QStringLiteral("CAM_UNKNOWN"), 3); // 未知通道忽略
+    port.noteDroppedFrames(QStringLiteral("CAM_DROP"), 2);
+    vfp::domain::RoundResult result;
+    result.runId = context.runId;
+    result.roundId = context.roundId;
+    result.passed = true;
+    result.finalPassed = true;
+    QVERIFY(!port.finishCaptureRound(result));
+    QVERIFY2(result.passed, "采集丢帧不得改写算法 passed");
+    QVERIFY(!result.finalPassed);
+    QVERIFY2(result.diagnostics.join(QStringLiteral(";")).contains(QStringLiteral("SDK 显式丢包 2 帧")),
+             qPrintable(result.diagnostics.join(QStringLiteral(";"))));
+
+    // 轮外上报忽略：不得污染下一轮。
+    port.noteDroppedFrames(QStringLiteral("CAM_DROP"), 5);
+    vfp::domain::RoundCaptureContext next;
+    next.runId = context.runId;
+    next.roundId = 2;
+    QVERIFY(port.beginCaptureRound(next, &detail));
+    port.beginCameraFrame(QStringLiteral("CAM_DROP"), QStringLiteral("node-1"));
+    ProductionFrame second = frame(2, 0);
+    second.runId = next.runId;
+    second.roundId = next.roundId;
+    QVERIFY(port.publishCameraFrame(QStringLiteral("CAM_DROP"), second, &detail));
+    ProductionFrame takenSecond;
+    QVERIFY(port.takeCameraFrame(QStringLiteral("CAM_DROP"), &takenSecond));
+    vfp::domain::RoundResult result2;
+    result2.runId = next.runId;
+    result2.roundId = next.roundId;
+    result2.passed = true;
+    result2.finalPassed = true;
+    QVERIFY(port.finishCaptureRound(result2));
+    QVERIFY(result2.finalPassed);
 }
 
 QTEST_MAIN(ProductionFrameQueueTest)

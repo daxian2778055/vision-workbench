@@ -193,17 +193,35 @@ GlobalTriggerManager::TriggerRejection GlobalTriggerManager::lastTriggerRejectio
 
 void GlobalTriggerManager::recordTriggerRejection(const QString &flowName,
                                                   const QString &triggerSource,
-                                                  const QString &reason)
+                                                  const QString &reason,
+                                                  quint64 triggerId)
 {
+    // 触发号在受理前已分配（PLC 已发出该笔触发），被拒也占号；把触发号附在原因与
+    // 拒绝记录里，现场对账可直接核对跳号，不必从日志反推。
+    const QString detail = triggerId > 0
+        ? QStringLiteral("%1（触发号 %2）").arg(reason).arg(triggerId)
+        : reason;
     {
         QMutexLocker locker(&m_mutex);
-        m_lastTriggerRejection = {flowName, triggerSource, reason,
-                                  QDateTime::currentMSecsSinceEpoch()};
+        m_lastTriggerRejection = {flowName, triggerSource, detail,
+                                  QDateTime::currentMSecsSinceEpoch(), triggerId};
     }
     VFP_RUNTIME_INFO.noquote()
         << QStringLiteral("外部触发未受理：%1 → %2，原因：%3")
-               .arg(triggerSource, flowName, reason);
-    emit triggerRejected(flowName, triggerSource, reason);
+               .arg(triggerSource, flowName, detail);
+    emit triggerRejected(flowName, triggerSource, detail);
+}
+
+quint64 GlobalTriggerManager::nextTriggerSequence()
+{
+    QMutexLocker locker(&m_mutex);
+    return ++m_triggerSequence;
+}
+
+quint64 GlobalTriggerManager::triggerSequence() const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_triggerSequence;
 }
 
 void GlobalTriggerManager::onDataReceived(const QString &deviceName, const QByteArray &data)
@@ -256,7 +274,8 @@ void GlobalTriggerManager::onDataReceived(const QString &deviceName, const QByte
             // 忙则有界排队补跑；超界才丢（丢最旧）并计数。
             // 使用本次调用的拒绝原因，避免并发触发覆盖执行器中的“最近原因”。
             QString rejectionReason;
-            accepted = executor->requestExternalRound(&rejectionReason);
+            const quint64 triggerId = nextTriggerSequence();
+            accepted = executor->requestExternalRound(triggerId, &rejectionReason);
             if (accepted) {
                 QMutexLocker locker(&m_mutex);
                 // 计数口径：排队也算"会被执行"（不虚报、不漏报）。
@@ -272,7 +291,8 @@ void GlobalTriggerManager::onDataReceived(const QString &deviceName, const QByte
                 // 保留不计数/不发 triggerFired 的既有口径，只把具体拒绝原因送到诊断面。
                 const QString reason = rejectionReason;
                 recordTriggerRejection(flowName, matchedSource,
-                    reason.isEmpty() ? QStringLiteral("执行器未受理外部触发") : reason);
+                    reason.isEmpty() ? QStringLiteral("执行器未受理外部触发") : reason,
+                    triggerId);
             }
         }
         if (accepted) {
@@ -352,7 +372,8 @@ void GlobalTriggerManager::onEventTriggered(const QString &eventId, const QList<
             // 忙则有界排队补跑；超界才丢（丢最旧）并计数。
             // 使用本次调用的拒绝原因，避免并发触发覆盖执行器中的“最近原因”。
             QString rejectionReason;
-            accepted = executor->requestExternalRound(&rejectionReason);
+            const quint64 triggerId = nextTriggerSequence();
+            accepted = executor->requestExternalRound(triggerId, &rejectionReason);
             if (accepted) {
                 QMutexLocker locker(&m_mutex);
                 // 计数口径：排队也算"会被执行"（不虚报、不漏报）。
@@ -367,7 +388,8 @@ void GlobalTriggerManager::onEventTriggered(const QString &eventId, const QList<
                 // 与字符串触发共用同一拒绝记录结构，避免两类触发原因口径漂移。
                 const QString reason = rejectionReason;
                 recordTriggerRejection(flowName, matchedEventId,
-                    reason.isEmpty() ? QStringLiteral("执行器未受理外部触发") : reason);
+                    reason.isEmpty() ? QStringLiteral("执行器未受理外部触发") : reason,
+                    triggerId);
             }
         }
         if (accepted) {

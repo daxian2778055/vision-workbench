@@ -1483,6 +1483,41 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "卡尺信号太短/转换失败与边缘图转换失败必须判红并写原因，不能静默 0 结果");
     QVERIFY2(x2src("src/OpencvFitCircleNode.cpp").contains(QStringLiteral("到拟合圆周的距离超过该值视为圆外离群点（px；圆内点保留）")),
              "圆拟合剔除距离的帮助文本须与实际『三点定圆一致性选点、只剔圆周外侧点』判据同口径");
+    // 外部触发驳回与相机排空超时：两条起轮/关闭竞态的收敛守卫（离线无法确定性注入时序）。
+    const QString externalTriggerImplSrc = x2src("src/FlowExecutor.cpp");
+    QVERIFY2(externalTriggerImplSrc.contains(QStringLiteral("return accepted;"))
+             && externalTriggerImplSrc.contains(QStringLiteral("accepted = rejectExternal(QStringLiteral(\"待补跑队列已满"))
+             && !externalTriggerImplSrc.contains(QStringLiteral("return outcome == StartOutcome::Started || outcome == StartOutcome::AlreadyRunning;")),
+             "外部触发必须返回 acceptExternal/rejectExternal 的实际结果，AlreadyRunning 满队列不得误报受理");
+    const QString closeCameraImplSrc = x2src("src/MvsImageSourceNode.cpp");
+    const int closePos = closeCameraImplSrc.indexOf(QStringLiteral("void MvsImageSourceNode::closeCamera()"));
+    QString closeSrc = closePos >= 0 ? closeCameraImplSrc.mid(closePos) : QString();
+    closeSrc.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    const int drainPos = closeSrc.indexOf(QStringLiteral("SDK 回调未在 2000 ms 内排空"));
+    const int closeEnd = drainPos >= 0 ? closeSrc.indexOf(QStringLiteral("\n}\n"), drainPos) : -1;
+    const QString drainTail = closeEnd > drainPos ? closeSrc.mid(drainPos, closeEnd - drainPos) : QString();
+    QVERIFY2(drainPos >= 0 && closeEnd > drainPos
+             && !drainTail.contains(QStringLiteral("return;"))
+             && drainTail.contains(QStringLiteral("m_closing.store(false")),
+             "closeCamera 回调排空超时也必须走到尾部撤闸 m_closing=false，不能让相机永久卡在 closing");
+    const QString hardwareLeaseImplSrc = x2src("src/MvsImageSourceNode.cpp");
+    const int hwPos = hardwareLeaseImplSrc.indexOf(QStringLiteral("if (hardwareWait) {"));
+    QString hwBranch = hwPos >= 0 ? hardwareLeaseImplSrc.mid(hwPos, 1600) : QString();
+    hwBranch.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    const int hwEnd = hwBranch.indexOf(QStringLiteral("} else {"));
+    if (hwEnd > 0)
+        hwBranch.truncate(hwEnd);
+    QVERIFY2(hwPos >= 0 && hwEnd > 0
+             && hwBranch.contains(QStringLiteral("kLeaseWaitMs"))
+             && hwBranch.count(QStringLiteral("lease.release();")) == 1,
+             "硬触发等待期间须整段持有采集租约，不得按 200ms 分片释放造成共享相机抢帧");
+    const QString globalCallbackGcmSrc = x2src("src/GlobalCameraManager.cpp");
+    const QString globalCallbackMvsSrc = x2src("src/MvsImageSourceNode.cpp");
+    QVERIFY2(globalCallbackGcmSrc.contains(QStringLiteral("cameraLeaseOwner(cameraName) != ownerId"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("MV_CC_RegisterImageCallBackEx(hCamera, &globalSdkFrameCallback"))
+             && globalCallbackMvsSrc.contains(QStringLiteral("registerGlobalFrameSink("))
+             && !globalCallbackMvsSrc.contains(QStringLiteral("回调采集仅支持本地相机")),
+             "全局相机回调须由 GlobalCameraManager 按租约 owner 分发，不得回退同步拉帧");
     // Y1：图像运算第二输入槽、中值滤波 8 位门闸
     QVERIFY2(x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("addInputSlot(QStringLiteral(\"图像2\"), PortDataType::Image)"))
              && x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("除数图像含 0 像素")),

@@ -1,7 +1,8 @@
 #pragma once
 
 // OP-041：模拟/真实采集适配层共用的“触发上下文 → 生产 FIFO → 轮末判定”纯数据契约。
-// 不依赖 MVS、相机 SDK、GUI 或 FlowExecutor；真实回调接线是后续独立步骤。
+// 不依赖 MVS、相机 SDK、GUI 或 FlowExecutor；同步拉帧路径由 ProductionCapturePort 接入，
+// SDK 回调入口队列（节点侧）的丢帧经 IProductionFrameSink::noteDroppedFrames 计入 SDK 丢包。
 
 #include "ProductionFrameQueue.h"
 #include "RoundResult.h"

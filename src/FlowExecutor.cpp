@@ -701,6 +701,8 @@ void FlowExecutor::stopExecution()
     setRunState(ExecutionState::Stopped);
     m_stepMode = false;
     m_pendingExternalRounds = 0;   // S9：停止即放弃待补跑，避免"停止后又自己跑起来"
+    m_pendingTriggerIds.clear();   // 待补跑对应的外部触发号一并放弃，不得留给后续手动轮
+    m_nextRoundTriggerId = 0;
     m_waitCondition.wakeAll();
 }
 
@@ -711,6 +713,11 @@ QString FlowExecutor::lastExternalRoundRejectionReason() const
 }
 
 bool FlowExecutor::requestExternalRound(QString *rejectionReason)
+{
+    return requestExternalRound(0, rejectionReason);
+}
+
+bool FlowExecutor::requestExternalRound(quint64 triggerId, QString *rejectionReason)
 {
     // 启动错误可能在持 m_mutex 时产生，先暂存到函数返回前、解锁后发射。
     QString roundStartError;
@@ -750,16 +757,18 @@ bool FlowExecutor::requestExternalRound(QString *rejectionReason)
         if (m_runContext->state() == ExecutionState::Running || m_runContext->state() == ExecutionState::Paused) {
             if (m_pendingExternalRounds < kMaxPendingExternalRounds) {
                 ++m_pendingExternalRounds;      // 排队补跑（FIFO 语义，按笔计数）
+                // 触发号与待补跑轮次严格一一对应：无号旧调用也入队 0，避免混用时 FIFO 错位。
+                m_pendingTriggerIds.enqueue(triggerId);
                 m_waitCondition.wakeAll();
             } else {
-                // 超界：丢最旧一笔（等价于丢弃最早那笔触发），并让"丢"可见
+                // 超界：拒绝本笔（不丢已排队旧笔），并让"拒"可见。
                 ++m_droppedExternalRounds;
                 const quint64 dropped = m_droppedExternalRounds;
                 locker.unlock();
                 VFP_RUNTIME_INFO.noquote()
-                    << QStringLiteral("警告：外部触发超出排队上限(%1)，丢弃最旧一笔；累计丢弃=%2")
+                    << QStringLiteral("警告：外部触发超出排队上限(%1)，已拒绝本笔；累计拒绝=%2")
                            .arg(kMaxPendingExternalRounds).arg(dropped);
-                return rejectExternal(QStringLiteral("待补跑队列已满，丢弃最旧触发（上限 %1）")
+                return rejectExternal(QStringLiteral("待补跑队列已满，已拒绝本笔触发（上限 %1）")
                                           .arg(kMaxPendingExternalRounds));
             }
             return acceptExternal();
@@ -786,6 +795,7 @@ bool FlowExecutor::requestExternalRound(QString *rejectionReason)
         // 忙：有界排队补跑；超界丢弃并计数（与函数开头同口径）
         if (m_pendingExternalRounds < kMaxPendingExternalRounds) {
             ++m_pendingExternalRounds;
+            m_pendingTriggerIds.enqueue(triggerId);
             m_waitCondition.wakeAll();
             return acceptExternal();
         }
@@ -799,18 +809,35 @@ bool FlowExecutor::requestExternalRound(QString *rejectionReason)
                                   .arg(kMaxPendingExternalRounds));
     }
     // Idle：在同一个临界区内起轮；成功才受理，deferred 未排空则拒绝（不排队、不计数）。
+    // 触发号先写入下一轮槽位再起轮：worker 轮首在同一把 m_mutex 内取走，避免“起轮已读、写入在后”的竞态。
+    m_nextRoundTriggerId = triggerId;
     const StartOutcome outcome = startExecutionLocked(&roundStartError);
+    // 返回值只取各分支 acceptExternal()/rejectExternal() 的实际结果：
+    // AlreadyRunning 且排队已满时必须返回 false，不能因 outcome==AlreadyRunning 误报受理。
+    bool accepted = false;
     if (outcome == StartOutcome::Started) {
-        acceptExternal();
+        accepted = acceptExternal();
     } else if (outcome == StartOutcome::AlreadyRunning) {
-        acceptExternal();   // 状态在锁内已复核；保留原有“已在运行”受理口径。
+        m_nextRoundTriggerId = 0;   // 未额外起轮：不得把触发号留给下一轮
+        // 复核发现已在运行：按忙分支同一口径排队补跑，不能静默丢掉已分配的触发号。
+        if (m_pendingExternalRounds < kMaxPendingExternalRounds) {
+            ++m_pendingExternalRounds;
+            m_pendingTriggerIds.enqueue(triggerId);
+            m_waitCondition.wakeAll();
+            accepted = acceptExternal();
+        } else {
+            ++m_droppedExternalRounds;
+            accepted = rejectExternal(QStringLiteral("待补跑队列已满，已拒绝本笔触发（上限 %1）")
+                                          .arg(kMaxPendingExternalRounds));
+        }
     } else {
+        m_nextRoundTriggerId = 0;
         QString startReason;
         {
             QMutexLocker reasonLocker(&m_startRejectionMutex);
             startReason = m_lastStartRejectionReason;
         }
-        rejectExternal(startReason.isEmpty()
+        accepted = rejectExternal(startReason.isEmpty()
             ? QStringLiteral("执行器未受理新运行") : startReason);
     }
     const quint64 roundStartErrorSession = controlSignalSession();
@@ -820,7 +847,7 @@ bool FlowExecutor::requestExternalRound(QString *rejectionReason)
         UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
         emit executionError(roundStartError, roundStartErrorSession);
     }
-    return outcome == StartOutcome::Started || outcome == StartOutcome::AlreadyRunning;
+    return accepted;
 }
 
 int FlowExecutor::pendingExternalRounds() const
@@ -1136,6 +1163,18 @@ void FlowExecutor::run()
         const quint64 roundSequence =
             m_runRoundSequence.fetch_add(1, std::memory_order_acq_rel) + 1;
         const QString roundRunId = activeRunId;
+        // OP-041/GTM：本轮对应的外部触发号（0 = 非外部触发，由采集端口分配轮级令牌）。
+        // 只取“下一轮槽位”：手动/连续轮不得误取待补跑队列里的触发号。
+        quint64 roundTriggerId = 0;
+        if (m_runContext->flowMode() == FlowMode::HardwareTrigger) {
+            // OP-041：Line0 硬触发一轮对应一次 PLC/编码器计数，轮首向 GTM 申请单调触发号；
+            // 随 RoundCaptureContext/RoundResult/payload/相机帧盖章传递，可直接与 PLC 对账。
+            roundTriggerId = GlobalTriggerManager::instance()->nextTriggerSequence();
+        } else {
+            QMutexLocker triggerLock(&m_mutex);
+            roundTriggerId = m_nextRoundTriggerId;
+            m_nextRoundTriggerId = 0;
+        }
         {
             QMutexLocker identityLock(&m_currentRoundIdentityMutex);
             m_currentRoundRunId = roundRunId;
@@ -1167,6 +1206,7 @@ void FlowExecutor::run()
             captureContext.runId = roundRunId;
             captureContext.roundId = roundSequence;
             captureContext.flowName = roundFlowName;
+            captureContext.triggerId = roundTriggerId;
             QString captureError;
             bool begun = false;
             try {
@@ -1386,6 +1426,10 @@ void FlowExecutor::run()
             GlobalVariableManager::instance()->variables(), moduleVars);
         snapshot.payload.insert(QStringLiteral("flow.name"), snapshot.flowName);
         snapshot.payload.insert(QStringLiteral("round.sequence"), QVariant::fromValue(snapshot.sequence));
+        // OP-041/GTM：外部触发号随本轮冻结进 payload（0 = 非外部触发，不插入缺省键）。
+        if (roundTriggerId > 0)
+            snapshot.payload.insert(QStringLiteral("round.triggerId"),
+                                    QVariant::fromValue<quint64>(roundTriggerId));
         // OP-033：本轮冻结的配置版本随结果发布，报告/记录可追溯到产生它的配置状态。
         snapshot.payload.insert(QStringLiteral("round.configurationVersion"),
                                 QVariant::fromValue<quint64>(snapshot.configurationVersion));
@@ -1397,6 +1441,7 @@ void FlowExecutor::run()
             roundRunId, roundSequence, snapshot.flowName, snapshot.algorithmPassed,
             snapshot.aborted, snapshot.payload, {}, snapshot.moduleVars);
         snapshot.roundResult.executorSequence = executorSequence;
+        snapshot.roundResult.triggerId = roundTriggerId;
         if (captureRoundBegun && capturePort) {
             if (m_roundAborted) {
                 // 人为停止/abandoned：半截流程不做缺帧结算，也不写整轮 OK 汇总。
@@ -1604,6 +1649,9 @@ void FlowExecutor::run()
             if (currentMode == FlowMode::SoftwareTrigger && m_pendingExternalRounds > 0
                 && m_runContext->state() == ExecutionState::Running) {
                 --m_pendingExternalRounds;
+                // 待补跑轮对应的触发号移入下一轮槽位（无触发号的旧调用保持 0）。
+                m_nextRoundTriggerId = m_pendingTriggerIds.isEmpty()
+                    ? 0 : m_pendingTriggerIds.dequeue();
                 continue;
             }
             if (m_runContext->state() != ExecutionState::Error) {

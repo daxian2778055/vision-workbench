@@ -138,6 +138,17 @@ void AnomalyDetectNode::run(bool)
             m_params["moduleStatus"] = false;
             return;
         }
+        // 8 位契约（与拟合/模板/缺陷同口径）：基线按 8 位像素值统计，16 位图对 8 位基线
+        // 会得到近零分数而假 OK；非 8 位必须显式判红并写可读原因。
+        {
+            QString depthWhy;
+            if (!OpencvUtil::requireGray8(gray, &depthWhy)) {
+                m_params[QStringLiteral("lastError")] =
+                    QStringLiteral("异常检测：") + depthWhy;
+                m_params["moduleStatus"] = false;
+                return;
+            }
+        }
         if (gray.channels() == 3)
             cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
 

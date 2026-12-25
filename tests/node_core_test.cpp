@@ -166,6 +166,8 @@ private slots:
     void testMvsPixelFormatMapping();
     void testMvsProductionFrameMapping();
     void testMvsFlowModeTriggerSync();
+    void testMvsFollowFlowModeCompatibility();
+    void testMvsCallbackIngressQueue();
     void testChannelSplitAndMergeRoundtrip();
     void testFailedRoundClearsStaleModuleStatus();
     void testOutputImageSavesByRule();
@@ -2297,6 +2299,143 @@ void NodeCoreTest::testMvsFlowModeTriggerSync()
     node.syncTriggerModeFromFlowMode(0);
     QCOMPARE(node.getParam(QStringLiteral("triggerMode")).toInt(),
              static_cast<int>(MvsImageSourceNode::FREE_RUN));
+}
+
+void NodeCoreTest::testMvsFollowFlowModeCompatibility()
+{
+    // OP-040：FlowMode 兼容开关——新方案默认跟随流程运行模式；旧方案缺键时保持节点自身触发模式。
+    QCOMPARE(MvsImageSourceNode::resolveEffectiveTrigger(2, MvsImageSourceNode::FREE_RUN, true),
+             MvsImageSourceNode::HARDWARE_TRIGGER);
+    QCOMPARE(MvsImageSourceNode::resolveEffectiveTrigger(1, MvsImageSourceNode::FREE_RUN, true),
+             MvsImageSourceNode::SOFTWARE_TRIGGER);
+    QCOMPARE(MvsImageSourceNode::resolveEffectiveTrigger(0, MvsImageSourceNode::HARDWARE_TRIGGER, true),
+             MvsImageSourceNode::FREE_RUN);
+    QCOMPARE(MvsImageSourceNode::resolveEffectiveTrigger(7, MvsImageSourceNode::SOFTWARE_TRIGGER, true),
+             MvsImageSourceNode::FREE_RUN);
+    // 兼容开关关闭：无论 FlowMode 是什么，都用节点自身 triggerMode。
+    QCOMPARE(MvsImageSourceNode::resolveEffectiveTrigger(2, MvsImageSourceNode::FREE_RUN, false),
+             MvsImageSourceNode::FREE_RUN);
+    QCOMPARE(MvsImageSourceNode::resolveEffectiveTrigger(0, MvsImageSourceNode::SOFTWARE_TRIGGER, false),
+             MvsImageSourceNode::SOFTWARE_TRIGGER);
+    QCOMPARE(MvsImageSourceNode::resolveEffectiveTrigger(1, MvsImageSourceNode::HARDWARE_TRIGGER, false),
+             MvsImageSourceNode::HARDWARE_TRIGGER);
+
+    // 新节点默认跟随 FlowMode（既有行为不变）。
+    MvsImageSourceNode node;
+    node.init();
+    QVERIFY(node.getParam(QStringLiteral("followFlowMode")).toBool());
+    node.syncTriggerModeFromFlowMode(2);
+    QCOMPARE(node.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::HARDWARE_TRIGGER));
+
+    // 关闭兼容开关后，工具栏 FlowMode 不再改写节点自身触发模式。
+    node.setParam(QStringLiteral("followFlowMode"), false);
+    QVERIFY(!node.getParam(QStringLiteral("followFlowMode")).toBool());
+    node.setParam(QStringLiteral("triggerMode"),
+                  static_cast<int>(MvsImageSourceNode::SOFTWARE_TRIGGER));
+    node.syncTriggerModeFromFlowMode(0);
+    QCOMPARE(node.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::SOFTWARE_TRIGGER));
+
+    // JSON 往返：显式写入的 followFlowMode 原样恢复。
+    const QJsonObject saved = node.toJson();
+    QVERIFY(saved.contains(QStringLiteral("followFlowMode")));
+    QCOMPARE(saved.value(QStringLiteral("followFlowMode")).toBool(true), false);
+    MvsImageSourceNode restored;
+    restored.fromJson(saved);
+    QVERIFY(!restored.getParam(QStringLiteral("followFlowMode")).toBool());
+    QCOMPARE(restored.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::SOFTWARE_TRIGGER));
+
+    // 旧方案（没有 followFlowMode 键）：载入后不跟随 FlowMode，保持节点自身 triggerMode。
+    QJsonObject legacy = saved;
+    legacy.remove(QStringLiteral("followFlowMode"));
+    MvsImageSourceNode legacyNode;
+    legacyNode.fromJson(legacy);
+    QVERIFY2(!legacyNode.getParam(QStringLiteral("followFlowMode")).toBool(),
+             "旧方案缺 followFlowMode 键时必须保持节点自身触发模式（兼容口径）");
+    legacyNode.syncTriggerModeFromFlowMode(2);
+    QCOMPARE(legacyNode.getParam(QStringLiteral("triggerMode")).toInt(),
+             static_cast<int>(MvsImageSourceNode::SOFTWARE_TRIGGER));
+
+    // 新方案显式 true：恢复跟随。
+    QJsonObject modern = saved;
+    modern.insert(QStringLiteral("followFlowMode"), true);
+    MvsImageSourceNode modernNode;
+    modernNode.fromJson(modern);
+    QVERIFY(modernNode.getParam(QStringLiteral("followFlowMode")).toBool());
+
+    // acquisitionMode：默认 1（SDK 回调入队，EXEC-201），0=同步拉帧回退，
+    // 越界归一为 0，JSON 往返闭合（旧方案缺键也默认 1）。
+    MvsImageSourceNode acq;
+    QCOMPARE(acq.getParam(QStringLiteral("acquisitionMode")).toInt(), 1);
+    acq.setParam(QStringLiteral("acquisitionMode"), 0);
+    QCOMPARE(acq.getParam(QStringLiteral("acquisitionMode")).toInt(), 0);
+    const QJsonObject acqJson = acq.toJson();
+    QCOMPARE(acqJson.value(QStringLiteral("acquisitionMode")).toInt(-1), 0);
+    MvsImageSourceNode acqRestored;
+    acqRestored.fromJson(acqJson);
+    QCOMPARE(acqRestored.getParam(QStringLiteral("acquisitionMode")).toInt(), 0);
+    acq.setParam(QStringLiteral("acquisitionMode"), 1);
+    QCOMPARE(acq.getParam(QStringLiteral("acquisitionMode")).toInt(), 1);
+    acq.setParam(QStringLiteral("acquisitionMode"), 9);
+    QCOMPARE(acq.getParam(QStringLiteral("acquisitionMode")).toInt(), 0);
+    QJsonObject legacyAcq = acqJson;
+    legacyAcq.remove(QStringLiteral("acquisitionMode"));
+    MvsImageSourceNode legacyAcqNode;
+    legacyAcqNode.fromJson(legacyAcq);
+    QCOMPARE(legacyAcqNode.getParam(QStringLiteral("acquisitionMode")).toInt(), 1);
+}
+
+void NodeCoreTest::testMvsCallbackIngressQueue()
+{
+    // OP-040：SDK 回调入口——回调线程把借来的 SDK 缓冲复制成自有帧并入队；
+    // 无效帧只计数不入队；入口队列容量 8，满则拒绝（由触发模式轮内上报判红）。
+    MvsImageSourceNode node;
+    QCOMPARE(node.ingressQueueStats().pushed, quint64(0));
+
+    const unsigned char mono8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    MV_FRAME_OUT_INFO_EX info;
+    memset(&info, 0, sizeof(info));
+    info.enPixelType = PixelType_Gvsp_Mono8;
+    info.nWidth = 4;
+    info.nHeight = 2;
+    info.nFrameNum = 7;
+    info.nFrameLen = sizeof(mono8);
+    info.nHostTimeStamp = 1234;
+    node.onSdkFrame(mono8, &info);
+    auto stats = node.ingressQueueStats();
+    QCOMPARE(stats.pushed, quint64(1));
+    QCOMPARE(stats.depth, 1);
+    QCOMPARE(stats.rejectedFull, quint64(0));
+
+    // 不支持的像素格式：无效帧只计数，不入队、不占深度。
+    MV_FRAME_OUT_INFO_EX bad = info;
+    bad.enPixelType = PixelType_Gvsp_BayerRG8;
+    bad.nFrameNum = 8;
+    node.onSdkFrame(mono8, &bad);
+    stats = node.ingressQueueStats();
+    QCOMPARE(stats.pushed, quint64(1));
+    QCOMPARE(stats.depth, 1);
+
+    // 帧长度不足：同样按无效帧处理。
+    MV_FRAME_OUT_INFO_EX shortFrame = info;
+    shortFrame.nFrameLen = 4;
+    shortFrame.nFrameNum = 9;
+    node.onSdkFrame(mono8, &shortFrame);
+    QCOMPARE(node.ingressQueueStats().pushed, quint64(1));
+
+    // 填满容量 8：后续帧被拒绝并计入 rejectedFull（不得覆盖旧帧）。
+    for (quint64 seq = 10; seq < 10 + 10; ++seq) {
+        MV_FRAME_OUT_INFO_EX frameInfo = info;
+        frameInfo.nFrameNum = static_cast<unsigned int>(seq);
+        node.onSdkFrame(mono8, &frameInfo);
+    }
+    stats = node.ingressQueueStats();
+    QCOMPARE(stats.pushed, quint64(8));
+    QCOMPARE(stats.depth, 8);
+    QCOMPARE(stats.rejectedFull, quint64(3));   // 10 帧里 7 帧入队、3 帧被满拒绝
+    QCOMPARE(stats.taken + quint64(stats.depth), stats.pushed);
 }
 
 // VM Blob 形状度量：数值腿。守三条曾出错的契约：

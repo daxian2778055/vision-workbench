@@ -287,6 +287,9 @@ private slots:
     void testUnregisteredOperatorLossIsCountedAsSaveLoss();
     void testShadowMemberSingleSourceAndConcurrentAccess();   // S1 残留试点：参数唯一来源 + 并发读写
     void testExternalTriggerAcceptedOnlyInSoftwareMode();   // F-1：非软触发模式不得受理外部触发
+    void testGtmTriggerSequenceReconcilesRoundResult();     // OP-041/GTM：触发号随轮结果对账
+    void testExternalTriggerIdQueueStaysAligned();          // OP-041：带号/无号混排与超界时触发号 FIFO 不错位
+    void testHardwareTriggerRoundGetsGtmSequence();         // OP-041：硬触发轮首分配 GTM 触发号
     void testRecentFilesMenu();
 
     // S4 回归：模块号必须单调且不复用（删节点后新建节点不得拿到被删节点的号）
@@ -4059,7 +4062,7 @@ void IntegrationTest::testBusyTriggerQueuedNotDropped()
     QTRY_VERIFY_WITH_TIMEOUT(exec->getState() == ExecutionState::Running, 3000);
     QCOMPARE(exec->pendingExternalRounds(), 0);
 
-    // 忙时连发 4 笔：前 3 笔排队，第 4 笔超界丢弃（丢最旧，保留最新件）
+    // 忙时连发 4 笔：前 3 笔排队，第 4 笔超界拒绝（不丢已排队旧笔）
     for (int i = 0; i < 4; ++i)
         gtm->onDataReceived(QStringLiteral("TEST_DEV"), QByteArray("GO_BUSY"));
 
@@ -4751,6 +4754,214 @@ void IntegrationTest::testExternalTriggerAcceptedOnlyInSoftwareMode()
     QCOMPARE(exec.lastExternalRoundRejectionReason(), abandonedReason);
     QCOMPARE(exec.getState(), ExecutionState::Error);
     QVERIFY(!exec.isRunning());
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testGtmTriggerSequenceReconcilesRoundResult()
+{
+    // OP-041/GTM：GTM 每次受理外部触发分配单调触发号，随 RoundCaptureContext/RoundResult/
+    // payload/machineValues 进入本轮，供与 PLC 触发计数对账；被拒绝的触发不消耗触发号。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    const QString flowName = QStringLiteral("RegressionGtmTriggerSeq");
+    exec.setFlowName(flowName);
+
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(200, 200), QStringLiteral("Delay"));
+    QVERIFY2(delay != nullptr, "无法创建延时节点");
+    delay->setParam(QStringLiteral("delayMs"), 10);
+    exec.setFlowScene(&scene);
+
+    QList<quint64> resultTriggerIds;
+    QList<quint64> payloadTriggerIds;
+    QList<quint64> machineTriggerIds;
+    QList<bool> payloadHasTriggerId;
+    QList<bool> machineHasTriggerId;
+    exec.setRoundReportHandler([&](const FlowRoundSnapshot &snapshot,
+                                   const std::shared_ptr<FlowRunContext> &) {
+        resultTriggerIds.append(snapshot.roundResult.triggerId);
+        payloadHasTriggerId.append(snapshot.payload.contains(QStringLiteral("round.triggerId")));
+        payloadTriggerIds.append(snapshot.payload.value(QStringLiteral("round.triggerId")).toULongLong());
+        const QVariantMap machine = vfp::domain::machineValues(snapshot.roundResult);
+        machineHasTriggerId.append(machine.contains(QStringLiteral("round.triggerId")));
+        machineTriggerIds.append(machine.value(QStringLiteral("round.triggerId")).toULongLong());
+        return true;
+    });
+
+    auto *gtm = GlobalTriggerManager::instance();
+    const QString triggerSource = QStringLiteral("GO_SEQ");
+    QVERIFY(gtm->setStringTrigger(triggerSource, flowName));
+    gtm->registerFlow(flowName, &scene, execToken);
+    const quint64 seqBefore = gtm->triggerSequence();
+
+    // 非软触发模式：GTM 拒绝，但触发事件仍消耗一个触发号（PLC 已发出该笔触发，计数对齐）。
+    exec.setFlowMode(FlowMode::Continuous);
+    QSignalSpy rejectedSpy(gtm, &GlobalTriggerManager::triggerRejected);
+    gtm->onDataReceived(QStringLiteral("TEST_DEV"), QByteArray("GO_SEQ"));
+    QCOMPARE(rejectedSpy.count(), 1);
+    QCOMPARE(gtm->triggerSequence(), seqBefore + 1);
+    const auto rejection = gtm->lastTriggerRejection();
+    QCOMPARE(rejection.triggerId, seqBefore + 1);
+    QVERIFY2(rejection.reason.contains(QStringLiteral("触发号")), qPrintable(rejection.reason));
+    QVERIFY(rejectedSpy.at(0).at(2).toString().contains(QStringLiteral("触发号")));
+
+    // 软触发：每次受理分配 +1 触发号，并进入本轮结果。
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    QSignalSpy firedSpy(gtm, &GlobalTriggerManager::triggerFired);
+    QSignalSpy roundSpy(&exec, &FlowExecutor::roundFinished);
+    gtm->onDataReceived(QStringLiteral("TEST_DEV"), QByteArray("GO_SEQ"));
+    QCOMPARE(firedSpy.count(), 1);
+    QCOMPARE(gtm->triggerSequence(), seqBefore + 2);
+    QTRY_COMPARE_WITH_TIMEOUT(roundSpy.count(), 1, 5000);
+    QCOMPARE(resultTriggerIds.size(), 1);
+    QCOMPARE(resultTriggerIds.at(0), seqBefore + 2);
+    QVERIFY(payloadHasTriggerId.at(0));
+    QCOMPARE(payloadTriggerIds.at(0), seqBefore + 2);
+    QVERIFY(machineHasTriggerId.at(0));
+    QCOMPARE(machineTriggerIds.at(0), seqBefore + 2);
+
+    // 第二次触发：触发号继续单调递增（不复用）。
+    gtm->onDataReceived(QStringLiteral("TEST_DEV"), QByteArray("GO_SEQ"));
+    QCOMPARE(gtm->triggerSequence(), seqBefore + 3);
+    QTRY_COMPARE_WITH_TIMEOUT(roundSpy.count(), 2, 5000);
+    QCOMPARE(resultTriggerIds.size(), 2);
+    QCOMPARE(resultTriggerIds.at(1), seqBefore + 3);
+
+    // 执行器直接受理带触发号的外部触发：结果携带该触发号。
+    QVERIFY2(exec.requestExternalRound(quint64(777)), "软触发模式下带触发号的外部触发必须受理");
+    QTRY_COMPARE_WITH_TIMEOUT(roundSpy.count(), 3, 5000);
+    QCOMPARE(resultTriggerIds.size(), 3);
+    QCOMPARE(resultTriggerIds.at(2), quint64(777));
+
+    // 无触发号的外部触发（旧调用口径）：结果 triggerId=0，payload/machineValues 不发布缺省键。
+    QVERIFY2(exec.requestExternalRound(), "软触发模式下无触发号的外部触发必须受理");
+    QTRY_COMPARE_WITH_TIMEOUT(roundSpy.count(), 4, 5000);
+    QCOMPARE(resultTriggerIds.size(), 4);
+    QCOMPARE(resultTriggerIds.at(3), quint64(0));
+    QVERIFY(!payloadHasTriggerId.at(3));
+    QVERIFY(!machineHasTriggerId.at(3));
+
+    exec.stopExecution();
+    QVERIFY(exec.wait(3000));
+    gtm->removeStringTrigger(triggerSource);
+    gtm->unregisterFlow(flowName);
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testExternalTriggerIdQueueStaysAligned()
+{
+    // OP-041：待补跑轮次与触发号队列严格一一对应；超界拒本笔不污染已排队触发号，
+    // 旧的"无号"重载与带号调用混排时也不得把触发号贴错轮。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("RegressionTriggerIdFifo"));
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(200, 200), QStringLiteral("Delay"));
+    QVERIFY2(delay != nullptr, "无法创建延时节点");
+    delay->setParam(QStringLiteral("delayMs"), 300);   // 让 5 笔同步触发全部落在同一补跑等待窗口内
+    exec.setFlowScene(&scene);
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+
+    QVector<quint64> ids;
+    exec.setRoundReportHandler([&](const FlowRoundSnapshot &snapshot,
+                                   const std::shared_ptr<FlowRunContext> &) {
+        ids.append(snapshot.roundResult.triggerId);
+        return true;
+    });
+
+    QSignalSpy roundSpy(&exec, &FlowExecutor::roundFinished);
+    exec.startExecution();
+    QTRY_VERIFY_WITH_TIMEOUT(ids.size() >= 1, 5000);   // 首轮（无外部触发号）
+    ids.clear();
+    roundSpy.clear();
+
+    // 连发 5 笔带号触发：排队上限 3。首笔可能恰逢起轮（不排队）或排队，因此受理笔数
+    // 随线程时序为 3 或 4，但"受理的触发号必须按 FIFO 顺序进入对应轮结果、被拒笔不得入结果"
+    // 这条不变量与时序无关。
+    QVector<bool> accepted;
+    QVector<quint64> expectedIds;
+    int acceptedCount = 0;
+    for (quint64 id = 10; id < 15; ++id) {
+        QString reason;
+        const bool ok = exec.requestExternalRound(id, &reason);
+        accepted.append(ok);
+        if (ok) {
+            ++acceptedCount;
+            expectedIds.append(id);
+        } else {
+            QVERIFY2(reason.contains(QStringLiteral("已拒绝本笔")),
+                     qPrintable(QStringLiteral("超界原因应说明拒绝本笔，实际：%1").arg(reason)));
+        }
+    }
+    QVERIFY2(accepted.contains(false), "连发 5 笔且排队上限 3 时必须至少拒绝 1 笔");
+    QVERIFY2(acceptedCount >= 3 && acceptedCount <= 4,
+             qPrintable(QStringLiteral("受理笔数异常：%1").arg(acceptedCount)));
+    QTRY_VERIFY_WITH_TIMEOUT(roundSpy.count() >= acceptedCount, 5000);
+    QCOMPARE(ids, expectedIds);
+
+    // 混排旧无号调用与带号调用：先起一个 300 ms 长轮确保两笔都落在"忙 → 排队"分支。
+    // 触发号队列必须按受理顺序 0, 99 对齐，不得错位为 99, 0。
+    ids.clear();
+    roundSpy.clear();
+    exec.startExecution();   // 第 1 轮（无号，300 ms），期间两笔都进"忙 → 排队"分支
+    QVERIFY(exec.requestExternalRound());
+    QVERIFY(exec.requestExternalRound(quint64(99)));
+    QTRY_VERIFY_WITH_TIMEOUT(roundSpy.count() >= 3, 5000);
+    QCOMPARE(ids.size(), 3);
+    QCOMPARE(ids.at(0), quint64(0));      // startExecution 起轮：无外部触发号
+    QCOMPARE(ids.at(1), quint64(0));      // 旧无号请求
+    QCOMPARE(ids.at(2), quint64(99));     // 带号请求
+
+    exec.stopExecution();
+    QVERIFY(exec.wait(3000));
+    exec.setFlowScene(nullptr);
+}
+
+void IntegrationTest::testHardwareTriggerRoundGetsGtmSequence()
+{
+    // OP-041：Line0 硬触发轮首向 GTM 申请单调触发号，随 RoundResult/payload 冻结，
+    // 可直接与 PLC/编码器硬触发计数对账（不再只有端口自分配令牌）。
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("RegressionHwTriggerSeq"));
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(200, 200), QStringLiteral("Delay"));
+    QVERIFY2(delay != nullptr, "无法创建延时节点");
+    delay->setParam(QStringLiteral("delayMs"), 100);
+    exec.setFlowScene(&scene);
+    exec.setFlowMode(FlowMode::HardwareTrigger);
+
+    QMutex idsMutex;
+    QVector<quint64> ids;
+    QVector<bool> payloadHasId;
+    exec.setRoundReportHandler([&](const FlowRoundSnapshot &snapshot,
+                                   const std::shared_ptr<FlowRunContext> &) {
+        QMutexLocker locker(&idsMutex);
+        ids.append(snapshot.roundResult.triggerId);
+        payloadHasId.append(snapshot.payload.contains(QStringLiteral("round.triggerId")));
+        return true;
+    });
+    QSignalSpy roundSpy(&exec, &FlowExecutor::roundFinished);
+    auto *gtm = GlobalTriggerManager::instance();
+    const quint64 before = gtm->triggerSequence();
+
+    exec.startExecution();
+    QTRY_COMPARE_WITH_TIMEOUT(roundSpy.count(), 2, 5000);
+    QVector<quint64> snapshotIds;
+    QVector<bool> snapshotHasId;
+    {
+        QMutexLocker locker(&idsMutex);
+        snapshotIds = ids;
+        snapshotHasId = payloadHasId;
+    }
+    QVERIFY(snapshotIds.size() >= 2);
+    QCOMPARE(snapshotIds.at(0), before + 1);
+    QCOMPARE(snapshotIds.at(1), before + 2);
+    QVERIFY(snapshotHasId.at(0) && snapshotHasId.at(1));
+    QVERIFY(gtm->triggerSequence() >= before + 2);
+
+    exec.stopExecution();
+    QVERIFY(exec.wait(3000));
     exec.setFlowScene(nullptr);
 }
 

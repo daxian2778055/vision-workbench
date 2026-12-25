@@ -9,8 +9,10 @@
 // 拆全场（关机清理）或自己是唯一消费者（自动重连）时才 force。
 // 本用例不需要真机：闸在"取句柄"之前执行，账目可直接验。
 #include "GlobalCameraManager.h"
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QSet>
+#include <QThread>
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -31,6 +33,10 @@ private slots:
     void sdkMutexIsPerHandle();
     void pixelFormatCacheKeepsOtherParams();   // P5：像素格式回填不得重置曝光/增益/帧率
     void deviceBindingRejectsDuplicate();       // P5：同一物理设备不能被两台相机同时绑定
+    // OP-040：共享相机单 owner 采集租约（触发→取帧整段独占）
+    void leaseIsSingleOwnerAndReleasesOnDemand();
+    void leaseWaitWakesOnReleaseAndHonoursCancel();
+    void leaseConcurrentAcquireHasSingleWinner();
 };
 
 namespace {
@@ -202,6 +208,107 @@ void GlobalCameraConsumerGateTest::deviceBindingRejectsDuplicate()
     // 清理
     m->setCameraDevice(kCam, QString());
     m->setCameraDevice(other, QString());
+}
+
+void GlobalCameraConsumerGateTest::leaseIsSingleOwnerAndReleasesOnDemand()
+{
+    auto *m = GlobalCameraManager::instance();
+    const QString cam = QStringLiteral("Camera3");
+    m->releaseCameraLease(cam, QStringLiteral("owner-A"));
+    m->releaseCameraLease(cam, QStringLiteral("owner-B"));
+    QVERIFY(m->cameraLeaseOwner(cam).isEmpty());
+
+    // ① 首个 owner 取得租约；同一 owner 重入成功（自动重连递归取图不得自锁）。
+    QVERIFY(m->acquireCameraLease(cam, QStringLiteral("owner-A"), 50));
+    QVERIFY(m->acquireCameraLease(cam, QStringLiteral("owner-A"), 50));
+    QCOMPARE(m->cameraLeaseOwner(cam), QStringLiteral("owner-A"));
+
+    // ② 另一 owner 等待超时：返回 false 且 detail 说明当前持有者与等待时长（可见失败）。
+    QString detail;
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY2(!m->acquireCameraLease(cam, QStringLiteral("owner-B"), 80, &detail),
+             "另一流程在租约被占用时仍取得了采集权");
+    QVERIFY2(timer.elapsed() >= 60, "租约等待未真正阻塞就超时返回");
+    QVERIFY2(detail.contains(QStringLiteral("owner-A")), qPrintable(detail));
+    QVERIFY2(detail.contains(QStringLiteral("实际等待")), qPrintable(detail));
+    QVERIFY2(detail.contains(QStringLiteral("80")), qPrintable(detail));
+    QCOMPARE(m->cameraLeaseOwner(cam), QStringLiteral("owner-A"));
+
+    // ③ 非持有者释放无效：不得抢走别人的租约。
+    m->releaseCameraLease(cam, QStringLiteral("owner-B"));
+    QCOMPARE(m->cameraLeaseOwner(cam), QStringLiteral("owner-A"));
+
+    // ④ 持有者释放后另一 owner 立即取得。
+    m->releaseCameraLease(cam, QStringLiteral("owner-A"));
+    QVERIFY(m->cameraLeaseOwner(cam).isEmpty());
+    QVERIFY(m->acquireCameraLease(cam, QStringLiteral("owner-B"), 50));
+    QCOMPARE(m->cameraLeaseOwner(cam), QStringLiteral("owner-B"));
+    m->releaseCameraLease(cam, QStringLiteral("owner-B"));
+    QVERIFY(m->cameraLeaseOwner(cam).isEmpty());
+}
+
+void GlobalCameraConsumerGateTest::leaseWaitWakesOnReleaseAndHonoursCancel()
+{
+    auto *m = GlobalCameraManager::instance();
+    const QString cam = QStringLiteral("Camera4");
+    m->releaseCameraLease(cam, QStringLiteral("owner-A"));
+    m->releaseCameraLease(cam, QStringLiteral("owner-B"));
+    QVERIFY(m->acquireCameraLease(cam, QStringLiteral("owner-A"), 50));
+
+    // 等待者被 release 唤醒（不是等满超时）。
+    std::atomic<bool> acquired{false};
+    QElapsedTimer timer;
+    timer.start();
+    std::thread waiter([&]() {
+        acquired.store(m->acquireCameraLease(cam, QStringLiteral("owner-B"), 2000));
+    });
+    QThread::msleep(40);
+    m->releaseCameraLease(cam, QStringLiteral("owner-A"));
+    waiter.join();
+    QVERIFY2(acquired.load(), "release 未唤醒等待租约的流程");
+    QVERIFY2(timer.elapsed() < 1000, "等待者没有在 release 后立即被唤醒");
+    QCOMPARE(m->cameraLeaseOwner(cam), QStringLiteral("owner-B"));
+    m->releaseCameraLease(cam, QStringLiteral("owner-B"));
+
+    // cancelled 返回 true 时立即放弃等待（流程停止不能卡满超时）。
+    QVERIFY(m->acquireCameraLease(cam, QStringLiteral("owner-A"), 50));
+    timer.restart();
+    QVERIFY(!m->acquireCameraLease(cam, QStringLiteral("owner-B"), 2000, nullptr,
+                                   []() { return true; }));
+    QVERIFY2(timer.elapsed() < 500, "cancelled 后仍等待超时");
+    m->releaseCameraLease(cam, QStringLiteral("owner-A"));
+}
+
+void GlobalCameraConsumerGateTest::leaseConcurrentAcquireHasSingleWinner()
+{
+    auto *m = GlobalCameraManager::instance();
+    const QString cam = QStringLiteral("Camera5");
+    constexpr int kOwners = 8;
+    for (int i = 0; i < kOwners; ++i)
+        m->releaseCameraLease(cam, QStringLiteral("owner-%1").arg(i));
+    std::atomic<int> winners{0};
+    std::atomic<int> inside{0};
+    std::atomic<int> overlaps{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kOwners; ++i) {
+        threads.emplace_back([&, i]() {
+            const QString owner = QStringLiteral("owner-%1").arg(i);
+            if (m->acquireCameraLease(cam, owner, 2000)) {
+                winners.fetch_add(1);
+                if (inside.fetch_add(1) != 0)
+                    overlaps.fetch_add(1);
+                QThread::msleep(20);
+                inside.fetch_sub(1);
+                m->releaseCameraLease(cam, owner);
+            }
+        });
+    }
+    for (auto &t : threads)
+        t.join();
+    QCOMPARE(int(overlaps), 0);   // 同一时刻只有一个 owner 在采集临界区
+    QCOMPARE(int(winners), kOwners);
+    QVERIFY(m->cameraLeaseOwner(cam).isEmpty());
 }
 
 QTEST_MAIN(GlobalCameraConsumerGateTest)

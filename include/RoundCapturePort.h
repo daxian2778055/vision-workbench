@@ -14,6 +14,9 @@ struct RoundCaptureContext {
     QString runId;
     quint64 roundId = 0;
     QString flowName;
+    /// 外部触发号（GlobalTriggerManager 单调序号）；0 = 非外部触发（手动/连续），
+    /// 由采集端口自行分配轮级关联令牌。
+    quint64 triggerId = 0;
 };
 
 class IRoundCapturePort

@@ -3,15 +3,21 @@
 // OP-041：生产触发链使用的有界 FIFO 纯数据面。
 // 与 LatestFrameQueue 的“预览只留最新一帧”不同：生产帧不允许被静默覆盖，
 // 队列满时必须拒绝并入队失败计数，由上层让本轮判定失败/报警，而不是丢件后仍报 OK。
-// 当前不接入 MVS 采图回调；触发号/轮次/SDK 帧号的关联由后续采集适配层负责。
+// 两条接入路径：① ProductionCapturePort 同步拉帧路径（MVS 节点取图后入队并取回，轮末结算）；
+// ② MVS 节点 SDK 回调入口队列（回调线程 push 自有字节副本，轮内 waitTake/waitLatest 取帧；
+//    触发模式下入口队列的满拒绝/缺口/重复/无效帧经采集端口 noteDroppedFrames 上报判红）。
+// 触发号/轮次/SDK 帧号的关联由采集端口负责。
 
 #include <QByteArray>
 #include <QString>
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QVector>
+#include <QWaitCondition>
 
 #include <cstdint>
+#include <functional>
 
 struct ProductionFrame {
     quint64 sequence = 0;      ///< SDK/采集层帧号；0 是否合法由适配层约定，本类只比较顺序
@@ -83,6 +89,7 @@ public:
         ++m_stats.pushed;
         m_frames.append(frame);
         m_stats.depth = m_frames.size();
+        m_cond.wakeAll();
         return true;
     }
 
@@ -103,6 +110,67 @@ public:
         ++m_stats.taken;
         m_stats.depth = m_frames.size();
         return true;
+    }
+
+    /// 阻塞取帧（SDK 回调入口队列用）：队列空时等待至多 timeoutMs，期间每 50ms 复核一次
+    /// cancelled()（流程停止/取消时尽快退出）。返回 false 表示超时、取消或队列已关闭。
+    bool waitTake(ProductionFrame *out, int timeoutMs,
+                  const std::function<bool()> &cancelled = {})
+    {
+        QElapsedTimer timer;
+        timer.start();
+        QMutexLocker locker(&m_mutex);
+        for (;;) {
+            if (m_closed) {
+                m_stats.depth = 0;
+                return false;
+            }
+            if (!m_frames.isEmpty()) {
+                if (out)
+                    *out = m_frames.first();
+                m_frames.removeFirst();
+                ++m_stats.taken;
+                m_stats.depth = m_frames.size();
+                return true;
+            }
+            if (cancelled && cancelled())
+                return false;
+            const qint64 remaining = static_cast<qint64>(timeoutMs) - timer.elapsed();
+            if (remaining <= 0)
+                return false;
+            m_cond.wait(&m_mutex, static_cast<unsigned long>(qMin<qint64>(remaining, 50)));
+        }
+    }
+
+    /// 等待并取最新一帧（自由运行回调模式）：队列空时等待至多 timeoutMs；有帧时只交付最新帧，
+    /// 更旧的待处理帧被新帧覆盖（按已消费计入 taken，保持 taken + depth == pushed），
+    /// 不计入拒绝/缺口——自由运行只关心最新画面，旧帧被覆盖不是丢件。
+    bool waitLatest(ProductionFrame *out, int timeoutMs,
+                    const std::function<bool()> &cancelled = {})
+    {
+        QElapsedTimer timer;
+        timer.start();
+        QMutexLocker locker(&m_mutex);
+        for (;;) {
+            if (m_closed) {
+                m_stats.depth = 0;
+                return false;
+            }
+            if (!m_frames.isEmpty()) {
+                if (out)
+                    *out = m_frames.last();
+                m_stats.taken += static_cast<quint64>(m_frames.size());
+                m_frames.clear();
+                m_stats.depth = 0;
+                return true;
+            }
+            if (cancelled && cancelled())
+                return false;
+            const qint64 remaining = static_cast<qint64>(timeoutMs) - timer.elapsed();
+            if (remaining <= 0)
+                return false;
+            m_cond.wait(&m_mutex, static_cast<unsigned long>(qMin<qint64>(remaining, 50)));
+        }
     }
 
     void noteSdkLostPackets(quint64 count)
@@ -195,6 +263,7 @@ public:
         m_lastSeenSequence = 0;
         m_hasSeen = false;
         m_stats.depth = 0;
+        m_cond.wakeAll();
     }
     /// 真实的关→开切换同样推进纪元：关闭前的轮首快照不能与新会话继续做差。
     void open()
@@ -203,6 +272,7 @@ public:
         if (m_closed)
             ++m_statsGeneration;
         m_closed = false;
+        m_cond.wakeAll();
     }
     bool isClosed() const
     {
@@ -219,10 +289,12 @@ public:
         m_hasSeen = false;
         m_stats = Stats();
         m_stats.generation = ++m_statsGeneration;
+        m_cond.wakeAll();
     }
 
 private:
     mutable QMutex m_mutex;
+    QWaitCondition m_cond;
     int m_capacity = 1;
     quint64 m_statsGeneration = 0;   ///< clear() 递增；用于识别跨统计纪元的轮首快照
     quint64 m_lastSequence = 0;

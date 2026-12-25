@@ -56,6 +56,8 @@ public:
         QString triggerSource;
         QString reason;
         qint64 timestampMs = 0;
+        /// 已分配的 GTM 单调触发号（>0 时为对账用；0 表示未提供）。
+        quint64 triggerId = 0;
     };
     /// 最近一次执行器拒绝的只读副本（字符串/事件两类共用）；仅诊断，不持久化。
     TriggerRejection lastTriggerRejection() const;
@@ -98,6 +100,11 @@ public:
 
     /// 当前已注册流程名列表（供对话框枚举真实流程名，避免按页签序号猜名，S5）。
     QStringList registeredFlowNames() const;
+    /// OP-041/GTM：最近一次匹配触发分配的单调触发号（从 1 开始；每次匹配到触发事件 +1，
+    /// 含被执行器拒绝的触发——PLC 已发出该笔触发，计数仍对齐；未匹配的数据/事件不消耗）。
+    quint64 triggerSequence() const;
+    /// 分配下一个单调触发号（m_mutex 保护；供匹配触发与硬触发轮首共用，保证 PLC 计数对齐）。
+    quint64 nextTriggerSequence();
 
 signals:
     void triggerFired(const QString &flowName, const QString &triggerSource);
@@ -118,9 +125,10 @@ private:
     /// 调用者必须已持有 m_mutex（供 onDataReceived/onEventTriggered 在持锁并发起查找时复用，避免嵌套加锁）
     std::shared_ptr<FlowExecutorToken> tokenForFlowLocked(const QString &name) const;
     void recordTriggerRejection(const QString &flowName, const QString &triggerSource,
-                                const QString &reason);
+                                const QString &reason, quint64 triggerId = 0);
 
     int m_nextId = 1;
+    quint64 m_triggerSequence = 0;   ///< 单调触发号（m_mutex 保护）
     QMap<QString, TriggerEntry> m_stringTriggers;
     QMap<QString, TriggerEntry> m_eventTriggers;
     QMap<QString, TriggerEntry> m_allTriggers;

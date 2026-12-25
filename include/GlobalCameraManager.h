@@ -7,6 +7,38 @@
 #include <QMutex>
 #include <QSet>
 #include <QString>
+#include <QWaitCondition>
+
+#include <atomic>
+#include <functional>
+#include <memory>
+
+/// OP-040：MVS 回调帧的纯数据视图（与 MVS SDK 头解耦，供全局相机回调分发）。
+struct GlobalCameraFrame {
+    const unsigned char *data = nullptr;   ///< SDK 借来的缓冲，消费者须立即拷贝
+    quint64 frameNum = 0;
+    qint64 hostTimestampMs = 0;
+    unsigned int pixelType = 0;
+    unsigned int width = 0;
+    unsigned int height = 0;
+    unsigned int frameLen = 0;
+};
+
+class GlobalCameraManager;
+
+/// MVS 回调静态跳板的上下文（pUser），地址稳定；仅供 GlobalCameraManager 内部与跳板使用。
+struct GlobalCallbackContext {
+    GlobalCameraManager *manager = nullptr;
+    QString cameraName;
+};
+
+/// 全局相机回调帧消费者：由 GlobalCameraManager 按采集租约 owner 分发。
+class IGlobalCameraFrameSink
+{
+public:
+    virtual ~IGlobalCameraFrameSink() = default;
+    virtual void onGlobalFrame(const QString &cameraName, const GlobalCameraFrame &frame) = 0;
+};
 
 // 相机参数结构体
 struct CameraParams {
@@ -113,6 +145,32 @@ public:
     /// 避免 TOCTOU 让后来登记的节点握着旧句柄被拆。
     bool closeIfSoleConsumer(const QString &cameraName, const QString &consumerInstanceId);
 
+    /// OP-040 共享相机单 owner 采集租约：同一全局相机同一时刻只允许一个流程持有
+    /// "触发→取帧"整段采集权（sdkMutexFor 只串行单次 SDK 调用，挡不住另一流程在
+    /// ClearImageBuffer 与 GetOneFrameTimeout 之间清掉刚触发的帧）。ownerId 为消费者实例 ID，
+    /// 同一 owner 重入直接成功；等待超过 timeoutMs 返回 false 并在 detail 给出当前持有者
+    /// 与等待时长（可见失败，不静默继续）。cancelled 非空时每 50ms 复核一次，返回 true 即放弃。
+    bool acquireCameraLease(const QString &cameraName, const QString &ownerId, int timeoutMs,
+                            QString *detail = nullptr,
+                            const std::function<bool()> &cancelled = {});
+    /// 释放采集租约（仅持有者本人释放有效；非持有者调用不改变租约）。
+    void releaseCameraLease(const QString &cameraName, const QString &ownerId);
+    /// 当前租约持有者（空 = 无人持有）。
+    QString cameraLeaseOwner(const QString &cameraName) const;
+
+    /// OP-040：为全局相机登记回调帧消费者。同一相机只向 MVS SDK 注册一次回调，
+    /// 按采集租约 owner 分发（无租约/非持有者不投帧，避免多流程串轮）；
+    /// 注册/注销在句柄锁内完成 StopGrabbing → 等在飞回调归零 → Register → StartGrabbing。
+    bool registerGlobalFrameSink(const QString &cameraName, const QString &ownerId,
+                                 IGlobalCameraFrameSink *sink, QString *why = nullptr);
+    void unregisterGlobalFrameSink(const QString &cameraName, const QString &ownerId);
+    bool hasGlobalFrameSink(const QString &cameraName) const;
+    /// 回调帧分发入口（SDK 回调线程与离线单测共用）：仅投递给当前租约持有者。
+    void dispatchGlobalFrame(const QString &cameraName, const GlobalCameraFrame &frame);
+    /// SDK 回调跳板用在飞计数进出（供匿名命名空间跳板访问，避免暴露 MVS 头到本头文件）。
+    void enterGlobalCallback();
+    void leaveGlobalCallback();
+
     /// 相机数字 IO：设置某条 IO 线的方向（mode: 0=输入, 1=输出）。需相机已打开。
     /// 走 MVS GenICam 特性 LineSelector / LineMode，返回是否成功。
     bool setCameraLineMode(const QString &cameraName, int lineIndex, int mode);
@@ -188,6 +246,24 @@ private:
 
     /// 保护 m_cameras / m_cameraHandles 的互斥锁（跨线程安全）
     mutable QMutex m_mutex;
+
+    /// 全局相机名 -> 采集租约持有者（消费者实例 ID）；m_cameraLeaseMutex 保护
+    QHash<QString, QString> m_cameraLeases;
+    mutable QMutex m_cameraLeaseMutex;
+    QWaitCondition m_cameraLeaseCond;
+
+    /// 全局相机回调分发状态：m_globalFrameMutex 保护
+    struct GlobalFrameBinding {
+        IGlobalCameraFrameSink *sink = nullptr;
+        QString ownerId;
+    };
+    QHash<QString, GlobalFrameBinding> m_globalFrameBindings;
+    QHash<QString, std::shared_ptr<GlobalCallbackContext>> m_globalCallbackContexts;
+    mutable QMutex m_globalFrameMutex;
+    std::atomic<int> m_globalCallbacksInFlight{0};
+    /// 在已持有 sdkMutexFor(hCamera) 时启停 SDK 图像回调（enable=true 注册，false 注销）。
+    bool ensureGlobalSdkCallback(void *hCamera, const QString &cameraName,
+                                 bool enable, QString *why);
 
     void initializeDefaultCameras();
     bool applyCameraParams(const QString &cameraName, const CameraParams &params,

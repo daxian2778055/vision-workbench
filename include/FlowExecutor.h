@@ -148,6 +148,9 @@ public:
     /// 它不会被其他线程的后续触发覆盖，GTM 应优先使用该输出记录诊断。
     /// 说明：只用于"外部触发"（通讯事件/字符串/硬触发帧），界面按钮仍走 startExecution() 原语义。
     bool requestExternalRound(QString *rejectionReason = nullptr);
+    /// OP-041/GTM：带外部触发号的外部触发受理（triggerId 来自 GlobalTriggerManager 单调序号，
+    /// 随本轮进入 RoundCaptureContext/RoundResult 供与 PLC 计数对账；0 = 无触发号）。
+    bool requestExternalRound(quint64 triggerId, QString *rejectionReason = nullptr);
     /// 最近一次外部触发未受理的可读原因；成功受理后清空。与启动拒绝原因分开保存，
     /// 避免外部触发诊断被随后的按钮启动覆盖。仅用于日志/诊断，不参与执行决策。
     QString lastExternalRoundRejectionReason() const;
@@ -563,6 +566,8 @@ private:
     // ---- S9 外部触发排队（有界 FIFO；忙时不再静默丢弃）----
     static constexpr int kMaxPendingExternalRounds = 3;  /// 待补跑上限：有界，避免越跑越落后腿
     int m_pendingExternalRounds = 0;      /// 待补跑轮数（m_mutex 保护）
+    QQueue<quint64> m_pendingTriggerIds;  /// 待补跑轮对应的外部触发号（m_mutex 保护）
+    quint64 m_nextRoundTriggerId = 0;     /// 下一轮启动时取走的外部触发号（m_mutex 保护）
     quint64 m_droppedExternalRounds = 0;  /// 累计超界拒绝数（m_mutex 保护；历史成员名）
     QString m_flowName;            /// 流程名称
     mutable QMutex m_flowNameMutex;   /// GUI 改名 / worker 每节点写库读取，必须加锁

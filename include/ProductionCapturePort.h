@@ -7,10 +7,13 @@
 // 关联口径：
 //  · runId/roundId 由执行器轮首上下文给出；相机节点发布帧时带上自己读到的轮次身份，
 //    与端口当前会话不一致即按错关联拒绝（不得把别轮/别流程的帧算进本轮）。
-//  · triggerId 是端口按轮分配的单调关联令牌（不是 GlobalTriggerManager 的触发号，
-//    真实 GTM 触发号分配仍未接入）；帧入队时由端口盖章，证明帧属于本轮会话。
+//  · triggerId 优先取执行器轮首上下文里的外部触发号（GlobalTriggerManager 单调序号，
+//    用于与 PLC 触发计数对账）；无外部触发号（手动/连续轮）时由端口分配轮级关联令牌。
+//    帧入队时由端口盖章，证明帧属于本轮会话。
 //  · 应到帧数由相机节点取图前 beginCameraFrame 显式声明（同一消费者同轮重复声明只算一次，
 //    取图失败自动重连不重复计数）；本轮未声明的通道不结算，避免条件分支跳过相机节点时误报缺帧。
+//  · SDK 回调入口队列（节点侧）在触发模式下丢掉的帧（满拒绝/关闭拒绝/缺口/重复/无效帧）
+//    经 noteDroppedFrames 计入该通道 SDK 丢包，轮末结算判红，不得静默报 OK。
 
 #include "ProductionCaptureAdapter.h"
 #include "ProductionFrameQueue.h"
@@ -44,6 +47,10 @@ public:
 
     /// 取回本轮已入队的帧（生产 FIFO 的消费端）；失败表示本轮没有可交付帧。
     virtual bool takeCameraFrame(const QString &cameraId, ProductionFrame *out) = 0;
+
+    /// 上报节点入口队列（SDK 回调→节点）本轮丢掉的帧数：计入该通道 SDK 丢包，轮末判红。
+    /// 无活动会话/通道未建立时忽略（局部/手工执行不进入生产结算）。
+    virtual void noteDroppedFrames(const QString &cameraId, quint64 count) = 0;
 };
 
 class ProductionCapturePort final : public IRoundCapturePort, public IProductionFrameSink
@@ -89,7 +96,8 @@ public:
             return false;
         }
         m_context = context;
-        m_triggerId = ++m_triggerSequence;
+        // 外部触发号（GTM 单调序号）优先；无外部触发号时由端口分配轮级关联令牌。
+        m_triggerId = context.triggerId != 0 ? context.triggerId : ++m_triggerSequence;
         for (auto &channel : m_channels) {
             if (!beginChannelLocked(*channel)) {
                 for (auto &begun : m_channels) {
@@ -235,6 +243,19 @@ public:
         if (!channel || !channel->roundBegun)
             return false;
         return channel->adapter.takeFrame(out);
+    }
+
+    void noteDroppedFrames(const QString &cameraId, quint64 count) override
+    {
+        if (count == 0)
+            return;
+        QMutexLocker locker(&m_mutex);
+        if (!m_roundActive)
+            return;
+        Channel *channel = findChannelLocked(cameraId);
+        if (!channel || !channel->roundBegun)
+            return;
+        channel->queue.noteSdkLostPackets(count);
     }
 
 private:

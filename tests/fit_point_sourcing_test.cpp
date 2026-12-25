@@ -105,6 +105,7 @@ private slots:
     void testLineRejectionCannotBypassMinPoints();
     void testInputModeConflictsAreReported();
     void testImageModeRejectsNonGray8();
+    void testImageModeOtsuHandlesNonZeroBackground();
 };
 
 void FitPointSourcingTest::testPointSlotIsDeclaredOnBothNodes()
@@ -588,6 +589,40 @@ void FitPointSourcingTest::testImageModeRejectsNonGray8()
         QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
         QVERIFY(node.getParam(QStringLiteral("fitPointCount")).toInt() >= 5);
     }
+}
+
+void FitPointSourcingTest::testImageModeOtsuHandlesNonZeroBackground()
+{
+    // 背景 100、亮圆 200（圆心 (64,64)、半径 30）：旧 threshold(...,1) 会把整图
+    // 当前景、外框被当成一个假圆（半径 ~90）；Otsu 应只分离出亮圆轮廓。
+    cv::Mat img(128, 128, CV_8UC1, cv::Scalar(100));
+    cv::circle(img, cv::Point(64, 64), 30, cv::Scalar(200), cv::FILLED);
+    auto data = QSharedPointer<DataObject>::create();
+    data->setImage(OpencvUtil::matToImage(img));
+
+    OpencvFitCircleNode circle;
+    circle.init();
+    circle.setParam(QStringLiteral("minPoints"), 5);
+    circle.setInputData(0, data);
+    QVERIFY2(circle.execute(), "非零背景灰度图应能拟合亮圆");
+    const double rad = circle.getParam(QStringLiteral("fitRadius")).toDouble();
+    const double col = circle.getParam(QStringLiteral("fitCol")).toDouble();
+    const double row = circle.getParam(QStringLiteral("fitRow")).toDouble();
+    QVERIFY2(qAbs(rad - 30.0) <= 3.0,
+             qPrintable(QStringLiteral("亮圆半径应约 30，实际 %1").arg(rad)));
+    QVERIFY2(std::hypot(col - 64.0, row - 64.0) <= 3.0,
+             qPrintable(QStringLiteral("亮圆圆心应约 (64,64)，实际 (%1,%2)").arg(col).arg(row)));
+
+    // 均匀灰图：Otsu 无前景轮廓，必须显式判红而不是把整图当前景报假结果。
+    cv::Mat flat(64, 64, CV_8UC1, cv::Scalar(100));
+    auto flatData = QSharedPointer<DataObject>::create();
+    flatData->setImage(OpencvUtil::matToImage(flat));
+    OpencvFitLineNode line;
+    line.init();
+    line.setParam(QStringLiteral("minPoints"), 5);
+    line.setInputData(0, flatData);
+    QVERIFY2(!line.execute(), "均匀灰图不得报假拟合");
+    QVERIFY(!line.getParam(QStringLiteral("moduleStatus")).toBool());
 }
 
 QTEST_MAIN(FitPointSourcingTest)
