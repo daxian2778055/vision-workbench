@@ -1513,11 +1513,21 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "硬触发等待期间须整段持有采集租约，不得按 200ms 分片释放造成共享相机抢帧");
     const QString globalCallbackGcmSrc = x2src("src/GlobalCameraManager.cpp");
     const QString globalCallbackMvsSrc = x2src("src/MvsImageSourceNode.cpp");
-    QVERIFY2(globalCallbackGcmSrc.contains(QStringLiteral("cameraLeaseOwner(cameraName) != ownerId"))
+    const int dispatchPos = globalCallbackGcmSrc.indexOf(
+        QStringLiteral("void GlobalCameraManager::dispatchGlobalFrame"));
+    QString dispatchSrc = dispatchPos >= 0 ? globalCallbackGcmSrc.mid(dispatchPos, 1200) : QString();
+    dispatchSrc.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    const int noLeaseLoop = dispatchSrc.indexOf(QStringLiteral("for (auto it = sinks.constBegin();"));
+    const QString noLeasePrefix = noLeaseLoop > 0 ? dispatchSrc.left(noLeaseLoop) : QString();
+    QVERIFY2(globalCallbackGcmSrc.contains(QStringLiteral("m_globalFrameBindings[cameraName].insert(ownerId, sink)"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("if (!leaseOwner.isEmpty())"))
+             && noLeaseLoop > 0
+             && !noLeasePrefix.contains(QStringLiteral("\n    return;"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("for (auto it = sinks.constBegin(); it != sinks.constEnd(); ++it)"))
              && globalCallbackGcmSrc.contains(QStringLiteral("MV_CC_RegisterImageCallBackEx(hCamera, &globalSdkFrameCallback"))
              && globalCallbackMvsSrc.contains(QStringLiteral("registerGlobalFrameSink("))
              && !globalCallbackMvsSrc.contains(QStringLiteral("回调采集仅支持本地相机")),
-             "全局相机回调须由 GlobalCameraManager 按租约 owner 分发，不得回退同步拉帧");
+             "全局相机回调须支持多消费者登记、有租约按 owner 分发、无租约入所有已登记入口队列（不静默丢帧）");
     // Y1：图像运算第二输入槽、中值滤波 8 位门闸
     QVERIFY2(x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("addInputSlot(QStringLiteral(\"图像2\"), PortDataType::Image)"))
              && x2src("src/OpencvImageArithNode.cpp").contains(QStringLiteral("除数图像含 0 像素")),

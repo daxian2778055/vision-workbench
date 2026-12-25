@@ -158,9 +158,10 @@ public:
     /// 当前租约持有者（空 = 无人持有）。
     QString cameraLeaseOwner(const QString &cameraName) const;
 
-    /// OP-040：为全局相机登记回调帧消费者。同一相机只向 MVS SDK 注册一次回调，
-    /// 按采集租约 owner 分发（无租约/非持有者不投帧，避免多流程串轮）；
-    /// 注册/注销在句柄锁内完成 StopGrabbing → 等在飞回调归零 → Register → StartGrabbing。
+    /// OP-040：为全局相机登记回调帧消费者。同一相机允许多个消费者（各自 ownerId），
+    /// 只向 MVS SDK 注册一次回调；有采集租约时只投给持有者，无租约时拷入所有已登记
+    /// 消费者的入口队列（队列满计入消费者丢帧统计并轮末判红，绝不静默丢弃）；
+    /// 首次注册/末个注销在句柄锁内完成 StopGrabbing → 等在飞回调归零 → Register → StartGrabbing。
     bool registerGlobalFrameSink(const QString &cameraName, const QString &ownerId,
                                  IGlobalCameraFrameSink *sink, QString *why = nullptr);
     void unregisterGlobalFrameSink(const QString &cameraName, const QString &ownerId);
@@ -252,12 +253,8 @@ private:
     mutable QMutex m_cameraLeaseMutex;
     QWaitCondition m_cameraLeaseCond;
 
-    /// 全局相机回调分发状态：m_globalFrameMutex 保护
-    struct GlobalFrameBinding {
-        IGlobalCameraFrameSink *sink = nullptr;
-        QString ownerId;
-    };
-    QHash<QString, GlobalFrameBinding> m_globalFrameBindings;
+    /// 全局相机回调分发状态：cameraName → (ownerId → sink)，m_globalFrameMutex 保护
+    QHash<QString, QHash<QString, IGlobalCameraFrameSink *>> m_globalFrameBindings;
     QHash<QString, std::shared_ptr<GlobalCallbackContext>> m_globalCallbackContexts;
     mutable QMutex m_globalFrameMutex;
     std::atomic<int> m_globalCallbacksInFlight{0};

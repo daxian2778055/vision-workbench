@@ -289,7 +289,7 @@ private slots:
     void testExternalTriggerAcceptedOnlyInSoftwareMode();   // F-1：非软触发模式不得受理外部触发
     void testGtmTriggerSequenceReconcilesRoundResult();     // OP-041/GTM：触发号随轮结果对账
     void testExternalTriggerIdQueueStaysAligned();          // OP-041：带号/无号混排与超界时触发号 FIFO 不错位
-    void testHardwareTriggerRoundGetsGtmSequence();         // OP-041：硬触发轮首分配 GTM 触发号
+    void testHardwareTriggerRoundDoesNotConsumeGtmSequence(); // OP-041/VM 4.4：硬触发轮不得虚增 GTM 触发号
     void testRecentFilesMenu();
 
     // S4 回归：模块号必须单调且不复用（删节点后新建节点不得拿到被删节点的号）
@@ -4917,10 +4917,10 @@ void IntegrationTest::testExternalTriggerIdQueueStaysAligned()
     exec.setFlowScene(nullptr);
 }
 
-void IntegrationTest::testHardwareTriggerRoundGetsGtmSequence()
+void IntegrationTest::testHardwareTriggerRoundDoesNotConsumeGtmSequence()
 {
-    // OP-041：Line0 硬触发轮首向 GTM 申请单调触发号，随 RoundResult/payload 冻结，
-    // 可直接与 PLC/编码器硬触发计数对账（不再只有端口自分配令牌）。
+    // OP-041/VM 4.4：硬触发轮是软件轮次，轮首尚未等到相机帧；不得分配 GTM 触发号，
+    // 否则停止/空转/丢帧时 PLC 对账计数会虚增。
     FlowScene scene;
     auto execToken = FlowExecutorToken::create(new FlowExecutor());
     FlowExecutor &exec = *execToken->executor();
@@ -4955,10 +4955,10 @@ void IntegrationTest::testHardwareTriggerRoundGetsGtmSequence()
         snapshotHasId = payloadHasId;
     }
     QVERIFY(snapshotIds.size() >= 2);
-    QCOMPARE(snapshotIds.at(0), before + 1);
-    QCOMPARE(snapshotIds.at(1), before + 2);
-    QVERIFY(snapshotHasId.at(0) && snapshotHasId.at(1));
-    QVERIFY(gtm->triggerSequence() >= before + 2);
+    QCOMPARE(snapshotIds.at(0), quint64(0));   // 硬触发轮不使用 GTM 触发号
+    QCOMPARE(snapshotIds.at(1), quint64(0));
+    QVERIFY(!snapshotHasId.at(0) && !snapshotHasId.at(1));
+    QCOMPARE(gtm->triggerSequence(), before);  // 不虚增 GTM 触发号
 
     exec.stopExecution();
     QVERIFY(exec.wait(3000));

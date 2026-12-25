@@ -858,7 +858,7 @@ bool GlobalCameraManager::closeCamera(const QString &cameraName, bool force)
             return true;
         }
         hCamera = m_cameraHandles[cameraName];
-        m_cameraHandles[cameraName] = nullptr;
+        // 不在此处提前置空：若在飞回调 2000ms 未归零须保留表项与句柄，绝不能拆句柄。
     }
     
     VFP_DEBUG << "开始关闭相机:" << cameraName;
@@ -872,6 +872,17 @@ bool GlobalCameraManager::closeCamera(const QString &cameraName, bool force)
              m_globalCallbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 2000;
              waited += 10) {
             QThread::msleep(10);
+        }
+        if (m_globalCallbacksInFlight.load(std::memory_order_acquire) > 0) {
+            VFP_DEBUG << "全局相机回调未在 2000 ms 内排空，跳过拆句柄（句柄留给进程退出时回收）:"
+                      << cameraName;
+            emit cameraStatusChanged(cameraName, false);
+            return false;
+        }
+        {
+            QMutexLocker locker(&m_mutex);
+            if (m_cameraHandles.value(cameraName) == hCamera)
+                m_cameraHandles[cameraName] = nullptr;
         }
         MV_CC_CloseDevice(hCamera);
         MV_CC_DestroyHandle(hCamera);
@@ -1226,12 +1237,7 @@ bool GlobalCameraManager::registerGlobalFrameSink(const QString &cameraName,
     bool needRegister = false;
     {
         QMutexLocker frameLock(&m_globalFrameMutex);
-        const auto it = m_globalFrameBindings.constFind(cameraName);
-        if (it != m_globalFrameBindings.constEnd()
-            && it.value().sink && it.value().sink != sink) {
-            if (why) *why = QStringLiteral("全局相机 %1 回调已由另一消费者登记").arg(cameraName);
-            return false;
-        }
+        // 同一相机允许多个消费者以 ownerId 分别登记；SDK 回调只注册一次。
         needRegister = !m_globalCallbackContexts.contains(cameraName);
     }
     if (needRegister) {
@@ -1260,7 +1266,7 @@ bool GlobalCameraManager::registerGlobalFrameSink(const QString &cameraName,
     }
     {
         QMutexLocker frameLock(&m_globalFrameMutex);
-        m_globalFrameBindings.insert(cameraName, {sink, ownerId});
+        m_globalFrameBindings[cameraName].insert(ownerId, sink);
     }
     return true;
 }
@@ -1271,13 +1277,15 @@ void GlobalCameraManager::unregisterGlobalFrameSink(const QString &cameraName,
     void *hCamera = nullptr;
     {
         QMutexLocker frameLock(&m_globalFrameMutex);
-        const auto it = m_globalFrameBindings.find(cameraName);
-        if (it == m_globalFrameBindings.end() || it.value().ownerId != ownerId)
+        auto it = m_globalFrameBindings.find(cameraName);
+        if (it == m_globalFrameBindings.end() || !it.value().contains(ownerId))
             return;
-        m_globalFrameBindings.erase(it);
+        it.value().remove(ownerId);
+        if (it.value().isEmpty())
+            m_globalFrameBindings.erase(it);
+        else
+            return;   // 仍有其他消费者，保留 SDK 回调
         hCamera = getCameraHandle(cameraName);
-        if (m_globalFrameBindings.contains(cameraName))
-            return;   // 已由另一消费者接管，不停 SDK 回调
     }
     if (!hCamera)
         return;
@@ -1297,20 +1305,25 @@ void GlobalCameraManager::unregisterGlobalFrameSink(const QString &cameraName,
 void GlobalCameraManager::dispatchGlobalFrame(const QString &cameraName,
                                               const GlobalCameraFrame &frame)
 {
-    IGlobalCameraFrameSink *sink = nullptr;
-    QString ownerId;
+    QHash<QString, IGlobalCameraFrameSink *> sinks;
     {
         QMutexLocker frameLock(&m_globalFrameMutex);
-        const auto it = m_globalFrameBindings.constFind(cameraName);
-        if (it == m_globalFrameBindings.constEnd())
-            return;
-        sink = it.value().sink;
-        ownerId = it.value().ownerId;
+        sinks = m_globalFrameBindings.value(cameraName);
     }
-    if (!sink)
+    if (sinks.isEmpty())
         return;
-    // 只投递给当前采集租约 owner；无租约或非持有者丢弃，防止多流程串轮/抢帧。
-    if (cameraLeaseOwner(cameraName) != ownerId)
+    const QString leaseOwner = cameraLeaseOwner(cameraName);
+    if (!leaseOwner.isEmpty()) {
+        // 当前轮归属明确：只投给租约持有者，另一流程不收（避免串轮）。
+        auto it = sinks.constFind(leaseOwner);
+        if (it != sinks.constEnd() && it.value())
+            it.value()->onGlobalFrame(cameraName, frame);
         return;
-    sink->onGlobalFrame(cameraName, frame);
+    }
+    // 无采集租约（算法执行期间/等待下一轮）：拷入所有已登记消费者的入口队列，
+    // 不静默丢帧；队列满由消费者计入入口丢帧统计并在轮末判红。
+    for (auto it = sinks.constBegin(); it != sinks.constEnd(); ++it) {
+        if (it.value())
+            it.value()->onGlobalFrame(cameraName, frame);
+    }
 }

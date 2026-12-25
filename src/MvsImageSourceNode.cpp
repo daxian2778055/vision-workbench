@@ -422,9 +422,10 @@ void MvsImageSourceNode::fromJson(const QJsonObject &json)
     m_pixelFormat = json["pixelFormat"].toString("Mono8");
     m_triggerMode = static_cast<TriggerMode>(json["triggerMode"].toInt(static_cast<int>(FREE_RUN)));
     // OP-040 兼容开关：旧方案没有 followFlowMode 键 → 保持节点自身触发模式（不跟随 FlowMode）；
-    // 新方案显式写入 true/false。acquisitionMode 缺省 1（SDK 回调入队，EXEC-201 默认开启）。
+    // 新方案显式写入 true/false。acquisitionMode 旧方案缺键保持 0（同步拉帧，不静默改旧工程行为）；
+    // 新节点构造默认 1（回调入队），toJson 显式写入后新方案按显式值恢复。
     m_followFlowMode = json.contains("followFlowMode") ? json["followFlowMode"].toBool(true) : false;
-    m_acquisitionMode = json["acquisitionMode"].toInt(1) == 1 ? 1 : 0;
+    m_acquisitionMode = json["acquisitionMode"].toInt(0) == 1 ? 1 : 0;
     m_filePath = json["filePath"].toString("");
     m_imageWidth = json["imageWidth"].toInt(0);
     m_imageHeight = json["imageHeight"].toInt(0);
@@ -1380,7 +1381,12 @@ void MvsImageSourceNode::readCameraParams()
 bool MvsImageSourceNode::openCamera()
 {
     QMutexLocker locker(&m_mutex);
-    
+
+    // 本地相机排空超时后 m_hCamera 仍持有旧句柄（m_cameraOpened 保持 true）：
+    // 下一轮 process() 不得再排队 OpenCamera 重复 CreateHandle。
+    if (m_globalCameraName.isEmpty() && m_hCamera && m_cameraOpened)
+        return true;
+
     // 如果设置了全局相机，直接使用全局相机的句柄
     if (!m_globalCameraName.isEmpty()) {
         GlobalCameraManager *manager = GlobalCameraManager::instance();
@@ -1574,7 +1580,7 @@ void MvsImageSourceNode::closeCamera()
         // m_closing=false + cameraStatusChanged(false)，避免相机永久卡在 closing。
         if (m_callbacksInFlight.load(std::memory_order_acquire) > 0) {
             VFP_DEBUG << "SDK 回调未在 2000 ms 内排空，跳过拆句柄（句柄留给进程退出时回收）";
-            m_cameraOpened = false;
+            // 旧句柄仍在：m_cameraOpened 保持 true，openCamera() 入口复用而不重复 CreateHandle。
         } else {
             MV_CC_CloseDevice(m_hCamera);
             MV_CC_DestroyHandle(m_hCamera);

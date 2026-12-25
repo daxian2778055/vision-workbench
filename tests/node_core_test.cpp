@@ -2384,7 +2384,7 @@ void NodeCoreTest::testMvsFollowFlowModeCompatibility()
     legacyAcq.remove(QStringLiteral("acquisitionMode"));
     MvsImageSourceNode legacyAcqNode;
     legacyAcqNode.fromJson(legacyAcq);
-    QCOMPARE(legacyAcqNode.getParam(QStringLiteral("acquisitionMode")).toInt(), 1);
+    QCOMPARE(legacyAcqNode.getParam(QStringLiteral("acquisitionMode")).toInt(), 0);   // 旧方案缺键保持同步拉帧
 }
 
 void NodeCoreTest::testMvsCallbackIngressQueue()

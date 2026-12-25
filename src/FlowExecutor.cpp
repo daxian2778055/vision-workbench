@@ -1166,11 +1166,11 @@ void FlowExecutor::run()
         // OP-041/GTM：本轮对应的外部触发号（0 = 非外部触发，由采集端口分配轮级令牌）。
         // 只取“下一轮槽位”：手动/连续轮不得误取待补跑队列里的触发号。
         quint64 roundTriggerId = 0;
-        if (m_runContext->flowMode() == FlowMode::HardwareTrigger) {
-            // OP-041：Line0 硬触发一轮对应一次 PLC/编码器计数，轮首向 GTM 申请单调触发号；
-            // 随 RoundCaptureContext/RoundResult/payload/相机帧盖章传递，可直接与 PLC 对账。
-            roundTriggerId = GlobalTriggerManager::instance()->nextTriggerSequence();
-        } else {
+        // OP-041/VM 4.4：GTM 单调触发号只由通信/事件匹配触发分配。硬触发轮在轮首
+        // 尚未等到相机帧，此时占号会在停止/空转/丢帧时虚增，不能冒充 PLC/Line0 计数；
+        // 硬触发轮使用采集端口分配的轮级令牌，真实硬件计数对账须由 PLC 通信触发下发
+        // 触发号或现场以 SDK 帧序号/编码器计数为准。
+        {
             QMutexLocker triggerLock(&m_mutex);
             roundTriggerId = m_nextRoundTriggerId;
             m_nextRoundTriggerId = 0;
