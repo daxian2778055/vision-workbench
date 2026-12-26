@@ -23,7 +23,7 @@ static int s_nextId = 1;
 static QMutex s_idMutex;
 
 NodeBase::NodeBase(QObject *parent)
-    : QObject(parent), m_position(0, 0), m_size(120, 80), m_type(IMAGE_ACQUISITION), m_executionSuccess(false), m_hasExecuted(false), m_stateBody(std::make_shared<NodeStateBody>())
+    : QObject(parent), m_position(0, 0), m_size(188, 80), m_type(IMAGE_ACQUISITION), m_executionSuccess(false), m_hasExecuted(false), m_stateBody(std::make_shared<NodeStateBody>())
 {
     m_stateBody->moduleId = NodeBase::allocateModuleId();   // 单调不回收（见 allocateModuleId 注释）
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QListWidget>
 #include <QStackedWidget>
 #include <QTableWidget>
@@ -19,6 +20,8 @@
 #include <QPoint>
 
 class QMouseEvent;
+class QMoveEvent;
+class QResizeEvent;
 struct CommDeviceInfo;
 
 class CommMonitorPane;
@@ -51,6 +54,10 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void moveEvent(QMoveEvent *event) override;
+    QSize minimumSizeHint() const override;
 
 private slots:
     // 设备管理 Tab
@@ -100,6 +107,8 @@ private:
                                  const QJsonObject &newConfig, const QJsonObject &oldConfig,
                                  bool wasConnected);
     void setupUI();
+    /// 打开时收进屏幕/主窗可用区，避免 980×838 在 1366×768 上超出
+    void clampToAvailableScreen();
     void setupDeviceTab(QStackedWidget *stack);
     /// 控制器列表并进设备管理页（官方：控制器列表在设备管理内）；由设备数据派生
     void buildControllerSection(QVBoxLayout *into);
@@ -229,4 +238,6 @@ private:
 
     /// 设备表异步刷新挂起标志：把连续多个状态信号合并为一次重建
     bool m_deviceTableRefreshPending = false;
+    /// clamp 过程中会 resize/move，避免 resizeEvent 重入
+    bool m_clampingToScreen = false;
 };

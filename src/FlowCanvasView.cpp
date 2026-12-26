@@ -366,9 +366,9 @@ void FlowCanvasView::refreshTimingLabel()
                        ? QStringLiteral("流程耗时 %1 ms").arg(m_flowElapsedMs)
                        : QStringLiteral("流程耗时 --");
     if (!m_selectedNodeName.isEmpty() && m_selectedNodeElapsedMs >= 0) {
-        text += QStringLiteral("\n%1  %2 ms").arg(m_selectedNodeName).arg(m_selectedNodeElapsedMs);
+        text += QStringLiteral("  ·  %1  %2 ms").arg(m_selectedNodeName).arg(m_selectedNodeElapsedMs);
     } else {
-        text += QStringLiteral("\n选中模块 --");
+        text += QStringLiteral("  ·  选中模块 --");
     }
     m_timingLabel->setText(text);
     m_timingLabel->adjustSize();

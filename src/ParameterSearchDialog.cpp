@@ -2,6 +2,8 @@
 #include "FlowScene.h"
 #include "NodeBase.h"
 #include "HalconNode.h"
+#include "HelpViewer.h"
+#include "ParamSpec.h"
 #include "Port.h"
 
 #include <QVBoxLayout>
@@ -10,7 +12,34 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QTreeWidget>
+#include <QAbstractItemView>
 #include <functional>
+
+namespace {
+
+QString searchParamDisplayText(NodeBase *node, const QString &name)
+{
+    const QVariant value = node->getParam(name);
+    if (auto *halcon = dynamic_cast<HalconNode *>(node)) {
+        for (const ParamSpec &spec : halcon->paramSpecs()) {
+            if (spec.name != name)
+                continue;
+            QString current = paramDisplayText(value);
+            if (spec.type == ParamType::Enum && !spec.enumValues.isEmpty()) {
+                current = HelpViewer::enumValueText(
+                    spec.enumValues, enumDisplayIndexForValue(spec, value));
+            } else if (spec.type == ParamType::Bool) {
+                current = value.toBool() ? QStringLiteral("是") : QStringLiteral("否");
+            }
+            if (!spec.unit.isEmpty() && !current.isEmpty())
+                current += QLatin1Char(' ') + spec.unit;
+            return current;
+        }
+    }
+    return paramDisplayText(value);
+}
+
+} // namespace
 
 ParameterSearchDialog::ParameterSearchDialog(const QList<FlowScene *> &flows, QWidget *parent)
     : QDialog(parent)
@@ -27,6 +56,7 @@ void ParameterSearchDialog::setupUI()
 {
     setWindowTitle(QStringLiteral("参数查找工具"));
     setMinimumSize(900, 560);
+    resize(980, 640);
     setWindowFlags(windowFlags() & ~Qt::WindowContextHelpButtonHint);
 
     auto *mainLayout = new QVBoxLayout(this);
@@ -79,8 +109,12 @@ void ParameterSearchDialog::setupUI()
     m_resultTree->header()->setSectionResizeMode(3, QHeaderView::Stretch);
     m_resultTree->setColumnWidth(0, 220);
     m_resultTree->setColumnWidth(1, 180);
-    m_resultTree->setColumnWidth(2, 160);
+    m_resultTree->setColumnWidth(2, 240);
+    m_resultTree->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_resultTree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     mainLayout->addWidget(m_resultTree, 1);
+    mainLayout->setContentsMargins(12, 12, 12, 12);
+    mainLayout->setSpacing(8);
 
     auto *btnLayout = new QHBoxLayout();
     btnLayout->addStretch();
@@ -179,7 +213,9 @@ void ParameterSearchDialog::buildTree()
                 auto *leaf = new QTreeWidgetItem(paramItem);
                 leaf->setText(0, row.label);
                 leaf->setText(1, row.name);
-                leaf->setText(2, node->getParam(row.name).toString());
+                const QString rawValue = paramDisplayText(node->getParam(row.name));
+                leaf->setText(2, searchParamDisplayText(node, row.name));
+                leaf->setData(2, Qt::UserRole, rawValue);
                 leaf->setText(3, QStringLiteral("node->getParam(\"%1\")").arg(row.name));
                 leaf->setData(0, Qt::UserRole, node->moduleId());
             }
@@ -213,11 +249,13 @@ void ParameterSearchDialog::applyFilter()
                     match = item->text(0).contains(keyword, Qt::CaseInsensitive)
                             || item->text(1).contains(keyword, Qt::CaseInsensitive);
                 else if (scope == 2)
-                    match = item->text(2).contains(keyword, Qt::CaseInsensitive);
+                    match = item->text(2).contains(keyword, Qt::CaseInsensitive)
+                            || item->data(2, Qt::UserRole).toString().contains(keyword, Qt::CaseInsensitive);
                 else
                     match = item->text(0).contains(keyword, Qt::CaseInsensitive)
                             || item->text(1).contains(keyword, Qt::CaseInsensitive)
                             || item->text(2).contains(keyword, Qt::CaseInsensitive)
+                            || item->data(2, Qt::UserRole).toString().contains(keyword, Qt::CaseInsensitive)
                             || item->text(3).contains(keyword, Qt::CaseInsensitive);
             }
             item->setHidden(!match);

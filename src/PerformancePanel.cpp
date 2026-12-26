@@ -4,6 +4,7 @@
 #include "FlowExecutor.h"
 #include "UiEventProfiler.h"   // OP-070：UI 消费者侧事件画像
 #include "NodeBase.h"
+#include <QAbstractItemView>
 #include <QHeaderView>
 #include <QFileDialog>
 #include <QTextStream>
@@ -130,6 +131,8 @@ void PerformancePanel::setupUi()
 
     m_table->horizontalHeader()->setStretchLastSection(true);
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    m_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_table->setSelectionBehavior(QTableWidget::SelectRows);
     m_table->setSelectionMode(QTableWidget::SingleSelection);
     m_table->setAlternatingRowColors(true);

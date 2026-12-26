@@ -71,6 +71,8 @@ CalibrationWizardDialog::CalibrationWizardDialog(QWidget *parent)
 
     // ActionRole 不会自动 accept：第一次点「创建」只是切页，第二次才完成
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
+    if (QPushButton *cancelBtn = buttons->button(QDialogButtonBox::Cancel))
+        cancelBtn->setText(tr("取消"));
     m_createBtn = buttons->addButton(tr("创建"), QDialogButtonBox::ActionRole);
     m_createBtn->setObjectName(QStringLiteral("wizardCreateButton"));
     connect(m_createBtn, &QPushButton::clicked, this,

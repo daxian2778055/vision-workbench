@@ -34,6 +34,16 @@ void UserLoginDialog::setupUI()
     setWindowTitle(QStringLiteral("\u7528\u6237\u767B\u5F55"));
     setFixedSize(350, 260);
     setWindowFlags(windowFlags() & ~Qt::WindowContextHelpButtonHint);
+    // 与深色工作台同一套配色（U0-09/U8-10）：深底、橙强调、深色输入框。
+    setStyleSheet(QStringLiteral(
+        "QDialog { background-color: #2a2a30; }"
+        "QLabel { color: #e8e8ec; }"
+        "QLineEdit { background: #1e1e22; color: #e8e8ec; border: 1px solid #4a4a52;"
+        "  border-radius: 4px; padding: 4px 8px; }"
+        "QLineEdit:focus { border-color: #f26b21; }"
+        "QPushButton { background: #3e3e45; color: #e8e8ec; border: 1px solid #4a4a52;"
+        "  border-radius: 4px; padding: 6px 16px; }"
+        "QPushButton:hover { border-color: #f26b21; }"));
 
     auto *mainLayout = new QVBoxLayout(this);
     mainLayout->setSpacing(10);
@@ -41,7 +51,7 @@ void UserLoginDialog::setupUI()
 
     auto *titleLabel = new QLabel(QStringLiteral("<b>\u767B\u5F55 VisionFlowPlatform</b>"));
     titleLabel->setAlignment(Qt::AlignCenter);
-    titleLabel->setStyleSheet("font-size: 16px; color: #1890ff; margin-bottom: 10px;");
+    titleLabel->setStyleSheet("font-size: 16px; color: #f26b21; margin-bottom: 10px;");
     mainLayout->addWidget(titleLabel);
 
     auto *formLayout = new QFormLayout();
@@ -64,11 +74,13 @@ void UserLoginDialog::setupUI()
     m_confirmPasswordEdit->setMinimumHeight(30);
     m_confirmPasswordEdit->hide();
     formLayout->addRow(QStringLiteral("\u786E\u8BA4\u5BC6\u7801:"), m_confirmPasswordEdit);
+    if (QWidget *confirmLabel = formLayout->labelForField(m_confirmPasswordEdit))
+        confirmLabel->hide();
 
     mainLayout->addLayout(formLayout);
 
     m_statusLabel = new QLabel();
-    m_statusLabel->setStyleSheet("color: red;");
+    m_statusLabel->setStyleSheet("color: #ff6b6b;");
     m_statusLabel->setAlignment(Qt::AlignCenter);
     m_statusLabel->setWordWrap(true);
     m_statusLabel->hide();
@@ -80,8 +92,8 @@ void UserLoginDialog::setupUI()
     m_loginButton = new QPushButton(QStringLiteral("\u767B\u5F55"));
     m_loginButton->setMinimumHeight(32);
     m_loginButton->setStyleSheet(
-        "QPushButton { background-color: #1890ff; color: white; border: none; border-radius: 4px; padding: 6px 20px; }"
-        "QPushButton:hover { background-color: #40a9ff; }"
+        "QPushButton { background-color: #f26b21; color: white; border: none; border-radius: 4px; padding: 6px 20px; }"
+        "QPushButton:hover { background-color: #ff7a33; }"
     );
 
     m_cancelButton = new QPushButton(QStringLiteral("\u53D6\u6D88"));
@@ -106,6 +118,11 @@ void UserLoginDialog::setupUI()
     auto *db = AppDatabase::instance();
     if (!db->databasePath().isEmpty() && db->accountSurface() == AccountSurface::NoneYet) {
         m_confirmPasswordEdit->show();
+        if (auto *form = findChild<QFormLayout *>()) {
+            if (QWidget *confirmLabel = form->labelForField(m_confirmPasswordEdit))
+                confirmLabel->show();
+        }
+        setFixedSize(350, 320);
         m_loginButton->setText(QStringLiteral("\u521B\u5EFA\u7BA1\u7406\u5458\u5E76\u767B\u5F55"));
         m_statusLabel->setText(QStringLiteral("\u9996\u6B21\u4F7F\u7528\uFF1A\u8BF7\u8BBE\u7F6E\u521D\u59CB\u7BA1\u7406\u5458\u8D26\u53F7\uFF08\u5BC6\u7801\u81F3\u5C11 6 \u4F4D\uFF09"));
         m_statusLabel->setStyleSheet("color: #fa8c16;");
@@ -135,7 +152,7 @@ void UserLoginDialog::onLogin()
     // 数据库不可用：拒绝登录（不允许任何隐式后门路径）
     if (db->databasePath().isEmpty()) {
         m_statusLabel->setText(QStringLiteral("\u6570\u636E\u5E93\u4E0D\u53EF\u7528\uFF0C\u65E0\u6CD5\u767B\u5F55\u3002\u8BF7\u68C0\u67E5\u6570\u636E\u5E93\u521D\u59CB\u5316\u3002"));
-        m_statusLabel->setStyleSheet("color: red;");
+        m_statusLabel->setStyleSheet("color: #ff6b6b;");
         m_statusLabel->show();
         return;
     }
@@ -152,7 +169,7 @@ void UserLoginDialog::onLogin()
         // 读不到用户表时既不能走首装（那是凭空建 Admin 的一条路），也不能当口令错。
         m_statusLabel->setText(QStringLiteral("读不到用户表，无法登录，也无法确认是否首次使用。")
                                + QStringLiteral("\n") + db->lastDatabaseError());
-        m_statusLabel->setStyleSheet("color: red;");
+        m_statusLabel->setStyleSheet("color: #ff6b6b;");
         m_statusLabel->show();
         db->logOperation(username, QStringLiteral("登录受阻"),
                          QStringLiteral("用户表读不到：") + db->lastDatabaseError());
@@ -181,14 +198,14 @@ void UserLoginDialog::onLogin()
         // 还在审计里留下一条根本不成立的失败登录。
         m_statusLabel->setText(QStringLiteral("数据库读不到，无法校验口令：")
                                + db->lastDatabaseError());
-        m_statusLabel->setStyleSheet("color: red;");
+        m_statusLabel->setStyleSheet("color: #ff6b6b;");
         m_statusLabel->show();
         db->logOperation(username, QStringLiteral("登录受阻"),
                          QStringLiteral("口令校验读不到数据库：") + db->lastDatabaseError());
         return;
     }
     m_statusLabel->setText(QStringLiteral("\u7528\u6237\u540D\u6216\u5BC6\u7801\u9519\u8BEF"));
-    m_statusLabel->setStyleSheet("color: red;");
+    m_statusLabel->setStyleSheet("color: #ff6b6b;");
     m_statusLabel->show();
     db->logOperation(username, QStringLiteral("\u767B\u5F55\u5931\u8D25"), QStringLiteral("\u7528\u6237\u540D\u6216\u5BC6\u7801\u9519\u8BEF"));
 }
@@ -198,13 +215,13 @@ bool UserLoginDialog::initFirstAdmin(const QString &username, const QString &pas
     // 安全约束：用户名非空、密码 ≥ 6 位、两次输入一致（无任何默认口令）
     if (m_confirmPasswordEdit->text() != password) {
         m_statusLabel->setText(QStringLiteral("\u4E24\u6B21\u5BC6\u7801\u4E0D\u4E00\u81F4"));
-        m_statusLabel->setStyleSheet("color: red;");
+        m_statusLabel->setStyleSheet("color: #ff6b6b;");
         m_statusLabel->show();
         return false;
     }
     if (password.length() < 6) {
         m_statusLabel->setText(QStringLiteral("\u5BC6\u7801\u81F3\u5C11 6 \u4F4D"));
-        m_statusLabel->setStyleSheet("color: red;");
+        m_statusLabel->setStyleSheet("color: #ff6b6b;");
         m_statusLabel->show();
         return false;
     }
@@ -214,14 +231,14 @@ bool UserLoginDialog::initFirstAdmin(const QString &username, const QString &pas
     // 因为「读不出来」在界面这边长得和「还没有用户」一模一样。
     if (db->accountSurface() != AccountSurface::NoneYet) {
         m_statusLabel->setText(QStringLiteral("\u7528\u6237\u5DF2\u521B\u5EFA\uFF0C\u8BF7\u76F4\u63A5\u767B\u5F55"));
-        m_statusLabel->setStyleSheet("color: red;");
+        m_statusLabel->setStyleSheet("color: #ff6b6b;");
         m_statusLabel->show();
         return false;
     }
 
     if (!db->addUser(username, password, QStringLiteral("Admin"))) {
         m_statusLabel->setText(QStringLiteral("\u521B\u5EFA\u7BA1\u7406\u5458\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u6570\u636E\u5E93"));
-        m_statusLabel->setStyleSheet("color: red;");
+        m_statusLabel->setStyleSheet("color: #ff6b6b;");
         m_statusLabel->show();
         return false;
     }

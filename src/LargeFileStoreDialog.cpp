@@ -78,6 +78,10 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
     m_extractBtn = new QPushButton(QStringLiteral("解包选中批次…"), this);
     m_extractBtn->setEnabled(false);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close, this);
+    if (QPushButton *applyBtn = buttons->button(QDialogButtonBox::Apply))
+        applyBtn->setText(QStringLiteral("应用"));
+    if (QPushButton *closeBtn = buttons->button(QDialogButtonBox::Close))
+        closeBtn->setText(QStringLiteral("关闭"));
     bottom->addWidget(refreshBtn);
     bottom->addWidget(m_extractBtn);
     bottom->addStretch();

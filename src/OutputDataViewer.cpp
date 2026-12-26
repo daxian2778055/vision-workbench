@@ -13,6 +13,28 @@
 #include <QImage>
 #include <QPixmap>
 
+namespace {
+
+QVector<QPair<QString, QSharedPointer<DataObject>>> viewerDisplayOutputs(NodeBase *node)
+{
+    QVector<QPair<QString, QSharedPointer<DataObject>>> named =
+        node ? node->namedOutputs()
+             : QVector<QPair<QString, QSharedPointer<DataObject>>>();
+    if (!named.isEmpty() || !node)
+        return named;
+    // 聚合节点在尚未产出主结果时 namedOutputs 为空；查看器仍应按声明端口列出，
+    // 避免把“还没有数据”说成“没有输出端口”。
+    const QList<Port *> ports = node->outputPorts();
+    for (int i = 0; i < ports.size(); ++i) {
+        Port *port = ports.at(i);
+        named.append(qMakePair(port ? port->name() : QStringLiteral("输出%1").arg(i + 1),
+                               node->getOutputData(i)));
+    }
+    return named;
+}
+
+} // namespace
+
 OutputDataViewer::OutputDataViewer(QWidget *parent)
     : QWidget(parent)
 {
@@ -36,7 +58,7 @@ void OutputDataViewer::setNode(NodeBase *node)
     m_statusLabel->setText(node->isEnabled() ? QStringLiteral("已启用") : QStringLiteral("已禁用"));
 
     // 为每个"具名输出"创建标签页（B1：唯一端口 + 折叠进来的子结果都要能看到）
-    const auto named = node->namedOutputs();
+    const auto named = viewerDisplayOutputs(node);
     for (int i = 0; i < named.size(); ++i) {
         const QString tabName = named.at(i).first.isEmpty()
                                     ? QStringLiteral("输出 %1").arg(i + 1)
@@ -77,7 +99,7 @@ void OutputDataViewer::refresh()
     if (!m_currentNode) return;
 
     // 刷新所有具名输出数据
-    const auto named = m_currentNode->namedOutputs();
+    const auto named = viewerDisplayOutputs(m_currentNode);
     for (int i = 0; i < named.size(); ++i) {
         updatePortData(i, named.at(i).second);
     }
@@ -97,7 +119,7 @@ void OutputDataViewer::onNodeExecuted(NodeBase *node, bool success)
         // 界面上还挂着上一轮的图像与数值，与"本轮失败"直接矛盾。
         // P8：页签来自 namedOutputs()（含 attachedResults 附加结果），必须用同一份清单清，
         // 否则附加页签还挂着上一轮数据。与 setNode 建页签的口径一致。
-        const int portCount = m_currentNode->namedOutputs().size();
+        const int portCount = viewerDisplayOutputs(m_currentNode).size();
         for (int i = 0; i < portCount; ++i)
             updatePortData(i, QSharedPointer<DataObject>());
         const QString why = m_currentNode->getParam(QStringLiteral("lastError")).toString();

@@ -5,6 +5,7 @@
 #include <QDialog>
 #include <QFutureWatcher>
 #include <QCloseEvent>
+#include <QShowEvent>
 
 class QComboBox;
 class QLineEdit;
@@ -29,6 +30,7 @@ protected:
     void closeEvent(QCloseEvent *e) override;
     void accept() override;
     void reject() override;
+    void showEvent(QShowEvent *e) override;
 
 private slots:
     void onProbeEnv();
@@ -60,6 +62,7 @@ private:
     void setRunning(bool on);
     void loadSettings();
     void saveSettings();
+    void clampToHostOrScreen();
 
     QComboBox *m_trainer = nullptr;      /// 0=YOLOX 1=Ultralytics
     QLineEdit *m_python = nullptr;

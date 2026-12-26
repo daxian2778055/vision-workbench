@@ -59,7 +59,8 @@ void AuxPanelManager::createResultTableIfNeeded()
     m_resultTableDock->setWidget(m_resultTablePanel);
     m_resultTableDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable);
     m_resultTableDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
-    m_resultTableDock->setMinimumWidth(320);
+    m_resultTableDock->setMinimumWidth(240);
+    m_resultTableDock->setMinimumHeight(88);
     m_mainWindow->addDockWidget(Qt::RightDockWidgetArea, m_resultTableDock);
 }
 
@@ -74,7 +75,8 @@ void AuxPanelManager::createVariableIfNeeded()
     m_variableDock->setFeatures(QDockWidget::DockWidgetClosable
                                 | QDockWidget::DockWidgetMovable);
     m_variableDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
-    m_variableDock->setMinimumWidth(320);
+    m_variableDock->setMinimumWidth(240);
+    m_variableDock->setMinimumHeight(72);
     m_mainWindow->addDockWidget(Qt::RightDockWidgetArea, m_variableDock);
 }
 
@@ -88,6 +90,8 @@ void AuxPanelManager::createPerformanceIfNeeded()
     m_performanceDock->setWidget(m_performancePanel);
     m_performanceDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable);
     m_performanceDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    m_performanceDock->setMinimumWidth(240);
+    m_performanceDock->setMinimumHeight(72);
     m_mainWindow->addDockWidget(Qt::RightDockWidgetArea, m_performanceDock);
 }
 
@@ -101,6 +105,8 @@ void AuxPanelManager::createOutputDataIfNeeded()
     m_outputViewerDock->setWidget(m_outputDataViewer);
     m_outputViewerDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable);
     m_outputViewerDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    m_outputViewerDock->setMinimumWidth(240);
+    m_outputViewerDock->setMinimumHeight(72);
     m_mainWindow->addDockWidget(Qt::RightDockWidgetArea, m_outputViewerDock);
 }
 

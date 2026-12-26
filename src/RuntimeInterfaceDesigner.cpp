@@ -3,6 +3,7 @@
 #include "GlobalVariableManager.h"
 #include "GlobalTriggerManager.h"
 #include "FocusGuard.h"
+#include "VisionWorkbenchStyle.h"
 
 #include <QListWidget>
 #include <QComboBox>
@@ -13,6 +14,7 @@
 #include <QPushButton>
 #include <QCheckBox>
 #include <QInputDialog>
+#include <QDialog>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QGridLayout>
@@ -37,6 +39,10 @@
 #include <QDropEvent>
 #include <QContextMenuEvent>
 #include <QMenu>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QShowEvent>
+#include <QCloseEvent>
 
 namespace {
 /// 控件库拖放用的 Qt 内建 item-model MIME（QListWidget 开启 drag 后自带）
@@ -113,6 +119,13 @@ void RuntimeDesignerCanvas::setPage(RuntimeInterfacePage *page)
 {
     m_layout = page;
     rebuild();
+}
+
+void RuntimeDesignerCanvas::setInnerTabChromeExternal(bool on)
+{
+    if (m_innerTabChromeExternal == on) return;
+    m_innerTabChromeExternal = on;
+    update();
 }
 
 void RuntimeDesignerCanvas::setEditInnerTab(int idx)
@@ -197,6 +210,7 @@ void RuntimeInterfaceDesigner::setCanvasPage()
     m_canvas->setCanvasSize(QSize(m_layout.canvas.width, m_layout.canvas.height));
     m_canvas->setPage(effectivePage());
     refreshEditInnerTabCombo();
+    refreshInnerTabBar();
     refreshCanvasConfigControls();
 }
 
@@ -292,6 +306,62 @@ void RuntimeInterfaceDesigner::refreshEditInnerTabCombo()
         m_editInnerTabCombo->setCurrentIndex(cur >= 0 ? cur : 0);
     }
     m_canvas->setEditInnerTab(m_editInnerTabCombo->currentData().toInt());
+    syncInnerTabBarChecks();
+}
+
+void RuntimeInterfaceDesigner::refreshInnerTabBar()
+{
+    if (!m_innerTabBar || !m_innerTabButtonHost) return;
+    RuntimeInterfacePage *pg = effectivePage();
+    const bool hasTabs = pg && !pg->innerTabNames.isEmpty();
+    m_innerTabBar->setVisible(hasTabs);
+    if (m_canvas)
+        m_canvas->setInnerTabChromeExternal(hasTabs);
+
+    const QList<QPushButton *> oldButtons = m_innerTabButtonHost->findChildren<QPushButton *>();
+    for (QPushButton *b : oldButtons) {
+        b->hide();
+        b->setParent(nullptr);
+        b->deleteLater();
+    }
+    if (!hasTabs) return;
+
+    auto *lay = qobject_cast<QHBoxLayout *>(m_innerTabButtonHost->layout());
+    if (!lay) return;
+    const int highlight = (m_canvas && m_canvas->editInnerTab() >= 0)
+                              ? m_canvas->editInnerTab()
+                              : qBound(0, pg->defaultInnerTab, pg->innerTabNames.size() - 1);
+    for (int i = 0; i < pg->innerTabNames.size(); ++i) {
+        auto *b = new QPushButton(pg->innerTabNames.at(i), m_innerTabButtonHost);
+        b->setCheckable(true);
+        b->setChecked(i == highlight);
+        b->setProperty("vfpTabIdx", i);
+        b->setMinimumHeight(qMax(24, pg->innerTabHeight));
+        b->setStyleSheet(QStringLiteral(
+            "QPushButton { background:#1c1c24; color:#8a8e9c; border:none;"
+            " border-right:1px solid #3a3a4a; padding:4px 12px; }"
+            "QPushButton:checked { background:#2e2e3c; color:#d8d8e0; }"));
+        connect(b, &QPushButton::clicked, this, [this, i]() {
+            if (!m_editInnerTabCombo) return;
+            const int idx = m_editInnerTabCombo->findData(i);
+            if (idx >= 0)
+                m_editInnerTabCombo->setCurrentIndex(idx);
+        });
+        lay->addWidget(b, 1);
+    }
+}
+
+void RuntimeInterfaceDesigner::syncInnerTabBarChecks()
+{
+    if (!m_innerTabButtonHost) return;
+    RuntimeInterfacePage *pg = effectivePage();
+    const int highlight = (m_canvas && m_canvas->editInnerTab() >= 0)
+                              ? m_canvas->editInnerTab()
+                              : (pg ? qBound(0, pg->defaultInnerTab,
+                                             qMax(0, pg->innerTabNames.size() - 1))
+                                    : 0);
+    for (QPushButton *b : m_innerTabButtonHost->findChildren<QPushButton *>())
+        b->setChecked(b->property("vfpTabIdx").toInt() == highlight);
 }
 
 void RuntimeDesignerCanvas::rebuild()
@@ -485,21 +555,24 @@ void RuntimeDesignerCanvas::paintEvent(QPaintEvent *event)
         if (stripH > 0) {
             const QRect strip(canvasRect.left(), canvasRect.top(), canvasRect.width(), stripH);
             p.fillRect(strip, QColor(0x1c, 0x1c, 0x24));
-            const int n = pg->innerTabNames.size();
-            const int tabW = qMax(1, strip.width() / qMax(1, n));
-            for (int i = 0; i < n; ++i) {
-                const QRect r(strip.left() + i * tabW, strip.top(), tabW, stripH);
-                const bool active = (i == pg->defaultInnerTab);
-                if (active) p.fillRect(r, QColor(0x2e, 0x2e, 0x3c));
-                p.setPen(QColor(0x44, 0x46, 0x58));
-                p.drawRect(r.adjusted(0, 0, -1, -1));
-                p.setPen(active ? QColor(0xd8, 0xd8, 0xe0) : QColor(0x8a, 0x8e, 0x9c));
-                p.drawText(r, Qt::AlignCenter, pg->innerTabNames.at(i));
+            // 标签和提示改由滚动区外的 designerInnerTabBar 完整显示，画布只留占位
+            if (!m_innerTabChromeExternal) {
+                const int n = pg->innerTabNames.size();
+                const int tabW = qMax(1, strip.width() / qMax(1, n));
+                for (int i = 0; i < n; ++i) {
+                    const QRect r(strip.left() + i * tabW, strip.top(), tabW, stripH);
+                    const bool active = (i == pg->defaultInnerTab);
+                    if (active) p.fillRect(r, QColor(0x2e, 0x2e, 0x3c));
+                    p.setPen(QColor(0x44, 0x46, 0x58));
+                    p.drawRect(r.adjusted(0, 0, -1, -1));
+                    p.setPen(active ? QColor(0xd8, 0xd8, 0xe0) : QColor(0x8a, 0x8e, 0x9c));
+                    p.drawText(r, Qt::AlignCenter, pg->innerTabNames.at(i));
+                }
+                p.setPen(QColor(0x4a, 0x4c, 0x5a));
+                p.drawText(QRect(canvasRect.left(), strip.bottom() + 2, canvasRect.width(), 16),
+                           Qt::AlignHCenter | Qt::AlignTop,
+                           QStringLiteral("↓ Tab 内容区：「内层Tab」设了标签的控件显示在这里"));
             }
-            p.setPen(QColor(0x4a, 0x4c, 0x5a));
-            p.drawText(QRect(canvasRect.left(), strip.bottom() + 2, canvasRect.width(), 16),
-                       Qt::AlignHCenter | Qt::AlignTop,
-                       QStringLiteral("↓ Tab 内容区：「内层Tab」设了标签的控件显示在这里"));
         }
     }
 }
@@ -1047,11 +1120,125 @@ QString RuntimeInterfaceDesigner::defaultLayoutPath()
     return QCoreApplication::applicationDirPath() + QStringLiteral("/runtime_interface.json");
 }
 
+void RuntimeInterfaceDesigner::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    VisionWorkbenchStyle::applyDarkTitleBar(this);
+    fitCanvasWorkspaceToHost();
+    clampToAvailableScreen();
+    QTimer::singleShot(0, this, [this]() {
+        fitCanvasWorkspaceToHost();
+        clampToAvailableScreen();
+    });
+}
+
+void RuntimeInterfaceDesigner::closeEvent(QCloseEvent *event)
+{
+    if (!m_dirty) {
+        QDialog::closeEvent(event);
+        return;
+    }
+    QMessageBox box(this);
+    box.setWindowTitle(tr("未保存的修改"));
+    box.setIcon(QMessageBox::Warning);
+    box.setText(QStringLiteral("运行界面布局有未保存的修改，关闭前要保存吗？"));
+    QPushButton *saveBtn = box.addButton(QStringLiteral("保存并关闭"), QMessageBox::AcceptRole);
+    QPushButton *discardBtn = box.addButton(QStringLiteral("不保存关闭"), QMessageBox::DestructiveRole);
+    discardBtn->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
+    box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+    box.setDefaultButton(saveBtn);
+    box.exec();
+    if (box.clickedButton() == saveBtn) {
+        if (!m_layout.saveToFile(defaultLayoutPath())) {
+            QMessageBox::warning(this, QStringLiteral("保存失败"),
+                                 QStringLiteral("运行界面布局写入失败（%1）。\n"
+                                                "请检查程序目录是否可写；设计器保持打开，"
+                                                "修改未丢失。").arg(defaultLayoutPath()));
+            event->ignore();
+            return;
+        }
+        m_dirty = false;
+        event->accept();
+        return;
+    }
+    if (box.clickedButton() == discardBtn) {
+        event->accept();
+        return;
+    }
+    event->ignore();
+}
+
+QRect RuntimeInterfaceDesigner::designerAvailableRect() const
+{
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return QRect();
+
+    QRect avail = scr->availableGeometry();
+    if (QWidget *host = parentWidget()) {
+        const QRect hostFrame = host->frameGeometry();
+        if (hostFrame.isValid() && hostFrame.width() >= 640 && hostFrame.height() >= 480) {
+            const QRect capped = avail.intersected(hostFrame);
+            if (capped.width() >= 640 && capped.height() >= 480)
+                avail = capped;
+        }
+    }
+    return avail;
+}
+
+void RuntimeInterfaceDesigner::fitCanvasWorkspaceToHost()
+{
+    const QRect avail = designerAvailableRect();
+    if (!avail.isValid())
+        return;
+
+    const QRect frame = frameGeometry();
+    const int frameW = qMax(0, frame.width() - width());
+    const int frameH = qMax(0, frame.height() - height());
+    const int maxW = qMax(640, avail.width() - frameW);
+    const int maxH = qMax(480, avail.height() - frameH);
+    // 默认画布 1200×760，左右栏还要占宽。大屏先铺满可用区，避免视口只露出一半。
+    if (width() < maxW || height() < maxH)
+        resize(qMax(width(), maxW), qMax(height(), maxH));
+}
+
+void RuntimeInterfaceDesigner::clampToAvailableScreen()
+{
+    const QRect avail = designerAvailableRect();
+    if (!avail.isValid())
+        return;
+
+    const QRect frame = frameGeometry();
+    const int frameW = qMax(0, frame.width() - width());
+    const int frameH = qMax(0, frame.height() - height());
+    const int maxW = qMax(640, avail.width() - frameW);
+    const int maxH = qMax(480, avail.height() - frameH);
+    if (width() > maxW || height() > maxH)
+        resize(qMin(width(), maxW), qMin(height(), maxH));
+
+    QRect next = frameGeometry();
+    int x = next.x();
+    int y = next.y();
+    if (next.right() > avail.right())
+        x = avail.right() - next.width() + 1;
+    if (next.bottom() > avail.bottom())
+        y = avail.bottom() - next.height() + 1;
+    if (x < avail.left())
+        x = avail.left();
+    if (y < avail.top())
+        y = avail.top();
+    if (x != next.x() || y != next.y())
+        move(x, y);
+}
+
 RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNames, QWidget *parent)
     : QDialog(parent)
     , m_nodeNames(nodeFullNames)
 {
     setWindowTitle(QStringLiteral("运行界面设计"));
+    setMinimumSize(960, 600);
     resize(1400, 860);
 
     // 初始布局：从默认路径加载（若存在）
@@ -1179,6 +1366,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     // ---- 中间：画布 ----
     auto *canvasGroup = new QGroupBox(QStringLiteral("画布"), this);
     m_canvasScroll = new QScrollArea(canvasGroup);
+    m_canvasScroll->setObjectName(QStringLiteral("designerCanvasScroll"));
     m_canvas = new RuntimeDesignerCanvas(m_canvasScroll);
     // 几何编辑（拖动 / 右下角缩放 / 方向键）走「改前快照」撤销：一次手势只入栈一枚
     connect(m_canvas, &RuntimeDesignerCanvas::geometryEditStarted,
@@ -1197,7 +1385,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     auto *delBtn = new QPushButton(QStringLiteral("删除选中"), canvasGroup);
     auto *clearBtn = new QPushButton(QStringLiteral("清空本页"), canvasGroup);
     delBtn->setStyleSheet("QPushButton{background:#8a3a3a;color:white;border:none;border-radius:4px;padding:6px;}");
-    clearBtn->setStyleSheet("QPushButton{background:#5a5a6a;color:white;border:none;border-radius:4px;padding:6px;}");
+    clearBtn->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
     connect(delBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::deleteSelected);
     connect(clearBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::clearAll);
 
@@ -1283,6 +1471,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     connect(m_editInnerTabCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int) {
         m_canvas->setEditInnerTab(m_editInnerTabCombo->currentData().toInt());
+        syncInnerTabBarChecks();
     });
 
     // 画布尺寸 + 「按比例适配控件」（官方 9.3.1 画布基础配置；B1 补齐设计器入口）
@@ -1371,10 +1560,33 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     canvasLay->addLayout(canvasSizeRow);
     canvasLay->addLayout(barRow);
     canvasLay->addWidget(m_subEditBanner);
+
+    m_innerTabBar = new QWidget(canvasGroup);
+    m_innerTabBar->setObjectName(QStringLiteral("designerInnerTabBar"));
+    auto *innerTabLay = new QVBoxLayout(m_innerTabBar);
+    innerTabLay->setContentsMargins(0, 0, 0, 0);
+    innerTabLay->setSpacing(2);
+    m_innerTabButtonHost = new QWidget(m_innerTabBar);
+    m_innerTabButtonHost->setObjectName(QStringLiteral("designerInnerTabButtons"));
+    auto *innerTabBtnLay = new QHBoxLayout(m_innerTabButtonHost);
+    innerTabBtnLay->setContentsMargins(0, 0, 0, 0);
+    innerTabBtnLay->setSpacing(0);
+    m_innerTabHint = new QLabel(
+        QStringLiteral("↓ Tab 内容区：「内层Tab」设了标签的控件显示在这里"), m_innerTabBar);
+    m_innerTabHint->setObjectName(QStringLiteral("designerInnerTabHint"));
+    m_innerTabHint->setWordWrap(true);
+    m_innerTabHint->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    m_innerTabHint->setStyleSheet(QStringLiteral("QLabel{color:#8a8e9c;}"));
+    innerTabLay->addWidget(m_innerTabButtonHost);
+    innerTabLay->addWidget(m_innerTabHint);
+    m_innerTabBar->setVisible(false);
+    canvasLay->addWidget(m_innerTabBar);
+
     canvasLay->addWidget(m_canvasScroll, 1);
     canvasLay->addLayout(alignRow);
     canvasLay->addLayout(canvasToolRow);
     refreshEditInnerTabCombo();
+    refreshInnerTabBar();
     refreshCanvasConfigControls();
 
     // ---- 右侧：属性面板 ----
@@ -1396,6 +1608,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     QFormLayout *fData = makeSection(QStringLiteral("数据源"));
     QFormLayout *fLayout = makeSection(QStringLiteral("布局"));
     QFormLayout *fAppear = makeSection(QStringLiteral("外观"));
+    m_appearForm = fAppear;
 
     m_titleEdit = new QLineEdit(propGroup);
     m_titleEdit->setObjectName(QStringLiteral("designerTitleEdit"));
@@ -1408,13 +1621,16 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     m_fontSpin = new QSpinBox(propGroup);
     m_fontSpin->setRange(8, 96);
     m_columnSource = new QComboBox(propGroup);
+    m_columnSource->setObjectName(QStringLiteral("designerColumnSource"));
     m_columnSource->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_columnSource->setMinimumContentsLength(12);
     m_columnList = new QListWidget(propGroup);
+    m_columnList->setObjectName(QStringLiteral("designerColumnList"));
     m_columnList->setMaximumHeight(90);
     m_columnAddBtn = new QPushButton(QStringLiteral("＋添加列"), propGroup);
     m_columnDelBtn = new QPushButton(QStringLiteral("－删除列"), propGroup);
     m_tableMaxRows = new QSpinBox(propGroup);
+    m_tableMaxRows->setObjectName(QStringLiteral("designerTableMaxRows"));
     m_tableMaxRows->setRange(1, 10000);
     connect(m_columnAddBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::onColumnAdd);
     connect(m_columnDelBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::onColumnDel);
@@ -1456,6 +1672,12 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     fData->addRow(QStringLiteral("数据源"), m_actionConfigBtn);
     m_bindTypeCombo->setObjectName(QStringLiteral("designerBindTypeCombo"));
     m_bindKeyCombo->setObjectName(QStringLiteral("designerBindKeyCombo"));
+    m_bindTypeCombo->setMinimumWidth(180);
+    m_bindKeyCombo->setMinimumWidth(180);
+    m_bindTypeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_bindKeyCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_bindTypeCombo->setMinimumContentsLength(14);
+    m_bindKeyCombo->setMinimumContentsLength(14);
     fData->addRow(QStringLiteral("绑定方式"), m_bindTypeCombo);
     fData->addRow(QStringLiteral("绑定对象"), m_bindKeyCombo);
     // OK/NG：第二路绑定（NG）。只有该控件显示这一行。
@@ -1519,10 +1741,12 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     fAppear->addRow(QStringLiteral("时区偏移"), m_tzOffsetSpin);
     fData->addRow(QStringLiteral("新列来源"), m_columnSource);
     fData->addRow(QStringLiteral("已有列"), m_columnList);
-    auto *colBtnRow = new QHBoxLayout();
+    m_colBtnHost = new QWidget(propGroup);
+    auto *colBtnRow = new QHBoxLayout(m_colBtnHost);
+    colBtnRow->setContentsMargins(0, 0, 0, 0);
     colBtnRow->addWidget(m_columnAddBtn);
     colBtnRow->addWidget(m_columnDelBtn);
-    fData->addRow(QString(), colBtnRow);
+    fData->addRow(QString(), m_colBtnHost);
     fData->addRow(QStringLiteral("最大行数"), m_tableMaxRows);
 
     // 布局：官方有自动填充 / 尺寸 / 边距 T·B·L·R + 同步 / 九宫格对齐。
@@ -1543,12 +1767,13 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     m_innerTabCombo = new QComboBox(propGroup);
     fLayout->addRow(QStringLiteral("内层Tab"), m_innerTabCombo);
     m_innerTabLabel = qobject_cast<QLabel *>(fLayout->labelForField(m_innerTabCombo));
-    auto *layoutHint = new QLabel(
-        QStringLiteral("官方的自动填充、T/B/L/R 边距与九宫格对齐待布局模型扩展（B2）"),
+    m_layoutHint = new QLabel(
+        QStringLiteral("自动填充、边距和对齐尚未开放"),
         propGroup);
-    layoutHint->setWordWrap(true);
-    layoutHint->setStyleSheet("color:#8a8a9a;font-size:11px;");
-    fLayout->addRow(layoutHint);
+    m_layoutHint->setObjectName(QStringLiteral("designerLayoutHint"));
+    m_layoutHint->setWordWrap(true);
+    m_layoutHint->setStyleSheet("color:#8a8a9a;font-size:11px;");
+    fLayout->addRow(m_layoutHint);
 
     // 颜色：取色器 + Hex 输入
     auto *colorRow = new QHBoxLayout();
@@ -2055,6 +2280,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     }
 
     auto *propHint = new QLabel(QStringLiteral("绑定方式说明:\n· 全局变量: 实时显示全局变量值\n· 节点输出: 绑定流程中算子的输出\n· 动作: 按钮点击触发的流程操作\n· 表格列: 每轮把各列当前值提交为一行\n  格式: 变量名,变量名 或 节点:模块完整名\n· IO状态: 绑定相机IO控制节点\n  灯=执行成功, 文本=线值/错误"), propGroup);
+    propHint->setObjectName(QStringLiteral("designerBindHint"));
     propHint->setWordWrap(true);
     propHint->setStyleSheet("color:#8a8a9a;font-size:11px;");
     propOuter->addWidget(propHint);
@@ -2062,12 +2288,15 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     auto *propHost = new QWidget(propGroup);
     propHost->setLayout(propOuter);
     auto *propScroll = new QScrollArea(propGroup);
+    propScroll->setObjectName(QStringLiteral("designerPropScroll"));
     propScroll->setWidget(propHost);
     propScroll->setWidgetResizable(true);
     propScroll->setFrameShape(QFrame::NoFrame);
+    propScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *propLay = new QVBoxLayout(propGroup);
+    propLay->setContentsMargins(6, 6, 6, 8);
     propLay->addWidget(propScroll);
-    propGroup->setMaximumWidth(340);
+    propGroup->setMaximumWidth(360);
 
     // ---- 底部按钮 ----
     auto *saveBtn = new QPushButton(tr("保存布局"), this);
@@ -2075,6 +2304,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     auto *loadBtn = new QPushButton(tr("加载布局"), this);
     auto *applyBtn = new QPushButton(tr("应用并进入运行模式"), this);
     previewBtn->setToolTip(tr("按当前布局生成运行界面预览（不改动已保存的布局）"));
+    applyBtn->setObjectName(QStringLiteral("designerApplyBtn"));
     applyBtn->setStyleSheet("QPushButton{background:#3d9a5a;color:white;border:none;border-radius:4px;padding:8px 16px;font-weight:bold;}");
     connect(saveBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::saveLayout);
     connect(previewBtn, &QPushButton::clicked, this, [this]() {
@@ -2126,6 +2356,8 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     mainLay->addWidget(propGroup);
 
     auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(8, 8, 8, 8);
+    root->setSpacing(8);
     root->addLayout(mainLay, 1);
     root->addLayout(btnRow);
 
@@ -2292,11 +2524,15 @@ void RuntimeInterfaceDesigner::enableInnerTabs()
     const QString current = pg->innerTabNames.isEmpty()
                                 ? QStringLiteral("参数,结果")
                                 : pg->innerTabNames.join(QLatin1Char(','));
-    bool ok = false;
-    const QString text = QInputDialog::getText(
-        this, tr("页内 Tab"),
-        tr("标签名称（逗号分隔；清空 = 关闭内层 Tab）："), QLineEdit::Normal, current, &ok);
-    if (!ok) return;
+    QInputDialog dlg(this);
+    dlg.setWindowTitle(tr("页内 Tab"));
+    dlg.setLabelText(tr("标签名称（逗号分隔；清空 = 关闭内层 Tab）："));
+    dlg.setTextEchoMode(QLineEdit::Normal);
+    dlg.setTextValue(current);
+    dlg.setOkButtonText(tr("确定"));
+    dlg.setCancelButtonText(tr("取消"));
+    if (dlg.exec() != QDialog::Accepted) return;
+    const QString text = dlg.textValue();
 
     QStringList names;
     const QStringList raw = text.split(QLatin1Char(','), Qt::SkipEmptyParts);
@@ -2380,8 +2616,8 @@ void RuntimeInterfaceDesigner::addControlByRow(int row, const QPoint &dropPos)
     }
 
     const int n = effectivePage()->controls.size();
-const int cascade = (n % 8) * 24;
-QRect geo(40 + cascade, 40 + cascade, 300, 190);
+    Q_UNUSED(n);
+QRect geo(40, 40, 300, 190);
 if (type == RuntimeControlType::StatusLight) geo.setHeight(70);
 if (type == RuntimeControlType::Button)     { geo.setWidth(160); geo.setHeight(48); }
 if (type == RuntimeControlType::TextLabel)  { geo.setWidth(240); geo.setHeight(60); }
@@ -2400,6 +2636,35 @@ if (type == RuntimeControlType::RunStatus)        { geo.setWidth(240); geo.setHe
 if (type == RuntimeControlType::UiLog)            { geo.setWidth(440); geo.setHeight(220); }
 if (type == RuntimeControlType::TextEntryCombo)   { geo.setWidth(360); geo.setHeight(160); }
 if (type == RuntimeControlType::SubInterface)     { geo.setWidth(200); geo.setHeight(80); }
+
+// 按钮添加：放到画布上第一个不与已有画布控件重叠的位置，避免默认级联叠在一起。
+if (dropPos.isNull()) {
+    RuntimeInterfacePage *page = effectivePage();
+    const int canvasW = qMax(200, m_layout.canvas.width);
+    const int canvasH = qMax(200, m_layout.canvas.height);
+    const int gap = 8;
+    bool placed = false;
+    for (int y = 40; y + geo.height() + gap <= canvasH && !placed; y += 20) {
+        for (int x = 40; x + geo.width() + gap <= canvasW && !placed; x += 20) {
+            const QRect cand(x, y, geo.width(), geo.height());
+            bool hit = false;
+            if (page) {
+                for (const RuntimeControl &c : page->controls) {
+                    if (c.zone != RuntimeZone::Canvas)
+                        continue;
+                    if (cand.intersects(c.geometry.adjusted(-gap, -gap, gap, gap))) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) {
+                geo = cand;
+                placed = true;
+            }
+        }
+    }
+}
 
 // 拖放：按落点判定所属区域（官方 9.1 固定栏），再在该区域的坐标系里定位。
 // 画布区坐标相对画布区左上角、随窗口缩放；固定栏坐标相对本栏左上角、1:1 不缩放。
@@ -2441,6 +2706,18 @@ if (!dropPos.isNull()) {
 pushUndo();
 RuntimeControl *ctrl = effectivePage()->addControl(type, geo);
 ctrl->zone = zone;
+// 启用页内 Tab 后，新画布控件归入当前编辑页；固定栏控件仍跨 Tab 可见
+if (zone == RuntimeZone::Canvas) {
+    RuntimeInterfacePage *tabPage = effectivePage();
+    if (tabPage && !tabPage->innerTabNames.isEmpty()) {
+        const int editTab = m_canvas ? m_canvas->editInnerTab() : -1;
+        if (editTab >= 0 && editTab < tabPage->innerTabNames.size())
+            ctrl->innerTab = editTab;
+        else
+            ctrl->innerTab = qBound(0, tabPage->defaultInnerTab,
+                                    tabPage->innerTabNames.size() - 1);
+    }
+}
 if (type == RuntimeControlType::SetVariable || type == RuntimeControlType::OkNgCount
     || type == RuntimeControlType::ConditionalLight) {
     ctrl->bindType = QStringLiteral("global");
@@ -2570,6 +2847,7 @@ void RuntimeInterfaceDesigner::saveLayout()
         QStringLiteral("JSON (*.json)"));
     if (path.isEmpty()) return;
     if (m_layout.saveToFile(path)) {
+        m_dirty = false;
         QMessageBox::information(this, tr("保存布局"),
                                  QStringLiteral("已保存到 %1").arg(path));
     } else {
@@ -2593,6 +2871,7 @@ void RuntimeInterfaceDesigner::loadLayout()
         m_redoStack.clear();
         m_layout = tmp;
         m_layout.ensurePage();
+        m_dirty = false;
         m_selected = -1;
         refreshPageList();
         setCanvasPage();
@@ -2613,6 +2892,7 @@ void RuntimeInterfaceDesigner::applyAndClose()
                                             "修改未丢失。").arg(defaultLayoutPath()));
         return;
     }
+    m_dirty = false;
     accept();
 }
 
@@ -2982,6 +3262,7 @@ void RuntimeInterfaceDesigner::onGeometryEditFinished()
     while (m_undoStack.size() > 50)
         m_undoStack.removeFirst();
     m_redoStack.clear();                // 新操作截断重做分支（与 pushUndo 同口径）
+    m_dirty = true;
 }
 
 void RuntimeInterfaceDesigner::pushUndo()
@@ -2997,6 +3278,7 @@ void RuntimeInterfaceDesigner::pushUndo()
     while (m_undoStack.size() > 50)
         m_undoStack.removeFirst();
     m_redoStack.clear();                   // 新操作截断重做分支
+    m_dirty = true;
 }
 
 QList<RuntimeControl> RuntimeInterfaceDesigner::controlsForTest() const
@@ -3421,6 +3703,23 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
         m_columnAddBtn->setEnabled(false);
         m_columnDelBtn->setEnabled(false);
         m_tableMaxRows->setEnabled(false);
+        if (m_dataForm) {
+            if (m_actionConfigBtn) m_dataForm->setRowVisible(m_actionConfigBtn, false);
+            m_dataForm->setRowVisible(m_bindTypeCombo, false);
+            m_dataForm->setRowVisible(m_bindKeyCombo, false);
+            if (m_bindKey2Combo) m_dataForm->setRowVisible(m_bindKey2Combo, false);
+            if (m_paramKeyEdit) m_dataForm->setRowVisible(m_paramKeyEdit, false);
+            if (m_paramRangeHost) m_dataForm->setRowVisible(m_paramRangeHost, false);
+            if (m_comboOptionsEdit) m_dataForm->setRowVisible(m_comboOptionsEdit, false);
+            m_dataForm->setRowVisible(m_columnSource, false);
+            m_dataForm->setRowVisible(m_columnList, false);
+            if (m_colBtnHost) m_dataForm->setRowVisible(m_colBtnHost, false);
+            m_dataForm->setRowVisible(m_tableMaxRows, false);
+        }
+        if (m_appearForm) {
+            if (m_imageHost) m_appearForm->setRowVisible(m_imageHost, false);
+            if (m_tzHost) m_appearForm->setRowVisible(m_tzHost, false);
+        }
         for (QWidget *w : {static_cast<QWidget *>(m_chartGroup),
                            static_cast<QWidget *>(m_chartTitleEdit),
                            static_cast<QWidget *>(m_chartShowTitleCheck),
@@ -3515,8 +3814,13 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
     // 图片 / 世界时钟（官方 9.3）：只在该类型时显示对应行
     const bool isImage = (ctrl->type == RuntimeControlType::ImageAsset);
     const bool isClock = (ctrl->type == RuntimeControlType::WorldClock);
-    if (m_imageHost) m_imageHost->setVisible(isImage);
-    if (m_tzHost) m_tzHost->setVisible(isClock);
+    if (m_appearForm) {
+        if (m_imageHost) m_appearForm->setRowVisible(m_imageHost, isImage);
+        if (m_tzHost) m_appearForm->setRowVisible(m_tzHost, isClock);
+    } else {
+        if (m_imageHost) m_imageHost->setVisible(isImage);
+        if (m_tzHost) m_tzHost->setVisible(isClock);
+    }
     if (m_imagePathEdit) m_imagePathEdit->setText(ctrl->imagePath);
     if (m_tzOffsetSpin) m_tzOffsetSpin->setValue(ctrl->timeZoneOffsetMinutes);
     if (m_zoneCombo) {
@@ -3549,6 +3853,12 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
     m_columnAddBtn->setEnabled(isTable);
     m_columnDelBtn->setEnabled(isTable);
     m_tableMaxRows->setEnabled(isTable);
+    if (m_dataForm) {
+        m_dataForm->setRowVisible(m_columnSource, isTable);
+        m_dataForm->setRowVisible(m_columnList, isTable);
+        if (m_colBtnHost) m_dataForm->setRowVisible(m_colBtnHost, isTable);
+        m_dataForm->setRowVisible(m_tableMaxRows, isTable);
+    }
     if (isTable) {
         m_columnList->clear();
         for (const ResultColumn &col : ctrl->columns) {

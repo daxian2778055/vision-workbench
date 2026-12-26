@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <QList>
 #include <QPoint>
+#include <QShowEvent>
 #include "RuntimeInterface.h"
 
 class QListWidget;
@@ -39,6 +40,10 @@ public:
     static QString defaultLayoutPath();
     /// 撤销栈深度（回归测试 / 现场诊断用）
     int undoDepth() const { return m_undoStack.size(); }
+
+protected:
+    void showEvent(QShowEvent *event) override;
+    void closeEvent(QCloseEvent *event) override;
 
 private slots:
     void addCurrentPaletteControl();
@@ -116,6 +121,9 @@ private:
     void updateSubEditUi();
     /// 刷新「编辑内层Tab」选择器（随页/内层 Tab 变化重建候选并回选画布当前目标）
     void refreshEditInnerTabCombo();
+    /// 画布滚动区上方的页内 Tab 条：标签和提示不依赖画布横向滚动
+    void refreshInnerTabBar();
+    void syncInnerTabBarChecks();
     /// 刷新画布尺寸 / 固定栏厚度输入框（随画布配置或切页变化，不触发写回）
     void refreshCanvasConfigControls();
     /// 「应用画布尺寸」：按勾选等比缩放画布区控件后改画布尺寸并重建
@@ -150,6 +158,8 @@ private:
     /// 几何手势的「改前快照」：手势开始时拷一份，结束时与当前布局比对后再入栈
     RuntimeInterface m_geometryUndoBefore;
     bool m_geometryEditActive = false;
+    /// 有未保存修改（保存/加载/应用成功后清零；关闭时据此提示）
+    bool m_dirty = false;
     /// 属性编辑的撤销合并定时器：600ms 内的连续输入只留一个撤销点
     QTimer *m_propUndoTimer = nullptr;
 
@@ -157,6 +167,10 @@ private:
     QListWidget *m_palette = nullptr;
     RuntimeDesignerCanvas *m_canvas = nullptr;
     QScrollArea *m_canvasScroll = nullptr;
+    /// 画布上方固定页内 Tab 条（objectName=designerInnerTabBar）
+    QWidget *m_innerTabBar = nullptr;
+    QWidget *m_innerTabButtonHost = nullptr;
+    QLabel *m_innerTabHint = nullptr;
     /// 编辑内层Tab选择器（-1 = 全部画布；仅当前页启用内层 Tab 时可用）
     QComboBox *m_editInnerTabCombo = nullptr;
     // 画布尺寸 + 固定栏厚度（官方 9.1/9.3；B1「按比例适配」）
@@ -186,6 +200,8 @@ QLabel *m_geometryLabel = nullptr;   /// 布局组只读显示尺寸/位置（�
     /// 官方按钮「数据源」是一个「配置」按钮（打开动作表）；非按钮控件隐藏该行
     QPushButton *m_actionConfigBtn = nullptr;
     QFormLayout *m_dataForm = nullptr;   /// 数据源分组，用于按控件类型切行可见性
+    QFormLayout *m_appearForm = nullptr; /// 外观分组，用于按类型隐藏图片/时区行
+    QLabel *m_layoutHint = nullptr;      /// 布局说明，需完整换行可见
     // 参数设置控件（官方 9.3）：订阅节点 int/float 参数
     QLineEdit *m_paramKeyEdit = nullptr;
     QDoubleSpinBox *m_paramMinSpin = nullptr;
@@ -210,6 +226,7 @@ QLabel *m_geometryLabel = nullptr;   /// 布局组只读显示尺寸/位置（�
     QComboBox *m_columnSource = nullptr;
     QPushButton *m_columnAddBtn = nullptr;
     QPushButton *m_columnDelBtn = nullptr;
+    QWidget *m_colBtnHost = nullptr;     /// 添加列/删除列整行，非表格时隐藏
     QSpinBox *m_tableMaxRows = nullptr;
     // 线图阵列专用（官方 9.3 图表）：数据系列 + 标题/标题栏/最新执行条数/颜色
     QGroupBox *m_chartGroup = nullptr;
@@ -266,6 +283,12 @@ QLabel *m_geometryLabel = nullptr;   /// 布局组只读显示尺寸/位置（�
     int m_selected = -1;
     bool m_updatingProps = false;
     bool m_updatingPages = false;
+
+    /// 打开后把窗口收进屏幕可用区；主窗更小时也不超出主窗，避免 1366 下超宽超高。
+    void clampToAvailableScreen();
+    /// 大屏上把设计器铺到可用区，让默认 1200×760 画布尽量完整露出。
+    void fitCanvasWorkspaceToHost();
+    QRect designerAvailableRect() const;
 };
 
 /// 设计画布：网格背景 + 可拖动/缩放的控件（工作于当前页；支持 Ctrl+点击多选与批量对齐）
@@ -286,6 +309,8 @@ public:
     /// 聚焦编辑某个内层 Tab（-1 = 全部画布；越界钳制，变更后重建画布）
     void setEditInnerTab(int idx);
     int editInnerTab() const { return m_editInnerTab; }
+    /// 设计器已在滚动区外画出 Tab 条时，画布只保留占位，避免窄视口裁切标签
+    void setInnerTabChromeExternal(bool on);
 
     /// 控件存储坐标（画布区/固定栏各自的局部坐标）→ 画布绝对坐标（设计器 1:1 显示用）
     QRect toCanvasRect(const RuntimeControl &ctrl) const;
@@ -321,6 +346,7 @@ private:
     RuntimeInterfacePage *m_layout = nullptr;
     QList<QWidget *> m_frames;
     int m_editInnerTab = -1;      /// 正在编辑的内层 Tab（-1 = 显示全部控件）
+    bool m_innerTabChromeExternal = false;
     int m_selected = -1;          /// 最后选中（属性面板目标）
     QList<int> m_selectedSet;     /// 选中集合（多选）
 

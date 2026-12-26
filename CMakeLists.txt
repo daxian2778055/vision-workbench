@@ -564,6 +564,7 @@ set(HEADERS
     include/RoundResultOutput.h
     include/CommunicationRoundOutputPort.h
     include/RoundSummaryRecord.h
+    include/NodeFailureRecord.h
     include/HeartbeatManager.h
     include/GlobalTriggerManager.h
     include/GlobalTriggerDialog.h

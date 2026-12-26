@@ -1,5 +1,6 @@
 #include "ReportDialog.h"
 #include "CsvEscape.h"
+#include "VmSharedText.h"
 #include "AppDatabase.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -8,16 +9,104 @@
 #include <QGroupBox>
 #include <QDateTime>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QFileDialog>
 #include <QFile>
 #include <QTextStream>
 #include <QMessageBox>
+#include <QTimer>
+#include <QApplication>
+#include <QMap>
+
+namespace {
+
+class ReportChartWidget : public QWidget
+{
+public:
+    struct Bar {
+        QString name;
+        int total = 0;
+        int passed = 0;
+        int failed = 0;
+    };
+
+    explicit ReportChartWidget(QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("reportChart"));
+        setMinimumHeight(140);
+    }
+
+    void setBars(const QList<Bar> &bars)
+    {
+        m_bars = bars;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *event) override
+    {
+        QWidget::paintEvent(event);
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.fillRect(rect(), QColor(0x25, 0x25, 0x28));
+        painter.setPen(QColor(0x3c, 0x3c, 0x42));
+        painter.drawRect(rect().adjusted(0, 0, -1, -1));
+
+        QRectF area = rect().adjusted(40, 20, -20, -30);
+        if (area.width() <= 0 || area.height() <= 0)
+            return;
+
+        if (m_bars.isEmpty()) {
+            painter.setPen(QColor(0xc8, 0xc8, 0xd0));
+            painter.drawText(area, Qt::AlignCenter, QStringLiteral("暂无数据"));
+            return;
+        }
+
+        double maxTotal = 1.0;
+        for (const auto &s : m_bars)
+            maxTotal = qMax(maxTotal, static_cast<double>(s.total));
+
+        const double barWidth = area.width() / m_bars.size() * 0.6;
+        const double gap = area.width() / m_bars.size();
+
+        painter.setPen(QColor(0x3c, 0x3c, 0x42));
+        painter.drawLine(QPointF(area.left(), area.bottom()),
+                         QPointF(area.right(), area.bottom()));
+
+        for (int i = 0; i < m_bars.size(); ++i) {
+            const auto &s = m_bars[i];
+            const double x = area.left() + i * gap + (gap - barWidth) / 2.0;
+            const double passH = area.height() * s.passed / maxTotal;
+            const double failH = area.height() * s.failed / maxTotal;
+
+            painter.fillRect(QRectF(x, area.bottom() - passH, barWidth, passH),
+                             QColor(0x52, 0xc4, 0x1a));
+            painter.fillRect(QRectF(x, area.bottom() - passH - failH, barWidth, failH),
+                             QColor(0xe6, 0x53, 0x00));
+
+            painter.setPen(QColor(0xc8, 0xc8, 0xd0));
+            QFont f = painter.font();
+            f.setPointSizeF(8.5);
+            painter.setFont(f);
+            painter.drawText(QRectF(x, area.bottom() + 4, barWidth + 8, 18),
+                             Qt::AlignHCenter, s.name);
+            painter.setPen(QColor(0xe8, 0xe8, 0xec));
+            painter.drawText(QRectF(x, area.top() - 2, barWidth, 16),
+                             Qt::AlignHCenter, QString::number(s.total));
+        }
+    }
+
+private:
+    QList<Bar> m_bars;
+};
+
+} // namespace
 
 ReportDialog::ReportDialog(QWidget *parent)
     : QDialog(parent)
 {
     setupUI();
-    refreshStats();
 }
 
 ReportDialog::~ReportDialog()
@@ -35,6 +124,11 @@ void ReportDialog::setupUI()
     auto *titleLabel = new QLabel(QStringLiteral("<b>\u68C0\u6D4B\u7ED3\u679C\u7EDF\u8BA1\u62A5\u8868</b>"));
     titleLabel->setStyleSheet("font-size: 14px;");
     mainLayout->addWidget(titleLabel);
+
+    m_hintLabel = new QLabel(this);
+    m_hintLabel->setObjectName(QStringLiteral("reportHint"));
+    m_hintLabel->setStyleSheet(QStringLiteral("color: #c8c8d0;"));
+    mainLayout->addWidget(m_hintLabel);
 
     auto *filterGroup = new QGroupBox(QStringLiteral("\u67E5\u8BE2\u8303\u56F4"));
     auto *filterLayout = new QHBoxLayout(filterGroup);
@@ -79,15 +173,36 @@ void ReportDialog::setupUI()
     chartLabel->setStyleSheet("font-weight: bold; margin-top: 6px;");
     mainLayout->addWidget(chartLabel);
 
-    // 柱状图区域（由 paintEvent 绘制）
-    auto *chartWidget = new QWidget();
-    chartWidget->setObjectName(QStringLiteral("reportChart"));
-    chartWidget->setMinimumHeight(140);
-    chartWidget->setStyleSheet("background: white; border: 1px solid #d0d0d0;");
-    mainLayout->addWidget(chartWidget);
+    m_chart = new ReportChartWidget(this);
+    mainLayout->addWidget(m_chart);
 
     connect(m_queryBtn, &QPushButton::clicked, this, &ReportDialog::onQuery);
     connect(m_exportBtn, &QPushButton::clicked, this, &ReportDialog::onExport);
+}
+
+void ReportDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    if (!m_initialLoadDone) {
+        m_initialLoadDone = true;
+        setBusy(true);
+        QApplication::processEvents();
+        QTimer::singleShot(0, this, [this]() {
+            refreshStats();
+            setBusy(false);
+        });
+    }
+}
+
+void ReportDialog::setBusy(bool busy)
+{
+    m_busy = busy;
+    if (m_hintLabel)
+        m_hintLabel->setText(busy ? VmSharedText::reportBusyHint() : QString());
+    if (m_queryBtn)
+        m_queryBtn->setEnabled(!busy);
+    if (m_exportBtn)
+        m_exportBtn->setEnabled(!busy);
 }
 
 void ReportDialog::refreshStats()
@@ -122,67 +237,30 @@ void ReportDialog::refreshStats()
     // P10：截断时标题栏提示
     setWindowTitle(truncated ? QStringLiteral("检测报表（统计已截断至 10 万条，请缩小时间范围）")
                              : QStringLiteral("检测报表"));
-    update(); // 触发重绘图表
-}
 
-void ReportDialog::paintEvent(QPaintEvent *event)
-{
-    QDialog::paintEvent(event);
-
-    // 找到图表区域绘制柱状图
-    QWidget *chart = findChild<QWidget *>(QStringLiteral("reportChart"));
-    if (!chart) return;
-
-    QPainter painter(chart);
-    painter.setRenderHint(QPainter::Antialiasing);
-
-    QRectF area = chart->rect().adjusted(40, 20, -20, -30);
-    if (area.width() <= 0 || area.height() <= 0) return;
-
-    if (m_stats.isEmpty()) {
-        painter.setPen(Qt::gray);
-        painter.drawText(area, Qt::AlignCenter, QStringLiteral("\u6682\u65E0\u6570\u636E"));
-        return;
-    }
-
-    double maxTotal = 1.0;
+    QList<ReportChartWidget::Bar> bars;
     for (const auto &s : m_stats) {
-        maxTotal = qMax(maxTotal, static_cast<double>(s.total));
+        ReportChartWidget::Bar bar;
+        bar.name = s.flowName;
+        bar.total = s.total;
+        bar.passed = s.passed;
+        bar.failed = s.failed;
+        bars.append(bar);
     }
-
-    double barWidth = area.width() / m_stats.size() * 0.6;
-    double gap = area.width() / m_stats.size();
-
-    for (int i = 0; i < m_stats.size(); ++i) {
-        const auto &s = m_stats[i];
-        double x = area.left() + i * gap + (gap - barWidth) / 2.0;
-        double passH = area.height() * s.passed / maxTotal;
-        double failH = area.height() * s.failed / maxTotal;
-
-        // 通过段（绿）
-        painter.fillRect(QRectF(x, area.bottom() - passH, barWidth, passH),
-                         QColor(0x52, 0xc4, 0x1a));
-        // 失败段（红）
-        painter.fillRect(QRectF(x, area.bottom() - passH - failH, barWidth, failH),
-                         QColor(0xe6, 0x53, 0x00));
-
-        // 流程名
-        painter.setPen(Qt::darkGray);
-        QFont f = painter.font();
-        f.setPointSizeF(8.5);
-        painter.setFont(f);
-        painter.drawText(QRectF(x, area.bottom() + 4, barWidth + 8, 18),
-                         Qt::AlignHCenter, s.flowName);
-        // 总数标注
-        painter.setPen(Qt::black);
-        painter.drawText(QRectF(x, area.top() - 2, barWidth, 16),
-                         Qt::AlignHCenter, QString::number(s.total));
-    }
+    if (auto *chart = static_cast<ReportChartWidget *>(m_chart))
+        chart->setBars(bars);
 }
 
 void ReportDialog::onQuery()
 {
-    refreshStats();
+    if (m_busy)
+        return;
+    setBusy(true);
+    QApplication::processEvents();
+    QTimer::singleShot(0, this, [this]() {
+        refreshStats();
+        setBusy(false);
+    });
 }
 
 void ReportDialog::onExport()

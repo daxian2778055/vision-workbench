@@ -851,15 +851,15 @@ bool MvsImageSourceNode::grabImage()
                     && m_callbackFailedHandle.load(std::memory_order_acquire) != hCamera)
                     callbackMode = ensureCallbackRegistered(hCamera);
             } else {
+                // 每次取图都登记：关闭超时可能已注销 SDK 回调，但节点仍记着已注册。
+                // registerGlobalFrameSink 对同一 owner 幂等，回调缺失时会重新绑定。
                 QString globalWhy;
-                if (!m_callbackRegistered.load(std::memory_order_acquire)) {
-                    if (GlobalCameraManager::instance()->registerGlobalFrameSink(
-                            guardCameraName, m_cameraConsumerId, this, &globalWhy)) {
-                        m_callbackRegistered.store(true, std::memory_order_release);
-                    }
-                }
-                callbackMode = m_callbackRegistered.load(std::memory_order_acquire);
-                if (!callbackMode) {
+                if (GlobalCameraManager::instance()->registerGlobalFrameSink(
+                        guardCameraName, m_cameraConsumerId, this, &globalWhy)) {
+                    m_callbackRegistered.store(true, std::memory_order_release);
+                    callbackMode = true;
+                } else {
+                    m_callbackRegistered.store(false, std::memory_order_release);
                     QMutexLocker locker(&m_mutex);
                     m_lastGrabError = globalWhy.isEmpty()
                         ? QStringLiteral("全局相机 SDK 回调注册失败")
@@ -900,6 +900,13 @@ bool MvsImageSourceNode::grabImage()
                 invalidBaseline = m_ingressInvalidFrames.load(std::memory_order_relaxed);
             }
             const auto reportIngressDropsNow = [&]() {
+                // 自由运行不把丢帧当故障，但要把计数取走，避免带进下一次触发轮；
+                // 触发轮只有接了生产端口才有上报通道，没有端口时保留计数，不静默吞掉。
+                quint64 unownedDrops = 0;
+                if (!guardCameraName.isEmpty() && (!reportIngressDrops || productionSink)) {
+                    unownedDrops = GlobalCameraManager::instance()->takeUnownedFrameDrops(
+                        guardCameraName);
+                }
                 if (!reportIngressDrops || !productionSink)
                     return;
                 const auto now = m_ingressQueue.stats();
@@ -915,6 +922,7 @@ bool MvsImageSourceNode::grabImage()
                     if (now.duplicates >= ingressBaseline.duplicates)
                         dropped += now.duplicates - ingressBaseline.duplicates;
                 }
+                dropped += unownedDrops;
                 if (dropped > 0)
                     productionSink->noteDroppedFrames(productionCamera, dropped);
             };

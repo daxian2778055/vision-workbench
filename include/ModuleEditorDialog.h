@@ -112,7 +112,7 @@ private:
     void refreshResultTable();
     /// VM 4.4 工具窗四页签：把参数分组框/模板列表/结果表归位（所有算子通用；模板页仅模板算子）
     void rebuildVmTabs();
-    /// P1-10：打开时快照全部参数；取消时回滚（确定则保留）
+    /// P1-10：打开时快照配置参数；取消时回滚配置，运行结果保持本轮值
     void snapshotParams();
     void restoreParams();
     /// P1-9：结果显示页的「结果判断 / 图像显示 / 文本显示」配置区

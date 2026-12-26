@@ -325,7 +325,7 @@ QPointF FlowSnippet::suggestedInsertTopLeft(const QJsonObject &snippet, const QP
     for (const QJsonValue &v : snippet.value(kNodesKey).toArray()) {
         const QJsonObject nodeJson = v.toObject();
         const QJsonObject sizeJson = nodeJson.value(QStringLiteral("size")).toObject();
-        const double w = sizeJson.value(QStringLiteral("width")).toDouble(120.0);
+        const double w = sizeJson.value(QStringLiteral("width")).toDouble(188.0);
         const double h = sizeJson.value(QStringLiteral("height")).toDouble(80.0);
         maxX = qMax(maxX, nodeJson.value(kRelXKey).toDouble() + w);
         maxY = qMax(maxY, nodeJson.value(kRelYKey).toDouble() + h);

@@ -19,8 +19,8 @@
 #include <QJsonArray>
 #include <QDataStream>
 #include <QMutexLocker>
-#include <QSet>
 #include <QStringList>
+#include <QVector>
 #include <cmath>
 #include <limits>
 
@@ -131,7 +131,10 @@ QString validateDeviceConfig(const QString &type, const QJsonObject &config)
         static const QStringList kFinsAreas = {QStringLiteral("DM"), QStringLiteral("CIO"),
                                                QStringLiteral("WR"), QStringLiteral("HR"),
                                                QStringLiteral("AR")};
-        QSet<int> seenAddresses;   // 仅统计 enabled 条目：重复地址会让按地址查找产生歧义
+        // 仅统计 enabled 条目的 word 区间：区间重叠会让按地址首个匹配读错寄存器。
+        // FINS 不同 area 的同一地址是不同寄存器，重叠判定按 area 隔离。
+        struct RegSpan { QString area; int start = 0; int end = 0; };
+        QVector<RegSpan> enabledSpans;
         for (int i = 0; i < regs.size(); ++i) {
             if (!regs.at(i).isObject())
                 return QStringLiteral("registers 第 %1 项不是对象").arg(i);
@@ -175,10 +178,16 @@ QString validateDeviceConfig(const QString &type, const QJsonObject &config)
                                         Qt::CaseInsensitive))
                 return QStringLiteral("registers 第 %1 项 area 不在支持列表").arg(i);
             if (reg.value(QStringLiteral("enabled")).toBool(true)) {
-                if (seenAddresses.contains(address))
-                    return QStringLiteral("registers 第 %1 项 address %2 与前面启用的条目重复")
-                        .arg(i).arg(address);
-                seenAddresses.insert(address);
+                const int spanEnd = address + words - 1;
+                const QString area = fins
+                    ? reg.value(QStringLiteral("area")).toString(QStringLiteral("DM")).toUpper()
+                    : QString();
+                for (const RegSpan &span : enabledSpans) {
+                    if (span.area == area && address <= span.end && spanEnd >= span.start)
+                        return QStringLiteral("registers 第 %1 项 address %2（宽度 %3）与前面启用的寄存器区间重叠")
+                            .arg(i).arg(address).arg(words);
+                }
+                enabledSpans.append({area, address, spanEnd});
             }
         }
     }

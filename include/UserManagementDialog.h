@@ -14,6 +14,9 @@ public:
     explicit UserManagementDialog(QWidget *parent = nullptr);
     ~UserManagementDialog();
 
+protected:
+    void showEvent(QShowEvent *event) override;
+
 private slots:
     void onAddUser();
     void onRemoveUser();

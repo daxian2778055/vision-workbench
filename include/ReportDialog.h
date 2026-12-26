@@ -6,6 +6,9 @@
 #include <QPushButton>
 #include <QWidget>
 #include <QList>
+#include <QShowEvent>
+
+class QLabel;
 
 /// 检测结果统计报表与图表 — 按流程统计通过/失败数量，并绘制柱状图
 class ReportDialog : public QDialog
@@ -16,7 +19,7 @@ public:
     ~ReportDialog() override;
 
 protected:
-    void paintEvent(QPaintEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onQuery();
@@ -25,6 +28,7 @@ private slots:
 private:
     void setupUI();
     void refreshStats();
+    void setBusy(bool busy);
 
     struct FlowStat {
         QString flowName;
@@ -39,4 +43,8 @@ private:
     QDateTimeEdit *m_toDateTime = nullptr;
     QPushButton *m_queryBtn = nullptr;
     QPushButton *m_exportBtn = nullptr;
+    QLabel *m_hintLabel = nullptr;
+    QWidget *m_chart = nullptr;
+    bool m_initialLoadDone = false;
+    bool m_busy = false;
 };

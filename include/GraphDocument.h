@@ -27,7 +27,7 @@ struct GraphNode {
     int legacyNodeType = -1;
     QString name;
     QPointF position;
-    QSizeF size{120, 80};
+    QSizeF size{188, 80};
     bool enabled = true;
     QJsonObject params;           // 保留表达式原文
     QJsonArray inputBindings;     // {slot, sourceModuleId, sourcePort}
@@ -648,7 +648,7 @@ inline GraphDocument fromJson(const QJsonObject &root, QString *error = nullptr)
         n.name = obj.value(QStringLiteral("nodeName")).toString();
         n.position = QPointF(obj.value(QStringLiteral("position")).toObject().value(QStringLiteral("x")).toDouble(),
                              obj.value(QStringLiteral("position")).toObject().value(QStringLiteral("y")).toDouble());
-        n.size = QSizeF(obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toDouble(120),
+        n.size = QSizeF(obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toDouble(188),
                         obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("height")).toDouble(80));
         n.enabled = obj.value(QStringLiteral("enabled")).toBool(true);
         n.params = obj.value(QStringLiteral("params")).toObject();
@@ -714,7 +714,7 @@ inline GraphDocument fromLegacySceneJson(const QJsonObject &scene, QString *erro
         n.name = obj.value(QStringLiteral("nodeName")).toString();
         n.position = QPointF(obj.value(QStringLiteral("position")).toObject().value(QStringLiteral("x")).toDouble(),
                              obj.value(QStringLiteral("position")).toObject().value(QStringLiteral("y")).toDouble());
-        n.size = QSizeF(obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toDouble(120),
+        n.size = QSizeF(obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toDouble(188),
                         obj.value(QStringLiteral("size")).toObject().value(QStringLiteral("height")).toDouble(80));
         n.enabled = obj.value(QStringLiteral("enabled")).toBool(true);
         n.params = obj.value(QStringLiteral("params")).toObject();

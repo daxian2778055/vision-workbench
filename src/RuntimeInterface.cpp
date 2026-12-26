@@ -1125,6 +1125,11 @@ QStringList RuntimeInterface::staleBindings(const QSet<QString> &globals,
     QStringList bad;
     auto scanPage = [&](const RuntimeInterfacePage &page) {
         for (const RuntimeControl &c : page.controls) {
+            // 图像显示必须绑节点；空 bindKey 在预览里只会剩空态棋盘格，不能静默放过。
+            if (c.type == RuntimeControlType::ImageView
+                && (c.bindKey.isEmpty() || c.bindType.isEmpty())) {
+                bad << QStringLiteral("未绑定:%1").arg(c.displayTitle());
+            }
             // 多图像：每画面各自绑一个节点图像源
             if (c.type == RuntimeControlType::MultiImage) {
                 if (!nodes.isEmpty()) {

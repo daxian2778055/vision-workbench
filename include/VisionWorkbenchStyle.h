@@ -4,6 +4,7 @@
 
 class QApplication;
 class QGraphicsView;
+class QWidget;
 class QLineEdit;
 class QComboBox;
 class QDoubleSpinBox;
@@ -26,6 +27,9 @@ QString imageSourceStripStylesheet();
 QString moduleDialogStylesheet();
 
 void applyGraphicsViewWorkbenchDefaults(QGraphicsView *view);
+
+/// 把系统标题栏切到深色（Windows 10 2004+ / 11；其他平台无操作）。
+void applyDarkTitleBar(QWidget *window);
 
 /// 画布背景主色（与 FlowScene::drawBackground 一致）
 constexpr unsigned canvasBackgroundRgb = 0x1e1e21;

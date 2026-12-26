@@ -1,6 +1,7 @@
 #include <QtTest>
 #include <QGraphicsSceneDragDropEvent>
 #include <QElapsedTimer>
+#include <QDir>
 #include <QImage>
 #include <QMimeData>
 #include <QPainter>
@@ -39,9 +40,12 @@ private slots:
     void testDropPreviewSnapAndAutoConnect();
     void testDropPreviewVerticalSnap();
     void testDropPreviewClearedOnLeaveAndLocked();
+    void testDropRejectsCategoryMimeText();
+    void testParseDropMimeTextRejectsCategoryNames();
     void testConnectionDragHelperSnapsNearestPort();
     void testLargeFlowCanvasFrameBudget();
     void testEagleThumbnailRefreshImpact();
+    void dumpCanvasCardsIfRequested();
 };
 
 namespace {
@@ -218,7 +222,7 @@ void FlowCanvasTest::testDragPixmapTokens()
         NodeGraphicsItem::renderDragPixmap(QStringLiteral("延时"), NodeBase::LOGIC);
     QVERIFY(!pixmap.isNull());
     QCOMPARE(pixmap.devicePixelRatio(), 2.0);
-    QCOMPARE(pixmap.deviceIndependentSize().width(), 136.0);
+    QCOMPARE(pixmap.deviceIndependentSize().width(), 204.0);
     QCOMPARE(pixmap.deviceIndependentSize().height(), 96.0);
 
     const QImage image = pixmap.toImage();
@@ -305,23 +309,24 @@ void FlowCanvasTest::testDropPreviewSnapAndAutoConnect()
     fillDelayMime(mime);
 
     // 拖入点与已有节点右侧间隙 20px、竖直中心差 5px：应出现预览并磁吸对齐中心 Y
+    const qreal cardW = FlowCanvasStyle::kNodeWidth;
+    const qreal dropX = 100.0 + cardW + 20.0;
     QGraphicsSceneDragDropEvent enter(QEvent::GraphicsSceneDragEnter);
-    configureDragEvent(enter, &mime, QPointF(240.0, 105.0));
+    configureDragEvent(enter, &mime, QPointF(dropX, 105.0));
     scene.dragEnterEvent(&enter);
     QVERIFY(enter.isAccepted());
     QCOMPARE(scene.nodes().size(), 1);   // 预览阶段不得提前建真实节点
     QList<QGraphicsItem *> previews = dropPreviewItems(&scene);
     QCOMPARE(previews.size(), 1);
     const QRectF snapped = previews.first()->boundingRect();
-    // 卡片吸附后为 (240,100)-(360,180)
-    QVERIFY2(snapped.contains(QPointF(300.0, 140.0)),
+    QVERIFY2(snapped.contains(QPointF(dropX + cardW * 0.5, 140.0)),
              qPrintable(QStringLiteral("preview rect=(%1,%2,%3,%4)")
                             .arg(snapped.left()).arg(snapped.top())
                             .arg(snapped.width()).arg(snapped.height())));
-    // 对齐辅助线（已有左-16=84 到新右+16=376）与自动连线预览都在包围盒内
+    // 对齐辅助线从已有节点左缘外扩 22px，到新卡片右缘外扩 22px
     QVERIFY2(qAbs(snapped.left() - 78.0) < 0.01,
              qPrintable(QStringLiteral("guide left=%1").arg(snapped.left())));
-    QVERIFY2(qAbs(snapped.right() - 382.0) < 0.01,
+    QVERIFY2(qAbs(snapped.right() - (dropX + cardW + 22.0)) < 0.01,
              qPrintable(QStringLiteral("guide right=%1").arg(snapped.right())));
 
     // 移到远处：预览跟随且无连线/辅助线，仅卡片 + 透明边距
@@ -345,12 +350,12 @@ void FlowCanvasTest::testDropPreviewSnapAndAutoConnect()
 
     // 再次拖入并松手：节点落在同一吸附位置，并连到预览中的同一对端口
     QGraphicsSceneDragDropEvent reenter(QEvent::GraphicsSceneDragEnter);
-    configureDragEvent(reenter, &mime, QPointF(240.0, 108.0));
+    configureDragEvent(reenter, &mime, QPointF(dropX, 108.0));
     scene.dragEnterEvent(&reenter);
     QCOMPARE(dropPreviewItems(&scene).size(), 1);
 
     QGraphicsSceneDragDropEvent drop(QEvent::GraphicsSceneDrop);
-    configureDragEvent(drop, &mime, QPointF(240.0, 108.0));
+    configureDragEvent(drop, &mime, QPointF(dropX, 108.0));
     scene.dropEvent(&drop);
     QVERIFY(drop.isAccepted());
     QVERIFY(dropPreviewItems(&scene).isEmpty());
@@ -362,7 +367,7 @@ void FlowCanvasTest::testDropPreviewSnapAndAutoConnect()
             added = node;
     }
     QVERIFY(added);
-    QCOMPARE(added->position(), QPointF(240.0, 100.0));
+    QCOMPARE(added->position(), QPointF(dropX, 100.0));
     QCOMPARE(scene.connections().size(), 1);
     QVERIFY2(hasConnection(&scene, existing, 0, added, 0),
              "松手后应建立预览中显示的端口连线");
@@ -422,6 +427,42 @@ void FlowCanvasTest::testDropPreviewClearedOnLeaveAndLocked()
     scene.dragMoveEvent(&move);
     QVERIFY(!move.isAccepted());
     QVERIFY(dropPreviewItems(&scene).isEmpty());
+}
+
+void FlowCanvasTest::testParseDropMimeTextRejectsCategoryNames()
+{
+    NodeBase::NodeType type = NodeBase::LOGIC;
+    QString nodeName;
+    QVERIFY2(!NodeFactory::parseDropMimeText(QStringLiteral("图像处理"), type, nodeName),
+             "分类名不能解析成可投放算子");
+    QVERIFY2(!NodeFactory::parseDropMimeText(QStringLiteral("Image Processing"), type, nodeName),
+             "英文分类名不能解析成可投放算子");
+    QVERIFY2(!NodeFactory::parseDropMimeText(QStringLiteral("测量"), type, nodeName),
+             "分类名不能解析成可投放算子");
+    QVERIFY(NodeFactory::parseDropMimeText(QStringLiteral("二值化"), type, nodeName));
+    QCOMPARE(nodeName, QStringLiteral("二值化"));
+}
+
+void FlowCanvasTest::testDropRejectsCategoryMimeText()
+{
+    ExposedFlowScene scene;
+    QMimeData mime;
+    mime.setText(QStringLiteral("图像处理"));
+
+    QGraphicsSceneDragDropEvent enter(QEvent::GraphicsSceneDragEnter);
+    configureDragEvent(enter, &mime, QPointF(160.0, 160.0));
+    scene.dragEnterEvent(&enter);
+    QVERIFY2(!enter.isAccepted(), "分类名拖入必须被拒绝");
+    QCOMPARE(scene.nodes().size(), 0);
+
+    QGraphicsSceneDragDropEvent drop(QEvent::GraphicsSceneDrop);
+    configureDragEvent(drop, &mime, QPointF(160.0, 160.0));
+    scene.dropEvent(&drop);
+    QCOMPARE(scene.nodes().size(), 0);
+    for (NodeBase *node : scene.nodes()) {
+        QVERIFY2(node && node->name() != QStringLiteral("图像处理"),
+                 "画布上不能出现分类占位节点");
+    }
 }
 
 void FlowCanvasTest::testConnectionDragHelperSnapsNearestPort()
@@ -762,6 +803,44 @@ void FlowCanvasTest::testEagleThumbnailRefreshImpact()
     QVERIFY2(withThumbP95 < 33.0,
              qPrintable(QStringLiteral("夹带鹰眼刷新后主视口拖拽帧 p95 %1ms 超出 33ms 预算")
                             .arg(withThumbP95, 0, 'f', 2)));
+}
+
+void FlowCanvasTest::dumpCanvasCardsIfRequested()
+{
+    const QString dumpDir = qEnvironmentVariable("VFP_UI_DUMP_DIR");
+    if (dumpDir.isEmpty())
+        QSKIP("未请求画布卡片截图");
+
+    QVERIFY(QDir().mkpath(dumpDir));
+
+    FlowScene scene;
+    NodeBase *source = scene.createNode(NodeBase::IMAGE_ACQUISITION, QPointF(80.0, 80.0),
+                                        QStringLiteral("输出图像"));
+    NodeBase *threshold = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(280.0, 80.0),
+                                           QStringLiteral("二值化"));
+    NodeBase *ocr = scene.createNode(NodeBase::SHAPE_ANALYSIS, QPointF(480.0, 80.0),
+                                     QStringLiteral("ONNX深度学习推理"));
+    NodeBase *delay = scene.createNode(NodeBase::LOGIC, QPointF(280.0, 220.0),
+                                       QStringLiteral("延时"));
+    QVERIFY(source && threshold && ocr && delay);
+
+    if (!source->outputPorts().isEmpty() && !threshold->inputPorts().isEmpty())
+        scene.createConnection(source->outputPorts().first(), threshold->inputPorts().first(), true);
+    if (!threshold->outputPorts().isEmpty() && !delay->inputPorts().isEmpty())
+        scene.createConnection(threshold->outputPorts().first(), delay->inputPorts().first(), true);
+
+    if (NodeGraphicsItem *selected = scene.getGraphicsItemForNode(threshold))
+        selected->m_selected = true;
+
+    FlowCanvasView view(&scene);
+    view.resize(900, 520);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    view.fitToFlow();
+    QTest::qWait(50);
+
+    const QString path = dumpDir + QStringLiteral("/u2-canvas-cards.png");
+    QVERIFY2(view.grab().save(path), qPrintable(path));
 }
 
 QTEST_MAIN(FlowCanvasTest)

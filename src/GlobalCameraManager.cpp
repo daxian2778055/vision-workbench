@@ -26,8 +26,11 @@ void __stdcall globalSdkFrameCallback(unsigned char *pData,
     auto *context = static_cast<GlobalCallbackContext *>(pUser);
     if (!context || !context->manager || !pData || !pFrameInfo)
         return;
-    auto *manager = context->manager;
-    manager->enterGlobalCallback();
+    // 先把 manager/cameraName 拷成局部值：注销回调后 context 可能不再被回调线程持有，
+    // 后续不得再解引用 context。
+    GlobalCameraManager *manager = context->manager;
+    const QString cameraName = context->cameraName;
+    manager->enterGlobalCallback(cameraName);
     GlobalCameraFrame frame;
     frame.data = pData;
     frame.frameNum = pFrameInfo->nFrameNum;
@@ -38,8 +41,8 @@ void __stdcall globalSdkFrameCallback(unsigned char *pData,
     frame.width = pFrameInfo->nWidth;
     frame.height = pFrameInfo->nHeight;
     frame.frameLen = pFrameInfo->nFrameLen;
-    manager->dispatchGlobalFrame(context->cameraName, frame);
-    manager->leaveGlobalCallback();
+    manager->dispatchGlobalFrame(cameraName, frame);
+    manager->leaveGlobalCallback(cameraName);
 }
 
 }   // namespace
@@ -846,15 +849,24 @@ bool GlobalCameraManager::closeCamera(const QString &cameraName, bool force)
     if (!force && isCameraUsed(cameraName)) {
         VFP_DEBUG << "拒绝关闭全局相机（仍有消费者）:" << cameraName
                   << consumersForCamera(cameraName);
+        setLastCloseFailure(cameraName,
+                            QStringLiteral("仍被 %1 个图像源使用（%2）")
+                                .arg(consumersForCamera(cameraName).size())
+                                .arg(consumersForCamera(cameraName).join(QStringLiteral(", "))));
         return false;
     }
 
     void* hCamera = nullptr;
     {
         QMutexLocker locker(&m_mutex);
-        if (!m_cameras.contains(cameraName)) return false;
+        if (!m_cameras.contains(cameraName)) {
+            locker.unlock();
+            setLastCloseFailure(cameraName, QStringLiteral("相机不存在"));
+            return false;
+        }
         if (!m_cameraHandles.contains(cameraName) || m_cameraHandles[cameraName] == nullptr) {
             VFP_DEBUG << "相机未打开:" << cameraName;
+            m_lastCloseFailures.remove(cameraName);
             return true;
         }
         hCamera = m_cameraHandles[cameraName];
@@ -869,13 +881,13 @@ bool GlobalCameraManager::closeCamera(const QString &cameraName, bool force)
         ensureGlobalSdkCallback(hCamera, cameraName, false, nullptr);
         MV_CC_StopGrabbing(hCamera);
         for (int waited = 0;
-             m_globalCallbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 2000;
+             globalCallbacksInFlight(cameraName) > 0 && waited < 2000;
              waited += 10) {
             QThread::msleep(10);
         }
-        if (m_globalCallbacksInFlight.load(std::memory_order_acquire) > 0) {
+        if (globalCallbacksInFlight(cameraName) > 0) {
             // 半关闭比不关闭更危险：句柄留着但已停流，取图线程拿旧句柄只会空等。
-            // 恢复同步拉帧路径（回调未重绑，避免与在飞回调竞态），并报告关闭未完成。
+            // 恢复采集；若在飞回调已归零且仍有消费者，立刻重绑 SDK 回调，避免节点继续等回调。
             VFP_DEBUG << "全局相机回调未在 2000 ms 内排空，跳过拆句柄并恢复同步拉帧（句柄留给进程退出时回收）:"
                       << cameraName;
             const int restartRet = MV_CC_StartGrabbing(hCamera);
@@ -883,6 +895,10 @@ bool GlobalCameraManager::closeCamera(const QString &cameraName, bool force)
                 VFP_DEBUG << "全局相机恢复采集失败，错误码:" << restartRet << cameraName;
                 emit cameraStatusChanged(cameraName, false);
             }
+            // SDK 回调保持注销：在飞回调未归零时重绑会与回调线程竞态。
+            // 下次 grabImage 会再次 registerGlobalFrameSink，按 Stop→Register→Start 重绑。
+            setLastCloseFailure(cameraName,
+                                QStringLiteral("回调未在 2000 ms 内排空，相机保持打开"));
             return false;
         }
         {
@@ -890,7 +906,9 @@ bool GlobalCameraManager::closeCamera(const QString &cameraName, bool force)
             if (m_cameraHandles.value(cameraName) == hCamera)
                 m_cameraHandles[cameraName] = nullptr;
             m_lastLeaseOwners.remove(cameraName);
+            m_lastCloseFailures.remove(cameraName);
         }
+        clearPendingUnownedFrames(cameraName);
         MV_CC_CloseDevice(hCamera);
         MV_CC_DestroyHandle(hCamera);
         VFP_DEBUG << "相机关闭成功:" << cameraName;
@@ -898,11 +916,25 @@ bool GlobalCameraManager::closeCamera(const QString &cameraName, bool force)
         return true;
     } catch (const std::exception& e) {
         VFP_DEBUG << "关闭相机时发生异常:" << e.what();
+        setLastCloseFailure(cameraName, QStringLiteral("关闭相机时发生异常: %1").arg(QString::fromUtf8(e.what())));
         return false;
     } catch (...) {
         VFP_DEBUG << "关闭相机时发生未知异常";
+        setLastCloseFailure(cameraName, QStringLiteral("关闭相机时发生未知异常"));
         return false;
     }
+}
+
+QString GlobalCameraManager::lastCloseFailure(const QString &cameraName) const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_lastCloseFailures.value(cameraName);
+}
+
+void GlobalCameraManager::setLastCloseFailure(const QString &cameraName, const QString &reason)
+{
+    QMutexLocker locker(&m_mutex);
+    m_lastCloseFailures.insert(cameraName, reason);
 }
 
 QStringList GlobalCameraManager::getAvailableDevices() const
@@ -1130,6 +1162,8 @@ bool GlobalCameraManager::acquireCameraLease(const QString &cameraName, const QS
         if (current.isEmpty() || current == ownerId) {
             m_cameraLeases.insert(cameraName, ownerId);
             m_lastLeaseOwners.insert(cameraName, ownerId);
+            locker.unlock();
+            flushPendingUnownedFrames(cameraName, ownerId);
             return true;
         }
         if (cancelled && cancelled()) {
@@ -1168,14 +1202,28 @@ QString GlobalCameraManager::cameraLeaseOwner(const QString &cameraName) const
     return m_cameraLeases.value(cameraName);
 }
 
-void GlobalCameraManager::enterGlobalCallback()
+void GlobalCameraManager::enterGlobalCallback(const QString &cameraName)
 {
-    m_globalCallbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+    // 计数必须在同一把锁内先于任何回调体工作可见：closeCamera/register/unregister 都按
+    // 该计数等在飞回调归零，若先放行再补计数，关闭路径会读到 0 并提前拆句柄。
+    QMutexLocker frameLock(&m_globalFrameMutex);
+    m_globalCallbacksInFlightByCamera[cameraName] += 1;
 }
 
-void GlobalCameraManager::leaveGlobalCallback()
+void GlobalCameraManager::leaveGlobalCallback(const QString &cameraName)
 {
-    m_globalCallbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
+    QMutexLocker frameLock(&m_globalFrameMutex);
+    const int next = m_globalCallbacksInFlightByCamera.value(cameraName) - 1;
+    if (next <= 0)
+        m_globalCallbacksInFlightByCamera.remove(cameraName);
+    else
+        m_globalCallbacksInFlightByCamera[cameraName] = next;
+}
+
+int GlobalCameraManager::globalCallbacksInFlight(const QString &cameraName) const
+{
+    QMutexLocker frameLock(&m_globalFrameMutex);
+    return m_globalCallbacksInFlightByCamera.value(cameraName);
 }
 
 bool GlobalCameraManager::ensureGlobalSdkCallback(void *hCamera, const QString &cameraName,
@@ -1200,11 +1248,11 @@ bool GlobalCameraManager::ensureGlobalSdkCallback(void *hCamera, const QString &
         }
         const int ret = MV_CC_RegisterImageCallBackEx(hCamera, &globalSdkFrameCallback, context.get());
         if (ret != MV_OK) {
-            QMutexLocker frameLock(&m_globalFrameMutex);
-            m_globalCallbackContexts.remove(cameraName);
             if (why) *why = QStringLiteral("注册全局相机 SDK 回调失败（错误码 %1）").arg(ret);
             return false;
         }
+        QMutexLocker frameLock(&m_globalFrameMutex);
+        m_globalSdkCallbackRegistered.insert(cameraName);
         return true;
     }
     const int ret = MV_CC_RegisterImageCallBackEx(hCamera, nullptr, nullptr);
@@ -1212,8 +1260,10 @@ bool GlobalCameraManager::ensureGlobalSdkCallback(void *hCamera, const QString &
         if (why) *why = QStringLiteral("注销全局相机 SDK 回调失败（错误码 %1）").arg(ret);
         return false;
     }
+    // 只摘注册标记，不销毁 context：在飞回调可能仍持有 context 指针，
+    // context 保留到管理器析构（按相机名有界）。
     QMutexLocker frameLock(&m_globalFrameMutex);
-    m_globalCallbackContexts.remove(cameraName);
+    m_globalSdkCallbackRegistered.remove(cameraName);
     return true;
 }
 
@@ -1221,6 +1271,20 @@ bool GlobalCameraManager::hasGlobalFrameSink(const QString &cameraName) const
 {
     QMutexLocker frameLock(&m_globalFrameMutex);
     return m_globalFrameBindings.contains(cameraName);
+}
+
+bool GlobalCameraManager::hasGlobalSdkCallback(const QString &cameraName) const
+{
+    QMutexLocker frameLock(&m_globalFrameMutex);
+    return m_globalSdkCallbackRegistered.contains(cameraName);
+}
+
+quint64 GlobalCameraManager::takeUnownedFrameDrops(const QString &cameraName)
+{
+    QMutexLocker frameLock(&m_globalFrameMutex);
+    const quint64 drops = m_unownedFrameDrops.value(cameraName);
+    m_unownedFrameDrops.remove(cameraName);
+    return drops;
 }
 
 bool GlobalCameraManager::registerGlobalFrameSink(const QString &cameraName,
@@ -1246,17 +1310,17 @@ bool GlobalCameraManager::registerGlobalFrameSink(const QString &cameraName,
     {
         QMutexLocker frameLock(&m_globalFrameMutex);
         // 同一相机允许多个消费者以 ownerId 分别登记；SDK 回调只注册一次。
-        needRegister = !m_globalCallbackContexts.contains(cameraName);
+        needRegister = !m_globalSdkCallbackRegistered.contains(cameraName);
     }
     if (needRegister) {
         // SDK 要求回调在 StartGrabbing 前注册；先停流、等在飞回调归零再注册并恢复采集。
         MV_CC_StopGrabbing(hCamera);
         for (int waited = 0;
-             m_globalCallbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 1000;
+             globalCallbacksInFlight(cameraName) > 0 && waited < 1000;
              waited += 5) {
             QThread::msleep(5);
         }
-        if (m_globalCallbacksInFlight.load(std::memory_order_acquire) > 0) {
+        if (globalCallbacksInFlight(cameraName) > 0) {
             MV_CC_StartGrabbing(hCamera);
             if (why) *why = QStringLiteral("全局相机 %1 在飞回调 1000 ms 内未归零").arg(cameraName);
             return false;
@@ -1302,12 +1366,13 @@ void GlobalCameraManager::unregisterGlobalFrameSink(const QString &cameraName,
         return;
     MV_CC_StopGrabbing(hCamera);
     for (int waited = 0;
-         m_globalCallbacksInFlight.load(std::memory_order_acquire) > 0 && waited < 1000;
+         globalCallbacksInFlight(cameraName) > 0 && waited < 1000;
          waited += 5) {
         QThread::msleep(5);
     }
     ensureGlobalSdkCallback(hCamera, cameraName, false, nullptr);
     MV_CC_StartGrabbing(hCamera);
+    clearPendingUnownedFrames(cameraName);
 }
 
 void GlobalCameraManager::injectGlobalFrameBindingForTest(const QString &cameraName,
@@ -1325,9 +1390,64 @@ void GlobalCameraManager::injectGlobalFrameBindingForTest(const QString &cameraN
                 m_globalFrameBindings.erase(it);
         }
     }
-    if (!m_globalFrameBindings.contains(cameraName)) {
+    const bool noSinks = !m_globalFrameBindings.contains(cameraName);
+    frameLock.unlock();
+    if (noSinks) {
         QMutexLocker leaseLock(&m_cameraLeaseMutex);
         m_lastLeaseOwners.remove(cameraName);
+        leaseLock.unlock();
+        clearPendingUnownedFrames(cameraName);
+    }
+}
+
+void GlobalCameraManager::clearPendingUnownedFrames(const QString &cameraName)
+{
+    QMutexLocker frameLock(&m_globalFrameMutex);
+    m_pendingUnownedFrames.remove(cameraName);
+}
+
+void GlobalCameraManager::deliverOwnedGlobalFrame(const QString &cameraName,
+                                                  const QString &ownerId,
+                                                  const GlobalCameraFrame &frame)
+{
+    IGlobalCameraFrameSink *sink = nullptr;
+    {
+        QMutexLocker frameLock(&m_globalFrameMutex);
+        sink = m_globalFrameBindings.value(cameraName).value(ownerId);
+    }
+    if (sink)
+        sink->onGlobalFrame(cameraName, frame);
+}
+
+void GlobalCameraManager::flushPendingUnownedFrames(const QString &cameraName,
+                                                   const QString &ownerId)
+{
+    QVector<PendingGlobalFrame> pending;
+    IGlobalCameraFrameSink *sink = nullptr;
+    {
+        QMutexLocker frameLock(&m_globalFrameMutex);
+        pending = m_pendingUnownedFrames.take(cameraName);
+        sink = m_globalFrameBindings.value(cameraName).value(ownerId);
+    }
+    if (!sink || pending.isEmpty()) {
+        if (!pending.isEmpty()) {
+            QMutexLocker frameLock(&m_globalFrameMutex);
+            m_unownedFrameDrops[cameraName] += static_cast<quint64>(pending.size());
+        }
+        return;
+    }
+    for (const PendingGlobalFrame &owned : pending) {
+        GlobalCameraFrame frame;
+        frame.data = owned.data.isEmpty()
+            ? nullptr
+            : reinterpret_cast<const unsigned char *>(owned.data.constData());
+        frame.frameNum = owned.frameNum;
+        frame.hostTimestampMs = owned.hostTimestampMs;
+        frame.pixelType = owned.pixelType;
+        frame.width = owned.width;
+        frame.height = owned.height;
+        frame.frameLen = owned.frameLen;
+        sink->onGlobalFrame(cameraName, frame);
     }
 }
 
@@ -1341,19 +1461,54 @@ void GlobalCameraManager::dispatchGlobalFrame(const QString &cameraName,
     }
     if (sinks.isEmpty())
         return;
-    QString targetOwner = cameraLeaseOwner(cameraName);
-    if (targetOwner.isEmpty()) {
-        // 无采集租约（算法执行期间/等待下一轮）：投给最近持有租约者，绝不广播，
-        // 避免两个流程把同一工件各处理一次；单消费者时投给它，接住下一帧不丢。
-        QMutexLocker leaseLock(&m_cameraLeaseMutex);
-        targetOwner = m_lastLeaseOwners.value(cameraName);
+
+    auto resolveOwner = [&](const QHash<QString, IGlobalCameraFrameSink *> &currentSinks) {
+        QString targetOwner = cameraLeaseOwner(cameraName);
+        if (targetOwner.isEmpty() || !currentSinks.contains(targetOwner)) {
+            // 无采集租约（算法执行期间/等待下一轮）：投给最近持有租约者，绝不广播。
+            QMutexLocker leaseLock(&m_cameraLeaseMutex);
+            targetOwner = m_lastLeaseOwners.value(cameraName);
+        }
+        if (!targetOwner.isEmpty() && !currentSinks.contains(targetOwner))
+            targetOwner.clear();
+        if (targetOwner.isEmpty() && currentSinks.size() == 1)
+            targetOwner = currentSinks.constBegin().key();
+        return targetOwner;
+    };
+
+    QString targetOwner = resolveOwner(sinks);
+    if (!targetOwner.isEmpty()) {
+        flushPendingUnownedFrames(cameraName, targetOwner);
+        deliverOwnedGlobalFrame(cameraName, targetOwner, frame);
+        return;
     }
-    if (targetOwner.isEmpty()) {
-        if (sinks.size() != 1)
-            return;   // 从未有过归属且多消费者：不猜归属，不广播
-        targetOwner = sinks.constBegin().key();
+
+    // 多消费者且从未有过归属：SDK 缓冲只在回调期间有效，必须立刻拷贝暂存，
+    // 待首次租约再投给持有者；绝不广播，也不静默丢弃。
+    {
+        QMutexLocker frameLock(&m_globalFrameMutex);
+        auto &queue = m_pendingUnownedFrames[cameraName];
+        constexpr int kMaxPendingUnownedFrames = 8;
+        if (queue.size() >= kMaxPendingUnownedFrames) {
+            m_unownedFrameDrops[cameraName] += 1;
+            VFP_DEBUG << "全局相机无归属暂存已满，计入丢帧:" << cameraName;
+        } else {
+            PendingGlobalFrame owned;
+            if (frame.data && frame.frameLen > 0)
+                owned.data = QByteArray(reinterpret_cast<const char *>(frame.data),
+                                        static_cast<int>(frame.frameLen));
+            owned.frameNum = frame.frameNum;
+            owned.hostTimestampMs = frame.hostTimestampMs;
+            owned.pixelType = frame.pixelType;
+            owned.width = frame.width;
+            owned.height = frame.height;
+            owned.frameLen = frame.frameLen;
+            queue.append(owned);
+        }
     }
-    auto it = sinks.constFind(targetOwner);
-    if (it != sinks.constEnd() && it.value())
-        it.value()->onGlobalFrame(cameraName, frame);
+
+    // 暂存期间若已有消费者拿到租约，立刻冲刷，避免帧停在队列里等下一帧。
+    targetOwner = cameraLeaseOwner(cameraName);
+    if (!targetOwner.isEmpty())
+        flushPendingUnownedFrames(cameraName, targetOwner);
 }

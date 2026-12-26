@@ -21,6 +21,7 @@
 #include "Connection.h"
 #include "VariablePanel.h"
 #include "VisionWorkbenchStyle.h"
+#include "NodeResultFields.h"
 
 #include <QHBoxLayout>
 #include <QVBoxLayout>
@@ -64,6 +65,27 @@ namespace {
 QString geometryStorePath()
 {
     return QCoreApplication::applicationDirPath() + QStringLiteral("/module_editor.ini");
+}
+
+/// 关闭回滚只还原配置。moduleStatus / 测量值 / 失败原因属于本轮运行结果，
+/// 取消编辑不能把成功轮打回 NG，也不能把失败轮打回打开时的 OK。
+bool isPreservedRuntimeResult(NodeBase *node, const QString &name)
+{
+    if (name == QLatin1String("moduleStatus")
+        || name == QLatin1String("elapsedMs")
+        || isNodeReasonKey(name)) {
+        return true;
+    }
+    if (name.startsWith(QLatin1String("roi")))
+        return false;
+    if (!node)
+        return false;
+    const QVector<NodeResultField> fields = node->resultDisplayFields();
+    for (const NodeResultField &field : fields) {
+        if (field.key == name)
+            return true;
+    }
+    return false;
 }
 
 /// 检测区域每个输入框右侧的「图像取点」小图标（VM 同款：十字准星）。
@@ -239,8 +261,9 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     m_hintLabel = new QLabel();
     m_hintLabel->setObjectName(QStringLiteral("paramHintLabel"));
     // VM 模块窗页签上方没有提示行；提示放到底部状态位（不占页签高度）。
-    m_hintLabel->setWordWrap(false);
-    m_hintLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_hintLabel->setWordWrap(true);
+    m_hintLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    m_hintLabel->setMinimumWidth(160);
     m_hintLabel->setStyleSheet(QStringLiteral("color:#666;"));
 
     auto *splitter = new QSplitter(Qt::Horizontal, this);
@@ -563,6 +586,8 @@ void ModuleEditorDialog::snapshotParams()
     if (!m_node)
         return;
     for (const QString &name : m_node->getAllParamNames()) {
+        if (isPreservedRuntimeResult(m_node, name))
+            continue;
         m_paramSnapshot.insert(name, m_node->getParam(name));
         m_initialParamNames.insert(name);
     }
@@ -576,6 +601,8 @@ void ModuleEditorDialog::restoreParams()
     if (m_autoRecomputeTimer)
         m_autoRecomputeTimer->stop();
     for (auto it = m_paramSnapshot.cbegin(); it != m_paramSnapshot.cend(); ++it) {
+        if (isPreservedRuntimeResult(m_node, it.key()))
+            continue;
         if (auto *hn = qobject_cast<HalconNode *>(m_node))
             hn->setParam(it.key(), it.value());   // 一次回滚，避免每个参数各自触发预览
         else
@@ -584,10 +611,12 @@ void ModuleEditorDialog::restoreParams()
     // P3 复核：编辑期经 writeParam/setParam 新增的 res* 键不在打开时快照里，
     // 不放回无效值则"取消"后节点仍保留改动。无 removeParam API，用无效 QVariant
     // 置回——结果字段消费者按 isValid() 过滤，等价于该参数未被编辑过。
+    // 运行结果键不在快照里，取消时必须留下，否则成功轮会被打成 NG。
     if (auto *hn = qobject_cast<HalconNode *>(m_node)) {
         for (const QString &name : hn->getAllParamNames()) {
-            if (!m_initialParamNames.contains(name))
-                hn->setParam(name, QVariant());
+            if (m_initialParamNames.contains(name) || isPreservedRuntimeResult(m_node, name))
+                continue;
+            hn->setParam(name, QVariant());
         }
     }
     if (QWidget *panel = m_paramHost ? m_paramHost->widget() : nullptr)
@@ -690,11 +719,23 @@ void ModuleEditorDialog::rebuildParamPanel()
     if (panel) {
         panel->setMinimumWidth(390);
         for (QLineEdit *w : panel->findChildren<QLineEdit *>())
-            w->setMinimumWidth(110);
+            w->setMinimumWidth(150);
         for (QDoubleSpinBox *w : panel->findChildren<QDoubleSpinBox *>())
             w->setMinimumWidth(100);
         for (QSpinBox *w : panel->findChildren<QSpinBox *>())
             w->setMinimumWidth(90);
+        for (QComboBox *w : panel->findChildren<QComboBox *>()) {
+            w->setMinimumWidth(176);
+            if (w->toolTip().isEmpty())
+                w->setToolTip(w->currentText());
+        }
+        for (QLabel *w : panel->findChildren<QLabel *>()) {
+            if (w->wordWrap())
+                continue;
+            w->setWordWrap(true);
+            if (w->toolTip().isEmpty())
+                w->setToolTip(w->text());
+        }
         // VM 的表单是"标签左、控件右且不拉满"：控件保持 sizeHint，不随页宽拉伸，
         // 行距压到 4，避免参数区看起来松散。
         for (QFormLayout *f : panel->findChildren<QFormLayout *>()) {
@@ -3016,13 +3057,24 @@ void ModuleEditorDialog::refreshResultTable()
                 if (field.key.isEmpty() || !field.group.isEmpty())
                     continue;
                 const QVariant value = m_node->getParam(field.key);
-                const bool hasValue = value.isValid() && !value.isNull();
+                const bool executed = m_node->hasExecuted();
+                // 执行失败且结果无效时，参数表里残留的默认 0 不能标成「有结果」。
+                // 判 NG 但结果仍有效（isResultNg）时继续展示本轮测量值。
+                const bool resultValid = executed
+                    && (m_node->executionSuccess() || m_node->isResultNg());
+                const bool hasValue = resultValid && value.isValid() && !value.isNull();
                 QString valueText = QStringLiteral("-");
-                QString statusText = hasValue ? QStringLiteral("有结果")
-                                              : QStringLiteral("尚未产生");
+                QString statusText = !executed ? QStringLiteral("尚未执行")
+                                              : (hasValue ? QStringLiteral("有结果")
+                                                          : QStringLiteral("尚未产生"));
                 if (field.kind == NodeResultField::Status) {
-                    const bool ok = hasValue && value.toBool();
-                    valueText = ok ? QStringLiteral("OK") : QStringLiteral("NG");
+                    if (!executed) {
+                        valueText = QStringLiteral("-");
+                    } else {
+                        const bool ok = resultValid && value.isValid() && value.toBool();
+                        valueText = ok ? QStringLiteral("OK") : QStringLiteral("NG");
+                        statusText = QStringLiteral("有结果");
+                    }
                 } else if (hasValue) {
                     if (value.typeId() == QMetaType::Bool) {
                         valueText = value.toBool() ? QStringLiteral("true")
@@ -3045,6 +3097,16 @@ void ModuleEditorDialog::refreshResultTable()
                 m_resultTable->setItem(row, 2, new QTableWidgetItem(field.unit));
                 m_resultTable->setItem(row, 3, new QTableWidgetItem(statusText));
                 ++row;
+            }
+            if (m_node->hasExecuted() && !m_node->executionSuccess()) {
+                const QString lastError = m_node->getParam(QStringLiteral("lastError")).toString().trimmed();
+                if (!lastError.isEmpty()) {
+                    m_resultTable->insertRow(row);
+                    m_resultTable->setItem(row, 0, new QTableWidgetItem(QStringLiteral("失败原因")));
+                    m_resultTable->setItem(row, 1, new QTableWidgetItem(lastError));
+                    m_resultTable->setItem(row, 2, new QTableWidgetItem(QString()));
+                    m_resultTable->setItem(row, 3, new QTableWidgetItem(QStringLiteral("NG")));
+                }
             }
             return;
         }
@@ -3077,6 +3139,16 @@ void ModuleEditorDialog::refreshResultTable()
             m_resultTable->setItem(row, 2, new QTableWidgetItem(type));
             m_resultTable->setItem(row, 3, new QTableWidgetItem(status));
             ++row;
+        }
+        if (m_node && m_node->hasExecuted() && !m_node->executionSuccess()) {
+            const QString lastError = m_node->getParam(QStringLiteral("lastError")).toString().trimmed();
+            if (!lastError.isEmpty()) {
+                m_resultTable->insertRow(row);
+                m_resultTable->setItem(row, 0, new QTableWidgetItem(QStringLiteral("失败原因")));
+                m_resultTable->setItem(row, 1, new QTableWidgetItem(lastError));
+                m_resultTable->setItem(row, 2, new QTableWidgetItem(QString()));
+                m_resultTable->setItem(row, 3, new QTableWidgetItem(QStringLiteral("NG")));
+            }
         }
         return;
     }

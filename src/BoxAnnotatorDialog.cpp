@@ -4,6 +4,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QFileDialog>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImageReader>
 #include <QLabel>
@@ -12,16 +13,27 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QScreen>
 #include <QSplitter>
+#include <QTimer>
 #include <QVBoxLayout>
 
 // ---------------- Canvas ----------------
 
 BoxAnnotationCanvas::BoxAnnotationCanvas(QWidget *parent) : QWidget(parent)
 {
+    setObjectName(QStringLiteral("boxAnnotationCanvas"));
     setMinimumSize(480, 360);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
+    m_emptyHint = QStringLiteral("请先选择数据集目录，或确认目录中有图片");
+}
+
+void BoxAnnotationCanvas::setEmptyHint(const QString &hint)
+{
+    m_emptyHint = hint;
+    if (m_image.isNull())
+        update();
 }
 
 void BoxAnnotationCanvas::setImage(const QImage &img)
@@ -62,8 +74,13 @@ void BoxAnnotationCanvas::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.fillRect(rect(), QColor(30, 30, 30));
-    if (m_image.isNull())
+    if (m_image.isNull()) {
+        p.setPen(QColor(180, 180, 180));
+        p.drawText(rect().adjusted(16, 16, -16, -16),
+                   Qt::AlignCenter | Qt::TextWordWrap,
+                   m_emptyHint);
         return;
+    }
     const QRectF d = displayRect();
     p.drawImage(d, m_image);
 
@@ -148,6 +165,7 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(QWidget *parent) : BoxAnnotatorDialog(QSt
 
 BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QDialog(parent)
 {
+    setObjectName(QStringLiteral("boxAnnotatorDialog"));
     setWindowTitle(QStringLiteral("检测框标注"));
     resize(1180, 720);
 
@@ -263,12 +281,82 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QD
     split->setStretchFactor(2, 0);
     root->addWidget(split, 1);
 
-    m_status = new QLabel(QStringLiteral("拖拽画框；Shift+拖动可画到图外（自动裁剪）；切换图片自动保存"));
+    m_status = new QLabel(QStringLiteral("先选择数据集目录"));
+    m_status->setObjectName(QStringLiteral("boxAnnotatorStatus"));
     root->addWidget(m_status);
 
     if (!dir.isEmpty()) {
         m_dir = dir;
+        QDir().mkpath(m_dir);
+        m_dirLabel->setText(m_dir);
         reloadImages();
+    } else {
+        updateEmptyState();
+    }
+}
+
+void BoxAnnotatorDialog::showEvent(QShowEvent *e)
+{
+    QDialog::showEvent(e);
+    clampToHostOrScreen();
+    QTimer::singleShot(0, this, [this]() { clampToHostOrScreen(); });
+}
+
+void BoxAnnotatorDialog::clampToHostOrScreen()
+{
+    QRect avail;
+    if (QWidget *host = parentWidget(); host && host->isVisible()) {
+        avail = host->frameGeometry();
+    } else {
+        QScreen *scr = screen();
+        if (!scr)
+            scr = QGuiApplication::primaryScreen();
+        if (!scr)
+            return;
+        avail = scr->availableGeometry();
+    }
+    QRect frame = frameGeometry();
+    int newW = width();
+    int newH = height();
+    if (frame.width() > avail.width())
+        newW = qMax(640, width() - (frame.width() - avail.width()));
+    if (frame.height() > avail.height())
+        newH = qMax(480, height() - (frame.height() - avail.height()));
+    if (newW != width() || newH != height())
+        resize(newW, newH);
+    frame = frameGeometry();
+    int x = frame.x();
+    int y = frame.y();
+    if (frame.right() > avail.right())
+        x = avail.right() - frame.width() + 1;
+    if (frame.bottom() > avail.bottom())
+        y = avail.bottom() - frame.height() + 1;
+    if (x < avail.left())
+        x = avail.left();
+    if (y < avail.top())
+        y = avail.top();
+    if (x != frame.x() || y != frame.y())
+        move(pos() + QPoint(x - frame.x(), y - frame.y()));
+}
+
+void BoxAnnotatorDialog::updateEmptyState()
+{
+    if (!m_canvas)
+        return;
+    if (m_dir.isEmpty()) {
+        m_canvas->setEmptyHint(QStringLiteral("请先选择数据集目录，或确认目录中有图片"));
+        if (m_status)
+            m_status->setText(QStringLiteral("先选择数据集目录"));
+        return;
+    }
+    if (m_images.isEmpty()) {
+        m_canvas->setEmptyHint(QStringLiteral("当前目录没有图片。请放入 png/jpg，或点「选择数据集目录…」"));
+        if (m_status) {
+            if (m_classNames.isEmpty())
+                m_status->setText(QStringLiteral("目录下没有图片，也没有 classes.txt"));
+            else
+                m_status->setText(QStringLiteral("目录下没有图片"));
+        }
     }
 }
 
@@ -318,6 +406,11 @@ void BoxAnnotatorDialog::reloadImages()
     m_loading = false;
     if (!m_images.isEmpty())
         m_imageList->setCurrentRow(0);
+    else {
+        m_canvas->setImage(QImage());
+        m_canvas->setBoxes({}, m_classNames);
+        updateEmptyState();
+    }
 }
 
 void BoxAnnotatorDialog::closeEvent(QCloseEvent *e)

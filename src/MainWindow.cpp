@@ -47,6 +47,8 @@
 #include "ExecutionControlPolicy.h"   // 切片 B 首抽：四控制槽的判定核（判据见头件）
 #include <QDialog>
 #include <QFormLayout>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QLineEdit>
 #include <QCheckBox>
 #include <QInputDialog>
@@ -142,6 +144,7 @@
 #include <QUrl>
 #include <QSysInfo>
 #include <QTabWidget>
+#include <QResizeEvent>
 #include <QGroupBox>
 #include <QGridLayout>
 #include <QPointer>
@@ -688,6 +691,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
         
         VFP_DEBUG << "Calling setupUi";
         ui->setupUi(this);
+        setMinimumSize(1024, 640);
     // 2026-10-30 r19 P1-3：UI 日志无上限，长跑内存与重绘持续增长
     ui->logTextEdit->setMaximumBlockCount(2000);
 
@@ -776,6 +780,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
             m_imageAreaTabs->addTab(m_moduleResultPanel, tr("模块结果"));
 
             dockLayout->addWidget(m_imageAreaTabs, 1);
+            embedImageParamTabs();
         }
 
         // 初始化图像视图
@@ -795,7 +800,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                 placeholder->deleteLater();
             }
             m_imageView->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-            m_imageView->setMinimumSize(320, 240);
+            m_imageView->setMinimumSize(240, 160);
             layout->addWidget(m_imageView, 1);
 
             // 画布 ROI 绘制完成 → 写回测量节点参数
@@ -867,6 +872,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                 m_imageSourceCombo = new QComboBox(imgBar);
                 m_imageSourceCombo->setObjectName(QStringLiteral("imgSourceCombo"));
                 m_imageSourceCombo->setMinimumWidth(180);
+                m_imageSourceCombo->setPlaceholderText(tr("未选择算子"));
                 m_imageSourceCombo->setEnabled(false);
                 imgBarLay->addWidget(sourceLabel);
                 imgBarLay->addWidget(m_imageSourceCombo);
@@ -1684,6 +1690,14 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                     this, [this](int idx) {
                 auto mode = static_cast<FlowMode>(
                     m_flowModeCombo->itemData(idx).toInt());
+
+                // 先停再改模式：连续轮末若已看到新模式，会走软触发收口，可能只发
+                // sessionEnded、不发 executionStopped，状态栏就会一直停在“运行中”。
+                if (m_executor->getState() == ExecutionState::Running) {
+                    m_executor->stopExecution();
+                    m_executor->wait(500);
+                }
+
                 m_executor->setFlowMode(mode);
 
                 // 保存到当前流程并更新标签页标题
@@ -1697,12 +1711,6 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                                             ? m_executor->flowName()
                                             : QStringLiteral("流程 %1").arg(tabIdx + 1);
                     ui->flowTabs->setTabText(tabIdx, base + suffix);
-                }
-
-                // 停止当前运行中的流程
-                if (m_executor->getState() == ExecutionState::Running) {
-                    m_executor->stopExecution();
-                    m_executor->wait(500);
                 }
 
                 // 运行控制与模式选择解耦（对齐 VisionMaster）：切模式只决定"怎么跑"，不再自动开跑，
@@ -2729,7 +2737,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
     if (ui->toolDock) ui->toolDock->show();
     if (ui->imageDock) ui->imageDock->show();
-    if (ui->paramDock) ui->paramDock->show();
+    if (ui->paramDock) ui->paramDock->hide();
     if (ui->logDock) ui->logDock->show();
     if (ui->imageDock) ui->imageDock->raise();
     if (ui->flowDock) ui->flowDock->hide();
@@ -3349,9 +3357,11 @@ void MainWindow::addNode(const QString &nodeType)
 
         NodeBase *node = nullptr;
 
-        // 双击建节点按已有节点数阶梯偏移，避免连续双击多个算子全叠在 (100,100)（P2）
+        // 双击建节点按卡片尺寸错开，避免 188 px 卡片互相压住标题和端口。
         const int stagger = currentFlowScene() ? currentFlowScene()->nodes().size() : 0;
-        const QPointF pos(100 + (stagger % 8) * 28, 100 + (stagger % 8) * 24);
+        const qreal dx = FlowCanvasStyle::kNodeWidth + 28.0;
+        const qreal dy = FlowCanvasStyle::kNodeHeight + 24.0;
+        const QPointF pos(80 + (stagger % 4) * dx, 80 + (stagger / 4) * dy);
         NodeBase::NodeType nt = NodeBase::IMAGE_ACQUISITION;
         QString createName;
         if (NodeFactory::resolvePaletteToolId(nodeType, nt, createName)) {
@@ -3359,7 +3369,10 @@ void MainWindow::addNode(const QString &nodeType)
         }
 
         if (node) {
-            // 节点已创建，可以在这里添加额外的初始化代码
+            scene->clearSelection();
+            if (NodeGraphicsItem *item = scene->getGraphicsItemForNode(node))
+                item->setSelected(true);
+            onNodeSelected(node);
             VFP_DEBUG << "Node created:" << node->name();
         }
     } catch (const std::exception &e) {
@@ -3452,6 +3465,10 @@ void MainWindow::onNodeSelected(NodeBase *node)
                     m_auxPanels ? m_auxPanels->resultTablePanel() : nullptr)
                 history->setHistoryOnlySelection(false);
         }
+        if (m_auxPanels) {
+            if (auto *ov = m_auxPanels->outputDataViewer())
+                ov->setNode(node);
+        }
         // P2-4：画布右下角角标显示选中模块的最近耗时
         updateCanvasSelectionElapsed(node);
         // P2-5：若勾选了「叠加上游」，切换模块后重新叠加
@@ -3461,6 +3478,37 @@ void MainWindow::onNodeSelected(NodeBase *node)
         VFP_DEBUG << "Exception in onNodeSelected:" << e.what();
     }
 }
+
+namespace {
+
+QString summarizeParamValue(const ParamSpec &spec, const QString &raw)
+{
+    const QString text = raw.trimmed();
+    const bool multiline = spec.type == ParamType::MultiLine || text.contains(QLatin1Char('\n'));
+    if (!multiline && text.size() <= 48)
+        return raw;
+
+    QString first = text;
+    const int nl = first.indexOf(QLatin1Char('\n'));
+    if (nl >= 0)
+        first = first.left(nl).trimmed();
+    if (first.size() > 48)
+        first = first.left(48) + QStringLiteral("…");
+    if (multiline) {
+        const int lines = text.isEmpty() ? 0 : text.count(QLatin1Char('\n')) + 1;
+        return QStringLiteral("%1（共 %2 行）").arg(first, QString::number(lines));
+    }
+    return first;
+}
+
+void addSummaryRow(QVBoxLayout *box, const QString &label, const QString &value)
+{
+    auto *row = new QLabel(QStringLiteral("%1：%2").arg(label, value));
+    row->setWordWrap(true);
+    box->addWidget(row);
+}
+
+} // namespace
 
 void MainWindow::showNodeParameters(NodeBase *node)
 {
@@ -3501,24 +3549,38 @@ void MainWindow::showNodeParameters(NodeBase *node)
         : (node->executionSuccess() ? QStringLiteral("上次执行：成功")
                                     : QStringLiteral("上次执行：失败"));
     box->addWidget(new QLabel(status));
+    if (node->hasExecuted() && !node->executionSuccess()) {
+        const QString lastError = node->getParam(QStringLiteral("lastError")).toString().trimmed();
+        if (!lastError.isEmpty()) {
+            auto *errLabel = new QLabel(QStringLiteral("失败原因：%1").arg(lastError));
+            errLabel->setWordWrap(true);
+            errLabel->setStyleSheet(QStringLiteral("color:#e07070;"));
+            box->addWidget(errLabel);
+        }
+    }
 
     // 运行中改参数是允许的（设计如此），但不提示会让现场以为"改了没生效"——
-    // 参数写入线程安全、下一轮生效，这句话必须写在参数旁边而不是只写在文档里。
+    // 参数写入线程安全、下一轮生效。空闲时不写这句，避免把未运行状态说成下一轮。
     // 例外：MVS 相机的曝光/增益/像素格式要写硬件（2026-10-25 复核 P3-9）——必须点
     // "应用参数到相机"才下发，且运行中像素格式会被跳过；对它们说"下一轮生效"是假话。
     const bool isMvsCamera = qobject_cast<MvsImageSourceNode *>(node) != nullptr;
-    const QString hintText = isMvsCamera
-        ? (m_currentLanguage == Language::Chinese
-               ? QStringLiteral("提示：相机参数需点「应用参数到相机」才写入；运行中像素格式会被跳过")
-               : QStringLiteral("Note: camera parameters are written only by \"Apply to camera\"; "
-                                "pixel format is skipped while running"))
-        : (m_currentLanguage == Language::Chinese
-               ? QStringLiteral("提示：运行中修改参数将于下一轮生效")
-               : QStringLiteral("Note: parameter changes take effect next cycle"));
-    auto *hint = new QLabel(hintText);
-    hint->setWordWrap(true);
-    hint->setStyleSheet(QStringLiteral("color:#9a9aa6;"));
-    box->addWidget(hint);
+    QString hintText;
+    if (isMvsCamera) {
+        hintText = m_currentLanguage == Language::Chinese
+            ? QStringLiteral("提示：相机参数需点「应用参数到相机」才写入；运行中像素格式会被跳过")
+            : QStringLiteral("Note: camera parameters are written only by \"Apply to camera\"; "
+                             "pixel format is skipped while running");
+    } else if (anyFlowRunning()) {
+        hintText = m_currentLanguage == Language::Chinese
+            ? QStringLiteral("提示：运行中修改参数将于下一轮生效")
+            : QStringLiteral("Note: parameter changes take effect next cycle");
+    }
+    if (!hintText.isEmpty()) {
+        auto *hint = new QLabel(hintText);
+        hint->setWordWrap(true);
+        hint->setStyleSheet(QStringLiteral("color:#9a9aa6;"));
+        box->addWidget(hint);
+    }
 
     if (auto *hn = qobject_cast<HalconNode *>(node)) {
         if (hn->geometryRoiType() != RoiType::None)
@@ -3546,14 +3608,52 @@ void MainWindow::showNodeParameters(NodeBase *node)
             box->addWidget(roiTarget);
         }
 
-        int shown = 0;
-        for (const ParamSpec &spec : hn->paramSpecs()) {
-            if (shown >= 6)
-                break;
-            const QString label = spec.label.isEmpty() ? spec.name : spec.label;
-            box->addWidget(new QLabel(QStringLiteral("%1：%2")
-                                          .arg(label, paramDisplayText(hn->getParam(spec.name)))));
-            ++shown;
+        if (auto *mvs = qobject_cast<MvsImageSourceNode *>(hn)) {
+            const bool localFile = mvs->getParam(QStringLiteral("sourceType")).toInt()
+                == MvsImageSourceNode::LOCAL_FILE;
+            addSummaryRow(box, QStringLiteral("图像源"),
+                          localFile ? QStringLiteral("本地文件") : QStringLiteral("相机"));
+            if (localFile) {
+                const QString path = mvs->getParam(QStringLiteral("filePath")).toString();
+                addSummaryRow(box, QStringLiteral("文件路径"),
+                              path.isEmpty() ? QStringLiteral("（未设置）")
+                                             : summarizeParamValue(ParamSpec{}, path));
+            } else {
+                const QString camera = mvs->getParam(QStringLiteral("globalCameraName")).toString().trimmed();
+                addSummaryRow(box, QStringLiteral("全局相机"),
+                              camera.isEmpty() ? QStringLiteral("未绑定") : camera);
+                addSummaryRow(box, QStringLiteral("曝光"),
+                              QStringLiteral("%1 μs")
+                                  .arg(mvs->getParam(QStringLiteral("exposureTime")).toDouble(), 0, 'f', 0));
+                addSummaryRow(box, QStringLiteral("增益"),
+                              QString::number(mvs->getParam(QStringLiteral("gain")).toDouble(), 'f', 2));
+                addSummaryRow(box, QStringLiteral("帧率"),
+                              QStringLiteral("%1 fps")
+                                  .arg(mvs->getParam(QStringLiteral("frameRate")).toDouble(), 0, 'f', 2));
+                const QString pixelFormat = mvs->getParam(QStringLiteral("pixelFormat")).toString();
+                addSummaryRow(box, QStringLiteral("像素格式"),
+                              pixelFormat.isEmpty() ? QStringLiteral("（未设置）") : pixelFormat);
+            }
+        } else {
+            int shown = 0;
+            for (const ParamSpec &spec : hn->paramSpecs()) {
+                if (shown >= 6)
+                    break;
+                const QString label = spec.label.isEmpty() ? spec.name : spec.label;
+                QString current = paramDisplayText(hn->getParam(spec.name));
+                if (spec.type == ParamType::Enum && !spec.enumValues.isEmpty()) {
+                    current = HelpViewer::enumValueText(
+                        spec.enumValues, enumDisplayIndexForValue(spec, hn->getParam(spec.name)));
+                } else if (spec.type == ParamType::Bool) {
+                    current = hn->getParam(spec.name).toBool() ? QStringLiteral("是")
+                                                              : QStringLiteral("否");
+                }
+                current = summarizeParamValue(spec, current);
+                if (!spec.unit.isEmpty() && !current.isEmpty())
+                    current += QLatin1Char(' ') + spec.unit;
+                addSummaryRow(box, label, current);
+                ++shown;
+            }
         }
     } else {
         box->addWidget(new QLabel(QStringLiteral("双击打开完整参数")));
@@ -3891,6 +3991,7 @@ void MainWindow::openAuxPanel(const QString &key)
     }
     if (key == QStringLiteral("variable")) {
         m_auxPanels->open(key);
+        syncVariablePanelModules(currentFlowScene());
         logMessage(QStringLiteral("变量面板已打开：双击某行即可复制引用表达式"));
         return;
     }
@@ -4060,15 +4161,60 @@ void MainWindow::executeNodeOnce(NodeBase *node)
         success = node->execute();
     }))
         return;   // 执行中重复触发被忽略（已记日志）
-    logMessage(success ? QStringLiteral("算子执行成功") : QStringLiteral("算子执行失败"));
+    if (success) {
+        logMessage(QStringLiteral("算子执行成功"));
+    } else {
+        const QString lastError = node->getParam(QStringLiteral("lastError")).toString().trimmed();
+        logMessage(lastError.isEmpty()
+                       ? QStringLiteral("算子执行失败")
+                       : QStringLiteral("算子执行失败：%1").arg(lastError));
+    }
+    refreshAfterLocalNodeExecute(node, success);
     if (!success)
         return;
 
     NodeBase *target = resolveDisplayNode(node);
     if (target && m_imageView)
         m_imageDisplay->displayNodeOutput(target);
+}
+
+void MainWindow::refreshAfterLocalNodeExecute(NodeBase *node, bool success)
+{
+    if (!node)
+        return;
+    if (FlowScene *scene = currentFlowScene()) {
+        if (NodeGraphicsItem *item = scene->getGraphicsItemForNode(node))
+            item->update();
+    }
     if (m_selectedNode == node)
         showNodeParameters(node);
+
+    QVariantMap vars;
+    if (success || node->isResultNg()) {
+        vars = node->commonResultFields(node->lastElapsedMs());
+        for (const NodeResultField &field : node->resultDisplayFields()) {
+            const QVariant v = node->getParam(field.key);
+            if (v.isValid() && !v.isNull())
+                vars.insert(field.key, v);
+        }
+    }
+    const QString lastError = node->getParam(QStringLiteral("lastError")).toString().trimmed();
+    if (!success && !lastError.isEmpty())
+        vars.insert(QStringLiteral("lastError"), lastError);
+
+    for (ResultTablePanel *rt : resultPanels()) {
+        rt->setModuleResult(node->moduleId(), node->fullName(), success, node->lastElapsedMs(), vars,
+                            node->resultDisplayFields());
+    }
+    m_lastModuleVars.insert(node->moduleId(), success ? vars : QVariantMap());
+    m_nodeElapsed.insert(node, node->lastElapsedMs());
+    if (auto *vp = m_auxPanels ? m_auxPanels->variablePanel() : nullptr)
+        vp->setModuleVars(node->moduleId(), node->fullName(), success ? vars : QVariantMap());
+    if (auto *ov = m_auxPanels ? m_auxPanels->outputDataViewer() : nullptr) {
+        if (ov->currentNode() != node)
+            ov->setNode(node);
+        ov->onNodeExecuted(node, success);
+    }
     if (QWidget *editorWidget = m_editors.lookup(node)) {
         if (auto *dlg = qobject_cast<ModuleEditorDialog *>(editorWidget)) {
             dlg->reloadFromNode();
@@ -4077,10 +4223,25 @@ void MainWindow::executeNodeOnce(NodeBase *node)
     }
 }
 
+void MainWindow::syncVariablePanelModules(FlowScene *scene)
+{
+    auto *vp = m_auxPanels ? m_auxPanels->variablePanel() : nullptr;
+    if (!vp || !scene)
+        return;
+    for (NodeBase *node : scene->nodes()) {
+        if (node)
+            vp->ensureModule(node->moduleId(), node->fullName());
+    }
+}
+
 void MainWindow::onNodeAdded(NodeBase *node)
 {
     // 节点添加时的处理
     VFP_DEBUG << "Node added:" << node->name();
+    if (node) {
+        if (auto *vp = m_auxPanels ? m_auxPanels->variablePanel() : nullptr)
+            vp->ensureModule(node->moduleId(), node->fullName());
+    }
     
     // P10 摘除 ImageReadNode：本地图区信号全部由 MVS 图像源承担。
     // imageAcquired 只调试；thumbnailUpdated 刷新本地图区（索引/清单变化后立即同步）。
@@ -5000,6 +5161,7 @@ bool MainWindow::confirmDiscardUnsavedChanges(const QString &action)
                                               : pm->lastFilePath()));
     QPushButton *saveBtn = box.addButton(tr("保存并继续"), QMessageBox::AcceptRole);
     QPushButton *discardBtn = box.addButton(tr("不保存继续"), QMessageBox::DestructiveRole);
+    discardBtn->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
     QPushButton *cancelBtn = box.addButton(tr("取消"), QMessageBox::RejectRole);
     box.setDefaultButton(saveBtn);
     box.exec();
@@ -5038,6 +5200,7 @@ bool MainWindow::confirmCloseWithUnsavedChanges()
                                               : pm->lastFilePath()));
     QPushButton *saveBtn = box.addButton(tr("保存并退出"), QMessageBox::AcceptRole);
     QPushButton *discardBtn = box.addButton(tr("不保存退出"), QMessageBox::DestructiveRole);
+    discardBtn->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
     QPushButton *cancelBtn = box.addButton(tr("取消"), QMessageBox::RejectRole);
     box.setDefaultButton(saveBtn);
     box.exec();
@@ -5642,6 +5805,7 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     if (!m_flowScenes.isEmpty()) {
         m_executor = executorForScene(m_flowScenes[0]);
         ui->flowTabs->setCurrentIndex(0);
+        syncVariablePanelModules(m_flowScenes[0]);
     }
     checkHalconNodesHint();
 
@@ -6369,6 +6533,10 @@ void MainWindow::showWelcomePage()
     // VM 4.4 口径：欢迎页是独立起步界面，出现时主编辑界面不应同时可见
     //（否则就是截图里"欢迎窗浮在流程画布上"的共存状态）。关闭欢迎页后再回到主界面。
     const bool hadMainVisible = isVisible();
+    const bool wasMaximized = isMaximized();
+    const bool toolWasVisible = ui && ui->toolDock && ui->toolDock->isVisible();
+    const bool logWasVisible = ui && ui->logDock && ui->logDock->isVisible();
+    const bool imageWasVisible = ui && ui->imageDock && ui->imageDock->isVisible();
     if (hadMainVisible)
         hide();
 
@@ -6381,9 +6549,21 @@ void MainWindow::showWelcomePage()
     const bool accepted = dialog.exec() == QDialog::Accepted;
 
     if (hadMainVisible) {
-        show();
+        if (wasMaximized)
+            showMaximized();
+        else
+            show();
         raise();
         activateWindow();
+        // hide() 主窗后 Qt 可能把停靠收掉：先跑工作台可用检查，再按打开欢迎页前的
+        // 可见性恢复（ensureWorkbenchDocksUsable 会强制显示工具箱/图像区，不能覆盖用户隐藏态）。
+        ensureWorkbenchDocksUsable();
+        if (ui->toolDock)
+            ui->toolDock->setVisible(toolWasVisible);
+        if (ui->logDock)
+            ui->logDock->setVisible(logWasVisible);
+        if (ui->imageDock)
+            ui->imageDock->setVisible(imageWasVisible);
     }
     if (!accepted)
         return;
@@ -6556,24 +6736,26 @@ void MainWindow::resetDockLayout()
     addDockWidget(Qt::LeftDockWidgetArea, ui->toolDock);
     // 流程编辑是中央控件（setupDockWidgets 里已从 dock 迁出），不要再把旧 flowDock 加回来
     addDockWidget(Qt::RightDockWidgetArea, ui->imageDock);
-    addDockWidget(Qt::RightDockWidgetArea, ui->paramDock);
-    if (ui->imageDock && ui->paramDock) {
-        // 默认形态是右侧两个可切换子页面（FR4.3），不是上下/左右并排
-        tabifyDockWidget(ui->imageDock, ui->paramDock);
-        ui->imageDock->raise();
-    }
+    if (ui->paramDock)
+        ui->paramDock->hide();
     addDockWidget(Qt::BottomDockWidgetArea, ui->logDock);
     // 结果区固定在图像区下方（与启动时的口径一致）
     if (QDockWidget *resultDock = m_auxPanels ? m_auxPanels->resultTableDock() : nullptr) {
-        removeDockWidget(resultDock);
-        addDockWidget(Qt::RightDockWidgetArea, resultDock);
+        if (dockWidgetArea(resultDock) == Qt::NoDockWidgetArea)
+            addDockWidget(Qt::RightDockWidgetArea, resultDock);
+        if (ui->imageDock) {
+            resultDock->setAllowedAreas(Qt::RightDockWidgetArea | Qt::BottomDockWidgetArea);
+            addDockWidget(Qt::BottomDockWidgetArea, resultDock);
+            splitDockWidget(ui->imageDock, resultDock, Qt::Vertical);
+            resultDock->setAllowedAreas(Qt::RightDockWidgetArea);
+        }
         resultDock->show();
     }
     // 恢复默认布局 = 四个面板都可见，菜单勾选必须同步（P1 第二笔）：
     // 只 addDockWidget/show 不会发 visibilityChanged（tabbed dock 的既有坑），显式回写。
     if (ui->toolDock) ui->toolDock->show();
     if (ui->imageDock) ui->imageDock->show();
-    if (ui->paramDock) ui->paramDock->show();
+    if (ui->paramDock) ui->paramDock->hide();
     if (ui->logDock) ui->logDock->show();
     {
         const QSignalBlocker bTool(ui->actionToggleToolDock);
@@ -6582,11 +6764,12 @@ void MainWindow::resetDockLayout()
         const QSignalBlocker bLog(ui->actionToggleLogDock);
         if (ui->actionToggleToolDock) ui->actionToggleToolDock->setChecked(true);
         if (ui->actionToggleImageDock) ui->actionToggleImageDock->setChecked(true);
-        if (ui->actionToggleParamDock) ui->actionToggleParamDock->setChecked(true);
+        if (ui->actionToggleParamDock) ui->actionToggleParamDock->setChecked(false);
         if (ui->actionToggleLogDock) ui->actionToggleLogDock->setChecked(true);
     }
     m_dockLayoutRestored = false;   // 显式恢复默认布局：下次关闭时按新布局存档
     applyDefaultDockSizes();
+    ensureWorkbenchDocksUsable();
 }
 
 void MainWindow::openSoftwareSettings()
@@ -7169,6 +7352,8 @@ void MainWindow::onExecutionStarted(quint64 sessionGeneration)
     m_execStatus->onStarted(sessionGeneration);   // 状态栏 + 计时开始 + 按钮态
     refreshAllMvsPixelFormats();
     updateEditLockForCurrentScene();
+    if (m_selectedNode)
+        showNodeParameters(m_selectedNode);
     // 流程超时：从本次运行开始计时（0 = 不限）
     if (m_flowTimeoutTimer) {
         FlowScene *scene = currentFlowScene();
@@ -7209,6 +7394,8 @@ void MainWindow::onExecutionStopped(quint64 sessionGeneration)
     m_execStatus->onStopped(sessionGeneration);   // 状态栏 + 耗时结算 + 按钮态
     refreshAllMvsPixelFormats();
     updateEditLockForCurrentScene();
+    if (m_selectedNode)
+        showNodeParameters(m_selectedNode);
     // 运行态变化要重算菜单可用性（2026-10-29 r15 P2-13）：打包会改活方案路径
     applyPermissionRestrictions();
     // P2-4：停止时也结算一次流程耗时（连续模式被手动停止时以实际耗时为准）
@@ -7233,6 +7420,8 @@ void MainWindow::onExecutionFinished(quint64 sessionGeneration)
     if (m_execStatus && !m_execStatus->acceptsSession(sessionGeneration))
         return;
     m_execStatus->onFinished(sessionGeneration);   // 每轮完成：触发计数 + 耗时 + 按钮态
+    if (m_selectedNode && !anyFlowRunning())
+        showNodeParameters(m_selectedNode);
     // J 复核：连续/硬触发模式不会重发 executionStarted，单发超时计时器若只在
     // onExecutionStarted 起一次，就变成"从开始执行起的绝对时间"而非单轮耗时。
     if (m_executor && m_executor->getState() == ExecutionState::Running)
@@ -7600,6 +7789,7 @@ void MainWindow::onCurrentTabChanged(int index)
             vp->removeModuleVars(id);
     }
     m_lastModuleVars.clear();
+    syncVariablePanelModules(m_flowScenes.value(index));
 
     FlowScene *scene = m_flowScenes[index];
     // OP-031：结果快照按流程隔离。切页只恢复目标流程自己的最近一轮；从未跑过的流程为空，
@@ -7783,6 +7973,8 @@ void MainWindow::setupToolLibrary()
 
     // 连接工具库的点击信号
     connect(ui->toolLibrary, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *item, int column) {
+        if (!item || item->childCount() > 0)
+            return;
         QString nodeType = item->data(0, Qt::UserRole).toString();
         if (!nodeType.isEmpty()) {
             addNode(nodeType);
@@ -7969,8 +8161,8 @@ void MainWindow::setupRightPanel()
     VFP_DEBUG << "setupRightPanel called (dock mode)";
 
     if (ui->imageDock) {
-        ui->imageDock->setMinimumWidth(380);
-        ui->imageDock->setMinimumHeight(280);
+        ui->imageDock->setMinimumWidth(320);
+        ui->imageDock->setMinimumHeight(160);
     }
     if (ui->paramDock) {
         ui->paramDock->setMinimumWidth(280);
@@ -7978,8 +8170,41 @@ void MainWindow::setupRightPanel()
     }
     if (m_imageView) {
         m_imageView->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        m_imageView->setMinimumSize(320, 240);
+        m_imageView->setMinimumSize(240, 160);
     }
+}
+
+int MainWindow::paramAreaTabIndex() const
+{
+    if (!m_imageParamTabs || !ui || !ui->paramDockContents)
+        return -1;
+    return m_imageParamTabs->indexOf(ui->paramDockContents);
+}
+
+void MainWindow::embedImageParamTabs()
+{
+    if (m_imageParamTabs || !ui || !ui->imageDock || !ui->paramDock || !m_imageAreaTabs)
+        return;
+    QWidget *paramContents = ui->paramDock->widget();
+    if (!paramContents)
+        paramContents = ui->paramDockContents;
+    if (!paramContents)
+        return;
+
+    // 单层页签：流程图像 / 模块结果 / 算法参数。双层页签在 1366 高度下会把结果表挤没。
+    m_imageAreaTabs->addTab(paramContents, tr("算法参数"));
+    m_imageParamTabs = m_imageAreaTabs;
+    // 保留 imageAreaTabs 检索名，同时挂 imageParamTabs 供布局守卫确认参数已嵌入。
+    m_imageAreaTabs->setObjectName(QStringLiteral("imageAreaTabs"));
+    m_imageParamTabs->setProperty("imageParamTabs", true);
+    ui->paramDock->hide();
+
+    connect(m_imageParamTabs, &QTabWidget::currentChanged, this, [this](int index) {
+        if (!ui->actionToggleParamDock)
+            return;
+        const QSignalBlocker blocker(ui->actionToggleParamDock);
+        ui->actionToggleParamDock->setChecked(index == paramAreaTabIndex());
+    });
 }
 
 void MainWindow::setupDockWidgets()
@@ -7988,6 +8213,8 @@ void MainWindow::setupDockWidgets()
 
     setDockOptions(AnimatedDocks | AllowNestedDocks | AllowTabbedDocks);
     setDockNestingEnabled(true);
+    // 右侧图像/参数页签固定在顶部：放到底部时，切到「算法参数」后页签会被结果区挡住，无法切回图像。
+    setTabPosition(Qt::RightDockWidgetArea, QTabWidget::North);
 
     // === 流程编辑放到中央：上方为品牌 Logo 栏（FR4.4），右侧图像/参数可拖分隔条调整 ===
     if (ui->flowTabs) {
@@ -8023,24 +8250,14 @@ void MainWindow::setupDockWidgets()
                                    | QDockWidget::DockWidgetMovable
                                    | QDockWidget::DockWidgetFloatable);
         ui->imageDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
-        ui->imageDock->setMinimumWidth(380);
-        ui->imageDock->setMinimumHeight(280);
+        ui->imageDock->setMinimumWidth(320);
+        ui->imageDock->setMinimumHeight(160);
         addDockWidget(Qt::RightDockWidgetArea, ui->imageDock);
     }
 
     // === 参数面板 (右侧，与图像同为「子页面」，FR4.3) ===
     if (ui->paramDock) {
-        ui->paramDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable);
-        ui->paramDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
-        ui->paramDock->setMinimumWidth(280);
-        addDockWidget(Qt::RightDockWidgetArea, ui->paramDock);
-        if (ui->imageDock) {
-            // FR4.3：右侧区域包含「图像显示」与「参数配置」两个子页面，可切换显示。
-            // 用选项卡式停靠实现：点击标签页即可切换；用户若更喜欢上下并排，
-            // 直接拖动标签页拆出即可（Qt 原生行为），两种习惯都保留。
-            tabifyDockWidget(ui->imageDock, ui->paramDock);
-            ui->imageDock->raise();   // 默认停在图像页
-        }
+        ui->paramDock->hide();
     }
 
     // === 底部结果显示区（VM 4.4：常驻右侧图像区下方，页签 历史结果 / 帮助）===
@@ -8052,7 +8269,7 @@ void MainWindow::setupDockWidgets()
         resultDock->setAllowedAreas(Qt::RightDockWidgetArea);
         if (!resultDock->titleBarWidget())
             resultDock->setTitleBarWidget(new QWidget(resultDock));
-        resultDock->setMinimumHeight(120);
+        resultDock->setMinimumHeight(88);
         resultDock->show();
     }
 
@@ -8245,11 +8462,16 @@ void MainWindow::setupDockWidgets()
         connect(ui->toolDock, &QDockWidget::visibilityChanged,
                 ui->actionToggleToolDock, &QAction::setChecked);
     }
-    if (ui->actionToggleParamDock && ui->paramDock) {
-        connect(ui->actionToggleParamDock, &QAction::toggled,
-                ui->paramDock, &QDockWidget::setVisible);
-        connect(ui->paramDock, &QDockWidget::visibilityChanged,
-                ui->actionToggleParamDock, &QAction::setChecked);
+    if (ui->actionToggleParamDock) {
+        connect(ui->actionToggleParamDock, &QAction::toggled, this, [this](bool on) {
+            if (!m_imageParamTabs)
+                return;
+            const int paramIndex = paramAreaTabIndex();
+            if (on && paramIndex >= 0)
+                m_imageParamTabs->setCurrentIndex(paramIndex);
+            else if (!on && m_imageParamTabs->currentIndex() == paramIndex)
+                m_imageParamTabs->setCurrentIndex(0);
+        });
     }
     if (ui->actionToggleLogDock && ui->logDock) {
         connect(ui->actionToggleLogDock, &QAction::toggled,
@@ -8320,9 +8542,7 @@ void MainWindow::setupDockWidgets()
     if (ui->imageDock)
         ui->imageDock->show();
     if (ui->paramDock)
-        ui->paramDock->show();
-    // 右侧是「图像显示 / 参数配置」两个子页签：默认必须停在图像显示页，
-    // 否则 show(paramDock) 会把参数页抬到前面，现场看到的就是"图像显示没了"。
+        ui->paramDock->hide();
     if (ui->imageDock)
         ui->imageDock->raise();
     // 菜单勾选态必须与上面的强制 show 对齐（2026-11-18 现场反馈）：
@@ -8337,7 +8557,7 @@ void MainWindow::setupDockWidgets()
         if (ui->actionToggleImageDock)
             ui->actionToggleImageDock->setChecked(true);
         if (ui->actionToggleParamDock)
-            ui->actionToggleParamDock->setChecked(true);   // 同为强制 show 的面板，勾选一并回写
+            ui->actionToggleParamDock->setChecked(false);
     }
     // 流程编辑已迁到中央控件：旧存档即使带 flowDock 也不让它重新露出来
     if (ui->flowDock)
@@ -8350,15 +8570,8 @@ void MainWindow::setupDockWidgets()
     if (QDockWidget *resultDock = m_auxPanels ? m_auxPanels->resultTableDock() : nullptr) {
         if (resultDock->isFloating())
             resultDock->setFloating(false);
-        removeDockWidget(resultDock);
-        // P10 现场反馈修复：结果区必须钉在"图像显示正下方"作为独立面板，
-        // 不能 addDockWidget(Right) —— 那会与 imageDock 自动 tabbed，结果页一 show
-        // 就把图像显示页压到后面，用户看到"右侧只有历史结果，没有图像显示"。
-        // P10 复核：构造期 imageDock 尚未 show，isVisible() 恒 false ⇒ 此分支是死代码，
-        // 实际永远走 Right 兜底。只要 imageDock 存在就 split，不依赖当时可见态。
-        if (ui->imageDock)
-            splitDockWidget(ui->imageDock, resultDock, Qt::Vertical);
-        else
+        // 已与图像同组页签时 split 拆不开兄弟页。先移出主窗再停到底部，然后钉回图像下方。
+        if (dockWidgetArea(resultDock) == Qt::NoDockWidgetArea)
             addDockWidget(Qt::RightDockWidgetArea, resultDock);
         resultDock->show();
     }
@@ -8367,8 +8580,118 @@ void MainWindow::setupDockWidgets()
         ui->imageDock->show();
         ui->imageDock->raise();
     }
+    ensureWorkbenchDocksUsable();
 
     VFP_DEBUG << "setupDockWidgets completed";
+}
+
+void MainWindow::clampToAvailableScreen()
+{
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const QRect avail = scr->availableGeometry();
+    const QRect frame = frameGeometry();
+    const int frameW = qMax(0, frame.width() - width());
+    const int frameH = qMax(0, frame.height() - height());
+    const int maxW = qMax(640, avail.width() - frameW);
+    const int maxH = qMax(480, avail.height() - frameH);
+    const int newW = qMin(width(), maxW);
+    const int newH = qMin(height(), maxH);
+    if (newW != width() || newH != height())
+        resize(newW, newH);
+    QRect next = frameGeometry();
+    int x = next.x();
+    int y = next.y();
+    if (next.right() > avail.right())
+        x = avail.right() - next.width() + 1;
+    if (next.bottom() > avail.bottom())
+        y = avail.bottom() - next.height() + 1;
+    if (x < avail.left())
+        x = avail.left();
+    if (y < avail.top())
+        y = avail.top();
+    if (x != next.x() || y != next.y())
+        move(x, y);
+}
+
+void MainWindow::ensureWorkbenchDocksUsable()
+{
+    if (!ui)
+        return;
+
+    if (ui->toolDock) {
+        ui->toolDock->show();
+        // 旧存档可能把工具箱拖成 0 宽或收成看不见的竖条；启动时至少恢复到可辨认宽度。
+        const int want = m_toolBrowserExpanded ? 220 : 48;
+        if (!ui->toolDock->isFloating() && ui->toolDock->width() < 40)
+            resizeDocks({ui->toolDock}, {want}, Qt::Horizontal);
+        if (m_toolBrowserExpanded && ui->toolDock->width() < 140)
+            resizeDocks({ui->toolDock}, {220}, Qt::Horizontal);
+    }
+    if (ui->imageDock)
+        ui->imageDock->show();
+    if (ui->paramDock)
+        ui->paramDock->hide();
+
+    if (QDockWidget *resultDock = m_auxPanels ? m_auxPanels->resultTableDock() : nullptr) {
+        if (ui->imageDock && !resultDock->isFloating() && !ui->imageDock->isFloating()) {
+            auto resultSharesTabs = [this, resultDock]() {
+                if (tabifiedDockWidgets(ui->imageDock).contains(resultDock)
+                    || tabifiedDockWidgets(resultDock).contains(ui->imageDock))
+                    return true;
+                return ui->paramDock
+                    && (tabifiedDockWidgets(ui->paramDock).contains(resultDock)
+                        || tabifiedDockWidgets(resultDock).contains(ui->paramDock));
+            };
+            const bool stackedBelowImage =
+                resultDock->geometry().top() >= ui->imageDock->geometry().bottom() - 12;
+            // 结果区常驻图像下方。图像若仍与参数同组，splitDockWidget 会把结果表收进该组。
+            if (resultSharesTabs() || !stackedBelowImage) {
+                removeDockWidget(resultDock);
+                resultDock->setAllowedAreas(Qt::RightDockWidgetArea | Qt::BottomDockWidgetArea);
+                addDockWidget(Qt::BottomDockWidgetArea, resultDock);
+                splitDockWidget(ui->imageDock, resultDock, Qt::Vertical);
+                resultDock->setAllowedAreas(Qt::RightDockWidgetArea);
+            }
+        }
+        resultDock->setMinimumHeight(88);
+        resultDock->show();
+    }
+
+    if (ui->paramDock)
+        ui->paramDock->hide();
+
+    // 变量 / 性能 / 输出若各自占一行，1366×768 下会把图像区挤成一条缝。
+    // 启动时把仍停靠且可见的辅助面板收成一组页签，用户仍可再拖开。
+    if (m_auxPanels) {
+        QList<QDockWidget *> aux;
+        const QList<QDockWidget *> candidates = {
+            m_auxPanels->variableDock(),
+            m_auxPanels->performanceDock(),
+            m_auxPanels->outputDataDock()
+        };
+        for (QDockWidget *dock : candidates) {
+            if (dock && dock->isVisible() && !dock->isFloating())
+                aux.append(dock);
+        }
+        for (int i = 1; i < aux.size(); ++i)
+            tabifyDockWidget(aux.first(), aux.at(i));
+        if (!aux.isEmpty())
+            aux.first()->raise();
+    }
+
+    if (ui->imageDock) {
+        ui->imageDock->setMinimumHeight(160);
+        if (!ui->imageDock->isFloating() && ui->imageDock->height() < 140)
+            resizeDocks({ui->imageDock}, {200}, Qt::Vertical);
+        ui->imageDock->show();
+        ui->imageDock->raise();
+    }
+    if (ui->paramDock)
+        ui->paramDock->hide();
 }
 
 void MainWindow::switchToDesignMode()
@@ -8409,10 +8732,15 @@ void MainWindow::switchToDesignMode()
     // 显示所有 dock widgets（图像显示是设计态主视图之一，不能漏）
     if (ui->toolDock) ui->toolDock->show();
     if (ui->imageDock) ui->imageDock->show();
-    if (ui->paramDock) ui->paramDock->show();
+    if (ui->paramDock) ui->paramDock->hide();
     if (ui->logDock) ui->logDock->show();
+    if (m_auxPanels)
+        m_auxPanels->open(QStringLiteral("resultTable"));
+    ensureWorkbenchDocksUsable();
     // 右侧子页签默认停在图像显示（与启动默认一致）
     if (ui->imageDock) ui->imageDock->raise();
+    if (m_imageParamTabs)
+        m_imageParamTabs->setCurrentIndex(0);
 
     // 解锁画布编辑
     for (FlowScene *scene : m_flowScenes) {
@@ -8443,9 +8771,10 @@ void MainWindow::switchToRuntimeMode()
         }
     }
 
-    // 若已配置自定义运行界面，则显示自定义运行界面（最大化浮窗），否则退回图像显示最大化
+    // 运行模式一律走带「返回设计模式」的运行界面浮窗。空布局也要走这条路：
+    // 旧实现 controlCount()==0 时最大化 imageDock，标题栏没有返回按钮，菜单和状态栏被盖住。
     loadRuntimeInterfaceLayout();
-    if (m_runtimeViewDock && m_runtimeView && m_runtimeView->controlCount() > 0) {
+    if (m_runtimeViewDock && m_runtimeView) {
         m_runtimeViewVisible = true;
         m_runtimeViewDock->show();
         m_runtimeViewDock->raise();
@@ -8454,7 +8783,6 @@ void MainWindow::switchToRuntimeMode()
         m_runtimeViewDock->setWindowState(m_runtimeViewDock->windowState() | Qt::WindowMaximized);
     } else {
         m_runtimeViewVisible = false;
-        // 最大化图像显示
         if (ui->imageDock) {
             if (!ui->imageDock->isFloating()) {
                 ui->imageDock->setFloating(true);
@@ -8688,7 +9016,8 @@ void MainWindow::reorganizeMenuBar()
                       : tr("已切换普通模式：资源占用过高时不告警"));
     });
     QAction *strategyAct =
-        runPolicyMenu->addAction(tr("策略模式：耗时稳定（每流程单线程串行执行）"));
+        runPolicyMenu->addAction(tr("策略模式：耗时稳定（单线程串行）"));
+    strategyAct->setToolTip(tr("策略模式：耗时稳定（每流程单线程串行执行）"));
     strategyAct->setEnabled(false);
     runPolicyMenu->addSeparator();
     m_planDrivenAction = runPolicyMenu->addAction(tr("计划内核（直线/条件分支/循环/子流程）"));
@@ -8925,12 +9254,13 @@ void MainWindow::setupSystemMenu()
 
     if (ui->menuSystem) {
         QAction *retireAct = ui->menuSystem->addAction(
-            tr("修改管理员口令（解除写操作禁止）…"));
+            tr("修改管理员口令…"));
+        retireAct->setToolTip(tr("修改管理员口令并解除写操作禁止"));
         // 该项刻意不受角色/写闸限制：它就是解除闸的唯一入口；
         // 而改密前必须填对当前出厂口令，非持有者点了也改不动任何东西。
         // 预览只读会话不提供解除写闸的入口
         retireAct->setEnabled(!m_previewOnly);
-        m_menuRouter.direct(retireAct, this, [this]() { enforceFactoryPasswordPolicy(); });
+        m_menuRouter.direct(retireAct, this, [this]() { onChangeAdminPassword(); });
     }
 
     if (ui->menuSystem) {
@@ -8945,7 +9275,8 @@ void MainWindow::setupSystemMenu()
         //   ③ 关闭状态要留痕：落 operation_logs + 启动时状态栏提示（只有勾选看不出关着）。
         ScriptSecurityPolicy &policy = ScriptSecurityPolicy::instance();
         m_confirmScriptAct = ui->menuSystem->addAction(
-            tr("脚本安全：执行前确认脚本（取消勾选则直接执行）"));
+            tr("脚本安全：执行前确认"));
+        m_confirmScriptAct->setToolTip(tr("取消勾选则脚本直接执行，不再弹出确认"));
         m_confirmScriptAct->setCheckable(true);
         // 计算后端（2026-10-27）：T-API 透明加速，现场要能关掉（驱动异常回退）并看得见。
         // 这是性能设置不是安全设置，不落审计，但切换后状态栏显示当前实际后端。
@@ -8996,7 +9327,7 @@ void MainWindow::setupSystemMenu()
         // 训练向导（2026-10-27）：数据集装配 → 训练 → 评估 → 发布，一条链走完
         connect(ui->menuSystem->addAction(tr("训练向导…")), &QAction::triggered,
                 this, [this]() {
-                    TrainingWizardDialog dlg(this);
+                    TrainingWizardDialog dlg(this, projectManager()->annotationDir());
                     // 一键发布为算子（2026-10-27）：把"插预设节点"能力注入向导；
                     // 走 addNode（有画布锁检查与状态提示），再把参数灌到刚创建的节点。
                     dlg.insertNode = [this](const QString &nodeType, const QJsonObject &params) -> bool {
@@ -9023,7 +9354,7 @@ void MainWindow::setupSystemMenu()
         // Ultralytics / YOLOX 直接能吃，不需要再导出。
         connect(ui->menuSystem->addAction(tr("检测框标注…")), &QAction::triggered,
                 this, [this]() {
-                    BoxAnnotatorDialog dlg(this);
+                    BoxAnnotatorDialog dlg(projectManager()->annotationDir(), this);
                     dlg.exec();
                 });
         // 训练（2026-10-29）：调用外部训练环境（YOLOX/Ultralytics）。
@@ -9349,6 +9680,75 @@ void MainWindow::applyPermissionRestrictions()
     applyReadonlyUI();
 }
 
+void MainWindow::onChangeAdminPassword()
+{
+    if (m_uiSmoke)
+        return;
+    if (m_previewOnly) {
+        QMessageBox::information(this, tr("提示"), tr("界面预览为只读模式，不能修改管理员口令"));
+        applyPermissionRestrictions();
+        return;
+    }
+
+    const AdminPasswordState state = FactoryPasswordGuard::refreshWritesLock();
+    if (state != AdminPasswordState::Retired) {
+        enforceFactoryPasswordPolicy();
+        return;
+    }
+
+    auto *session = SessionManager::instance();
+    if (!session->isLoggedIn() || !session->canManageUsers()) {
+        QMessageBox::warning(this, tr("修改管理员口令"),
+                             tr("只有已登录的管理员可以修改管理员口令。"));
+        logMessage(tr("修改管理员口令被拒绝：当前会话不是管理员"));
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("changeAdminPasswordDialog"));
+    dlg.setWindowTitle(tr("修改管理员口令"));
+    auto *info = new QLabel(tr("出厂默认口令已停用。请填写当前管理员口令后再设置新口令。"), &dlg);
+    info->setWordWrap(true);
+    auto *oldEdit = new QLineEdit(&dlg);
+    auto *newEdit = new QLineEdit(&dlg);
+    auto *confirmEdit = new QLineEdit(&dlg);
+    for (QLineEdit *edit : { oldEdit, newEdit, confirmEdit }) {
+        edit->setEchoMode(QLineEdit::Password);
+    }
+    auto *form = new QFormLayout();
+    form->addRow(tr("当前口令"), oldEdit);
+    form->addRow(tr("新口令（至少 6 位）"), newEdit);
+    form->addRow(tr("确认新口令"), confirmEdit);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    if (QPushButton *okBtn = buttons->button(QDialogButtonBox::Ok))
+        okBtn->setText(tr("确定"));
+    if (QPushButton *cancelBtn = buttons->button(QDialogButtonBox::Cancel))
+        cancelBtn->setText(tr("取消"));
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    auto *layout = new QVBoxLayout(&dlg);
+    layout->addWidget(info);
+    layout->addLayout(form);
+    layout->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        logMessage(tr("已取消修改管理员口令"));
+        ui->statusBar->showMessage(tr("已取消修改管理员口令"), 5000);
+        return;
+    }
+
+    QString error;
+    if (!FactoryPasswordGuard::changeAdminPassword(oldEdit->text(), newEdit->text(),
+                                                  confirmEdit->text(), &error)) {
+        QMessageBox::warning(this, tr("修改管理员口令"), error);
+        logMessage(tr("修改管理员口令失败：%1").arg(error));
+        return;
+    }
+
+    QMessageBox::information(this, tr("修改管理员口令"), tr("管理员口令已更新。"));
+    logMessage(VmSharedText::adminPasswordUpdated());
+}
+
 void MainWindow::enforceFactoryPasswordPolicy()
 {
     // UI 冒烟会话不接触用户表，也不弹改密框。
@@ -9491,8 +9891,13 @@ void MainWindow::retranslateUi()
     m_texts.add([this](const QString &s) {
         if (m_confirmScriptAct)
             m_confirmScriptAct->setText(s);
-    }, QStringLiteral("脚本安全：执行前确认脚本（取消勾选则直接执行）"),
-       QStringLiteral("Script safety: confirm scripts before running (uncheck = run directly)"));
+    }, QStringLiteral("脚本安全：执行前确认"),
+       QStringLiteral("Script safety: confirm before running"));
+    m_texts.add([this](const QString &s) {
+        if (m_confirmScriptAct)
+            m_confirmScriptAct->setToolTip(s);
+    }, QStringLiteral("取消勾选则脚本直接执行，不再弹出确认"),
+       QStringLiteral("Uncheck to run scripts immediately without confirmation"));
 
     m_texts.add([this](const QString &s) { ui->actionNew->setText(s); },
                 QStringLiteral("新建方案"), QStringLiteral("New Scheme"));
@@ -9578,7 +9983,9 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
                 QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
                 if (mouseEvent && mouseEvent->button() == Qt::LeftButton) {
                     QTreeWidgetItem *item = ui->toolLibrary->itemAt(mouseEvent->pos());
-                    if (item && !item->data(0, Qt::UserRole).toString().isEmpty()) {
+                    // 分组行的 UserRole 是分类 key，不是算子 ID；拖进去会生成「图像处理」占位节点。
+                    if (item && item->childCount() == 0
+                        && !item->data(0, Qt::UserRole).toString().isEmpty()) {
                         draggedItem = item;
                         dragStartPos = mouseEvent->pos();
                     }
@@ -10033,17 +10440,27 @@ void MainWindow::onOpenResultTable()
 void MainWindow::onQueryRoundByIdentity()
 {
     // OP-022 只读侧查询入口：与 JSONL 重放/DB 写侧共用 hasRoundIdentity 身份口径。
+    auto askText = [this](const QString &label, const QString &initial, bool *ok) {
+        QInputDialog dlg(this);
+        dlg.setWindowTitle(tr("按轮次查询"));
+        dlg.setLabelText(label);
+        dlg.setTextEchoMode(QLineEdit::Normal);
+        dlg.setTextValue(initial);
+        dlg.setOkButtonText(tr("确定"));
+        dlg.setCancelButtonText(tr("取消"));
+        const bool accepted = dlg.exec() == QDialog::Accepted;
+        if (ok)
+            *ok = accepted;
+        return accepted ? dlg.textValue() : QString();
+    };
     bool okRun = false;
-    const QString runId = QInputDialog::getText(
-        this, tr("按轮次查询"), tr("运行会话 UUID（runId）:"),
-        QLineEdit::Normal, QString(), &okRun).trimmed();
+    const QString runId = askText(tr("运行会话 UUID（runId）:"), QString(), &okRun).trimmed();
     if (!okRun || runId.isEmpty())
         return;
     // roundId 是 64 位：不能用 int 对话框截断到 2^31-1。
     bool okRound = false;
-    const QString roundText = QInputDialog::getText(
-        this, tr("按轮次查询"), tr("轮序号（roundId，从 1 开始）:"),
-        QLineEdit::Normal, QStringLiteral("1"), &okRound).trimmed();
+    const QString roundText = askText(tr("轮序号（roundId，从 1 开始）:"),
+                                      QStringLiteral("1"), &okRound).trimmed();
     if (!okRound || roundText.isEmpty())
         return;
     const quint64 roundNo = roundText.toULongLong(&okRound);
@@ -10170,14 +10587,15 @@ void MainWindow::applyDefaultDockSizes()
     if (!ui)
         return;
 
-    const int winH = qMax(height(), 720);
+    const int winH = qMax(height(), 640);
     const int winW = qMax(width(), 1100);
     // 右侧（图像显示 / 参数配置 标签页）默认占窗口宽度约 50%：
     // 实测 VM 4.4 默认分栏在 1366 宽下图像区左边界 ≈x=680（≈50%），流程区与图像区基本对半；
     // 旧值 35% 是"工具箱展开"时的估算，与 VM 默认（工具箱收起为图标竖条）不符。
     // 图像区工具行已改为 QToolBar（窄了自动进溢出菜单），不会再把流程画布挤成一条缝。
     const int rightW = qBound(340, static_cast<int>(winW * 0.50), 1000);
-    const int imageH = qBound(320, static_cast<int>(winH * 0.58), winH - 220);
+    // 1366×768 必须给结果表和辅助页签留高度，图像区不能再按 58% 先占满。
+    const int imageH = qBound(200, static_cast<int>(winH * 0.46), qMax(200, winH - 280));
     const int paramH = qBound(160, winH - imageH - 80, 360);
 
     QList<QDockWidget *> rightDocks;
@@ -10200,10 +10618,14 @@ void MainWindow::applyDefaultDockSizes()
         resizeDocks({ui->toolDock}, {m_toolBrowserExpanded ? 200 : 48}, Qt::Horizontal);
     if (ui->logDock)
         resizeDocks({ui->logDock}, {120}, Qt::Vertical);
-    // 底部结果区（图像区下方常驻）：约窗口 1/4 高，夹在 140-240
+    // 底部结果区（图像区下方常驻）：约窗口 1/5 高，夹在 110-200
     if (QDockWidget *resultDock = m_auxPanels ? m_auxPanels->resultTableDock() : nullptr) {
         if (!resultDock->isFloating())
-            resizeDocks({resultDock}, {qBound(140, winH / 4, 240)}, Qt::Vertical);
+            resizeDocks({resultDock}, {qBound(110, winH / 5, 200)}, Qt::Vertical);
+    }
+    if (QDockWidget *auxDock = m_auxPanels ? m_auxPanels->variableDock() : nullptr) {
+        if (auxDock->isVisible() && !auxDock->isFloating())
+            resizeDocks({auxDock}, {qBound(96, winH / 6, 180)}, Qt::Vertical);
     }
 }
 
@@ -10252,10 +10674,90 @@ void MainWindow::showEvent(QShowEvent *event)
                         resizeDocks({resultDock}, {160}, Qt::Vertical);
                 }
             }
+            ensureWorkbenchDocksUsable();
+            clampToAvailableScreen();
+            rebalanceWorkbenchDockHeights();
             // 崩溃恢复询问放在界面搭好之后：模态框不在 showEvent 里直接弹，避免挡住首帧
             checkRecoveryOnStartup();
         });
     }
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+    if (!m_firstShowDone)
+        return;
+    // 停靠高度要等本轮布局走完才准确；立刻读会拿到缩放前的旧值，结果表仍可能被挤没。
+    QTimer::singleShot(0, this, [this]() { rebalanceWorkbenchDockHeights(); });
+}
+
+void MainWindow::rebalanceWorkbenchDockHeights()
+{
+    if (m_rebalancingDockHeights || !ui || !ui->imageDock || ui->imageDock->isFloating())
+        return;
+    m_rebalancingDockHeights = true;
+    const QScopeGuard resetFlag([this]() { m_rebalancingDockHeights = false; });
+    QDockWidget *resultDock = m_auxPanels ? m_auxPanels->resultTableDock() : nullptr;
+    if (!resultDock || resultDock->isFloating() || !resultDock->isVisible())
+        return;
+
+    QDockWidget *auxDock = m_auxPanels ? m_auxPanels->variableDock() : nullptr;
+    const bool auxVisible = auxDock && auxDock->isVisible() && !auxDock->isFloating();
+    const bool stackedBelowImage =
+        resultDock->geometry().top() >= ui->imageDock->geometry().bottom() - 8;
+    const bool resultCrushed = resultDock->height() < 96;
+    const bool auxCrushed = auxVisible && auxDock->height() < 80;
+    const int columnTop = ui->imageDock->geometry().top();
+    const int columnBottom = (ui->logDock && ui->logDock->isVisible() && !ui->logDock->isFloating())
+                                 ? ui->logDock->geometry().top()
+                                 : (columnTop + ui->imageDock->height() + resultDock->height()
+                                    + (auxVisible ? auxDock->height() : 0));
+    const int avail = qMax(240, columnBottom - columnTop);
+    const int minSum = ui->imageDock->minimumHeight() + resultDock->minimumHeight()
+                       + (auxVisible ? auxDock->minimumHeight() : 0);
+    const bool overflow = minSum > avail + 4;
+    if (stackedBelowImage && !resultCrushed && !auxCrushed && !overflow)
+        return;
+
+    // 1366 高度下图像/结果/变量的内容最小高度之和会超过右列可用高度，Qt 会让结果表叠到图像下面。
+    if (height() < 860 || overflow || !stackedBelowImage) {
+        if (m_imageView)
+            m_imageView->setMinimumHeight(96);
+        if (m_imageView2)
+            m_imageView2->setMinimumHeight(96);
+        ui->imageDock->setMinimumHeight(180);
+        resultDock->setMinimumHeight(88);
+        if (resultDock->widget())
+            resultDock->widget()->setMinimumHeight(72);
+        if (auxVisible) {
+            auxDock->setMinimumHeight(80);
+            if (auxDock->widget())
+                auxDock->widget()->setMinimumHeight(64);
+        }
+        if (m_auxPanels) {
+            if (QDockWidget *perf = m_auxPanels->performanceDock())
+                perf->setMinimumHeight(80);
+            if (QDockWidget *out = m_auxPanels->outputDataDock())
+                out->setMinimumHeight(80);
+        }
+    }
+
+    if (!stackedBelowImage)
+        ensureWorkbenchDocksUsable();
+
+    // 1366×768 右列可用高度约 530：结果区按 30% 给（原 1/5 只剩表头），辅助区封顶 120。
+    const int resultH = qBound(110, avail * 3 / 10, 170);
+    const int auxH = auxVisible ? qBound(80, avail / 5, 120) : 0;
+    const int imageH = qMax(180, avail - resultH - auxH);
+
+    QList<QDockWidget *> docks{ui->imageDock, resultDock};
+    QList<int> sizes{imageH, resultH};
+    if (auxH > 0) {
+        docks.append(auxDock);
+        sizes.append(auxH);
+    }
+    resizeDocks(docks, sizes, Qt::Vertical);
 }
 
 void MainWindow::onToggleImageFloat()
@@ -10265,11 +10767,8 @@ void MainWindow::onToggleImageFloat()
     if (ui->imageDock->isFloating()) {
         ui->imageDock->setFloating(false);
         addDockWidget(Qt::RightDockWidgetArea, ui->imageDock);
-        if (ui->paramDock) {
-            // 还原为「两个可切换子页面」的默认形态（FR4.3）：选项卡式停靠
-            tabifyDockWidget(ui->imageDock, ui->paramDock);
-            ui->imageDock->raise();
-        }
+        if (m_imageParamTabs)
+            m_imageParamTabs->setCurrentIndex(0);
         ui->imageDock->show();
         applyDefaultDockSizes();
     } else {

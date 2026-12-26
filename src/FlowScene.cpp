@@ -313,6 +313,22 @@ void FlowScene::drawBackground(QPainter *painter, const QRectF &rect)
     painter->setRenderHint(QPainter::Antialiasing, aaWasOn);
 }
 
+void FlowScene::drawForeground(QPainter *painter, const QRectF &rect)
+{
+    QGraphicsScene::drawForeground(painter, rect);
+    if (!nodes().isEmpty())
+        return;
+    painter->save();
+    painter->setPen(QColor(0xc8, 0xc8, 0xce));
+    QFont font = painter->font();
+    font.setPixelSize(16);
+    painter->setFont(font);
+    const QRectF hintRect = rect.adjusted(24, 24, -24, -24);
+    painter->drawText(hintRect, Qt::AlignCenter,
+                      QStringLiteral("从左侧工具箱拖入或双击算子，开始搭建流程"));
+    painter->restore();
+}
+
 NodeBase *FlowScene::createNode(NodeBase::NodeType type, const QPointF &pos, const QString &nodeName)
 {
     recordUndo();
@@ -920,10 +936,13 @@ void FlowScene::dragEnterEvent(QGraphicsSceneDragDropEvent *event)
     if (isEditLocked()) { clearDropPreview(); event->ignore(); return; }
     const QMimeData *mime = event->mimeData();
     if (!mime) return;
-    if (mime->hasText() || mime->hasFormat(NodeFactory::toolPaletteMimeFormat())) {
+    NodeBase::NodeType type = NodeBase::IMAGE_ACQUISITION;
+    QString nodeName;
+    if (resolveToolDropMime(mime, type, nodeName)) {
         event->acceptProposedAction();
         updateDropPreview(mime, event->scenePos());
     } else {
+        event->ignore();
         clearDropPreview();
     }
 }
@@ -933,10 +952,13 @@ void FlowScene::dragMoveEvent(QGraphicsSceneDragDropEvent *event)
     if (isEditLocked()) { clearDropPreview(); event->ignore(); return; }
     const QMimeData *mime = event->mimeData();
     if (!mime) return;
-    if (mime->hasText() || mime->hasFormat(NodeFactory::toolPaletteMimeFormat())) {
+    NodeBase::NodeType type = NodeBase::IMAGE_ACQUISITION;
+    QString nodeName;
+    if (resolveToolDropMime(mime, type, nodeName)) {
         event->acceptProposedAction();
         updateDropPreview(mime, event->scenePos());
     } else {
+        event->ignore();
         clearDropPreview();
     }
 }
@@ -1058,10 +1080,32 @@ FlowScene::DropAutoConnect FlowScene::findDropAutoConnect(const QRectF &nr,
         if (!item || item == nullptr || item->node() == newNode)
             continue;
         const QRectF er = item->sceneBoundingRect();
+        // 被别的卡片压住的邻居不参与自动连线：否则连线会接到看不见的节点（U2-12）。
+        const auto coveredByOtherNode = [this, newNode, item](const QPointF &pt) {
+            const QList<QGraphicsItem *> hits = items(pt);
+            for (QGraphicsItem *hit : hits) {
+                NodeGraphicsItem *owner = nullptr;
+                for (QGraphicsItem *p = hit; p; p = p->parentItem()) {
+                    if (auto *ni = dynamic_cast<NodeGraphicsItem *>(p)) {
+                        owner = ni;
+                        break;
+                    }
+                }
+                if (!owner)
+                    continue;
+                if (owner == item)
+                    return false;
+                if (owner->node() == newNode)
+                    continue;
+                return true;
+            }
+            return false;
+        };
         // 新建在已有右侧：已有 → 新建
         const qreal hGap = nr.left() - er.right();
         if (qAbs(er.center().y() - nr.center().y()) <= 20.0
-            && hGap >= -8.0 && hGap <= 64.0 && hGap < bestGap) {
+            && hGap >= -8.0 && hGap <= 64.0 && hGap < bestGap
+            && !coveredByOtherNode(QPointF(er.right() - 2.0, er.center().y()))) {
             bestItem = item;
             bestGap = hGap;
             sourceIsExisting = true;
@@ -1070,7 +1114,8 @@ FlowScene::DropAutoConnect FlowScene::findDropAutoConnect(const QRectF &nr,
         // 新建在已有左侧：新建 → 已有
         const qreal hGapLeft = er.left() - nr.right();
         if (qAbs(er.center().y() - nr.center().y()) <= 20.0
-            && hGapLeft >= -8.0 && hGapLeft <= 64.0 && hGapLeft < bestGap) {
+            && hGapLeft >= -8.0 && hGapLeft <= 64.0 && hGapLeft < bestGap
+            && !coveredByOtherNode(QPointF(er.left() + 2.0, er.center().y()))) {
             bestItem = item;
             bestGap = hGapLeft;
             sourceIsExisting = false;
@@ -1079,7 +1124,8 @@ FlowScene::DropAutoConnect FlowScene::findDropAutoConnect(const QRectF &nr,
         // 新建在已有下方：已有 → 新建
         const qreal vGap = nr.top() - er.bottom();
         if (qAbs(er.center().x() - nr.center().x()) <= 20.0
-            && vGap >= -8.0 && vGap <= 64.0 && vGap < bestGap) {
+            && vGap >= -8.0 && vGap <= 64.0 && vGap < bestGap
+            && !coveredByOtherNode(QPointF(er.center().x(), er.bottom() - 2.0))) {
             bestItem = item;
             bestGap = vGap;
             sourceIsExisting = true;
@@ -1088,7 +1134,8 @@ FlowScene::DropAutoConnect FlowScene::findDropAutoConnect(const QRectF &nr,
         // 新建在已有上方：新建 → 已有
         const qreal vGapTop = er.top() - nr.bottom();
         if (qAbs(er.center().x() - nr.center().x()) <= 20.0
-            && vGapTop >= -8.0 && vGapTop <= 64.0 && vGapTop < bestGap) {
+            && vGapTop >= -8.0 && vGapTop <= 64.0 && vGapTop < bestGap
+            && !coveredByOtherNode(QPointF(er.center().x(), er.top() + 2.0))) {
             bestItem = item;
             bestGap = vGapTop;
             sourceIsExisting = false;
@@ -1164,6 +1211,7 @@ void FlowScene::dropEvent(QGraphicsSceneDragDropEvent *event)
         clearSelection();
         if (NodeGraphicsItem *newItem = getGraphicsItemForNode(added))
             newItem->setSelected(true);
+        emit nodeSelected(added);
         // 自动连线与落点预览共用 findDropAutoConnect：先在预览中看到磁吸对齐后的连线和辅助线，
         // 松手后节点落在同一对齐位置并建立同一对端口连线；连线不额外记撤销（与创建节点合并为一步）。
         NodeGraphicsItem *addedItem = getGraphicsItemForNode(added);

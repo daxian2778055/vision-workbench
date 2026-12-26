@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QDialog>
+#include <QResizeEvent>
+#include <QShowEvent>
 
 class QTextBrowser;
 
@@ -11,6 +13,13 @@ class HelpDialog : public QDialog
 public:
     explicit HelpDialog(const QString &markdownText, QWidget *parent = nullptr);
 
+protected:
+    void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+
 private:
+    void resetViewToStart();
+    void wrapDocumentToViewport();
+
     QTextBrowser *m_browser = nullptr;
 };

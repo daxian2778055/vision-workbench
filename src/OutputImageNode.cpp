@@ -28,13 +28,15 @@ void OutputImageNode::init()
         makeFilePathParam(QStringLiteral("saveDir"), QStringLiteral("captures"),
                           QStringLiteral("保存目录（空=方案目录）")),
         makeStringParam(QStringLiteral("namePattern"), QStringLiteral("IMG_%yyyyMMdd%_%HHmmss%_%n"),
-                        QStringLiteral("命名规则（%yyyyMMdd%/%HHmmss%/%n）")),
+                        QStringLiteral("命名规则")),
         makeEnumParam(QStringLiteral("format"), 0,
                       { QStringLiteral("png"), QStringLiteral("bmp"), QStringLiteral("jpg"),
                         QStringLiteral("tif") },
                       QStringLiteral("图片格式")),
         makeBoolParam(QStringLiteral("overwrite"), false, QStringLiteral("同名覆盖（关=自动加序号）")),
     });
+    setParamTooltip(QStringLiteral("namePattern"),
+                    QStringLiteral("可用占位：%yyyyMMdd%、%HHmmss%、%n"));
 }
 
 QString OutputImageNode::resolveSavePath(QString *error) const

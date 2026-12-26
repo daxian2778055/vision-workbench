@@ -36,6 +36,7 @@
 #include "RoundVariableFeed.h"
 #include "RecordNode.h"
 #include "RoundSummaryRecord.h"
+#include "NodeFailureRecord.h"
 #include "FlowScene.h"
 
 using namespace MyProject;
@@ -1654,9 +1655,10 @@ void FlowExecutor::run()
                     ? 0 : m_pendingTriggerIds.dequeue();
                 continue;
             }
-            if (m_runContext->state() != ExecutionState::Error) {
-                // abandoned 的 Error 必须保留到线程退出；getState() 虽有终态位兜底，
-                // 但运行上下文也不能被普通软件触发收口写成 Idle。
+            if (m_runContext->state() != ExecutionState::Error
+                && m_runContext->state() != ExecutionState::Stopped) {
+                // abandoned 的 Error 必须保留到线程退出；用户停止留下的 Stopped
+                // 也不能被软触发收口改写成 Idle，否则界面会以为只是普通跑完。
                 setRunState(ExecutionState::Idle);
             }
         }
@@ -2680,11 +2682,10 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
             // 报表「流程」列必须是可读且跨会话稳定的流程名：此前写的是场景指针的十进制数字
             // （reinterpret_cast<quintptr>(m_scene)），报表里显示内存地址且每次运行都不同。
             const QString flowName = this->flowName().isEmpty() ? QStringLiteral("(未命名流程)") : this->flowName();
-            QString resultVal;
-            if (nodeOut0) {
-                // 判 NG 但结果有效时也有本轮输出，DB 里不能记成 OK
-                resultVal = success ? QStringLiteral("OK") : QStringLiteral("NG");
-            }
+            const QString lastError = node->getParam(QStringLiteral("lastError")).toString();
+            // 判 NG 但结果有效时也有本轮输出，成功仍记 OK；失败优先写 lastError，避免「值」列空白。
+            const QString resultVal = vfp::domain::composeNodeInspectionValue(
+                success, static_cast<bool>(nodeOut0), lastError);
             // 不在这里直接落库：按轮缓冲，轮末用**单个事务**批量提交（见 run() 中的轮末刷新）。
             // 连续模式下"每节点一次自动提交"是主要固定开销（40 节点 = 40 次提交/轮）。
             // RecordNode 成功时已即时写库，这里不再追加通用行，否则一次执行落两行。
@@ -2715,7 +2716,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                     m_nodeRecordWritten = true;
                     if (!success) {
                         AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
-                            QStringLiteral("\u7B97\u5B50\u6267\u884C\u5931\u8D25: %1").arg(node->name()));
+                            vfp::domain::composeNodeFailureAlarm(node->name(), lastError, false));
                     }
                 }
             } else {
@@ -2725,7 +2726,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                 m_nodeRecordWritten = true;   // 已落库：异常出口据此不重复落库（P3-2）
                 if (!success) {
                     AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
-                        QStringLiteral("\u7B97\u5B50\u6267\u884C\u5931\u8D25: %1").arg(node->name()));
+                        vfp::domain::composeNodeFailureAlarm(node->name(), lastError, false));
                 }
             }
         }
@@ -3131,11 +3132,13 @@ void FlowExecutor::clearNodeCachesOnException(NodeBase *node)
     // 同轮同节点出现 OK+NG 两条（2026-10-25 复核 P3-2）。
     if (!m_nodeRecordWritten && !AppDatabase::instance()->databasePath().isEmpty()) {
         const QString flowName = this->flowName().isEmpty() ? QStringLiteral("(未命名流程)") : this->flowName();
+        const QString lastError = node->getParam(QStringLiteral("lastError")).toString();
         appendPendingResult(InspectionRecord{ 0, flowName, node->fullName(), false,
-                                              QString(), QDateTime(),
+                                              vfp::domain::composeNodeInspectionValue(false, false, lastError),
+                                              QDateTime(),
                                               QUuid::createUuid().toString(QUuid::WithoutBraces) });
         AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
-                                          QStringLiteral("算子执行异常: %1").arg(node->name()));
+                                          vfp::domain::composeNodeFailureAlarm(node->name(), lastError, true));
     }
 }
 

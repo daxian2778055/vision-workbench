@@ -18,7 +18,16 @@
 #include "ExportWriteCheck.h"
 #include "FocusGuard.h"
 #include "RuntimeInterfaceDesigner.h"
+#include "CommunicationManagerDialog.h"
+#include "ReportDialog.h"
+#include "StatisticsReportDialog.h"
+#include "TrainingRunnerDialog.h"
+#include "TrainingWizardDialog.h"
+#include "VisionWorkbenchStyle.h"
+#include "NodeFailureRecord.h"
+#include "RoundSummaryRecord.h"
 #include "GlobalVariableManager.h"
+#include "HelpDialog.h"
 #include "HelpViewer.h"
 #include <QPointer>
 
@@ -27,9 +36,11 @@
 #include <QSpinBox>
 #include <QTextEdit>
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QtGui/qrgb.h>
 #include <QLabel>
 #include <QListWidget>
 #include <QAbstractItemView>
@@ -41,7 +52,10 @@
 #include <QDoubleSpinBox>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTableWidget>
+#include <QTextBrowser>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QFileInfo>
@@ -59,7 +73,11 @@
 #include <QMessageBox>
 #include <QDialogButtonBox>
 #include <QInputDialog>
+#include <QTimer>
+#include <QSet>
 #include <QThread>
+#include <QMainWindow>
+#include <QApplication>
 
 class UiGuardsTest : public QObject
 {
@@ -146,6 +164,8 @@ void subInterfaceCornerRadiusRoundTrips();
 void designerAlignCanBeUndone();
 void layoutSchemaContractRejectsFutureVersionsAndBadSubPageGraphs();
     void staleBindingsIgnoresValidAndUnbound();
+    void staleBindingsReportsUnboundImageView();
+    void halconWindowEmptyHintWrapsFully();
     void staleBindingsTreatsUnknownNodeSetAsUnknown();
     void previewBindingCheckRecomputesOnSetInterface();
     // r15 P1-9：切图保存必须写到「上一张」
@@ -154,6 +174,22 @@ void layoutSchemaContractRejectsFutureVersionsAndBadSubPageGraphs();
     void annotationDialogRollsBackWhenSaveFails();
     void annotationDialogClassComboDoesNotRewritePreviousImage();
     void helpViewerDeletesOnClose();
+    void runtimeViewSinglePageContainerFollowsResize();
+    void emptyRuntimeModeUsesReturnableRuntimeDock();
+    void welcomePageRestoresWorkbenchDocks();
+    void statisticsReportClampsToAvailableScreen();
+    void statisticsReportScrollsOnSmallScreen();
+    void runtimeDesignerClampsToAvailableScreen();
+    void runtimeDesignerGrowsOnLargeHostAndShowsCanvas();
+    void nodeFailureRecordIncludesLastError();
+    void communicationManagerFitsScreenAndShowsFullNavLabels();
+    void reportDialogShowsBusyAndPaintsChart();
+    void trainingWizardDefaultsToExistingAnnotationsDir();
+    void boxAnnotatorShowsEmptyHintAndClampsToHost();
+    void trainingRunnerClampsToHost();
+    void helpManualOpensAtStartWithoutHorizontalScroll();
+    void innerTabDialogChineseButtonsAssignsControlsAndKeepsLabelsVisible();
+    void designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap();
 };
 
 void UiGuardsTest::annotationLabelAcceptsSafeNames()
@@ -362,6 +398,47 @@ void UiGuardsTest::staleBindingsIgnoresValidAndUnbound()
 
     const QStringList bad = itf.staleBindings({QStringLiteral("g1")}, {QStringLiteral("n1")});
     QVERIFY2(bad.isEmpty(), qPrintable(bad.join(QLatin1Char(','))));
+}
+
+void UiGuardsTest::staleBindingsReportsUnboundImageView()
+{
+    RuntimeInterface itf;
+    RuntimeControl image;
+    image.type = RuntimeControlType::ImageView;
+    image.title = QStringLiteral("图像显示");
+    itf.currentPage()->controls.append(image);
+
+    const QStringList bad = itf.staleBindings({QStringLiteral("g1")}, {QStringLiteral("n1")});
+    QVERIFY2(bad.contains(QStringLiteral("未绑定:图像显示")),
+             qPrintable(QStringLiteral("未绑定图像控件必须进入失效清单，实际 %1")
+                            .arg(bad.join(QLatin1Char(',')))));
+
+    RuntimeInterfaceView view;
+    view.setInterface(itf);
+    view.setKnownNodeNames({QStringLiteral("n1")});
+    QVERIFY2(view.staleBindings().contains(QStringLiteral("未绑定:图像显示")),
+             "预览必须把未绑定图像控件报成绑定失效");
+}
+
+void UiGuardsTest::halconWindowEmptyHintWrapsFully()
+{
+    HalconWindow view;
+    view.resize(220, 120);
+    view.show();
+    QTest::qWait(40);
+    const QImage shot = view.grab().toImage();
+    QVERIFY2(!shot.isNull() && shot.width() >= 200 && shot.height() >= 100,
+             "空态图像控件必须能抓到画面");
+
+    int light = 0;
+    for (int y = 0; y < shot.height(); ++y) {
+        for (int x = 0; x < shot.width(); ++x) {
+            const QRgb px = shot.pixel(x, y);
+            if (qRed(px) > 150 && qGreen(px) > 150 && qBlue(px) > 150)
+                ++light;
+        }
+    }
+    QVERIFY2(light > 80, "窄图像控件空态必须画出提示文字，不能只剩棋盘格");
 }
 
 void UiGuardsTest::staleBindingsTreatsUnknownNodeSetAsUnknown()
@@ -585,11 +662,11 @@ void UiGuardsTest::mainWindowP1ClosureGuards()
                  > tab.indexOf(QStringLiteral("ExecutionState::Running")),
              "切页必须先在守卫里拒绝运行中切换，再清叠加/选中/参数");
 
-    // ③ 启动 dock 回写：paramDock 与 tool/image 一样强制 show 且勾选回写
-    const int show = src.indexOf(QStringLiteral("ui->paramDock->show()"), 7000);
-    const int check = src.indexOf(QStringLiteral("actionToggleParamDock->setChecked(true)"));
-    QVERIFY2(show >= 0 && check > show,
-             "paramDock 强制 show 后必须回写菜单勾选态（与 tool/image 同口径）");
+    // ③ 参数页已嵌进图像停靠区；启动默认停在图像页，菜单勾选回写为未选参数
+    QVERIFY2(src.contains(QStringLiteral("embedImageParamTabs"))
+             && src.contains(QStringLiteral("ui->paramDock->hide()"))
+             && src.contains(QStringLiteral("算法参数")),
+             "启动后必须隐藏独立 paramDock，参数改由图像区「算法参数」页承载");
 
     // ④ 恢复默认布局：四个 panel 的勾选必须一并回写（与启动同口径）
     const int resetFn = src.indexOf(QStringLiteral("void MainWindow::resetDockLayout"));
@@ -726,6 +803,17 @@ void UiGuardsTest::p4CommDomainGuards()
     const int test = src.indexOf(QStringLiteral("RegisterSpaceBar::testSendRequested"));
     QVERIFY2(src.mid(test, 1200).contains(QStringLiteral("FinsCommNode")),
              "发送测试必须支持 FINS");
+    QVERIFY2(src.contains(QStringLiteral("clampToAvailableScreen"))
+             && src.contains(QStringLiteral("setMaximumSize"))
+             && src.contains(QStringLiteral("resizeEvent"))
+             && src.contains(QStringLiteral("commPageScroll"))
+             && src.contains(QStringLiteral("minimumSizeHint"))
+             && src.contains(QStringLiteral("setFixedWidth(112)"))
+             && src.contains(QStringLiteral("Qt::ElideNone"))
+             && src.contains(QStringLiteral("commDeviceRight"))
+             && src.contains(QStringLiteral("QComboBox::down-arrow"))
+             && !src.contains(QStringLiteral("#fafafa")),
+             "通信管理必须收进屏幕、导航完整显示六项名称，设备页与下拉箭头不得再留浅底或黑块");
 
     // ② 内联参数回显有焦点守卫（异步刷新不得吞正在输入的 IP）
     const int fn = src.indexOf(QStringLiteral("void CommunicationManagerDialog::syncInlineParamsFromSelection"));
@@ -840,6 +928,29 @@ void UiGuardsTest::p6RuntimeDesignerGuards()
     const int sd = mw.indexOf(QStringLiteral("void MainWindow::switchToDesignMode"));
     QVERIFY2(mw.mid(sd, 900).contains(QStringLiteral("anyFlowRunning")),
              "运行中切设计态必须先询问停止/保持运行");
+
+    // ⑦ 打开后收进屏幕/主窗可用区，避免 1366 下仍保持 1400×860
+    QVERIFY2(src.contains(QStringLiteral("clampToAvailableScreen()"))
+             && src.contains(QStringLiteral("availableGeometry()"))
+             && src.contains(QStringLiteral("void RuntimeInterfaceDesigner::showEvent"))
+             && src.contains(QStringLiteral("fitCanvasWorkspaceToHost()")),
+             "运行界面设计打开后必须收进屏幕和主窗可用区，大屏还要铺开画布");
+
+    // ⑧ 页内 Tab：中文确定/取消，标签条不依赖画布横滚，新控件归入当前页
+    QVERIFY2(src.contains(QStringLiteral("dlg.setOkButtonText(tr(\"确定\"))"))
+             && src.contains(QStringLiteral("dlg.setCancelButtonText(tr(\"取消\"))"))
+             && src.contains(QStringLiteral("designerInnerTabBar"))
+             && src.contains(QStringLiteral("designerInnerTabHint"))
+             && src.contains(QStringLiteral("新画布控件归入当前编辑页")),
+             "页内 Tab 必须用中文确定/取消，标签条完整可见，新画布控件归入当前内层页");
+
+    // ⑨ 属性面板按类型显示，布局说明完整，按钮添加不重叠
+    QVERIFY2(src.contains(QStringLiteral("designerColumnSource"))
+             && src.contains(QStringLiteral("designerLayoutHint"))
+             && src.contains(QStringLiteral("自动填充、边距和对齐尚未开放"))
+             && src.contains(QStringLiteral("第一个不与已有画布控件重叠的位置"))
+             && src.contains(QStringLiteral("designerApplyBtn")),
+             "属性面板必须按类型隐藏表格字段，布局说明完整可见，新控件不得默认重叠");
 }
 
 void UiGuardsTest::p7TrainingToolGuards()
@@ -896,6 +1007,31 @@ void UiGuardsTest::p7TrainingToolGuards()
              "清空本图（立即写空 txt）按钮点击必须先确认，但确认不能进槽（会阻塞程序化调用）");
     QVERIFY2(ann.contains(QStringLiteral("YoloAnnotation::imageFilters()")),
              "标注器图像过滤必须与 VOC 工具链一致");
+
+    QFile w(QStringLiteral(SRC_DIR "/src/TrainingWizardDialog.cpp"));
+    QVERIFY2(w.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 TrainingWizardDialog.cpp");
+    const QString wiz = QString::fromUtf8(w.readAll());
+    w.close();
+    QVERIFY2(!wiz.contains(QStringLiteral("data/annotations")),
+             "训练向导默认目录不得再指向不存在的 data/annotations");
+    QVERIFY2(wiz.contains(QStringLiteral("applicationDirPath()"))
+             && wiz.contains(QStringLiteral("annotations"))
+             && wiz.contains(QStringLiteral("mkpath")),
+             "训练向导默认目录必须落到程序目录 annotations，并在首次打开时建好");
+    QVERIFY2(ann.contains(QStringLiteral("clampToHostOrScreen"))
+             && ann.contains(QStringLiteral("当前目录没有图片"))
+             && ann.contains(QStringLiteral("请先选择数据集目录")),
+             "检测框标注必须给出空态说明，并在打开后收进主窗");
+    QFile mw(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(mw.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString mainSrc = QString::fromUtf8(mw.readAll());
+    mw.close();
+    QVERIFY2(mainSrc.contains(QStringLiteral("BoxAnnotatorDialog dlg(projectManager()->annotationDir(), this)")),
+             "检测框标注必须默认打开方案标注目录");
+    QVERIFY2(tr.contains(QStringLiteral("clampToHostOrScreen"))
+             && tr.contains(QStringLiteral("trainingRunnerScroll"))
+             && tr.contains(QStringLiteral("resize(qMax(width(), 980), 800)")),
+             "训练运行窗口必须能收进主窗，大屏尽量露出日志，超出时滚动");
 }
 
 void UiGuardsTest::p8DataPanelGuards()
@@ -932,8 +1068,12 @@ void UiGuardsTest::p8DataPanelGuards()
     QVERIFY2(viewer.mid(clr, 400).contains(QStringLiteral("m_statusLabel")),
              "clear 必须复位状态标签与样式");
     const int fail = viewer.indexOf(QStringLiteral("void OutputDataViewer::onNodeExecuted"));
-    QVERIFY2(viewer.mid(fail, 900).contains(QStringLiteral("namedOutputs")),
-             "失败清数据必须按 namedOutputs 页签数量，与建页签口径一致");
+    QVERIFY2(viewer.contains(QStringLiteral("viewerDisplayOutputs"))
+             && viewer.contains(QStringLiteral("namedOutputs"))
+             && viewer.contains(QStringLiteral("outputPorts")),
+             "输出查看器须先列 namedOutputs，尚未产出时回退到声明端口，失败清数据与建页签同一口径");
+    QVERIFY2(viewer.mid(fail, 900).contains(QStringLiteral("viewerDisplayOutputs")),
+             "失败清数据必须按查看器页签数量，与建页签口径一致");
 
     // ② MainWidow 有 onNodeExecuted 生产调用点
     QFile mw(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
@@ -1406,8 +1546,9 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "退出前与停止时的 flush 失败都必须告知，不能静默丢数据");
 
     // UI 细节三处（P10 复核）：split 分支可达 / 截断筛选下推 / 改名保留选中
-    const int splitAt = mwsrc.indexOf(QStringLiteral("splitDockWidget(ui->imageDock"));
-    QVERIFY2(splitAt > 0 && mwsrc.mid(splitAt - 120, 120).contains(QStringLiteral("if (ui->imageDock)")),
+    const int splitAt = mwsrc.indexOf(QStringLiteral("splitDockWidget(ui->imageDock, resultDock, Qt::Vertical)"));
+    QVERIFY2(splitAt > 0 && mwsrc.lastIndexOf(QStringLiteral("if (ui->imageDock)"), splitAt) >= 0
+             && splitAt - mwsrc.lastIndexOf(QStringLiteral("if (ui->imageDock)"), splitAt) < 240,
              "结果区 split 必须由 imageDock 存在与否决定，不再依赖构造期为 false 的 isVisible()");
     QFile id(QStringLiteral(SRC_DIR "/src/InspectionResultDialog.cpp"));
     QVERIFY2(id.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 InspectionResultDialog.cpp");
@@ -1515,15 +1656,22 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     const QString globalCallbackMvsSrc = x2src("src/MvsImageSourceNode.cpp");
     const int dispatchPos = globalCallbackGcmSrc.indexOf(
         QStringLiteral("void GlobalCameraManager::dispatchGlobalFrame"));
-    const QString dispatchSrc = dispatchPos >= 0 ? globalCallbackGcmSrc.mid(dispatchPos, 1200) : QString();
+    const QString dispatchSrc = dispatchPos >= 0 ? globalCallbackGcmSrc.mid(dispatchPos, 2200) : QString();
     QVERIFY2(globalCallbackGcmSrc.contains(QStringLiteral("m_globalFrameBindings[cameraName].insert(ownerId, sink)"))
              && globalCallbackGcmSrc.contains(QStringLiteral("m_lastLeaseOwners.value(cameraName)"))
-             && dispatchSrc.contains(QStringLiteral("it.value()->onGlobalFrame(cameraName, frame)"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("sink->onGlobalFrame(cameraName, frame)"))
              && !dispatchSrc.contains(QStringLiteral("for (auto it = sinks.constBegin();"))
              && globalCallbackGcmSrc.contains(QStringLiteral("MV_CC_RegisterImageCallBackEx(hCamera, &globalSdkFrameCallback"))
              && globalCallbackMvsSrc.contains(QStringLiteral("registerGlobalFrameSink("))
+             && globalCallbackMvsSrc.contains(QStringLiteral("每次取图都登记"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("flushPendingUnownedFrames"))
+             && globalCallbackGcmSrc.contains(QStringLiteral("m_pendingUnownedFrames"))
              && !globalCallbackMvsSrc.contains(QStringLiteral("回调采集仅支持本地相机")),
              "全局相机回调须支持多消费者登记并按租约/最近持有者单播，绝不广播同一帧给多个流程");
+    QVERIFY2(globalCallbackGcmSrc.contains(QStringLiteral("lastCloseFailure"))
+             && x2src("src/GlobalCameraDialog.cpp").contains(QStringLiteral("lastCloseFailure"))
+             && x2src("src/GlobalCameraDialog.cpp").contains(QStringLiteral("关闭未完成")),
+             "关闭失败对话框须区分仍被占用与回调排空超时，不能一律报仍被图像源使用");
     const int localClosePos = globalCallbackMvsSrc.indexOf(
         QStringLiteral("void MvsImageSourceNode::closeCamera()"));
     QString localCloseSrc = localClosePos >= 0 ? globalCallbackMvsSrc.mid(localClosePos, 2600) : QString();
@@ -2075,6 +2223,11 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     const QString escSrc = readSrc("src/ExecutionStatusController.cpp");
     QVERIFY2(escSrc.count(QStringLiteral("m_errorPending")) >= 4,
              "同轮 error→finished 不得覆盖错误态（粘滞标记由 started/finished 清除）");
+    QVERIFY2(escSrc.contains(QStringLiteral("looping && stillRunning"))
+             && escSrc.contains(QStringLiteral("updateButtons(ExecutionState::Running)")),
+             "连续/硬触发轮末若仍在跑，停止/暂停必须保持可用，不能按 Stopped 关掉");
+    QVERIFY2(mwSrc.contains(QStringLiteral("先停再改模式")),
+             "切换流程模式必须先停止再改模式，避免连续轮末走错收口路径");
     // ㉟ 相机域 K：IO 节点 consumer 门闸、检测在飞计数、面板切相机排空与读参
     const QString cioSrc = readSrc("src/CameraIoNode.cpp");
     QVERIFY2(cioSrc.contains(QStringLiteral("syncCameraConsumer"))
@@ -2108,6 +2261,9 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              && !hwSrc.contains(QStringLiteral("GetImagePointer"))
              && !hwSrc.contains(QStringLiteral("halconcpp")),
              "图像显示必须走 ImageFrame→QImage 统一路径且不依赖 HALCON 像素访问");
+    QVERIFY2(hwSrc.contains(QStringLiteral("当前无图像"))
+             && hwSrc.contains(QStringLiteral("Qt::TextWordWrap")),
+             "无图像时必须在棋盘格上给出可读空态，窄控件里也要完整换行");
     const int budgetIdx = feLocalSrc.indexOf(QStringLiteral("void FlowExecutor::releaseRoundOutputsOverBudget()"));
     QVERIFY2(budgetIdx >= 0 && feLocalSrc.mid(budgetIdx, 1800).contains(QStringLiteral("obj->getImage()"))
              && !feLocalSrc.mid(budgetIdx, 1800).contains(QStringLiteral("v.canConvert<ImageFrame>()")),
@@ -2573,11 +2729,175 @@ void UiGuardsTest::dockDefaultVisibilityGuards()
     // ② 结果表用 splitDockWidget 放到图像下方，不能再 addDockWidget(Right) 与图像 tabbed
     QVERIFY2(src.contains(QStringLiteral("splitDockWidget(ui->imageDock, resultDock, Qt::Vertical)")),
              "结果表必须 split 到图像下方，不能与图像显示 tabbed 把图像页压到后面");
+    QVERIFY2(src.contains(QStringLiteral("imageParamTabs"))
+             && src.contains(QStringLiteral("embedImageParamTabs"))
+             && src.contains(QStringLiteral("m_imageAreaTabs->addTab(paramContents, tr(\"算法参数\"))")),
+             "图像与参数必须做成图像区单层页签，避免双层页签在 1366 高度下挤掉结果表");
+    QVERIFY2(src.contains(QStringLiteral("rebalanceWorkbenchDockHeights"))
+             && src.contains(QStringLiteral("void MainWindow::resizeEvent")),
+             "窗口变矮后必须把被挤扁的结果表高度拉回来");
+    QVERIFY2(src.contains(QStringLiteral("item->childCount() == 0")),
+             "工具箱分组行不能拖进画布，否则会生成分类占位节点");
+    QVERIFY2(src.contains(QStringLiteral("FlowCanvasStyle::kNodeWidth + 28.0")),
+             "双击加算子必须按卡片宽度错开，避免 188 px 节点互相压住");
+    QVERIFY2(src.contains(QStringLiteral("onNodeSelected(node)")),
+             "双击加算子后必须立刻选中并刷新参数面板");
+    QVERIFY2(src.contains(QStringLiteral("HelpViewer::enumValueText"))
+             && src.contains(QStringLiteral("spec.type == ParamType::Enum")),
+             "算法参数摘要必须把枚举显示成可读名称，不能只写内部序号");
+    QFile matchFile(QStringLiteral(SRC_DIR "/src/OpencvTemplateMatchNode.cpp"));
+    QVERIFY2(matchFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 OpencvTemplateMatchNode.cpp");
+    const QString matchSrc = QString::fromUtf8(matchFile.readAll());
+    matchFile.close();
+    QFile cioEnumFile(QStringLiteral(SRC_DIR "/src/CameraIoNode.cpp"));
+    QVERIFY2(cioEnumFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 CameraIoNode.cpp");
+    const QString cioEnumSrc = QString::fromUtf8(cioEnumFile.readAll());
+    cioEnumFile.close();
+    QVERIFY2(matchSrc.contains(QStringLiteral("makeEnumParam(QStringLiteral(\"method\")"))
+             && matchSrc.contains(QStringLiteral("makeEnumParam(QStringLiteral(\"polarity\")")),
+             "高精度匹配的匹配方式/极性必须是枚举，摘要不能再露出内部序号");
+    QVERIFY2(cioEnumSrc.contains(QStringLiteral("makeEnumParam(QStringLiteral(\"lineMode\")"))
+             && cioEnumSrc.contains(QStringLiteral("makeEnumParam(QStringLiteral(\"action\")")),
+             "相机 IO 的线方向/动作必须是枚举，摘要不能再露出内部序号");
+    QVERIFY2(src.contains(QStringLiteral("summarizeParamValue"))
+             && src.contains(QStringLiteral("共 %2 行")),
+             "脚本等多行参数摘要必须收成首行加行数，不能把整段代码铺在面板上");
+    QVERIFY2(src.contains(QStringLiteral("qobject_cast<MvsImageSourceNode *>"))
+             && src.contains(QStringLiteral("exposureTime"))
+             && src.contains(QStringLiteral("pixelFormat")),
+             "MVS 图像源摘要必须列出曝光和像素格式");
+    QVERIFY2(src.contains(QStringLiteral("else if (anyFlowRunning())"))
+             && src.contains(QStringLiteral("运行中修改参数将于下一轮生效")),
+             "「下一轮生效」提示只能在流程运行中出现");
+    QVERIFY2(src.contains(QStringLiteral("refreshAfterLocalNodeExecute"))
+             && src.contains(QStringLiteral("ov->setNode(node)")),
+             "单算子失败后必须刷新状态，画布选中必须绑定输出数据查看器");
+    QVERIFY2(src.contains(QStringLiteral("syncVariablePanelModules"))
+             && src.contains(QStringLiteral("ensureModule")),
+             "变量面板模块数必须跟画布节点对齐");
+    QVERIFY2(src.contains(QStringLiteral("失败原因：%1"))
+             && src.contains(QStringLiteral("算子执行失败：%1")),
+             "单算子失败后参数摘要和日志必须写出 lastError");
+    QFile executorFile(QStringLiteral(SRC_DIR "/src/FlowExecutor.cpp"));
+    QVERIFY2(executorFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 FlowExecutor.cpp");
+    const QString executorSrc = QString::fromUtf8(executorFile.readAll());
+    executorFile.close();
+    QVERIFY2(executorSrc.contains(QStringLiteral("composeNodeFailureAlarm"))
+             && executorSrc.contains(QStringLiteral("composeNodeInspectionValue"))
+             && !executorSrc.contains(QStringLiteral("算子执行失败: %1"))
+             && !executorSrc.contains(QStringLiteral("\\u7B97\\u5B50\\u6267\\u884C\\u5931\\u8D25: %1")),
+             "流程失败报警必须带 lastError，检查明细失败值不得再留空");
+    QFile editorFile(QStringLiteral(SRC_DIR "/src/ModuleEditorDialog.cpp"));
+    QVERIFY2(editorFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 ModuleEditorDialog.cpp");
+    const QString editorSrc = QString::fromUtf8(editorFile.readAll());
+    editorFile.close();
+    QVERIFY2(editorSrc.contains(QStringLiteral("失败原因"))
+             && editorSrc.contains(QStringLiteral("lastError")),
+             "模块编辑器结果显示必须列出失败原因");
+    QVERIFY2(editorSrc.contains(QStringLiteral("m_hintLabel->setWordWrap(true)")),
+             "模块编辑器页脚提示必须允许折行，避免裁成「在此修改完整参数」");
+    QVERIFY2(editorSrc.contains(QStringLiteral("w->setMinimumWidth(176)")),
+             "模块编辑器下拉框必须留足宽度，避免「自动（SB 优先）」被裁切");
+    QFile halconFile(QStringLiteral(SRC_DIR "/src/HalconNode.cpp"));
+    QVERIFY2(halconFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 HalconNode.cpp");
+    const QString halconSrc = QString::fromUtf8(halconFile.readAll());
+    halconFile.close();
+    QVERIFY2(!halconSrc.contains(QStringLiteral("No additional parameters available for this node"))
+             && halconSrc.contains(QStringLiteral("该算子没有额外参数。")),
+             "无额外参数的算子编辑器必须显示中文说明");
+    QVERIFY2(halconSrc.contains(QStringLiteral("单位只放在数值框后缀"))
+             && !halconSrc.contains(QStringLiteral("labelText += QStringLiteral(\" (%1)\").arg(spec.unit)")),
+             "参数标签不得再拼接单位，避免和数值框后缀重复");
+    QVERIFY2(halconSrc.contains(QStringLiteral("QPushButton(QStringLiteral(\"引用\"))"))
+             && !halconSrc.contains(QStringLiteral("QPushButton(QStringLiteral(\"{}\"))")),
+             "字符串参数引用按钮必须写成「引用」，不能再显示成被裁切的 0");
+    QVERIFY2(matchSrc.contains(QStringLiteral("makeEnumParam(QStringLiteral(\"scaleRangeType\")"))
+             && matchSrc.contains(QStringLiteral("makeEnumParam(QStringLiteral(\"thresholdType\")"))
+             && matchSrc.contains(QStringLiteral("makeEnumParam(QStringLiteral(\"sortType\")")),
+             "高精度匹配的尺度范围/阈值/排序必须是枚举，编辑器不能再露出内部序号");
+    QFile outImgFile(QStringLiteral(SRC_DIR "/src/OutputImageNode.cpp"));
+    QVERIFY2(outImgFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 OutputImageNode.cpp");
+    const QString outImgSrc = QString::fromUtf8(outImgFile.readAll());
+    outImgFile.close();
+    QVERIFY2(outImgSrc.contains(QStringLiteral("QStringLiteral(\"命名规则\")"))
+             && outImgSrc.contains(QStringLiteral("可用占位：%yyyyMMdd%")),
+             "输出图像命名规则标签必须完整可见，占位符放到提示里");
+    QVERIFY2(editorSrc.contains(QStringLiteral("isPreservedRuntimeResult"))
+             && editorSrc.contains(QStringLiteral("resultValid"))
+             && editorSrc.contains(QStringLiteral("isResultNg")),
+             "失败结果不得把残留 0 标成有结果，关闭编辑器也不得回滚本轮运行结果");
+    QFile captureFile(QStringLiteral(SRC_DIR "/src/LargeFileStoreDialog.cpp"));
+    QVERIFY2(captureFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 LargeFileStoreDialog.cpp");
+    const QString captureSrc = QString::fromUtf8(captureFile.readAll());
+    captureFile.close();
+    QVERIFY2(captureSrc.contains(QStringLiteral("applyBtn->setText(QStringLiteral(\"应用\"))"))
+             && captureSrc.contains(QStringLiteral("closeBtn->setText(QStringLiteral(\"关闭\"))")),
+             "采集策略底栏必须显示「应用 / 关闭」，不能残留 Apply / Close");
+    QFile wizardFile(QStringLiteral(SRC_DIR "/src/CalibrationWizardDialog.cpp"));
+    QVERIFY2(wizardFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 CalibrationWizardDialog.cpp");
+    const QString wizardSrc = QString::fromUtf8(wizardFile.readAll());
+    wizardFile.close();
+    QVERIFY2(wizardSrc.contains(QStringLiteral("cancelBtn->setText(tr(\"取消\"))")),
+             "标定引导取消按钮必须是中文「取消」");
+    QFile globalVarFile(QStringLiteral(SRC_DIR "/src/GlobalVariableDialog.cpp"));
+    QVERIFY2(globalVarFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 GlobalVariableDialog.cpp");
+    const QString globalVarSrc = QString::fromUtf8(globalVarFile.readAll());
+    globalVarFile.close();
+    QVERIFY2(globalVarSrc.contains(QStringLiteral("okBtn->setText(tr(\"确定\"))"))
+             && globalVarSrc.contains(QStringLiteral("cancelBtn->setText(tr(\"取消\"))")),
+             "全局变量对话框必须显示「确定 / 取消」");
+    QVERIFY2(src.contains(QStringLiteral("dlg.setOkButtonText(tr(\"确定\"))"))
+             && src.contains(QStringLiteral("dlg.setCancelButtonText(tr(\"取消\"))")),
+             "按轮次查询输入框必须显示「确定 / 取消」");
+    QFile paramSearchFile(QStringLiteral(SRC_DIR "/src/ParameterSearchDialog.cpp"));
+    QVERIFY2(paramSearchFile.open(QIODevice::ReadOnly | QIODevice::Text),
+             "打不开 ParameterSearchDialog.cpp");
+    const QString paramSearchSrc = QString::fromUtf8(paramSearchFile.readAll());
+    paramSearchFile.close();
+    QVERIFY2(paramSearchSrc.contains(QStringLiteral("searchParamDisplayText"))
+             && paramSearchSrc.contains(QStringLiteral("HelpViewer::enumValueText"))
+             && paramSearchSrc.contains(QStringLiteral("QStringLiteral(\"是\")"))
+             && paramSearchSrc.contains(QStringLiteral("QStringLiteral(\"否\")"))
+             && !paramSearchSrc.contains(QStringLiteral("leaf->setText(2, node->getParam(row.name).toString())")),
+             "参数查找当前值必须显示枚举中文和是否，不能再露出内部序号或 true/false");
+    QVERIFY2(paramSearchSrc.contains(QStringLiteral("ScrollPerPixel"))
+             && paramSearchSrc.contains(QStringLiteral("setContentsMargins(12, 12, 12, 12)")),
+             "参数查找结果树必须能完整滚出末行，不能被底边裁切");
+    QFile factory(QStringLiteral(SRC_DIR "/src/NodeFactory.cpp"));
+    QVERIFY2(factory.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 NodeFactory.cpp");
+    const QString factorySrc = QString::fromUtf8(factory.readAll());
+    factory.close();
+    QVERIFY2(!factorySrc.contains(QStringLiteral("typeStr == QStringLiteral(\"图像处理\")")),
+             "拖放解析不能把分类名「图像处理」当成可创建算子");
+    QVERIFY2(src.contains(QStringLiteral("setTabPosition(Qt::RightDockWidgetArea, QTabWidget::North)")),
+             "右侧停靠页签必须在顶部");
 
     // ③ 最后再 raise 图像页
     const int tail = src.indexOf(QStringLiteral("VFP_DEBUG << \"setupDockWidgets completed\""));
     QVERIFY2(src.mid(tail - 400, 400).contains(QStringLiteral("ui->imageDock->raise()")),
              "setupDockWidgets 收尾必须 raise 图像页，确保默认可见");
+    QVERIFY2(src.contains(QStringLiteral("ensureWorkbenchDocksUsable()"))
+             && src.contains(QStringLiteral("clampToAvailableScreen()"))
+             && src.contains(QStringLiteral("tabifiedDockWidgets(ui->imageDock)"))
+             && src.contains(QStringLiteral("tabifyDockWidget(aux.first(), aux.at(i))")),
+             "恢复旧停靠存档后必须拆开图像与结果表的错误页签，并把窗口收进屏幕可用区");
+    QVERIFY2(src.contains(QStringLiteral("修改管理员口令…"))
+             && src.contains(QStringLiteral("脚本安全：执行前确认"))
+             && !src.contains(QStringLiteral("修改管理员口令（解除写操作禁止）…")),
+             "系统菜单长文案必须能完整显示，细节放到 tooltip");
+    QVERIFY2(src.contains(QStringLiteral("onChangeAdminPassword"))
+             && src.contains(QStringLiteral("changeAdminPasswordDialog"))
+             && src.contains(QStringLiteral("已取消修改管理员口令"))
+             && src.contains(QStringLiteral("okBtn->setText(tr(\"确定\"))"))
+             && src.contains(QStringLiteral("cancelBtn->setText(tr(\"取消\"))")),
+             "出厂口令停用后，系统菜单修改管理员口令必须弹出对话框，按钮为确定/取消，取消也要留痕");
+    QFile loginFile(QStringLiteral(SRC_DIR "/src/UserLoginDialog.cpp"));
+    QVERIFY2(loginFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 UserLoginDialog.cpp");
+    const QString loginSrc = QString::fromUtf8(loginFile.readAll());
+    loginFile.close();
+    QVERIFY2(loginSrc.contains(QStringLiteral("labelForField(m_confirmPasswordEdit)"))
+             && loginSrc.contains(QStringLiteral("confirmLabel->hide()")),
+             "普通登录不得露出「确认密码」空标签，只有首次创建管理员时才显示该行");
 }
 
 void UiGuardsTest::mvsLocalSourceGuards()
@@ -5310,6 +5630,621 @@ void UiGuardsTest::halconDlPolicyHasNoProhibitedCalls()
         }
     }
     QVERIFY2(violations.isEmpty(), qPrintable(violations.join(QStringLiteral(", "))));
+}
+
+void UiGuardsTest::runtimeViewSinglePageContainerFollowsResize()
+{
+    RuntimeInterface layout;
+    layout.ensurePage();
+    layout.canvas.width = 1200;
+    layout.canvas.height = 760;
+    RuntimeControl text;
+    text.type = RuntimeControlType::TextLabel;
+    text.title = QStringLiteral("预览文本");
+    text.geometry = QRect(334, 379, 240, 60);
+    text.zone = RuntimeZone::Canvas;
+    layout.page(0)->controls.append(text);
+
+    RuntimeInterfaceView view;
+    view.resize(400, 300);
+    view.setInterface(layout);
+
+    QWidget *labelHost = nullptr;
+    for (QWidget *w : view.findChildren<QWidget *>()) {
+        if (w->parentWidget() && w->parentWidget()->parentWidget() == &view
+            && w->findChild<QLabel *>(QStringLiteral("RuntimeValueLabel"))) {
+            labelHost = w;
+            break;
+        }
+    }
+    QVERIFY2(labelHost, "单页预览必须建出文本标签控件");
+    QWidget *container = labelHost->parentWidget();
+    QVERIFY(container);
+    QCOMPARE(container->size(), view.size());
+
+    view.resize(960, 620);
+    QResizeEvent ev(QSize(960, 620), QSize(400, 300));
+    QApplication::sendEvent(&view, &ev);
+    QCOMPARE(container->size(), QSize(960, 620));
+    QVERIFY2(labelHost->height() >= 24,
+             qPrintable(QStringLiteral("放大后文本框高度应至少 24，实际 %1").arg(labelHost->height())));
+    QVERIFY2(labelHost->width() >= 40,
+             qPrintable(QStringLiteral("放大后文本框宽度应至少 40，实际 %1").arg(labelHost->width())));
+    QVERIFY2(container->rect().contains(labelHost->geometry()),
+             "文本框必须落在单页容器内，不能被裁成一条线");
+}
+
+void UiGuardsTest::emptyRuntimeModeUsesReturnableRuntimeDock()
+{
+    QFile mw(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(mw.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString src = QString::fromUtf8(mw.readAll());
+    mw.close();
+    const int fn = src.indexOf(QStringLiteral("void MainWindow::switchToRuntimeMode()"));
+    QVERIFY(fn > 0);
+    const int next = src.indexOf(QStringLiteral("void MainWindow::"), fn + 10);
+    const QString body = src.mid(fn, next > fn ? next - fn : 1800);
+    QVERIFY2(body.contains(QStringLiteral("m_runtimeViewDock && m_runtimeView")),
+             "空布局运行模式也必须打开带「返回设计模式」的运行界面浮窗");
+    QVERIFY2(!body.contains(QStringLiteral("controlCount() > 0")),
+             "不能再按 controlCount()==0 退回最大化 imageDock");
+    QVERIFY2(src.contains(QStringLiteral("返回设计模式")),
+             "运行界面标题栏必须保留返回设计模式");
+}
+
+void UiGuardsTest::welcomePageRestoresWorkbenchDocks()
+{
+    QFile mw(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(mw.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString src = QString::fromUtf8(mw.readAll());
+    mw.close();
+    const int fn = src.indexOf(QStringLiteral("void MainWindow::showWelcomePage()"));
+    QVERIFY(fn > 0);
+    const int next = src.indexOf(QStringLiteral("QString MainWindow::bundledExamplePath"), fn);
+    const QString body = src.mid(fn, next > fn ? next - fn : 2200);
+    QVERIFY2(body.contains(QStringLiteral("ensureWorkbenchDocksUsable()")),
+             "关闭欢迎页后必须恢复工具箱/日志等停靠");
+    QVERIFY2(body.contains(QStringLiteral("showMaximized()")),
+             "欢迎页关闭后若原先最大化，必须回到最大化");
+}
+
+void UiGuardsTest::statisticsReportClampsToAvailableScreen()
+{
+    QFile srcFile(QStringLiteral(SRC_DIR "/src/StatisticsReportDialog.cpp"));
+    QVERIFY2(srcFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 StatisticsReportDialog.cpp");
+    const QString src = QString::fromUtf8(srcFile.readAll());
+    srcFile.close();
+    QVERIFY2(src.contains(QStringLiteral("clampToAvailableScreen()"))
+             && src.contains(QStringLiteral("availableGeometry()")),
+             "统计报表打开后必须收进屏幕可用区");
+    QVERIFY2(src.contains(QStringLiteral("VmSharedText::reportBusyHint()")),
+             "统计报表取数期间必须给出忙态提示");
+    {
+        QFile shared(QStringLiteral(SRC_DIR "/include/VmSharedText.h"));
+        QVERIFY2(shared.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 VmSharedText.h");
+        QVERIFY2(QString::fromUtf8(shared.readAll()).contains(QStringLiteral("正在统计，请稍候…")),
+                 "忙态提示文案必须落在共享文案头里");
+    }
+    QVERIFY2(src.contains(QStringLiteral("QTimer::singleShot(0, this, &StatisticsReportDialog::reload)")),
+             "首次取数必须在窗口显示后再做，打开时才能看见忙态");
+    QVERIFY2(src.contains(QStringLiteral("kNgLabelPx"))
+             && !src.contains(QStringLiteral("setMargins(QMargins(8, 8, 8, 8))")),
+             "NG 节点名不能再被 8 px 左边距裁成省略号");
+    QVERIFY2(src.contains(QStringLiteral("setTruncateLabels(false)")),
+             "NG 纵轴必须关闭 Qt Charts 默认截断，否则节点名仍会画成省略号");
+    QVERIFY2(src.contains(QStringLiteral("makeChartView(ngChart, 260)")),
+             "NG 图必须加高，否则 Top 10 节点名会有一部分被藏掉");
+}
+
+void UiGuardsTest::statisticsReportScrollsOnSmallScreen()
+{
+    StatisticsReportDialog dlg;
+    auto *scroll = dlg.findChild<QScrollArea *>(QStringLiteral("statisticsReportScroll"));
+    QVERIFY2(scroll, "统计报表内容必须放在滚动区里，1366×768 才能收进屏幕");
+    QVERIFY2(dlg.minimumHeight() <= 640,
+             "统计报表最小高度不得大于 1366×768 可用高度（约 728）");
+    QVERIFY2(dlg.minimumSizeHint().height() <= 640,
+             "统计报表布局最小高度不得把窗口撑出 1366×768 可用区");
+    dlg.resize(880, 640);
+    QCOMPARE(dlg.height(), 640);
+}
+
+void UiGuardsTest::runtimeDesignerClampsToAvailableScreen()
+{
+    QWidget host;
+    host.setGeometry(40, 40, 1280, 720);
+    host.show();
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")}, &host);
+    dlg.show();
+    QTest::qWait(50);
+    const QRect hostFrame = host.frameGeometry();
+    const QRect dlgFrame = dlg.frameGeometry();
+    QVERIFY2(dlgFrame.width() <= hostFrame.width() + 2
+             && dlgFrame.height() <= hostFrame.height() + 2,
+             "主窗小于设计器默认尺寸时，设计器必须收进主窗，不能继续保持 1400×860");
+    QVERIFY2(dlgFrame.width() <= 1366 && dlgFrame.height() <= 768,
+             "1366×768 主窗下设计器不得宽过 1366 或高过 768");
+}
+
+void UiGuardsTest::runtimeDesignerGrowsOnLargeHostAndShowsCanvas()
+{
+    QWidget host;
+    host.setGeometry(0, 0, 1920, 1040);
+    host.show();
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")}, &host);
+    dlg.show();
+    QTest::qWait(80);
+
+    const QRect hostFrame = host.frameGeometry();
+    const QRect dlgFrame = dlg.frameGeometry();
+    QVERIFY2(dlgFrame.width() <= hostFrame.width() + 2
+             && dlgFrame.height() <= hostFrame.height() + 2,
+             "大屏上设计器仍须落在主窗内");
+    QVERIFY2(dlgFrame.width() >= 1600 && dlgFrame.height() >= 900,
+             "1920 主窗下设计器应铺开，不能继续停在 1416×899");
+
+    auto *scroll = dlg.findChild<QScrollArea *>(QStringLiteral("designerCanvasScroll"));
+    QVERIFY2(scroll, "找不到设计器画布滚动区");
+    QVERIFY2(scroll->viewport()->width() >= 980 && scroll->viewport()->height() >= 700,
+             qPrintable(QStringLiteral("大屏铺开后画布视口应明显大于原先只露出一半的区域，实际 %1×%2，对话框 %3×%4")
+                            .arg(scroll->viewport()->width())
+                            .arg(scroll->viewport()->height())
+                            .arg(dlgFrame.width())
+                            .arg(dlgFrame.height())));
+}
+
+void UiGuardsTest::nodeFailureRecordIncludesLastError()
+{
+    QCOMPARE(vfp::domain::composeNodeFailureAlarm(QStringLiteral("灰度统计"),
+                                                  QStringLiteral("算子缺少输入图像"),
+                                                  false),
+             QStringLiteral("算子执行失败: 灰度统计：算子缺少输入图像"));
+    QCOMPARE(vfp::domain::composeNodeFailureAlarm(QStringLiteral("图像求反"),
+                                                  QString(),
+                                                  false),
+             QStringLiteral("算子执行失败: 图像求反"));
+    QCOMPARE(vfp::domain::composeNodeFailureAlarm(QStringLiteral("灰度统计"),
+                                                  QStringLiteral("节点执行抛出异常（原因未提供）"),
+                                                  true),
+             QStringLiteral("算子执行异常: 灰度统计：节点执行抛出异常（原因未提供）"));
+    QCOMPARE(vfp::domain::composeNodeInspectionValue(true, true, QString()),
+             QStringLiteral("OK"));
+    QCOMPARE(vfp::domain::composeNodeInspectionValue(false, false,
+                                                     QStringLiteral("算子缺少输入图像")),
+             QStringLiteral("算子缺少输入图像"));
+    QCOMPARE(vfp::domain::composeNodeInspectionValue(false, true, QString()),
+             QStringLiteral("NG"));
+    QVERIFY(vfp::domain::composeNodeInspectionValue(true, false, QString()).isEmpty());
+
+    vfp::domain::RoundResult failedRound;
+    failedRound.flowName = QStringLiteral("流程 1");
+    failedRound.finalPassed = false;
+    QCOMPARE(vfp::domain::roundSummaryRecord(failedRound).value, QStringLiteral("NG"));
+}
+
+void UiGuardsTest::communicationManagerFitsScreenAndShowsFullNavLabels()
+{
+    VisionWorkbenchStyle::applyFusionDarkPalette(qApp);
+    QMainWindow host;
+    host.setStyleSheet(VisionWorkbenchStyle::globalWidgetsStylesheet());
+    host.setGeometry(20, 20, 1366, 768);
+    host.show();
+    CommunicationManagerDialog dlg(&host);
+    dlg.show();
+    QTest::qWait(80);
+    const QRect hostFrame = host.frameGeometry();
+    const QRect dlgFrame = dlg.frameGeometry();
+    QVERIFY2(dlgFrame.width() <= hostFrame.width() + 2
+             && dlgFrame.height() <= hostFrame.height() + 2,
+             "主窗小于通信管理默认尺寸时，对话框必须收进主窗");
+    QVERIFY2(dlgFrame.top() >= hostFrame.top() - 2
+             && dlgFrame.bottom() <= hostFrame.bottom() + 2,
+             "1366 主窗下通信管理不得高出主窗底边");
+
+    dlg.setCurrentPage(4);
+    QTest::qWait(50);
+    dlg.resize(980, 838);
+    QTest::qWait(50);
+    const QRect afterGrow = dlg.frameGeometry();
+    QVERIFY2(afterGrow.width() <= hostFrame.width() + 2
+             && afterGrow.height() <= hostFrame.height() + 2,
+             "布局把通信管理重新撑到 980×838 后，仍必须收进主窗");
+
+    auto *nav = dlg.findChild<QListWidget *>(QStringLiteral("commNavList"));
+    QVERIFY2(nav, "找不到通信管理左侧导航");
+    QCOMPARE(nav->width(), 112);
+    QCOMPARE(nav->textElideMode(), Qt::ElideNone);
+    const QStringList expected{
+        QStringLiteral("设备管理"), QStringLiteral("接收事件"), QStringLiteral("发送事件"),
+        QStringLiteral("触发配置"), QStringLiteral("响应配置"), QStringLiteral("心跳管理")
+    };
+    QCOMPARE(nav->count(), expected.size());
+    for (int i = 0; i < expected.size(); ++i)
+        QCOMPARE(nav->item(i)->text(), expected.at(i));
+
+    dlg.setCurrentPage(4);
+    auto *combo = dlg.findChild<QComboBox *>(QStringLiteral("respSchemeLoadDevice"));
+    QVERIFY2(combo, "找不到响应配置通信设备下拉");
+    QVERIFY2(combo->styleSheet().contains(QStringLiteral("QComboBox::drop-down"))
+             && combo->styleSheet().contains(QStringLiteral("QComboBox::down-arrow")),
+             "响应配置下拉必须画出可见箭头，不能只剩右侧黑块");
+}
+
+void UiGuardsTest::reportDialogShowsBusyAndPaintsChart()
+{
+    QFile srcFile(QStringLiteral(SRC_DIR "/src/ReportDialog.cpp"));
+    QVERIFY2(srcFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 ReportDialog.cpp");
+    const QString src = QString::fromUtf8(srcFile.readAll());
+    srcFile.close();
+    QVERIFY2(src.contains(QStringLiteral("VmSharedText::reportBusyHint()")),
+             "检测报表取数期间必须给出忙态提示");
+    {
+        QFile shared(QStringLiteral(SRC_DIR "/include/VmSharedText.h"));
+        QVERIFY2(shared.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 VmSharedText.h");
+        QVERIFY2(QString::fromUtf8(shared.readAll()).contains(QStringLiteral("正在统计，请稍候…")),
+                 "忙态提示文案必须落在共享文案头里");
+    }
+    QVERIFY2(src.contains(QStringLiteral("QTimer::singleShot")),
+             "首次取数必须在窗口显示后再做，打开时才能看见忙态");
+    QVERIFY2(!src.contains(QStringLiteral("QPainter painter(chart)")),
+             "通过率图必须画在图表控件自己的 paintEvent 里，不能从对话框 paintEvent 画子控件");
+    QVERIFY2(src.contains(QStringLiteral("background: white")) == false
+             && src.contains(QStringLiteral("0x25, 0x25, 0x28")),
+             "通过率图不得再留空白白板");
+
+    ReportDialog dlg;
+    dlg.show();
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("reportHint"));
+    QVERIFY2(hint, "找不到检测报表忙态提示");
+    QTRY_VERIFY2_WITH_TIMEOUT(hint->text().isEmpty(),
+                              "统计完成后忙态提示必须消失", 20000);
+
+    auto *chart = dlg.findChild<QWidget *>(QStringLiteral("reportChart"));
+    QVERIFY2(chart, "找不到通过率图表控件");
+    const QImage img = chart->grab().toImage();
+    QVERIFY2(!img.isNull() && img.width() > 10 && img.height() > 10, "通过率图未能抓取");
+    int ink = 0;
+    int white = 0;
+    for (int y = 0; y < img.height(); y += 2) {
+        for (int x = 0; x < img.width(); x += 2) {
+            const QRgb px = img.pixel(x, y);
+            if (qRed(px) > 240 && qGreen(px) > 240 && qBlue(px) > 240)
+                ++white;
+            const int dr = qAbs(qRed(px) - 0x25);
+            const int dg = qAbs(qGreen(px) - 0x25);
+            const int db = qAbs(qBlue(px) - 0x28);
+            if (dr + dg + db > 24)
+                ++ink;
+        }
+    }
+    QVERIFY2(white < 20, "通过率图不得再是空白白板");
+    QVERIFY2(ink > 20, "通过率图必须画出柱或“暂无数据”，不能只剩底色");
+}
+
+void UiGuardsTest::trainingWizardDefaultsToExistingAnnotationsDir()
+{
+    TrainingWizardDialog dlg;
+    auto *edit = dlg.findChild<QLineEdit *>(QStringLiteral("trainingWizardDatasetDir"));
+    QVERIFY2(edit, "找不到训练向导数据集目录输入框");
+    const QString expected = QDir(QCoreApplication::applicationDirPath())
+                                 .filePath(QStringLiteral("annotations"));
+    QCOMPARE(QDir::cleanPath(edit->text()), QDir::cleanPath(expected));
+    QVERIFY2(QDir(expected).exists(), "训练向导默认 annotations 目录必须在打开时存在");
+    QVERIFY2(!edit->text().contains(QStringLiteral("data/annotations"))
+             && !edit->text().contains(QStringLiteral("data\\annotations")),
+             "训练向导默认目录不得再指向 data/annotations");
+
+    auto *log = dlg.findChild<QPlainTextEdit *>();
+    QVERIFY2(log, "找不到训练向导日志");
+    QVERIFY2(!log->toPlainText().contains(QStringLiteral("数据集目录不存在")),
+             "默认目录建好后不得再报目录不存在");
+    QVERIFY2(log->toPlainText().contains(QStringLiteral("个类别")),
+             "默认空目录必须给出类别统计，而不是停在目录不存在");
+}
+
+void UiGuardsTest::boxAnnotatorShowsEmptyHintAndClampsToHost()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    BoxAnnotatorDialog emptyDlg(tmp.path());
+    emptyDlg.show();
+    QTest::qWait(30);
+    auto *status = emptyDlg.findChild<QLabel *>(QStringLiteral("boxAnnotatorStatus"));
+    QVERIFY2(status, "找不到检测框标注状态栏");
+    QVERIFY2(status->text().contains(QStringLiteral("没有图片")),
+             "空数据集必须提示目录下没有图片");
+    auto *canvas = emptyDlg.findChild<QWidget *>(QStringLiteral("boxAnnotationCanvas"));
+    QVERIFY2(canvas, "找不到检测框标注画布");
+    const QImage hintImg = canvas->grab().toImage();
+    int ink = 0;
+    for (int y = 0; y < hintImg.height(); y += 3) {
+        for (int x = 0; x < hintImg.width(); x += 3) {
+            const QRgb px = hintImg.pixel(x, y);
+            if (qRed(px) > 120 && qGreen(px) > 120 && qBlue(px) > 120)
+                ++ink;
+        }
+    }
+    QVERIFY2(ink > 10, "空画布必须画出提示文字，不能只剩深色底");
+
+    QWidget host;
+    host.setGeometry(40, 40, 1280, 720);
+    host.show();
+    BoxAnnotatorDialog dlg(tmp.path(), &host);
+    dlg.show();
+    QTest::qWait(80);
+    const QRect hostFrame = host.frameGeometry();
+    const QRect dlgFrame = dlg.frameGeometry();
+    QVERIFY2(dlgFrame.width() <= hostFrame.width() + 2
+             && dlgFrame.height() <= hostFrame.height() + 2,
+             "主窗小于标注器默认尺寸时，对话框必须收进主窗");
+    QVERIFY2(dlgFrame.left() >= hostFrame.left() - 2
+             && dlgFrame.top() >= hostFrame.top() - 2
+             && dlgFrame.right() <= hostFrame.right() + 2
+             && dlgFrame.bottom() <= hostFrame.bottom() + 2,
+             qPrintable(QStringLiteral("标注器必须落在主窗矩形内 host=%1,%2 %3x%4 dlg=%5,%6 %7x%8")
+                            .arg(hostFrame.x()).arg(hostFrame.y())
+                            .arg(hostFrame.width()).arg(hostFrame.height())
+                            .arg(dlgFrame.x()).arg(dlgFrame.y())
+                            .arg(dlgFrame.width()).arg(dlgFrame.height())));
+}
+
+void UiGuardsTest::trainingRunnerClampsToHost()
+{
+    QWidget host;
+    host.setGeometry(40, 40, 1280, 720);
+    host.show();
+    TrainingRunnerDialog dlg(&host);
+    dlg.show();
+    QTest::qWait(80);
+    const QRect hostFrame = host.frameGeometry();
+    const QRect dlgFrame = dlg.frameGeometry();
+    QVERIFY2(dlgFrame.width() <= hostFrame.width() + 2
+             && dlgFrame.height() <= hostFrame.height() + 2,
+             "主窗小于训练运行默认高度时，对话框必须收进主窗");
+    QVERIFY2(dlgFrame.left() >= hostFrame.left() - 2
+             && dlgFrame.top() >= hostFrame.top() - 2
+             && dlgFrame.right() <= hostFrame.right() + 2
+             && dlgFrame.bottom() <= hostFrame.bottom() + 2,
+             qPrintable(QStringLiteral("训练运行必须落在主窗矩形内 host=%1,%2 %3x%4 dlg=%5,%6 %7x%8")
+                            .arg(hostFrame.x()).arg(hostFrame.y())
+                            .arg(hostFrame.width()).arg(hostFrame.height())
+                            .arg(dlgFrame.x()).arg(dlgFrame.y())
+                            .arg(dlgFrame.width()).arg(dlgFrame.height())));
+    auto *scroll = dlg.findChild<QScrollArea *>(QStringLiteral("trainingRunnerScroll"));
+    QVERIFY2(scroll, "训练运行内容必须放进滚动区，收矮后仍能看到开始训练和日志");
+}
+
+void UiGuardsTest::helpManualOpensAtStartWithoutHorizontalScroll()
+{
+    QFile srcFile(QStringLiteral(SRC_DIR "/src/HelpDialog.cpp"));
+    QVERIFY2(srcFile.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 HelpDialog.cpp");
+    const QString src = QString::fromUtf8(srcFile.readAll());
+    srcFile.close();
+    QVERIFY2(src.contains(QStringLiteral("resetViewToStart"))
+             && src.contains(QStringLiteral("QTextCursor::Start"))
+             && src.contains(QStringLiteral("WrapAtWordBoundaryOrAnywhere")),
+             "使用手册打开后必须回到开头，并允许长表格换行");
+
+    const QString markdown = QStringLiteral(
+        "# VisionFlowPlatform 用户操作手册\n\n"
+        "## 目录\n\n"
+        "1. 软件概述\n\n"
+        "| 项 | 状态 |\n"
+        "|---|---|\n"
+        "| 子流程运行期调用（子流程算子，FR15.10） | 已实现：编辑定义为子流程后按 subFlowName 引用，执行时同一线程内联运行成员，范围限制是方案内命名子图不能跨方案共享也不支持递归调用 |\n\n"
+        "## 16. 快捷键速查\n\n"
+        "F1 打开使用手册\n");
+    HelpDialog dlg(markdown);
+    dlg.resize(900, 700);
+    dlg.show();
+    QTest::qWait(80);
+
+    auto *browser = dlg.findChild<QTextBrowser *>(QStringLiteral("helpManualBrowser"));
+    QVERIFY2(browser, "找不到使用手册浏览器");
+    QVERIFY2(browser->verticalScrollBar()->value() == browser->verticalScrollBar()->minimum(),
+             "使用手册打开后必须停在开头，不能落到后部章节");
+    QVERIFY2(browser->toPlainText().contains(QStringLiteral("用户操作手册")),
+             "使用手册正文必须包含标题");
+    QVERIFY2(browser->horizontalScrollBar()->maximum() == 0,
+             "使用手册在默认宽度下不应出现横向滚动条");
+}
+
+void UiGuardsTest::innerTabDialogChineseButtonsAssignsControlsAndKeepsLabelsVisible()
+{
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    dlg.resize(1100, 720);
+    dlg.show();
+    QTest::qWait(80);
+
+    QListWidget *palette = nullptr;
+    for (QListWidget *lw : dlg.findChildren<QListWidget *>()) {
+        if (lw->dragEnabled() && lw->count() >= 7) {
+            palette = lw;
+            break;
+        }
+    }
+    QVERIFY2(palette, "没找到控件库");
+
+    auto rowOf = [palette](const QString &label) {
+        for (int i = 0; i < palette->count(); ++i) {
+            QListWidgetItem *it = palette->item(i);
+            if (it->data(Qt::UserRole).isValid() && it->text() == label)
+                return i;
+        }
+        return -1;
+    };
+
+    const int tabRow = rowOf(QStringLiteral("Tab页"));
+    QVERIFY2(tabRow >= 0, "控件库缺少「Tab页」");
+    palette->setCurrentRow(tabRow);
+
+    bool sawDialog = false;
+    QString okText;
+    QString cancelText;
+    QString defaultText;
+    QTimer::singleShot(40, &dlg, [&]() {
+        for (QWidget *w : QApplication::allWidgets()) {
+            auto *input = qobject_cast<QInputDialog *>(w);
+            if (!input || !input->isVisible())
+                continue;
+            sawDialog = true;
+            defaultText = input->textValue();
+            for (QPushButton *b : input->findChildren<QPushButton *>()) {
+                if (b->text() == QStringLiteral("确定") || b->text() == QLatin1String("OK"))
+                    okText = b->text();
+                if (b->text() == QStringLiteral("取消") || b->text() == QLatin1String("Cancel"))
+                    cancelText = b->text();
+            }
+            input->accept();
+            break;
+        }
+    });
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addCurrentPaletteControl", Qt::DirectConnection));
+    QTest::qWait(80);
+    QVERIFY2(sawDialog, "添加 Tab页 必须弹出「页内 Tab」输入框");
+    QCOMPARE(okText, QStringLiteral("确定"));
+    QCOMPARE(cancelText, QStringLiteral("取消"));
+    QCOMPARE(defaultText, QStringLiteral("参数,结果"));
+
+    auto *bar = dlg.findChild<QWidget *>(QStringLiteral("designerInnerTabBar"));
+    QVERIFY2(bar && bar->isVisible(), "启用页内 Tab 后必须显示滚动区外的标签条");
+    QPushButton *tabParam = nullptr;
+    QPushButton *tabResult = nullptr;
+    for (QPushButton *b : bar->findChildren<QPushButton *>()) {
+        if (b->text() == QStringLiteral("参数"))
+            tabParam = b;
+        else if (b->text() == QStringLiteral("结果"))
+            tabResult = b;
+    }
+    QVERIFY2(tabParam && tabResult, "标签条必须同时给出「参数」「结果」");
+    QVERIFY2(tabParam->isVisible() && tabResult->isVisible(),
+             "「参数」「结果」都必须可见，不能靠画布横滚才出现");
+    QVERIFY2(tabParam->geometry().right() <= bar->width()
+             && tabResult->geometry().right() <= bar->width(),
+             "窄设计器里两个标签都必须落在标签条宽度内");
+
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("designerInnerTabHint"));
+    QVERIFY2(hint && hint->isVisible(), "页内 Tab 提示必须可见");
+    QVERIFY2(hint->wordWrap(), "页内 Tab 提示必须允许换行");
+    QCOMPARE(hint->text(),
+             QStringLiteral("↓ Tab 内容区：「内层Tab」设了标签的控件显示在这里"));
+    QVERIFY2(hint->width() <= bar->width() + 2,
+             "页内 Tab 提示宽度不能超出标签条");
+
+    const int textRow = rowOf(QStringLiteral("文本框"));
+    QVERIFY2(textRow >= 0, "控件库缺少「文本框」");
+    palette->setCurrentRow(textRow);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addCurrentPaletteControl", Qt::DirectConnection));
+    QVERIFY2(!dlg.controlsForTest().isEmpty(), "应已添加文本框");
+    QCOMPARE(dlg.controlsForTest().last().innerTab, 0);
+
+    auto *combo = dlg.findChild<QComboBox *>(QStringLiteral("designerEditInnerTabCombo"));
+    QVERIFY(combo);
+    const int resultIdx = combo->findData(1);
+    QVERIFY(resultIdx >= 0);
+    combo->setCurrentIndex(resultIdx);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addCurrentPaletteControl", Qt::DirectConnection));
+    QCOMPARE(dlg.controlsForTest().size(), 2);
+    QCOMPARE(dlg.controlsForTest().at(0).innerTab, 0);
+    QCOMPARE(dlg.controlsForTest().last().innerTab, 1);
+
+    auto *canvas = dlg.findChild<RuntimeDesignerCanvas *>();
+    QVERIFY(canvas);
+    canvas->setEditInnerTab(1);
+    int hidden = 0;
+    int visible = 0;
+    for (DesignerControlFrame *f : canvas->findChildren<DesignerControlFrame *>()) {
+        if (f->isHidden())
+            ++hidden;
+        else
+            ++visible;
+    }
+    QCOMPARE(hidden, 1);
+    QCOMPARE(visible, 1);
+
+    RuntimeInterfaceView view;
+    view.resize(800, 600);
+    view.setInterface(dlg.resultInterface());
+    auto *runtimeBar = view.findChild<QWidget *>(QStringLiteral("RuntimeInnerTabBar"));
+    QVERIFY2(runtimeBar, "预览必须建出内层标签条");
+    QPushButton *runtimeResult = nullptr;
+    for (QPushButton *b : runtimeBar->findChildren<QPushButton *>()) {
+        if (b->property("vfpTabIdx").toInt() == 1)
+            runtimeResult = b;
+    }
+    QVERIFY(runtimeResult);
+    runtimeResult->click();
+
+    QSet<QWidget *> shownHosts;
+    for (QLabel *lab : view.findChildren<QLabel *>()) {
+        if (lab->text() != QStringLiteral("文本标签"))
+            continue;
+        QWidget *host = lab->parentWidget();
+        if (host && !host->isHidden())
+            shownHosts.insert(host);
+    }
+    QCOMPARE(shownHosts.size(), 1);
+}
+
+void UiGuardsTest::designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap()
+{
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    dlg.resize(1100, 720);
+    dlg.show();
+    QTest::qWait(80);
+
+    auto *columnSource = dlg.findChild<QComboBox *>(QStringLiteral("designerColumnSource"));
+    auto *columnList = dlg.findChild<QListWidget *>(QStringLiteral("designerColumnList"));
+    auto *layoutHint = dlg.findChild<QLabel *>(QStringLiteral("designerLayoutHint"));
+    auto *applyBtn = dlg.findChild<QPushButton *>(QStringLiteral("designerApplyBtn"));
+    auto *propScroll = dlg.findChild<QScrollArea *>(QStringLiteral("designerPropScroll"));
+    QVERIFY2(columnSource && columnList && layoutHint && applyBtn && propScroll,
+             "属性面板关键控件缺失");
+    QVERIFY2(columnSource->isHidden() && columnList->isHidden(),
+             "未选中控件时不得显示表格列字段");
+    QCOMPARE(layoutHint->text(), QStringLiteral("自动填充、边距和对齐尚未开放"));
+    QVERIFY2(layoutHint->wordWrap(), "布局说明必须允许换行");
+    QVERIFY2(applyBtn->geometry().top() >= propScroll->mapTo(&dlg, QPoint(0, propScroll->height())).y() - 2,
+             "「应用并进入运行模式」不得压住属性面板底边");
+
+    QListWidget *palette = nullptr;
+    for (QListWidget *lw : dlg.findChildren<QListWidget *>()) {
+        if (lw->dragEnabled() && lw->count() >= 7) {
+            palette = lw;
+            break;
+        }
+    }
+    QVERIFY2(palette, "没找到控件库");
+    auto addByName = [&dlg, palette](const QString &name) {
+        for (int i = 0; i < palette->count(); ++i) {
+            QListWidgetItem *it = palette->item(i);
+            if (it->data(Qt::UserRole).isValid() && it->text() == name) {
+                palette->setCurrentRow(i);
+                return QMetaObject::invokeMethod(&dlg, "addCurrentPaletteControl",
+                                                 Qt::DirectConnection);
+            }
+        }
+        return false;
+    };
+
+    QVERIFY(addByName(QStringLiteral("图像")));
+    QVERIFY2(columnSource->isHidden() && columnList->isHidden(),
+             "选中图像后不得继续显示表格列字段");
+    QVERIFY(addByName(QStringLiteral("文本框")));
+    QVERIFY2(columnSource->isHidden() && columnList->isHidden(),
+             "选中文本框后不得继续显示表格列字段");
+    QVERIFY(addByName(QStringLiteral("表格")));
+    QVERIFY2(!columnSource->isHidden() && !columnList->isHidden(),
+             "选中表格后必须显示列字段");
+
+    const auto &controls = dlg.resultInterface().pages.first().controls;
+    QCOMPARE(controls.size(), 3);
+    for (int i = 0; i < controls.size(); ++i) {
+        for (int j = i + 1; j < controls.size(); ++j) {
+            QVERIFY2(!controls.at(i).geometry.intersects(controls.at(j).geometry),
+                     "按钮添加的控件不得互相重叠");
+        }
+    }
 }
 
 QTEST_MAIN(UiGuardsTest)

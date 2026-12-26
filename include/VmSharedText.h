@@ -46,4 +46,16 @@ inline QString untitledProjectName()
 {
     return QStringLiteral("未命名方案（尚未保存）");
 }
+
+/// 报表取数忙态提示：检测报表与统计报表共用，字面量只在这里落一份（G-4 重复中文句闸）。
+inline QString reportBusyHint()
+{
+    return QStringLiteral("正在统计，请稍候…");
+}
+
+/// 管理员口令修改成功后的审计/界面文案：口令守卫与主窗共用（G-4 重复中文句闸）。
+inline QString adminPasswordUpdated()
+{
+    return QStringLiteral("管理员口令已更新");
+}
 }   // namespace VmSharedText

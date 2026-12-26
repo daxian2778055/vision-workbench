@@ -154,7 +154,11 @@ NodeGraphicsItem::NodeGraphicsItem(NodeBase *node, QGraphicsItem *parent)
     // 状态/选中/悬停变化会走 update() 自动失效重绘。
     setCacheMode(QGraphicsItem::DeviceCoordinateCache);
     
+    // 旧方案 120 宽卡片由 HalconNode::fromJson 在加载时归一化到当前默认尺寸；
+    // 视图构造不再改写模型（否则仅打开/显示就会改变节点尺寸并随保存落盘）。
     m_boundingRect = QRectF(0, 0, node->size().width(), node->size().height());
+    const QString tip = node->name().trimmed().isEmpty() ? node->fullName() : node->name();
+    setToolTip(tip);
     updatePorts();
 }
 

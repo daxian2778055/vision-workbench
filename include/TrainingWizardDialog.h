@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QFutureWatcher>
+#include <QString>
 #include <atomic>
 #include <memory>
 #include <QJsonObject>
@@ -22,7 +23,8 @@ class TrainingWizardDialog : public QDialog
 {
     Q_OBJECT
 public:
-    explicit TrainingWizardDialog(QWidget *parent = nullptr);
+    explicit TrainingWizardDialog(QWidget *parent = nullptr,
+                                  const QString &datasetDir = QString());
 
     /// 一键发布为算子（2026-10-27）：由主窗口注入"在画布插入预设节点"的能力，
     /// 对话框不直接依赖 FlowScene/MainWindow（保持可单测、低耦合）。

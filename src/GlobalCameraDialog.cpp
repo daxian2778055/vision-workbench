@@ -295,13 +295,23 @@ void GlobalCameraDialog::onUnbindDevice()
     // 而原实现在这种情况下照常 removeCameraDevice 并提示"已解除"（旁路）。
     if (!manager->closeCamera(cameraName)) {
         const QStringList users = manager->consumersForCamera(cameraName);
-        QMessageBox::warning(
-            this, QStringLiteral("无法解绑"),
-            QStringLiteral("相机 %1 仍被 %2 个图像源使用（%3）。\n"
-                           "请先停止执行并把这些算子的相机解绑，再回来解除设备绑定。")
-                .arg(cameraName)
-                .arg(users.size())
-                .arg(users.join(QStringLiteral(", "))));
+        const QString closeWhy = manager->lastCloseFailure(cameraName);
+        if (!users.isEmpty()) {
+            QMessageBox::warning(
+                this, QStringLiteral("无法解绑"),
+                QStringLiteral("相机 %1 仍被 %2 个图像源使用（%3）。\n"
+                               "请先停止执行并把这些算子的相机解绑，再回来解除设备绑定。")
+                    .arg(cameraName)
+                    .arg(users.size())
+                    .arg(users.join(QStringLiteral(", "))));
+        } else {
+            QMessageBox::warning(
+                this, QStringLiteral("无法解绑"),
+                closeWhy.isEmpty()
+                    ? QStringLiteral("相机关闭未完成，设备绑定保持不变。")
+                    : QStringLiteral("相机 %1 关闭未完成：%2\n设备绑定保持不变。")
+                          .arg(cameraName, closeWhy));
+        }
         return;
     }
 

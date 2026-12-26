@@ -33,7 +33,8 @@ WelcomeDialog::WelcomeDialog(const QStringList &recentFiles, QWidget *parent,
 {
     setObjectName(QStringLiteral("welcomeDialog"));
     setWindowTitle(tr("欢迎使用 VisionFlowPlatform"));
-    setMinimumSize(780, 500);
+    setMinimumSize(900, 540);
+    resize(920, 560);
     setStyleSheet(QStringLiteral(
         "QDialog#welcomeDialog { background-color:#1f2430; }"
         "QLabel { color:#d8dee9; }"
@@ -72,7 +73,7 @@ WelcomeDialog::WelcomeDialog(const QStringList &recentFiles, QWidget *parent,
     } else {
         // 包内没有 examples/ 时不展示死按钮（点了只会弹“未找到示例方案”）
         exampleBtn->hide();
-        actions->addWidget(manualBtn, 1, 0, 1, 2);
+        actions->addWidget(manualBtn, 1, 0);
     }
     left->addLayout(actions);
     left->addSpacing(10);
@@ -82,7 +83,8 @@ WelcomeDialog::WelcomeDialog(const QStringList &recentFiles, QWidget *parent,
     left->addWidget(recentTitle);
 
     m_recentList = new QListWidget(this);
-    m_recentList->setMinimumHeight(150);
+    m_recentList->setMinimumHeight(120);
+    m_recentList->setMaximumHeight(200);
     for (const QString &path : recentFiles) {
         const QFileInfo info(path);
         auto *item = new QListWidgetItem(
@@ -95,7 +97,8 @@ WelcomeDialog::WelcomeDialog(const QStringList &recentFiles, QWidget *parent,
         auto *empty = new QListWidgetItem(tr("暂无最近打开的方案"), m_recentList);
         empty->setFlags(Qt::NoItemFlags);
     }
-    left->addWidget(m_recentList, 1);
+    left->addWidget(m_recentList);
+    left->addStretch(1);
 
     m_dontShowCheck = new QCheckBox(tr("启动时不再显示此页"), this);
     left->addWidget(m_dontShowCheck);
@@ -118,6 +121,7 @@ WelcomeDialog::WelcomeDialog(const QStringList &recentFiles, QWidget *parent,
            "5. F5 运行一次，F6 连续运行，Esc 停止。"),
         this);
     guide->setWordWrap(true);
+    guide->setMinimumWidth(300);
     guide->setStyleSheet(QStringLiteral("font-size:13px; line-height:22px; color:#c3cbd8;"));
     right->addWidget(guide);
     right->addSpacing(12);
@@ -129,6 +133,7 @@ WelcomeDialog::WelcomeDialog(const QStringList &recentFiles, QWidget *parent,
            "· 日志栏默认只显示最近一条，点「展开」查看全量。"),
         this);
     note->setWordWrap(true);
+    note->setMinimumWidth(300);
     note->setStyleSheet(QStringLiteral("font-size:12px; color:#9fb3c8;"));
     right->addWidget(note);
     right->addStretch();

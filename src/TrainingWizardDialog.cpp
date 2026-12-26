@@ -10,6 +10,7 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QDoubleSpinBox>
@@ -27,8 +28,10 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 
-TrainingWizardDialog::TrainingWizardDialog(QWidget *parent) : QDialog(parent)
+TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datasetDir)
+    : QDialog(parent)
 {
+    setObjectName(QStringLiteral("trainingWizardDialog"));
     setWindowTitle(QStringLiteral("训练向导"));
     resize(980, 640);
 
@@ -37,7 +40,15 @@ TrainingWizardDialog::TrainingWizardDialog(QWidget *parent) : QDialog(parent)
     // 数据集
     auto *dsRow = new QHBoxLayout();
     dsRow->addWidget(new QLabel(QStringLiteral("数据集目录（按类别子目录组织）：")));
-    m_dirEdit = new QLineEdit(QDir::current().filePath(QStringLiteral("data/annotations")));
+    QString defaultDir = datasetDir.trimmed();
+    if (defaultDir.isEmpty()) {
+        defaultDir = QDir(QCoreApplication::applicationDirPath())
+                         .filePath(QStringLiteral("annotations"));
+    }
+    // 与标注裁块同一目录。首次打开时建空目录，避免默认路径指向不存在的位置。
+    QDir().mkpath(defaultDir);
+    m_dirEdit = new QLineEdit(defaultDir);
+    m_dirEdit->setObjectName(QStringLiteral("trainingWizardDatasetDir"));
     dsRow->addWidget(m_dirEdit, 1);
     auto *browseBtn = new QPushButton(QStringLiteral("浏览…"));
     connect(browseBtn, &QPushButton::clicked, this, [this]() {

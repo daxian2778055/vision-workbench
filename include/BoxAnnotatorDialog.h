@@ -6,6 +6,7 @@
 #include <QCloseEvent>
 #include <QImage>
 #include <QPixmap>
+#include <QShowEvent>
 
 class QComboBox;
 class QLabel;
@@ -23,6 +24,7 @@ public:
 
     void setImage(const QImage &img);
     void setBoxes(const QVector<YoloBoxLabel> &boxes, const QStringList &classNames);
+    void setEmptyHint(const QString &hint);
     void setCurrentClass(int cls) { m_currentClass = cls; }
     int selectedIndex() const { return m_selected; }
 
@@ -45,6 +47,7 @@ private:
     QImage m_image;
     QVector<YoloBoxLabel> m_boxes;
     QStringList m_classNames;
+    QString m_emptyHint;
     int m_currentClass = 0;
     int m_selected = -1;
     QPointF m_dragStart;
@@ -67,6 +70,7 @@ protected:
     /// 关窗/拒绝前必须保存：标完一张就关是最常见用法（2026-10-28 P2-1）
     void closeEvent(QCloseEvent *e) override;
     void reject() override;
+    void showEvent(QShowEvent *e) override;
 
 private slots:
     void onChooseDir();
@@ -84,6 +88,8 @@ private:
     bool saveCurrentImage();
     QString currentImagePath() const;
     void refreshBoxList();
+    void clampToHostOrScreen();
+    void updateEmptyState();
 
     QString m_dir;
     QStringList m_images;

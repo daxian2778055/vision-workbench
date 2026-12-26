@@ -1,6 +1,7 @@
 #include "StatisticsReportDialog.h"
 
 #include "AppDatabase.h"
+#include "VmSharedText.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -20,6 +21,16 @@
 #include <QSpinBox>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QApplication>
+#include <QCursor>
+#include <QFontMetrics>
+#include <QMargins>
+#include <QTimer>
+#include <QScrollArea>
+#include <QFrame>
+#include <QScopeGuard>
 
 #include "ReportAutoExport.h"
 
@@ -40,11 +51,11 @@ namespace {
 /// 所以给一个明确上限并把实际条数显示出来（避免 silently 只统计了一部分）。
 constexpr int kMaxRecords = 200000;
 
-QChartView *makeChartView(QChart *chart)
+QChartView *makeChartView(QChart *chart, int minHeight = 180)
 {
     auto *view = new QChartView(chart);
     view->setRenderHint(QPainter::Antialiasing, true);
-    view->setMinimumHeight(220);
+    view->setMinimumHeight(minHeight);
     return view;
 }
 
@@ -54,9 +65,20 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     : QDialog(parent)
 {
     setWindowTitle(QStringLiteral("统计报表"));
+    // 1366×768 可用高度约 728：三张图的内容最小高度超过它，必须让内容可滚动，
+    // 对话框本身才能收进屏幕（clampToAvailableScreen 不能突破 minimumSize）。
     setMinimumSize(880, 640);
 
-    auto *root = new QVBoxLayout(this);
+    auto *scroll = new QScrollArea(this);
+    scroll->setObjectName(QStringLiteral("statisticsReportScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *content = new QWidget();
+    auto *root = new QVBoxLayout(content);
+    scroll->setWidget(content);
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->addWidget(scroll);
 
     // ── 顶部：范围 / 流程过滤 / 刷新 ──
     auto *top = new QHBoxLayout();
@@ -129,8 +151,9 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
 
     root->addWidget(new QLabel(QStringLiteral("NG 按节点分布（Top 10）"), this));
     auto *ngChart = new QChart();
-    m_ngView = makeChartView(ngChart);
-    root->addWidget(m_ngView, 1);
+    // Top 10 纵轴标签需要比趋势/良率图更高，否则 Qt Charts 会藏掉挤不下的节点名。
+    m_ngView = makeChartView(ngChart, 260);
+    root->addWidget(m_ngView, 2);
 
     // ── 导出 ──
     auto *bottom = new QHBoxLayout();
@@ -199,7 +222,10 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
         m_autoExportInterval->setEnabled(false);
     }
 
-    reload();
+    // 构造期同步 reload 会卡住约数秒，窗口尚未显示，用户看不到「正在统计」。
+    // 首次取数改到 showEvent 之后，先把忙态画出来。
+    if (m_hintLabel)
+        m_hintLabel->setText(VmSharedText::reportBusyHint());
 }
 
 QDateTime StatisticsReportDialog::rangeStart() const
@@ -221,9 +247,58 @@ QString StatisticsReportDialog::currentFlowFilter() const
     return t;
 }
 
+void StatisticsReportDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampToAvailableScreen();
+    if (!m_initialReloadDone) {
+        m_initialReloadDone = true;
+        if (m_hintLabel)
+            m_hintLabel->setText(VmSharedText::reportBusyHint());
+        QApplication::processEvents();
+        QTimer::singleShot(0, this, &StatisticsReportDialog::reload);
+    }
+}
+
+void StatisticsReportDialog::clampToAvailableScreen()
+{
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const QRect avail = scr->availableGeometry();
+    const int maxW = qMax(640, avail.width() - 24);
+    const int maxH = qMax(480, avail.height() - 24);
+    if (width() > maxW || height() > maxH)
+        resize(qMin(width(), maxW), qMin(height(), maxH));
+    const QRect frame = frameGeometry();
+    int x = frame.x();
+    int y = frame.y();
+    if (frame.right() > avail.right())
+        x = avail.right() - frame.width() + 1;
+    if (frame.bottom() > avail.bottom())
+        y = avail.bottom() - frame.height() + 1;
+    if (x < avail.left())
+        x = avail.left();
+    if (y < avail.top())
+        y = avail.top();
+    if (x != frame.x() || y != frame.y())
+        move(x, y);
+}
+
 void StatisticsReportDialog::reload()
 {
+    if (m_reloadBusy)
+        return;
+    m_reloadBusy = true;
+    const auto busyGuard = qScopeGuard([this]() { m_reloadBusy = false; });
     m_lastError.clear();
+    if (m_hintLabel)
+        m_hintLabel->setText(VmSharedText::reportBusyHint());
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const auto cursorGuard = qScopeGuard([]() { QApplication::restoreOverrideCursor(); });
+    QApplication::processEvents();
 
     AppDatabase *db = AppDatabase::instance();
     if (db->databasePath().isEmpty()) {
@@ -258,6 +333,7 @@ void StatisticsReportDialog::reload()
     m_summary = StatisticsReport::compute(m_records, currentFlowFilter(), currentGranularity());
     updateCharts();
     updateKpiAndHint();
+    clampToAvailableScreen();
 }
 
 StatisticsReport::Granularity StatisticsReportDialog::currentGranularity() const
@@ -573,9 +649,33 @@ void StatisticsReportDialog::updateCharts()
             chart->setTitle(QStringLiteral("NG 次数（按节点，Top %1）").arg(categories.size()));
 
             auto *axisY = new QBarCategoryAxis();
-            axisY->append(categories);
+            QFont labelFont = axisY->labelsFont();
+            labelFont.setPointSize(8);
+            axisY->setLabelsFont(labelFont);
+            // Qt Charts 默认 truncateLabels=true：轴宽不够时节点名会被画成 "..."。
+            // 加大 chart 边距只会留白，不会关掉截断。
+            axisY->setTruncateLabels(false);
+            const QFontMetrics fm(labelFont);
+            // 左轴标签区必须留够宽度。旧实现把 chart 左边距收成 8 px，
+            // Qt Charts 会把节点名全部裁成 "..."。
+            constexpr int kNgLabelPx = 168;
+            QStringList shown;
+            int labelPx = 72;
+            for (const QString &name : categories) {
+                QString label = fm.elidedText(name, Qt::ElideRight, kNgLabelPx);
+                if (label == QLatin1String("...") || label == QStringLiteral("…")
+                    || label.trimmed().isEmpty()) {
+                    label = name.left(12);
+                    if (name.size() > 12)
+                        label += QStringLiteral("…");
+                }
+                shown << label;
+                labelPx = qMax(labelPx, fm.horizontalAdvance(label) + 16);
+            }
+            axisY->append(shown);
             chart->addAxis(axisY, Qt::AlignLeft);
             series->attachAxis(axisY);
+            chart->setMargins(QMargins(qBound(120, labelPx, 196), 8, 12, 8));
 
             auto *axisX = new QValueAxis();
             axisX->setRange(0, maxValue);

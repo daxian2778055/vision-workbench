@@ -17,6 +17,7 @@
 #include <QPainter>
 #include <QSet>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QMetaType>
 #include <QTabWidget>
 #include <QDoubleSpinBox>
@@ -450,6 +451,7 @@ void RuntimeInterfaceView::setInterface(const RuntimeInterface &layout)
     // P10 修复：载入布局后必须重算失效绑定。设计器预览原按「先 setKnownNodeNames 再
     // setInterface」调用，体检落在默认空页上；此处重算让任何调用顺序都能抓到失效绑定。
     refreshStaleBindings();
+    syncPageLayout();
 }
 
 void RuntimeInterfaceView::setParameterValues(const QHash<QString, double> &values)
@@ -663,6 +665,8 @@ void RuntimeInterfaceView::rebuildWidgets()
             container = single;
         }
         m_pageContainers.append(container);
+        if (container->parentWidget() == this)
+            container->setGeometry(rect());
 
         for (int ci = 0; ci < pg.controls.size(); ++ci) {
             const RuntimeControl &ctrl = pg.controls[ci];
@@ -1913,8 +1917,35 @@ void RuntimeInterfaceView::paintEvent(QPaintEvent *event)
         f.setPointSizeF(13);
         p.setFont(f);
         p.drawText(rect(), Qt::AlignCenter,
-                   QStringLiteral("未配置自定义运行界面\n请通过「视图 → 运行界面设计」添加控件"));
+                   QStringLiteral("未配置自定义运行界面\n请通过「工具 → 运行界面设计」添加控件"));
     }
+}
+
+void RuntimeInterfaceView::syncPageLayout()
+{
+    if (m_tabs)
+        m_tabs->setGeometry(rect());
+    // 单页容器是视图的直接子控件，不进布局。旧实现只在 rebuild 时按当时 rect 定位，
+    // 预览对话框随后放大时 resizeEvent 只重映射子控件、不改容器，文本框会被裁成一条线。
+    for (QWidget *container : m_pageContainers) {
+        if (container && container->parentWidget() == this)
+            container->setGeometry(rect());
+    }
+    for (int i = 0; i < m_widgets.size() && i < m_widgetCtrls.size(); ++i) {
+        if (m_widgets[i] && m_widgetCtrls[i])
+            m_widgets[i]->setGeometry(controlGeometry(*m_widgetCtrls[i]));
+    }
+    if (RuntimeInterfacePage *pg = m_current.page(m_current.currentPageIndex)) {
+        QWidget *container = m_pageContainers.value(m_current.currentPageIndex);
+        if (container && !pg->innerTabNames.isEmpty())
+            buildInnerTabBar(container, *pg);
+    }
+}
+
+void RuntimeInterfaceView::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    syncPageLayout();
 }
 
 QSize RuntimeInterfaceView::pageBaseSize() const
@@ -1971,20 +2002,9 @@ QRect RuntimeInterfaceView::controlGeometry(const RuntimeControl &ctrl)
 void RuntimeInterfaceView::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-    if (m_tabs)
-        m_tabs->setGeometry(rect());
     // 与 rebuild 同一套映射：固定栏 1:1、画布扣栏缩放、内层 Tab 让出标签条。
     // 旧实现 resize 走纯画布缩放，一次 resize 就把区域/Tab 偏移打回原形。
-    for (int i = 0; i < m_widgets.size() && i < m_widgetCtrls.size(); ++i) {
-        if (m_widgets[i] && m_widgetCtrls[i])
-            m_widgets[i]->setGeometry(controlGeometry(*m_widgetCtrls[i]));
-    }
-    // 标签条宽度随窗口刷新（buildInnerTabBar 对已存在的条只更新几何/选中态）
-    if (RuntimeInterfacePage *pg = m_current.page(m_current.currentPageIndex)) {
-        QWidget *container = m_pageContainers.value(m_current.currentPageIndex);
-        if (container && !pg->innerTabNames.isEmpty())
-            buildInnerTabBar(container, *pg);
-    }
+    syncPageLayout();
 }
 
 void RuntimeInterfaceView::refreshStaleBindings()

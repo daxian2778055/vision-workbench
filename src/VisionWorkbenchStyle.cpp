@@ -8,6 +8,13 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QSpinBox>
+#include <QWidget>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 void VisionWorkbenchStyle::applyFusionDarkPalette(QApplication *app)
 {
@@ -152,6 +159,33 @@ QString VisionWorkbenchStyle::imageSourceStripStylesheet()
         "QLabel { font-size: 11px; color: #a8a8b4; background-color: #2a2a30;"
         "  padding: 4px 8px; border-top: 1px solid #404048; max-height: 22px; }"
         );
+}
+
+void VisionWorkbenchStyle::applyDarkTitleBar(QWidget *window)
+{
+#ifdef Q_OS_WIN
+    if (!window)
+        return;
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+    static DwmSetWindowAttributeFn setAttribute = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+            setAttribute = reinterpret_cast<DwmSetWindowAttributeFn>(
+                GetProcAddress(dwm, "DwmSetWindowAttribute"));
+        }
+    }
+    if (!setAttribute)
+        return;
+    const HWND hwnd = reinterpret_cast<HWND>(window->winId());
+    const BOOL dark = TRUE;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE：Win10 2004+ 为 20，更早版本为 19。
+    if (FAILED(setAttribute(hwnd, 20, &dark, sizeof(dark))))
+        setAttribute(hwnd, 19, &dark, sizeof(dark));
+#else
+    Q_UNUSED(window);
+#endif
 }
 
 void VisionWorkbenchStyle::applyGraphicsViewWorkbenchDefaults(QGraphicsView *view)
@@ -337,6 +371,8 @@ QString VisionWorkbenchStyle::moduleDialogStylesheet()
         " selection-background-color:#E76900; selection-color:#FFFFFF; }"
         "QComboBox QAbstractItemView { background:#FFFFFF; color:#333333;"
         " selection-background-color:#E76900; selection-color:#FFFFFF; }"
+        "QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled"
+        " { background:#F0F0F0; color:#9A9A9A; border-color:#DCDCDC; }"
         "QPushButton { background:#FCFCFC; color:#333333; border:1px solid #C9C9C9;"
         " border-radius:2px; padding:3px 9px; min-height:20px; }"
         "QPushButton:hover { background:#F2F2F2; border-color:#E76900; }"

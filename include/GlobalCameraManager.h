@@ -2,11 +2,13 @@
 #define GLOBALCAMERAMANAGER_H
 
 #include <QObject>
+#include <QByteArray>
 #include <QHash>
 #include <QMap>
 #include <QMutex>
 #include <QSet>
 #include <QString>
+#include <QVector>
 #include <QWaitCondition>
 
 #include <atomic>
@@ -129,6 +131,8 @@ public:
     //   在别人的 MV_CC_GetOneFrameTimeout 里拆句柄（2026-10-25 复核 P2-4）。
     // force=true：调用方明确知道自己在拆全场的相机（关机清理 / 自己是唯一消费者）。
     bool closeCamera(const QString &cameraName, bool force = false);
+    /// 最近一次 closeCamera 失败原因（成功关闭后清空）。对话框据此区分“仍被占用”与“回调排空超时”。
+    QString lastCloseFailure(const QString &cameraName) const;
 
     // 读取相机参数
     bool readCameraParams(const QString &cameraName);
@@ -159,22 +163,27 @@ public:
     QString cameraLeaseOwner(const QString &cameraName) const;
 
     /// OP-040：为全局相机登记回调帧消费者。同一相机允许多个消费者（各自 ownerId），
-    /// 只向 MVS SDK 注册一次回调；有采集租约时只投给持有者，无租约时拷入所有已登记
-    /// 消费者的入口队列（队列满计入消费者丢帧统计并轮末判红，绝不静默丢弃）；
+    /// 只向 MVS SDK 注册一次回调；有采集租约时只投给持有者，无租约投给最近租约持有者
+    /// （单消费者时投给它）。多消费者且从未有过归属时先拷贝暂存，待首次租约再投给持有者；
+    /// 暂存溢出计入丢帧。同一 owner 重复登记会在 SDK 回调已被注销时重新绑定。
     /// 首次注册/末个注销在句柄锁内完成 StopGrabbing → 等在飞回调归零 → Register → StartGrabbing。
     bool registerGlobalFrameSink(const QString &cameraName, const QString &ownerId,
                                  IGlobalCameraFrameSink *sink, QString *why = nullptr);
     void unregisterGlobalFrameSink(const QString &cameraName, const QString &ownerId);
     bool hasGlobalFrameSink(const QString &cameraName) const;
+    /// 该全局相机当前是否已向 SDK 注册图像回调（关闭超时后可能已注销）。
+    bool hasGlobalSdkCallback(const QString &cameraName) const;
     /// 回调帧分发入口（SDK 回调线程与离线单测共用）：有租约投给持有者；
     /// 无租约投给最近租约持有者（单消费者时投给它），绝不广播给多个消费者。
     void dispatchGlobalFrame(const QString &cameraName, const GlobalCameraFrame &frame);
+    /// 取走并清零该相机无归属暂存溢出计数（供图像源计入本轮丢帧）。
+    quint64 takeUnownedFrameDrops(const QString &cameraName);
     /// 仅供离线单测注入绑定与最近租约持有者（不操作 SDK 句柄）；生产路径用 registerGlobalFrameSink。
     void injectGlobalFrameBindingForTest(const QString &cameraName, const QString &ownerId,
                                          IGlobalCameraFrameSink *sink);
     /// SDK 回调跳板用在飞计数进出（供匿名命名空间跳板访问，避免暴露 MVS 头到本头文件）。
-    void enterGlobalCallback();
-    void leaveGlobalCallback();
+    void enterGlobalCallback(const QString &cameraName);
+    void leaveGlobalCallback(const QString &cameraName);
 
     /// 相机数字 IO：设置某条 IO 线的方向（mode: 0=输入, 1=输出）。需相机已打开。
     /// 走 MVS GenICam 特性 LineSelector / LineMode，返回是否成功。
@@ -262,11 +271,33 @@ private:
     /// 全局相机回调分发状态：cameraName → (ownerId → sink)，m_globalFrameMutex 保护
     QHash<QString, QHash<QString, IGlobalCameraFrameSink *>> m_globalFrameBindings;
     QHash<QString, std::shared_ptr<GlobalCallbackContext>> m_globalCallbackContexts;
+    /// 多消费者且尚无租约归属时，先拷贝暂存回调帧，待首次 acquireCameraLease 再投递。
+    struct PendingGlobalFrame {
+        QByteArray data;
+        quint64 frameNum = 0;
+        qint64 hostTimestampMs = 0;
+        unsigned int pixelType = 0;
+        unsigned int width = 0;
+        unsigned int height = 0;
+        unsigned int frameLen = 0;
+    };
+    QHash<QString, QVector<PendingGlobalFrame>> m_pendingUnownedFrames;
+    QHash<QString, quint64> m_unownedFrameDrops;
+    QHash<QString, int> m_globalCallbacksInFlightByCamera;
+    /// 已向 SDK 注册图像回调的相机。context 保留到管理器析构，
+    /// 避免注销回调时在飞回调仍持有已释放的 context 指针。
+    QSet<QString> m_globalSdkCallbackRegistered;
     mutable QMutex m_globalFrameMutex;
-    std::atomic<int> m_globalCallbacksInFlight{0};
+    QHash<QString, QString> m_lastCloseFailures;
     /// 在已持有 sdkMutexFor(hCamera) 时启停 SDK 图像回调（enable=true 注册，false 注销）。
     bool ensureGlobalSdkCallback(void *hCamera, const QString &cameraName,
                                  bool enable, QString *why);
+    int globalCallbacksInFlight(const QString &cameraName) const;
+    void setLastCloseFailure(const QString &cameraName, const QString &reason);
+    void deliverOwnedGlobalFrame(const QString &cameraName, const QString &ownerId,
+                                 const GlobalCameraFrame &frame);
+    void flushPendingUnownedFrames(const QString &cameraName, const QString &ownerId);
+    void clearPendingUnownedFrames(const QString &cameraName);
 
     void initializeDefaultCameras();
     bool applyCameraParams(const QString &cameraName, const CameraParams &params,

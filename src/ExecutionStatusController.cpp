@@ -135,20 +135,33 @@ void ExecutionStatusController::onFinished(quint64 sessionGeneration)
         updateButtons(ExecutionState::Error);
         return;
     }
-    // 连续模式下，执行完毕会自动继续循环，这里仅刷新 UI；软触发/硬触发模式下执行结束
+    // 连续/硬触发：轮次结束后 worker 仍保持 Running 并进入下一轮。
+    // 连续模式不会每轮重发 executionStarted，若这里按 Stopped 刷新按钮，
+    // 第一轮结束后「停止/暂停」会被关掉，循环还在跑却停不下来。
     FlowExecutor *ex = m_executorProvider ? m_executorProvider() : nullptr;
     const FlowMode currentMode = ex ? ex->getFlowMode() : FlowMode::SoftwareTrigger;
-    if (currentMode == FlowMode::Continuous) {
-        if (m_statusBar) m_statusBar->showMessage(tr("连续运行中..."));
+    const bool looping = (currentMode == FlowMode::Continuous
+                          || currentMode == FlowMode::HardwareTrigger);
+    const bool stillRunning = ex && ex->getState() == ExecutionState::Running;
+    if (looping && stillRunning) {
+        if (m_statusBar) {
+            m_statusBar->showMessage(currentMode == FlowMode::Continuous
+                                         ? tr("连续运行中...")
+                                         : tr("执行开始"));
+        }
+        if (m_stateLabel && !m_errorPending)
+            m_stateLabel->setText(QStringLiteral("状态: 运行中"));
+        updateButtons(ExecutionState::Running);
     } else if (m_errorPending) {
         // J 复核：本轮已先发过 executionError，finished 不得把「错误」覆盖成
         // 「执行完成/空闲」——操作员只看到瞬时错误就被完成吞掉，无法发现失败轮。
+        updateButtons(ExecutionState::Stopped);
     } else {
         if (m_statusBar) m_statusBar->showMessage(tr("执行完成"));
         if (m_stateLabel) m_stateLabel->setText(QStringLiteral("状态: 空闲"));
+        updateButtons(ExecutionState::Stopped);
     }
     m_errorPending = false;
-    updateButtons(ExecutionState::Stopped);
 
     // 每次流程完整执行一轮：触发计数 +1 并刷新耗时
     ++m_triggerCount;
@@ -170,7 +183,27 @@ void ExecutionStatusController::onSessionEnded(quint64 sessionGeneration)
         updateButtons(ExecutionState::Error);
         return;
     }
-    updateButtons(ExecutionState::Stopped);
+    // 连续模式切走或轮末停止时，worker 可能只发 sessionEnded、不发 executionStopped。
+    // 若状态行仍停在“运行中/暂停”，必须按执行器实态收口，否则界面会一直显示还在跑。
+    FlowExecutor *ex = m_executorProvider ? m_executorProvider() : nullptr;
+    const ExecutionState live = ex ? ex->getState() : ExecutionState::Stopped;
+    const QString label = stateText();
+    const bool staleRunning = label.contains(QStringLiteral("运行中"))
+        || label.contains(QStringLiteral("暂停"));
+    if (staleRunning && live != ExecutionState::Running && live != ExecutionState::Paused) {
+        if (m_stateLabel) {
+            m_stateLabel->setText(live == ExecutionState::Idle
+                                      ? QStringLiteral("状态: 空闲")
+                                      : QStringLiteral("状态: 已停止"));
+        }
+        if (m_timeLabel && m_runTimer.isValid()) {
+            m_lastRunMs = m_runTimer.elapsed();
+            m_timeLabel->setText(QStringLiteral("耗时: %1 ms").arg(m_lastRunMs));
+        }
+    }
+    updateButtons(live == ExecutionState::Running || live == ExecutionState::Paused
+                      ? live
+                      : ExecutionState::Stopped);
 }
 
 void ExecutionStatusController::onError(const QString &error, quint64 sessionGeneration)

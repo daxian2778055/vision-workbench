@@ -3,12 +3,14 @@
 #include "AppDatabase.h"
 #include "AppLog.h"
 #include "SessionManager.h"
+#include "VisionWorkbenchStyle.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QMessageBox>
 #include <QInputDialog>
 #include <QLabel>
+#include <QShowEvent>
 
 UserManagementDialog::UserManagementDialog(QWidget *parent)
     : QDialog(parent)
@@ -54,6 +56,7 @@ void UserManagementDialog::setupUI()
     m_addButton->setMinimumHeight(30);
     m_removeButton = new QPushButton(QStringLiteral("\u5220\u9664\u7528\u6237"));
     m_removeButton->setMinimumHeight(30);
+    m_removeButton->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
     m_closeButton = new QPushButton(QStringLiteral("\u5173\u95ED"));
     m_closeButton->setMinimumHeight(30);
 
@@ -66,6 +69,12 @@ void UserManagementDialog::setupUI()
     connect(m_addButton, &QPushButton::clicked, this, &UserManagementDialog::onAddUser);
     connect(m_removeButton, &QPushButton::clicked, this, &UserManagementDialog::onRemoveUser);
     connect(m_closeButton, &QPushButton::clicked, this, &QDialog::accept);
+}
+
+void UserManagementDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    VisionWorkbenchStyle::applyDarkTitleBar(this);
 }
 
 void UserManagementDialog::onAddUser()

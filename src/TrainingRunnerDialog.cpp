@@ -10,22 +10,36 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSpinBox>
+#include <QTimer>
 #include <QVBoxLayout>
 
 TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
 {
+    setObjectName(QStringLiteral("trainingRunnerDialog"));
     setWindowTitle(QStringLiteral("训练（外部训练环境）"));
     resize(980, 700);
+    setMinimumSize(640, 480);
 
-    auto *root = new QVBoxLayout(this);
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    auto *scroll = new QScrollArea(this);
+    scroll->setObjectName(QStringLiteral("trainingRunnerScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *page = new QWidget(scroll);
+    auto *root = new QVBoxLayout(page);
 
     // ── 环境 ──
     auto *envRow = new QHBoxLayout();
@@ -188,7 +202,10 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     m_log = new QPlainTextEdit();
     m_log->setReadOnly(true);
     m_log->setPlaceholderText(QStringLiteral("训练日志（实时）"));
+    m_log->setMinimumHeight(100);
     root->addWidget(m_log, 1);
+    scroll->setWidget(page);
+    outer->addWidget(scroll);
 
     m_runner = new TrainingRunner(this);
     connect(m_runner, &TrainingRunner::logLine, this, &TrainingRunnerDialog::appendLog);
@@ -245,6 +262,57 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     // 无产物前不允许回填（构造期不扫描目录，避免大目录拖慢开窗）
     m_detectBtn->setEnabled(false);
     m_countBtn->setEnabled(false);
+}
+
+void TrainingRunnerDialog::showEvent(QShowEvent *e)
+{
+    QDialog::showEvent(e);
+    // 大屏尽量露出训练日志；小屏随后由 clamp 收到主窗高度，超出部分走滚动区。
+    if (height() < 800)
+        resize(qMax(width(), 980), 800);
+    clampToHostOrScreen();
+    QTimer::singleShot(0, this, [this]() {
+        if (height() < 800 && maximumHeight() >= 800)
+            resize(qMax(width(), 980), 800);
+        clampToHostOrScreen();
+    });
+}
+
+void TrainingRunnerDialog::clampToHostOrScreen()
+{
+    QRect avail;
+    if (QWidget *host = parentWidget(); host && host->isVisible()) {
+        avail = host->frameGeometry();
+    } else {
+        QScreen *scr = screen();
+        if (!scr)
+            scr = QGuiApplication::primaryScreen();
+        if (!scr)
+            return;
+        avail = scr->availableGeometry();
+    }
+    QRect frame = frameGeometry();
+    int newW = width();
+    int newH = height();
+    if (frame.width() > avail.width())
+        newW = qMax(640, width() - (frame.width() - avail.width()));
+    if (frame.height() > avail.height())
+        newH = qMax(480, height() - (frame.height() - avail.height()));
+    if (newW != width() || newH != height())
+        resize(newW, newH);
+    frame = frameGeometry();
+    int x = frame.x();
+    int y = frame.y();
+    if (frame.right() > avail.right())
+        x = avail.right() - frame.width() + 1;
+    if (frame.bottom() > avail.bottom())
+        y = avail.bottom() - frame.height() + 1;
+    if (x < avail.left())
+        x = avail.left();
+    if (y < avail.top())
+        y = avail.top();
+    if (x != frame.x() || y != frame.y())
+        move(pos() + QPoint(x - frame.x(), y - frame.y()));
 }
 
 void TrainingRunnerDialog::loadSettings()

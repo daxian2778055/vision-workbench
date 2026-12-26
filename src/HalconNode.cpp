@@ -1,6 +1,7 @@
 #include <QThread>
 #include "FlowExecutor.h"
 #include "HalconNode.h"
+#include "FlowCanvasStyle.h"
 #include <QBuffer>
 #include <QByteArray>
 #include <QJsonArray>
@@ -582,7 +583,14 @@ void HalconNode::fromJson(const QJsonObject &json)
     m_position = QPointF(posJson["x"].toDouble(), posJson["y"].toDouble());
     
     QJsonObject sizeJson = json["size"].toObject();
-    m_size = QSizeF(sizeJson["width"].toDouble(), sizeJson["height"].toDouble());
+    qreal width = sizeJson["width"].toDouble();
+    qreal height = sizeJson["height"].toDouble();
+    if (width < 1.0)
+        width = FlowCanvasStyle::kNodeWidth;
+    if (height < 1.0)
+        height = FlowCanvasStyle::kNodeHeight;
+    m_size = QSizeF(qMax(width, FlowCanvasStyle::kNodeWidth),
+                    qMax(height, FlowCanvasStyle::kNodeHeight));
     
     // 恢复模块ID（可选，因为模块ID是运行时生成的）
     if (json.contains("moduleId")) {
@@ -1073,7 +1081,7 @@ QWidget *HalconNode::createParamPanel()
         inputImageCombo->setObjectName("inputImageCombo");
         
         // Add a default label
-        QLabel *label = new QLabel("No additional parameters available for this node");
+        QLabel *label = new QLabel(QStringLiteral("该算子没有额外参数。"));
         
         // AH8c：三参数 connect 无 context，守卫必须前置才能覆盖这条 lambda。
         QPointer<HalconNode> selfGuard(this);
@@ -1381,12 +1389,17 @@ static QWidget *makeParamEditor(const ParamSpec &spec, QVariant &outInit)
     }
     case ParamType::Bool: {
         auto *w = new QCheckBox();
-        if (!spec.tooltip.isEmpty()) w->setToolTip(spec.tooltip);
+        if (!spec.tooltip.isEmpty())
+            w->setToolTip(spec.tooltip);
+        else if (!spec.label.isEmpty())
+            w->setToolTip(spec.label);
+        if (!spec.label.isEmpty())
+            w->setAccessibleName(spec.label);
         outInit = spec.defaultValue.toBool();
         return w;
     }
     case ParamType::String: {
-        // 容器：输入框 + 参数引用按钮（{} 弹出全局变量/模块输出参数菜单）
+        // 容器：输入框 + 参数引用按钮。按钮写「引用」，避免 32px 宽把「{}」裁成看起来像 0。
         auto *container = new QWidget();
         auto *lay = new QHBoxLayout(container);
         lay->setContentsMargins(0, 0, 0, 0);
@@ -1394,9 +1407,11 @@ static QWidget *makeParamEditor(const ParamSpec &spec, QVariant &outInit)
         auto *w = new QLineEdit();
         w->setText(spec.defaultValue.toString());
         w->setObjectName(spec.name);
+        w->setMinimumWidth(150);
         if (!spec.tooltip.isEmpty()) w->setToolTip(spec.tooltip);
-        auto *btn = new QPushButton(QStringLiteral("{}"));
-        btn->setFixedWidth(32);
+        auto *btn = new QPushButton(QStringLiteral("引用"));
+        btn->setFixedWidth(44);
+        btn->setStyleSheet(QStringLiteral("padding:1px 4px;"));
         btn->setToolTip(QStringLiteral("插入参数引用：{模块号.参数} 或 {global.全局变量}"));
         btn->setProperty("_refParamName", spec.name);
         lay->addWidget(w, 1);
@@ -1427,7 +1442,12 @@ static QWidget *makeParamEditor(const ParamSpec &spec, QVariant &outInit)
             w->addItem(spec.enumValues.at(i),
                        enumUsesExplicitData(spec) ? spec.enumData.at(i) : QVariant(i));
         }
-        if (!spec.tooltip.isEmpty()) w->setToolTip(spec.tooltip);
+        w->setMinimumWidth(176);
+        if (!spec.tooltip.isEmpty())
+            w->setToolTip(spec.tooltip);
+        else if (w->count() > 0)
+            w->setToolTip(w->itemText(qBound(0, enumIndexForValue(spec, spec.defaultValue),
+                                             w->count() - 1)));
         outInit = enumValueAtIndex(spec, enumIndexForValue(spec, spec.defaultValue));
         return w;
     }
@@ -1507,6 +1527,8 @@ QWidget *HalconNode::createAutoParamPanel()
         form->setContentsMargins(8, 10, 8, 8);
         form->setHorizontalSpacing(10);
         form->setVerticalSpacing(6);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
         for (const ParamSpec *specPtr : byGroup[g]) {
             const ParamSpec &spec = *specPtr;
@@ -1530,9 +1552,11 @@ QWidget *HalconNode::createAutoParamPanel()
             }
 
             QString labelText = spec.label.isEmpty() ? spec.name : spec.label;
-            if (!spec.unit.isEmpty())
-                labelText += QStringLiteral(" (%1)").arg(spec.unit);
-            form->addRow(labelText, editor);
+            // 单位只放在数值框后缀，避免「方格边长 (mm)」和「10.0000 mm」重复出现。
+            auto *label = new QLabel(labelText);
+            label->setWordWrap(true);
+            label->setToolTip(spec.tooltip.isEmpty() ? labelText : spec.tooltip);
+            form->addRow(label, editor);
 
             // 恢复当前参数值
             QVariant cur = m_params.value(spec.name, initVal);
@@ -1561,10 +1585,19 @@ QWidget *HalconNode::createAutoParamPanel()
                 if (auto *w = qobject_cast<QLineEdit *>(editor)) {
                     QSignalBlocker b(w);
                     w->setText(cur.toString());
+                    w->setCursorPosition(0);
+                    if (w->toolTip().isEmpty())
+                        w->setToolTip(cur.toString());
                 } else {
-                    // FilePath 复合控件
+                    // FilePath / 带引用按钮的字符串复合控件
                     auto *ed = editor->findChild<QLineEdit *>(spec.name);
-                    if (ed) { QSignalBlocker b(ed); ed->setText(cur.toString()); }
+                    if (ed) {
+                        QSignalBlocker b(ed);
+                        ed->setText(cur.toString());
+                        ed->setCursorPosition(0);
+                        if (ed->toolTip().isEmpty())
+                            ed->setToolTip(cur.toString());
+                    }
                 }
                 break;
             case ParamType::MultiLine:
@@ -1583,6 +1616,8 @@ QWidget *HalconNode::createAutoParamPanel()
                 if (auto *w = qobject_cast<QComboBox *>(editor)) {
                     QSignalBlocker b(w);
                     w->setCurrentIndex(qBound(0, enumDisplayIndexForValue(spec, cur), w->count() - 1));
+                    if (spec.tooltip.isEmpty())
+                        w->setToolTip(w->currentText());
                 }
                 break;
             case ParamType::Point: {

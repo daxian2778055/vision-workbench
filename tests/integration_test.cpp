@@ -5694,6 +5694,37 @@ void IntegrationTest::testExecutionStatusController()
     QVERIFY2(startAction.isEnabled(), "硬触发/空闲下「开始执行」必须可用（进入等待触发）");
     QVERIFY(!stopAction.isEnabled() && !pauseBtn.isEnabled());
 
+    // 连续模式轮末：worker 仍 Running 时，finished 不得把停止/暂停关掉。
+    {
+        FlowScene loopScene;
+        NodeBase *formula = loopScene.createNode(NodeBase::LOGIC, QPointF(80, 80),
+                                                 QStringLiteral("Formula"));
+        QVERIFY(formula != nullptr);
+        formula->setParam(QStringLiteral("expression"), QStringLiteral("1"));
+        ex.setFlowScene(&loopScene);
+        ex.setFlowMode(FlowMode::Continuous);
+        ex.setLoopIntervalMs(250);
+        QSignalSpy finishedSpy(&ex, &FlowExecutor::executionFinished);
+        QCOMPARE(ex.startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(finishedSpy.wait(5000));
+        QCOMPARE(ex.getState(), ExecutionState::Running);
+        ctrl.onStarted(ex.sessionGeneration());
+        ctrl.onFinished(ex.sessionGeneration());
+        QVERIFY2(stopAction.isEnabled(), "连续模式第一轮结束后「停止执行」必须仍可用");
+        QVERIFY2(pauseBtn.isEnabled(), "连续模式第一轮结束后「暂停」必须仍可用");
+        QVERIFY2(!startAction.isEnabled(), "连续模式仍在跑时「开始执行」应保持禁用");
+        QCOMPARE(ctrl.stateText(), QStringLiteral("状态: 运行中"));
+        ex.stopExecution();
+        QVERIFY(ex.wait(5000));
+        ctrl.onSessionEnded(ex.sessionGeneration());
+        QVERIFY2(!ctrl.stateText().contains(QStringLiteral("运行中")),
+                 "worker 退出后状态行不得继续显示运行中");
+        QVERIFY(!stopAction.isEnabled());
+        ex.setFlowScene(nullptr);
+        ex.setFlowMode(FlowMode::SoftwareTrigger);
+        ex.setLoopIntervalMs(0);
+    }
+
     // P3d：收尾超时 ⇒ 已放弃终态；四个运行控制按钮全部禁用（不再有「可开始」的误导）
     ctrl.onAbandoned(QStringLiteral("线程未退出"));
     QCOMPARE(ctrl.stateText(), QStringLiteral("状态: 已放弃（线程未退出）"));

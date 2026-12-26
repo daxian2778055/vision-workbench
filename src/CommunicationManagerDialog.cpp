@@ -48,6 +48,8 @@
 #include <QStyledItemDelegate>
 #include <QPainter>
 #include <QMouseEvent>
+#include <QResizeEvent>
+#include <QMoveEvent>
 #include <QApplication>
 #include <QLineEdit>
 #include <QCheckBox>
@@ -58,6 +60,10 @@
 #include <QIntValidator>
 #include <QJsonArray>
 #include <QFrame>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QScrollArea>
+#include <QLayout>
 #include <cmath>
 
 namespace {
@@ -162,11 +168,11 @@ public:
         const QRect r = option.rect;
         const bool selected = (option.state & QStyle::State_Selected);
         painter->save();
-        painter->fillRect(r, selected ? QColor("#fff2e9") : QColor("#ffffff"));
+        painter->fillRect(r, selected ? QColor("#3a2a22") : QColor("#2a2a30"));
         if (selected) {
             painter->fillRect(QRect(r.left(), r.bottom() - 2, r.width(), 2), kVmOrange);
         } else {
-            painter->setPen(QColor("#ededed"));
+            painter->setPen(QColor("#3c3c42"));
             painter->drawLine(r.left(), r.bottom(), r.right(), r.bottom());
         }
         const QString name = index.data(Qt::DisplayRole).toString();
@@ -174,7 +180,7 @@ public:
         QFont f = option.font;
         f.setPointSize(option.font.pointSize() + 1);
         painter->setFont(f);
-        painter->setPen(selected ? QColor("#e8611a") : QColor("#333333"));
+        painter->setPen(selected ? QColor("#e8611a") : QColor("#e8e8ec"));
         painter->drawText(QRect(r.left() + 12, r.top() + 7, r.width() - 18, 22),
                           Qt::AlignLeft | Qt::AlignVCenter,
                           QStringLiteral("%1  %2").arg(index.row() + 1).arg(name));
@@ -572,7 +578,7 @@ void CommunicationManagerDialog::refreshAddressGrid()
             // 矩阵显示不能写出非法地址。
             const long long addr = static_cast<long long>(base) + r * 10 + c;
             cell->setText(addr > 65535 ? QString() : QString::number(addr));
-            cell->setBackground(QColor(QStringLiteral("#ffffff")));
+            cell->setBackground(QColor(QStringLiteral("#252528")));
             cell->setForeground(QColor(QStringLiteral("#bbbbbb")));
             cell->setTextAlignment(Qt::AlignCenter);
         }
@@ -587,7 +593,7 @@ void CommunicationManagerDialog::refreshAddressGrid()
     //   绿 #4CAF50 = 启用 + Read/ReadWrite（会被轮询）
     //   橙 #f26b21 = ReadWrite（可写）
     //   青 #2196F3 = 启用但 Write（只写，被写操作关联）
-    //   白         = 未配置 / 禁用
+    //   深底       = 未配置 / 禁用
     // 判定优先级：ReadWrite 优先显橙（同时具备轮询与可写，写能力更重要）。
     int outsideWindow = 0;   // P2：落在 50 格矩阵窗口外的配置地址数（需提示，不能静默丢）
     for (int r = 0; r < m_registerTable->rowCount(); ++r) {
@@ -611,14 +617,14 @@ void CommunicationManagerDialog::refreshAddressGrid()
         const bool enabled = !m_registerTable->item(r, 6)
             || m_registerTable->item(r, 6)->text() != QStringLiteral("\u7981\u7528");
         QString fill;
-        if (!enabled) fill = QStringLiteral("#ffffff");
+        if (!enabled) fill = QStringLiteral("#252528");
         else if (mode == QStringLiteral("ReadWrite")) fill = QStringLiteral("#f26b21");
         else if (mode == QStringLiteral("Read")) fill = QStringLiteral("#4CAF50");
         else if (mode == QStringLiteral("Write")) fill = QStringLiteral("#2196F3");
-        else fill = QStringLiteral("#ffffff");   // 工具条新加的空白行
+        else fill = QStringLiteral("#252528");   // 工具条新加的空白行
 
         cell->setBackground(QColor(fill));
-        cell->setForeground(fill == QStringLiteral("#ffffff")
+        cell->setForeground(fill == QStringLiteral("#252528")
             ? QColor(QStringLiteral("#bbbbbb")) : QColor(Qt::white));
     }
     // P2 复核：原条件是 m_paramSummary->text().isEmpty()，但该标签构造时是「未选中设备」、
@@ -803,6 +809,7 @@ void CommunicationManagerDialog::setupUI()
 {
     setWindowTitle(QStringLiteral("\u901A\u4FE1\u7BA1\u7406"));
     setMinimumSize(980, 620);
+    resize(980, 720);
     // VM4.4 截图：深灰自定义标题栏、右上角两个图标 + 关闭，没有系统标题栏。
     // 用 FramelessWindowHint 才能让顶栏真正贴边；拖动在三个 mouse*Event 里自己实现。
     setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
@@ -869,27 +876,40 @@ void CommunicationManagerDialog::setupUI()
 
     m_navList = new QListWidget();
     m_navList->setObjectName(QStringLiteral("commNavList"));   // 供回归测试按名定位
-    m_navList->setFixedWidth(92);
+    m_navList->setFixedWidth(112);
     // IconMode 让图标在上、文字在下——正是截图里的形态；六项文案与索引都不变。
     m_navList->setViewMode(QListView::IconMode);
     m_navList->setIconSize(QSize(32, 32));
-    m_navList->setGridSize(QSize(90, 84));
+    m_navList->setGridSize(QSize(110, 84));
     m_navList->setMovement(QListView::Static);
     m_navList->setResizeMode(QListView::Adjust);
     m_navList->setUniformItemSizes(true);
     m_navList->setSpacing(0);
+    m_navList->setTextElideMode(Qt::ElideNone);
+    m_navList->setWordWrap(false);
     m_navList->setStyleSheet(QStringLiteral(
-        "QListWidget#commNavList { background-color: #f1f1f1; border: none; "
-        "border-right: 1px solid #dddddd; }"
-        "QListWidget#commNavList::item { color: #555555; background-color: #f1f1f1; "
-        "border-bottom: 1px solid #e5e5e5; }"
-        "QListWidget#commNavList::item:selected { color: #f26b21; background-color: #ffffff; "
+        "QListWidget#commNavList { background-color: #2a2a30; border: none; "
+        "border-right: 1px solid #3c3c42; }"
+        "QListWidget#commNavList::item { color: #c8c8d0; background-color: #2a2a30; "
+        "border-bottom: 1px solid #3c3c42; }"
+        "QListWidget#commNavList::item:selected { color: #f26b21; background-color: #252528; "
         "border-left: 3px solid #f26b21; }"));
 
     m_pageStack = new QStackedWidget();
     m_pageStack->setObjectName(QStringLiteral("commPageStack"));
+    // 工作台样式下布局 sizeHint 约 838，高于 1366×768。页栈放进滚动区后，
+    // 对话框才能收到主窗高度，底部控件仍可滚到。
+    auto *pageScroll = new QScrollArea();
+    pageScroll->setObjectName(QStringLiteral("commPageScroll"));
+    pageScroll->setWidgetResizable(true);
+    pageScroll->setFrameShape(QFrame::NoFrame);
+    pageScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    pageScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    pageScroll->setStyleSheet(QStringLiteral(
+        "QScrollArea#commPageScroll { background-color: #252528; border: none; }"));
+    pageScroll->setWidget(m_pageStack);
     bodyLayout->addWidget(m_navList);
-    bodyLayout->addWidget(m_pageStack, 1);
+    bodyLayout->addWidget(pageScroll, 1);
     mainLayout->addLayout(bodyLayout, 1);
 
     // 页面添加顺序必须与导航项顺序严格一致（索引一一对应；VM 5.2 官方六项）
@@ -912,6 +932,7 @@ void CommunicationManagerDialog::setupUI()
     for (int i = 0; i < m_navList->count(); ++i) {
         QListWidgetItem *item = m_navList->item(i);
         item->setTextAlignment(Qt::AlignHCenter | Qt::AlignBottom);
+        item->setToolTip(navTitles.at(i));
         item->setIcon(QIcon(makeNavIcon(static_cast<NavIconKind>(i), QColor("#8a8a8a"))));
     }
     connect(m_navList, &QListWidget::currentRowChanged, this, [this](int row) {
@@ -928,6 +949,97 @@ void CommunicationManagerDialog::setupUI()
 
     // 建页即填一次（表为空时就是空表；构造末尾的 refreshDeviceTable 还会再同步一次）
     refreshControllerTable();
+    if (layout())
+        layout()->setSizeConstraint(QLayout::SetNoConstraint);
+}
+
+QSize CommunicationManagerDialog::minimumSizeHint() const
+{
+    // 布局在工作台样式下最小高度约 835，会挡住 1366 收屏。显式最小尺寸仍是 980×620。
+    return QSize(640, 480);
+}
+
+void CommunicationManagerDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    // 大屏恢复 980×838；小屏随后由 clamp 收到主窗高度。
+    if (height() < 838)
+        resize(qMax(width(), 980), 838);
+    clampToAvailableScreen();
+    // 首次 show 时布局可能仍按构造尺寸 980×720；必须在事件循环下一拍再收一次。
+    QTimer::singleShot(0, this, [this]() {
+        if (height() < 838 && maximumHeight() >= 838)
+            resize(qMax(width(), 980), 838);
+        clampToAvailableScreen();
+    });
+}
+
+void CommunicationManagerDialog::resizeEvent(QResizeEvent *event)
+{
+    QDialog::resizeEvent(event);
+    if (!m_clampingToScreen)
+        clampToAvailableScreen();
+}
+
+void CommunicationManagerDialog::moveEvent(QMoveEvent *event)
+{
+    QDialog::moveEvent(event);
+    // 拖到另一块屏幕/主窗变大后重算可用区，maximumSize 才会跟着放开。
+    if (!m_clampingToScreen)
+        clampToAvailableScreen();
+}
+
+void CommunicationManagerDialog::clampToAvailableScreen()
+{
+    if (m_clampingToScreen)
+        return;
+    m_clampingToScreen = true;
+
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr) {
+        m_clampingToScreen = false;
+        return;
+    }
+
+    QRect avail = scr->availableGeometry();
+    if (QWidget *host = parentWidget()) {
+        const QRect hostFrame = host->frameGeometry();
+        if (hostFrame.isValid() && hostFrame.width() >= 640 && hostFrame.height() >= 480) {
+            const QRect capped = avail.intersected(hostFrame);
+            if (capped.width() >= 640 && capped.height() >= 480)
+                avail = capped;
+        }
+    }
+
+    const QRect frame = frameGeometry();
+    const int frameW = qMax(0, frame.width() - width());
+    const int frameH = qMax(0, frame.height() - height());
+    const int maxW = qMax(640, avail.width() - frameW);
+    const int maxH = qMax(480, avail.height() - frameH);
+    setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    if (minimumWidth() > maxW || minimumHeight() > maxH)
+        setMinimumSize(qMin(minimumWidth(), maxW), qMin(minimumHeight(), maxH));
+    setMaximumSize(maxW, maxH);
+    if (width() > maxW || height() > maxH)
+        resize(qMin(width(), maxW), qMin(height(), maxH));
+
+    QRect next = frameGeometry();
+    int x = next.x();
+    int y = next.y();
+    if (next.right() > avail.right())
+        x = avail.right() - next.width() + 1;
+    if (next.bottom() > avail.bottom())
+        y = avail.bottom() - next.height() + 1;
+    if (x < avail.left())
+        x = avail.left();
+    if (y < avail.top())
+        y = avail.top();
+    if (x != next.x() || y != next.y())
+        move(x, y);
+
+    m_clampingToScreen = false;
 }
 
 void CommunicationManagerDialog::mousePressEvent(QMouseEvent *event)
@@ -974,7 +1086,7 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     // ─────────────── 左列：通信设备列表（卡片）+ 控制器列表 ───────────────
     auto *left = new QWidget();
     left->setFixedWidth(240);
-    left->setStyleSheet(QStringLiteral("QWidget { background-color: #fafafa; }"));
+    left->setStyleSheet(QStringLiteral("QWidget { background-color: #2a2a30; color: #e8e8ec; }"));
     auto *leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(12, 14, 10, 10);
     leftLayout->setSpacing(8);
@@ -982,7 +1094,7 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     auto *devHeader = new QHBoxLayout();
     auto *devTitle = new QLabel(
         QStringLiteral("\u901A\u4FE1\u8BBE\u5907\u5217\u8868"), left);
-    devTitle->setStyleSheet(QStringLiteral("font-size: 12px; color: #333333;"));
+    devTitle->setStyleSheet(QStringLiteral("font-size: 12px; color: #e8e8ec;"));
     devHeader->addWidget(devTitle);
     devHeader->addStretch();
     m_addDeviceBtn = new QPushButton(QStringLiteral("+"));
@@ -990,9 +1102,9 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     m_addDeviceBtn->setFixedSize(22, 22);
     m_addDeviceBtn->setToolTip(QStringLiteral("\u6DFB\u52A0\u901A\u4FE1\u8BBE\u5907"));
     m_addDeviceBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { color: #f26b21; border: 1px solid #f26b21; background: #ffffff; "
+        "QPushButton { color: #f26b21; border: 1px solid #f26b21; background: #252528; "
         "font-size: 15px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #fff2e9; }"));
+        "QPushButton:hover { background-color: #3a2a22; }"));
     devHeader->addWidget(m_addDeviceBtn);
     leftLayout->addLayout(devHeader);
 
@@ -1018,7 +1130,7 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     m_deviceTable->setFrameShape(QFrame::NoFrame);
     m_deviceTable->setFocusPolicy(Qt::NoFocus);
     m_deviceTable->setStyleSheet(QStringLiteral(
-        "QTableWidget { background-color: #fafafa; border: none; }"
+        "QTableWidget { background-color: #2a2a30; border: none; color: #e8e8ec; }"
         "QTableWidget::item { border: none; }"));
     m_deviceTable->setItemDelegateForColumn(0, new DeviceCardDelegate(m_deviceTable));
     m_deviceTable->horizontalHeader()->setStretchLastSection(false);
@@ -1040,11 +1152,16 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     for (QPushButton *b : { m_removeDeviceBtn, m_configBtn, m_readBtn }) {
         b->setMaximumHeight(24);
         b->setStyleSheet(QStringLiteral(
-            "QPushButton { color: #666666; border: 1px solid #d5d5d5; background: #ffffff; "
+            "QPushButton { color: #c8c8d0; border: 1px solid #4a4a52; background: #3e3e45; "
             "font-size: 11px; padding: 2px 6px; }"
             "QPushButton:hover { color: #f26b21; border-color: #f26b21; }"));
         btnLayout->addWidget(b);
     }
+    // 删除设备是危险操作：与配置/刷新寄存器区分开（U8-07）。
+    m_removeDeviceBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { color: #f0d0d0; border: 1px solid #d05050; background: #6a3030; "
+        "font-size: 11px; padding: 2px 6px; }"
+        "QPushButton:hover { color: #ffffff; border-color: #ff6b6b; background: #8a4040; }"));
     btnLayout->addStretch();
     leftLayout->addLayout(btnLayout);
 
@@ -1058,7 +1175,13 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
 
     // ─────────────── 右列：内联可编辑通信参数 + 收发数据区 ───────────────
     auto *right = new QWidget();
-    right->setStyleSheet(QStringLiteral("QWidget { background-color: #ffffff; }"));
+    right->setObjectName(QStringLiteral("commDeviceRight"));
+    right->setStyleSheet(QStringLiteral(
+        "QWidget#commDeviceRight { background-color: #252528; color: #e8e8ec; }"
+        "QPlainTextEdit { background: #1e1e22; color: #e8e8ec; border: 1px solid #3c3c42; }"
+        "QTabWidget::pane { background: #252528; border: 1px solid #3c3c42; }"
+        "QTabBar::tab { background: #3b3e41; color: #d6d8dc; padding: 6px 12px; }"
+        "QTabBar::tab:selected { background: #5d6064; color: #ffffff; }"));
     auto *rightLayout = new QVBoxLayout(right);
     rightLayout->setContentsMargins(16, 14, 14, 12);
     rightLayout->setSpacing(8);
@@ -1066,7 +1189,7 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     auto *paramTitle = new QLabel(
         QStringLiteral("\u901A\u4FE1\u53C2\u6570"), right);
     paramTitle->setStyleSheet(QStringLiteral(
-        "font-size: 13px; color: #333333; font-weight: bold;"));
+        "font-size: 13px; color: #e8e8ec; font-weight: bold;"));
     rightLayout->addWidget(paramTitle);
 
     // 官方没有「点配置弹窗」这一步：参数就在右侧直接改，改动即时写回。
@@ -1079,7 +1202,7 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
 
     auto fieldLabel = [](const QString &text, QWidget *parent) {
         auto *l = new QLabel(text, parent);
-        l->setStyleSheet(QStringLiteral("color: #555555; font-size: 12px;"));
+        l->setStyleSheet(QStringLiteral("color: #c8c8d0; font-size: 12px;"));
         l->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         return l;
     };
@@ -1096,7 +1219,7 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
         m_ipEdits[i]->setAlignment(Qt::AlignCenter);
         m_ipEdits[i]->setValidator(new QIntValidator(0, 255, m_ipEdits[i]));
         m_ipEdits[i]->setStyleSheet(QStringLiteral(
-            "QLineEdit { border: 1px solid #cfcfcf; padding: 3px; }"));
+            "QLineEdit { background: #252528; color: #e8e8ec; border: 1px solid #4a4a52; padding: 3px; }"));
         ipRow->addWidget(m_ipEdits[i]);
         if (i < 3) {
             auto *dot = new QLabel(QStringLiteral("."), ipHost);
@@ -1176,7 +1299,7 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     m_addressGrid->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_addressGrid->verticalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_addressGrid->setStyleSheet(QStringLiteral(
-        "QTableWidget { gridline-color: #e3e3e3; }"));
+        "QTableWidget { background: #252528; color: #e8e8ec; gridline-color: #3c3c42; }"));
     spaceLayout->addWidget(m_addressGrid);
 
     // 7 列配置表：与两个专用配置对话框同款，RegisterSpaceBar 的首地址/个数/清空都写在它上面
@@ -1778,6 +1901,15 @@ void CommunicationManagerDialog::setupResponseTab(QStackedWidget *stack)
         auto *combo = new QComboBox(host);
         combo->setObjectName(objName);
         combo->setEditable(true);
+        combo->setStyleSheet(QStringLiteral(
+            "QComboBox { background: #252528; color: #e8e8ec; border: 1px solid #4a4a52;"
+            "  border-radius: 4px; padding: 4px 8px; min-height: 22px; }"
+            "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right;"
+            "  width: 22px; border-left: 1px solid #4a4a52; background: #3a3a42; }"
+            "QComboBox::down-arrow { width: 0; height: 0; border-left: 4px solid transparent;"
+            "  border-right: 4px solid transparent; border-top: 5px solid #c8c8d0; }"
+            "QComboBox QAbstractItemView { background: #2d2d32; color: #e8e8ec;"
+            "  selection-background-color: #305070; }"));
         combo->addItems({QStringLiteral("\\r"), QStringLiteral("\\n"), QStringLiteral("\\r\\n")});
         combo->setCurrentText(def);
         connect(combo, &QComboBox::currentTextChanged, this, [this](const QString &) {
@@ -1789,6 +1921,15 @@ void CommunicationManagerDialog::setupResponseTab(QStackedWidget *stack)
         auto *combo = new QComboBox(host);
         combo->setObjectName(objName);
         combo->setMinimumWidth(140);
+        combo->setStyleSheet(QStringLiteral(
+            "QComboBox { background: #252528; color: #e8e8ec; border: 1px solid #4a4a52;"
+            "  border-radius: 4px; padding: 4px 8px; min-height: 22px; }"
+            "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right;"
+            "  width: 22px; border-left: 1px solid #4a4a52; background: #3a3a42; }"
+            "QComboBox::down-arrow { width: 0; height: 0; border-left: 4px solid transparent;"
+            "  border-right: 4px solid transparent; border-top: 5px solid #c8c8d0; }"
+            "QComboBox QAbstractItemView { background: #2d2d32; color: #e8e8ec;"
+            "  selection-background-color: #305070; }"));
         connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this, [this](int) { applyResponseConfig(); });
         return combo;

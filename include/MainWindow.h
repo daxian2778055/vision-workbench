@@ -192,6 +192,14 @@ private slots:
     void onOpenOutputViewer();     // 打开输出数据查看器
     void onToggleImageFloat();     // 弹出/还原图像显示窗口
     void applyDefaultDockSizes();  // 右侧图像区占主要高度，可拖拽分隔条调整
+    /// 启动/恢复布局后保证工具箱、图像显示仍可见，并把窗口收进当前屏幕可用区。
+    void ensureWorkbenchDocksUsable();
+    void clampToAvailableScreen();
+    /// 窗口变矮后若结果表被挤到看不见，按图像/结果/辅助三块重新分配高度。
+    void rebalanceWorkbenchDockHeights();
+    /// 把参数面板嵌进图像区页签「算法参数」，避免停靠页签切走后无法切回。
+    void embedImageParamTabs();
+    int paramAreaTabIndex() const;
 
 
 private:
@@ -242,6 +250,10 @@ private:
     void showNodeParameters(NodeBase *node);
     void openModuleEditor(NodeBase *node);
     void executeNodeOnce(NodeBase *node);
+    /// 单算子执行后刷新画布状态、参数摘要、模块结果、变量和输出查看器（成功/失败都要刷）
+    void refreshAfterLocalNodeExecute(NodeBase *node, bool success);
+    /// 把当前流程画布上的模块登记进变量面板，模块计数与画布节点数对齐
+    void syncVariablePanelModules(FlowScene *scene);
     /// 参数改动后只重算该算子及其下游：先作废缓存，再执行这一段链路
     /// quiet=true 表示自动重算（不写日志、流程忙时静默跳过）
     void recomputeDownstream(NodeBase *node, bool quiet = false);
@@ -293,6 +305,8 @@ private:
     void applyPermissionRestrictions();
     /// 出厂口令仍在用时：拉起写操作闸并弹强制改密框；改密成功即自动解锁（A1-①）
     void enforceFactoryPasswordPolicy();
+    /// 系统菜单「修改管理员口令…」：出厂口令仍在用时走强制改密；已停用则校验当前口令后改密
+    void onChangeAdminPassword();
     /// 打开运行界面设计器
     void openRuntimeInterfaceDesigner();
     /// 收集全部流程中的所有算子完整名（供运行界面绑定节点输出）
@@ -446,14 +460,18 @@ private:
 protected:
     void closeEvent(QCloseEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
     Ui::MainWindow *ui;
 
     ProjectManager *m_projectManager;
     QList<FlowScene *> m_flowScenes;
     HalconWindow *m_imageView;
-    /// 实装 4.4：右侧图像区双页签「流程图像 / 模块结果」
+    /// 右侧图像区页签「流程图像 / 模块结果 / 算法参数」
     QTabWidget *m_imageAreaTabs = nullptr;
+    /// 与 m_imageAreaTabs 同一控件；保留此名便于既有布局守卫检索。
+    QTabWidget *m_imageParamTabs = nullptr;
+    bool m_rebalancingDockHeights = false;
     /// 「模块结果」页：常驻的当前轮结果树（与底部结果区共享同一份喂给）
     ResultTablePanel *m_moduleResultPanel = nullptr;
     /// P2-5：双画面副视图（与主视图独立缩放；默认隐藏）

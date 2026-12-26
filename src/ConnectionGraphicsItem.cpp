@@ -137,7 +137,7 @@ void ConnectionGraphicsItem::contextMenuEvent(QGraphicsSceneContextMenuEvent *ev
     if (!scene) return;
 
     QMenu menu;
-    QAction *deleteAction = menu.addAction(scene->isEditLocked() ? "锁定中，无法删除" : "Delete Connection");
+    QAction *deleteAction = menu.addAction(scene->isEditLocked() ? "锁定中，无法删除" : "删除连线");
     deleteAction->setEnabled(!scene->isEditLocked());
     QAction *selectedAction = menu.exec(event->screenPos());
     

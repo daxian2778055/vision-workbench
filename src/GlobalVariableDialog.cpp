@@ -61,6 +61,10 @@ void GlobalVariableDialog::setupUI()
 
     // 对话框按钮
     m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    if (QPushButton *okBtn = m_buttonBox->button(QDialogButtonBox::Ok))
+        okBtn->setText(tr("确定"));
+    if (QPushButton *cancelBtn = m_buttonBox->button(QDialogButtonBox::Cancel))
+        cancelBtn->setText(tr("取消"));
     mainLayout->addWidget(m_buttonBox);
 
     connect(m_buttonBox, &QDialogButtonBox::accepted, this, &QDialog::accept);
@@ -160,6 +164,10 @@ void GlobalVariableDialog::addVariable()
 
     // 按钮
     QDialogButtonBox *buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    if (QPushButton *okBtn = buttonBox->button(QDialogButtonBox::Ok))
+        okBtn->setText(tr("确定"));
+    if (QPushButton *cancelBtn = buttonBox->button(QDialogButtonBox::Cancel))
+        cancelBtn->setText(tr("取消"));
     layout->addWidget(buttonBox);
 
     connect(buttonBox, &QDialogButtonBox::accepted, [&]() {
@@ -314,6 +322,10 @@ void GlobalVariableDialog::editVariable()
 
     // 按钮
     QDialogButtonBox *buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    if (QPushButton *okBtn = buttonBox->button(QDialogButtonBox::Ok))
+        okBtn->setText(tr("确定"));
+    if (QPushButton *cancelBtn = buttonBox->button(QDialogButtonBox::Cancel))
+        cancelBtn->setText(tr("取消"));
     layout->addWidget(buttonBox);
 
     connect(buttonBox, &QDialogButtonBox::accepted, [&]() {

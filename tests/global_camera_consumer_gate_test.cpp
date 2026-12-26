@@ -38,6 +38,8 @@ private slots:
     void leaseWaitWakesOnReleaseAndHonoursCancel();
     void leaseConcurrentAcquireHasSingleWinner();
     void globalFrameDispatchIsSingleOwnerAndQueuesSecondFrame();
+    void unownedFramesWaitForFirstLeaseAndLastOwnerFallback();
+    void closeFailureReasonDistinguishesConsumers();
 };
 
 namespace {
@@ -75,6 +77,8 @@ void GlobalCameraConsumerGateTest::closeRefusedWhileConsumersExist()
     // 核心断言：还有消费者 ⇒ 拒绝关闭（不得拆句柄）
     QVERIFY2(!m->closeCamera(kCam),
              "仍有消费者时 closeCamera 返回了 true：句柄可能在别人取图时被拆（P2-4）");
+    QVERIFY2(m->lastCloseFailure(kCam).contains(QStringLiteral("仍被")),
+             "有消费者时关闭失败原因必须写明仍被图像源使用");
 }
 
 void GlobalCameraConsumerGateTest::forceOverridesConsumerGate()
@@ -362,6 +366,48 @@ void GlobalCameraConsumerGateTest::globalFrameDispatchIsSingleOwnerAndQueuesSeco
     m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-A"), nullptr);
     m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-B"), nullptr);
     m->injectGlobalFrameBindingForTest(soloCam, QStringLiteral("owner-C"), nullptr);
+}
+
+void GlobalCameraConsumerGateTest::unownedFramesWaitForFirstLeaseAndLastOwnerFallback()
+{
+    auto *m = GlobalCameraManager::instance();
+    const QString cam = QStringLiteral("Camera6");
+    RecordingSink sinkA, sinkB;
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-A"), &sinkA);
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-B"), &sinkB);
+
+    GlobalCameraFrame early;
+    early.frameNum = 11;
+    m->dispatchGlobalFrame(cam, early);
+    QCOMPARE(sinkA.count, 0);
+    QCOMPARE(sinkB.count, 0);
+
+    QVERIFY(m->acquireCameraLease(cam, QStringLiteral("owner-B"), 50));
+    QCOMPARE(sinkA.count, 0);
+    QCOMPARE(sinkB.count, 1);
+    QCOMPARE(sinkB.lastFrame, quint64(11));
+    m->releaseCameraLease(cam, QStringLiteral("owner-B"));
+
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-B"), nullptr);
+    GlobalCameraFrame afterLeave;
+    afterLeave.frameNum = 12;
+    m->dispatchGlobalFrame(cam, afterLeave);
+    QCOMPARE(sinkA.count, 1);
+    QCOMPARE(sinkA.lastFrame, quint64(12));
+    QCOMPARE(sinkB.count, 1);
+
+    m->injectGlobalFrameBindingForTest(cam, QStringLiteral("owner-A"), nullptr);
+}
+
+void GlobalCameraConsumerGateTest::closeFailureReasonDistinguishesConsumers()
+{
+    auto *m = GlobalCameraManager::instance();
+    QVERIFY(m->markCameraUsed(kCam, QStringLiteral("consumer-A")));
+    QVERIFY(!m->closeCamera(kCam));
+    QVERIFY(m->lastCloseFailure(kCam).contains(QStringLiteral("仍被")));
+    m->markCameraUnused(kCam, QStringLiteral("consumer-A"));
+    QVERIFY(m->closeCamera(kCam));
+    QVERIFY(m->lastCloseFailure(kCam).isEmpty());
 }
 
 QTEST_MAIN(GlobalCameraConsumerGateTest)

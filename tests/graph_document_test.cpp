@@ -231,6 +231,8 @@ void GraphDocumentTest::digestStableAcrossLegacyHashOrder()
     // QHash 的迭代序由进程级随机 seed 决定：同一进程内重复序列化永远得到同一顺序，
     // 无法暴露“toJson 忘了排序 legacyUids”的缺陷。这里用固定 UID 手工构造文档并钉住
     // golden 摘要：若排序被移除，换一个进程（不同 seed）跑本测试大概率给出不同摘要而判红。
+    // 2026-12-25：节点卡片默认尺寸 120×80 → 188×80（GraphNode::size 默认值），toJson 会写出 size，
+    // 摘要随之变化；此处按新默认值重钉，排序缺陷的判红能力不变。
     GraphDocument doc;
     for (int moduleId = 1; moduleId <= 20; ++moduleId) {
         GraphNode n;
@@ -243,7 +245,7 @@ void GraphDocumentTest::digestStableAcrossLegacyHashOrder()
     }
     const QByteArray digest = QCryptographicHash::hash(
         QJsonDocument(toJson(doc)).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex();
-    QCOMPARE(digest, QByteArrayLiteral("29f47c36ea7b48c1c6e62ab48feb02e40490c8765fa0e4b8f1042140db23a86f"));
+    QCOMPARE(digest, QByteArrayLiteral("5ce0ee5a40ff0adae6ec574e7bd43cef8d068716b8f5f9958f3bab3eb742153c"));
 }
 
 void GraphDocumentTest::badVersionRejected()

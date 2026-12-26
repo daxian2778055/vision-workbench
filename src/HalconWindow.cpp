@@ -336,6 +336,13 @@ void HalconWindow::paintEvent(QPaintEvent *event)
             for (int x = startX; x < width(); x += kCell * 2)
                 painter.fillRect(x, y, kCell, kCell, alternateColor);
         }
+        painter.setPen(QColor(0xb8, 0xbd, 0xc7));
+        QFont hintFont = painter.font();
+        hintFont.setPointSizeF(11.0);
+        painter.setFont(hintFont);
+        painter.drawText(rect().adjusted(8, 8, -8, -8),
+                         Qt::AlignCenter | Qt::TextWordWrap,
+                         tr("当前无图像\n执行流程或选择已出图的算子后在这里显示"));
         return;
     } else {
         QPainter painter(this);

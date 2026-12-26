@@ -1,9 +1,11 @@
 #include "VariablePanel.h"
 
 #include "GlobalVariableManager.h"
+#include "VisionWorkbenchStyle.h"
 
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
+#include <QHeaderView>
 #include <QLabel>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
@@ -46,6 +48,7 @@ VariablePanel::VariablePanel(QWidget *parent)
                                        "可直接粘贴到下游算子参数里做表达式联动"));
     auto *clearBtn = new QPushButton(QStringLiteral("清空"), this);
     clearBtn->setToolTip(QStringLiteral("清空本面板的变量行（不影响实际变量）"));
+    clearBtn->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
     bar->addWidget(copyBtn);
     bar->addWidget(clearBtn);
     bar->addStretch();
@@ -54,12 +57,21 @@ VariablePanel::VariablePanel(QWidget *parent)
     root->addLayout(bar);
 
     m_tree = new QTreeWidget(this);
+    m_tree->setMinimumHeight(48);
     m_tree->setColumnCount(3);
     m_tree->setHeaderLabels({QStringLiteral("名称"), QStringLiteral("值"),
                              QStringLiteral("引用表达式")});
     m_tree->setAlternatingRowColors(true);
     m_tree->setUniformRowHeights(true);
     m_tree->setRootIsDecorated(true);
+    // 名称列按内容给宽，避免「颜色转换」被裁成「颜色转...」；引用列吃剩余宽度。
+    if (QHeaderView *header = m_tree->header()) {
+        header->setStretchLastSection(false);
+        header->setSectionResizeMode(kColName, QHeaderView::ResizeToContents);
+        header->setSectionResizeMode(kColValue, QHeaderView::Interactive);
+        header->setSectionResizeMode(kColRef, QHeaderView::Stretch);
+        m_tree->setColumnWidth(kColValue, 72);
+    }
 
     m_moduleGroup = new QTreeWidgetItem(m_tree);
     m_moduleGroup->setText(kColName, QStringLiteral("模块输出"));
@@ -146,8 +158,10 @@ QTreeWidgetItem *VariablePanel::findOrCreateModuleRow(int moduleId, const QStrin
         m_moduleRows.insert(moduleId, row);
         row->setExpanded(true);
     }
-    row->setText(kColName, moduleName.isEmpty() ? QStringLiteral("模块 %1").arg(moduleId)
-                                                : moduleName);
+    const QString shown = moduleName.isEmpty() ? QStringLiteral("模块 %1").arg(moduleId)
+                                               : moduleName;
+    row->setText(kColName, shown);
+    row->setToolTip(kColName, shown);
     return row;
 }
 
@@ -158,10 +172,21 @@ QTreeWidgetItem *VariablePanel::appendValueRow(QTreeWidgetItem *parent, const QS
     child->setText(kColName, name);
     child->setText(kColValue, text);
     child->setText(kColRef, ref);
+    child->setToolTip(kColName, name);
+    child->setToolTip(kColValue, text);
+    child->setToolTip(kColRef, ref);
     // 引用文本随行携带，复制时无需再查表
     child->setData(kColRef, Qt::UserRole, ref);
     child->setForeground(kColRef, QBrush(QColor(0x1F, 0x4F, 0x8B)));
     return child;
+}
+
+void VariablePanel::ensureModule(int moduleId, const QString &moduleName)
+{
+    QTreeWidgetItem *row = findOrCreateModuleRow(moduleId, moduleName);
+    if (row->text(kColValue).isEmpty())
+        row->setText(kColValue, QStringLiteral("(0 项)"));
+    updateSummary();
 }
 
 void VariablePanel::setModuleVars(int moduleId, const QString &moduleName, const QVariantMap &vars)

@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <QDateTime>
 #include <QList>
+#include <QShowEvent>
 
 #include "StatisticsReport.h"
 #include "InspectionRecord.h"
@@ -31,6 +32,9 @@ class StatisticsReportDialog : public QDialog
 public:
     explicit StatisticsReportDialog(QWidget *parent = nullptr);
 
+protected:
+    void showEvent(QShowEvent *event) override;
+
 private slots:
     void reload();                 ///< 按当前范围/流程过滤重新取数并刷新
     void exportCsv();
@@ -41,6 +45,8 @@ private slots:
 
 private:
     void updateCharts();
+    /// 把窗口收进当前屏幕可用区，避免底栏导出/关闭落到任务栏下面
+    void clampToAvailableScreen();
     /// 当前时间序列粒度（"自动"按范围推断：范围 ≤ 2 天按小时，否则按天）
     StatisticsReport::Granularity currentGranularity() const;
     /// KPI 与提示文案（与取数分离：改目标值时只需重画这两处，不必重新查库）
@@ -69,4 +75,6 @@ private:
     QList<InspectionRecord> m_records;      ///< 当前范围内的全部记录（导出时按过滤重算）
     StatisticsReport::Summary m_summary;    ///< 当前过滤下的汇总
     QString m_lastError;
+    bool m_reloadBusy = false;
+    bool m_initialReloadDone = false; ///< 首次取数放到 show 之后，打开时才能看见忙态
 };

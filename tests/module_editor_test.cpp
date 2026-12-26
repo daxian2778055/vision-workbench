@@ -38,6 +38,7 @@
 #include "NodeBase.h"
 #include "OpencvTemplateMatchNode.h"
 #include "OpencvPixelStatsNode.h"
+#include "DelayNode.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
@@ -65,6 +66,8 @@ private slots:
     void testResultTextOkNgAndXyControls();
     void testEditorNodePointerClearsOnDelete();
     void testModuleResultPageUsesResultFields();
+    void testFailedResultDoesNotShowSilentZero();
+    void testCancelKeepsRuntimeResultStatus();
     // P0-5：结果表「尺度 Y」不得复制「尺度 X」（XY 模式两轴独立）
     void testTemplateResultTableUsesPerTargetScaleY();
     void testTemplateListCheckAndReorder();
@@ -846,17 +849,95 @@ void ModuleEditorTest::testModuleResultPageUsesResultFields()
     };
     const int statusRow = findRow(QStringLiteral("模块状态"));
     QVERIFY2(statusRow >= 0, "结果表没有「模块状态」行 ⇒ 仍在按具名输出渲染");
-    QCOMPARE(table->item(statusRow, 1)->text(), QStringLiteral("OK"));
+    // 未执行时参数表里即使已有 moduleStatus/meanGray，也不得显示成 OK / 12.50
+    QCOMPARE(table->item(statusRow, 1)->text(), QStringLiteral("-"));
+    QCOMPARE(table->item(statusRow, 3)->text(), QStringLiteral("尚未执行"));
 
     const int meanRow = findRow(QStringLiteral("平均灰度"));
     QVERIFY2(meanRow >= 0, "结果表缺少算子声明的「平均灰度」字段");
-    QCOMPARE(table->item(meanRow, 1)->text(), QStringLiteral("12.50"));   // 字段精度 2 位
+    QCOMPARE(table->item(meanRow, 1)->text(), QStringLiteral("-"));
+    QCOMPARE(table->item(meanRow, 3)->text(), QStringLiteral("尚未执行"));
 
     // 耗时由执行器统一推送，模块窗不得再自行编造数值
     const int elapsedRow = findRow(QStringLiteral("耗时"));
     QVERIFY2(elapsedRow >= 0, "结果表缺少「耗时」行");
     QCOMPARE(table->item(elapsedRow, 1)->text(), QStringLiteral("-"));
     QCOMPARE(table->item(elapsedRow, 2)->text(), QStringLiteral("ms"));
+
+    // 禁用执行只置 hasExecuted，不跑算法，便于核对“执行后才展示结果字段”
+    node.setEnabled(false);
+    QVERIFY(node.execute());
+    QVERIFY(node.hasExecuted());
+    dlg.reloadFromNode();
+
+    const int statusRowAfter = findRow(QStringLiteral("模块状态"));
+    QVERIFY(statusRowAfter >= 0);
+    QCOMPARE(table->item(statusRowAfter, 1)->text(), QStringLiteral("OK"));
+    QCOMPARE(table->item(statusRowAfter, 3)->text(), QStringLiteral("有结果"));
+
+    const int meanRowAfter = findRow(QStringLiteral("平均灰度"));
+    QVERIFY(meanRowAfter >= 0);
+    QCOMPARE(table->item(meanRowAfter, 1)->text(), QStringLiteral("12.50"));   // 字段精度 2 位
+    QCOMPARE(table->item(meanRowAfter, 3)->text(), QStringLiteral("有结果"));
+}
+
+void ModuleEditorTest::testFailedResultDoesNotShowSilentZero()
+{
+    OpencvPixelStatsNode node;
+    node.init();
+    QVERIFY(!node.execute());
+    QVERIFY(node.hasExecuted());
+    QVERIFY(!node.executionSuccess());
+
+    ModuleEditorDialog dlg(&node);
+    dlg.reloadFromNode();
+    QTableWidget *table = dlg.findChild<QTableWidget *>(QStringLiteral("moduleResultTable"));
+    QVERIFY(table != nullptr);
+
+    auto findRow = [table](const QString &label) {
+        for (int r = 0; r < table->rowCount(); ++r) {
+            if (table->item(r, 0) && table->item(r, 0)->text() == label)
+                return r;
+        }
+        return -1;
+    };
+    const int statusRow = findRow(QStringLiteral("模块状态"));
+    QVERIFY(statusRow >= 0);
+    QCOMPARE(table->item(statusRow, 1)->text(), QStringLiteral("NG"));
+
+    const int minRow = findRow(QStringLiteral("最小灰度"));
+    QVERIFY(minRow >= 0);
+    QCOMPARE(table->item(minRow, 1)->text(), QStringLiteral("-"));
+    QCOMPARE(table->item(minRow, 3)->text(), QStringLiteral("尚未产生"));
+
+    const int failRow = findRow(QStringLiteral("失败原因"));
+    QVERIFY(failRow >= 0);
+    QVERIFY(table->item(failRow, 1)->text().contains(QStringLiteral("输入图像")));
+}
+
+void ModuleEditorTest::testCancelKeepsRuntimeResultStatus()
+{
+    DelayNode node;
+    node.init();
+    ModuleEditorDialog dlg(&node);
+    QVERIFY(node.execute());
+    QVERIFY(node.executionSuccess());
+    QCOMPARE(node.getParam(QStringLiteral("moduleStatus")).toBool(), true);
+
+    dlg.reject();
+    QCOMPARE(node.getParam(QStringLiteral("moduleStatus")).toBool(), true);
+    QVERIFY(node.executionSuccess());
+
+    dlg.reloadFromNode();
+    QTableWidget *table = dlg.findChild<QTableWidget *>(QStringLiteral("moduleResultTable"));
+    QVERIFY(table != nullptr);
+    int statusRow = -1;
+    for (int r = 0; r < table->rowCount(); ++r) {
+        if (table->item(r, 0) && table->item(r, 0)->text() == QStringLiteral("模块状态"))
+            statusRow = r;
+    }
+    QVERIFY(statusRow >= 0);
+    QCOMPARE(table->item(statusRow, 1)->text(), QStringLiteral("OK"));
 }
 
 // 复核（扫描清单「删除节点时脏编辑器继续执行」）：编辑器窗口可能比节点活得久。

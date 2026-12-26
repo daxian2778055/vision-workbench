@@ -5,6 +5,7 @@
 #include <QMap>
 #include <QHash>
 #include <QVariantMap>
+#include <QShowEvent>
 
 #include "RuntimeInterface.h"
 #include "ImageFrame.h"
@@ -88,6 +89,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     /// 结果表格待提交行落表（150ms 合并窗口，约等于按轮一行）
@@ -118,6 +120,8 @@ private:
     void refreshStaleBindings();
     void rebuildWidgets();
     void clearWidgets();
+    /// 单页容器与多页 Tab 必须跟着视图尺寸走；预览先 setInterface 再显示时尤其依赖这一步
+    void syncPageLayout();
     QWidget *createControlWidget(const RuntimeControl &ctrl);
     QWidget *createLabelWidget(const RuntimeControl &ctrl);
     QWidget *createTableWidget(const RuntimeControl &ctrl);

@@ -109,32 +109,7 @@ bool NodeFactory::parseDropMimeText(const QString &typeStr, NodeBase::NodeType &
 {
     nodeName = typeStr;
 
-    if (typeStr == QStringLiteral("图像采集") || typeStr == QStringLiteral("Image Acquisition")) {
-        type = NodeBase::IMAGE_ACQUISITION;
-        return true;
-    }
-    if (typeStr == QStringLiteral("图像处理") || typeStr == QStringLiteral("Image Processing")) {
-        type = NodeBase::IMAGE_PROCESSING;
-        return true;
-    }
-    if (typeStr == QStringLiteral("形状分析") || typeStr == QStringLiteral("Shape Analysis")) {
-        type = NodeBase::SHAPE_ANALYSIS;
-        return true;
-    }
-    if (typeStr == QStringLiteral("测量") || typeStr == QStringLiteral("Measurement")) {
-        type = NodeBase::MEASUREMENT;
-        return true;
-    }
-    if (typeStr == QStringLiteral("逻辑") || typeStr == QStringLiteral("Logic")) {
-        type = NodeBase::LOGIC;
-        return true;
-    }
-    if (typeStr == QStringLiteral("输出") || typeStr == QStringLiteral("Output")) {
-        type = NodeBase::OUTPUT;
-        return true;
-    }
-
-    // 具体工具名：优先从注册表解析
+    // 分类名（图像处理/测量等）不是可投放算子。旧逻辑会落成无名占位节点。
     registerAllNodes();
     if (const NodeRegistration *reg = NodeRegistry::instance().findByName(typeStr)) {
         type = reg->category;

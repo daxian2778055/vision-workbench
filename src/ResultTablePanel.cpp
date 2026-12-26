@@ -1,12 +1,14 @@
 #include "ResultTablePanel.h"
 #include "ExportWriteCheck.h"
 #include "CsvEscape.h"   // AG4：统一 CSV 转义含公式注入防护
+#include "VisionWorkbenchStyle.h"
 
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QLabel>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
+#include <QSizePolicy>
 #include <QPushButton>
 #include <QLineEdit>
 #include <QHeaderView>
@@ -205,8 +207,13 @@ ResultTablePanel::ResultTablePanel(QWidget *parent)
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(4, 4, 4, 4);
 
-    auto *bar = new QHBoxLayout();
+    auto *bar = new QVBoxLayout();
+    bar->setContentsMargins(0, 0, 0, 0);
+    bar->setSpacing(4);
+    auto *actionRow = new QHBoxLayout();
+    auto *filterRow = new QHBoxLayout();
     auto *clearBtn = new QPushButton(QStringLiteral("清空"), this);
+    clearBtn->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
     auto *exportBtn = new QPushButton(QStringLiteral("导出 CSV"), this);
     exportBtn->setToolTip(QStringLiteral("把当前结果导出为 CSV（含模块/输出项/值/状态/耗时）"));
     auto *reportBtn = new QPushButton(QStringLiteral("导出报告"), this);
@@ -215,7 +222,8 @@ ResultTablePanel::ResultTablePanel(QWidget *parent)
     m_filter = new QLineEdit(this);
     m_filter->setPlaceholderText(QStringLiteral("筛选：模块 / 输出项 / 值"));
     m_filter->setClearButtonEnabled(true);
-    m_filter->setMaximumWidth(220);
+    m_filter->setMinimumWidth(160);
+    m_filter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     // VM 4.4「结果显示区域」：当前结果默认只显示画布选中的模块；
     // 取消勾选可回到"全部模块总览"（导出 CSV / 报告始终包含全部模块）。
     m_followSelection = new QCheckBox(QStringLiteral("仅显示选中模块"), this);
@@ -225,19 +233,22 @@ ResultTablePanel::ResultTablePanel(QWidget *parent)
     // 会话内开关，不做持久化（默认 = VM 口径；避免测试与用户配置互相污染）
     m_followSelectionEnabled = true;
     m_followSelection->setChecked(m_followSelectionEnabled);
-    bar->addWidget(clearBtn);
-    bar->addWidget(exportBtn);
-    bar->addWidget(reportBtn);
-    bar->addWidget(m_filter);
-    bar->addWidget(m_followSelection);
-    bar->addStretch();
+    actionRow->addWidget(clearBtn);
+    actionRow->addWidget(exportBtn);
+    actionRow->addWidget(reportBtn);
+    actionRow->addStretch();
     m_summary = new QLabel(QStringLiteral("暂无结果"), this);
-    bar->addWidget(m_summary);
+    actionRow->addWidget(m_summary);
+    filterRow->addWidget(m_filter, 1);
+    filterRow->addWidget(m_followSelection);
+    bar->addLayout(actionRow);
+    bar->addLayout(filterRow);
     // 顶部操作栏稍后放入「当前结果」页（P1-2 三页签）
 
     // 顶部操作栏稍后放入「当前结果」页（P1-2 三页签）
 
     m_tree = new QTreeWidget(this);
+    m_tree->setMinimumHeight(48);
     // P2-13：结果表补「执行序号 / 执行时间」两列（VM 结果显示区域口径）
     m_tree->setColumnCount(6);
     m_tree->setHeaderLabels({QStringLiteral("模块 / 输出项"), QStringLiteral("值"),
@@ -246,6 +257,16 @@ ResultTablePanel::ResultTablePanel(QWidget *parent)
     m_tree->setAlternatingRowColors(true);
     m_tree->setUniformRowHeights(true);
     m_tree->setRootIsDecorated(true);
+    m_tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    if (QHeaderView *header = m_tree->header()) {
+        header->setStretchLastSection(false);
+        header->setSectionResizeMode(kColName, QHeaderView::Stretch);
+        header->setSectionResizeMode(kColValue, QHeaderView::Stretch);
+        header->setSectionResizeMode(kColStatus, QHeaderView::ResizeToContents);
+        header->setSectionResizeMode(kColElapsed, QHeaderView::ResizeToContents);
+        header->setSectionResizeMode(kColSeq, QHeaderView::ResizeToContents);
+        header->setSectionResizeMode(kColTime, QHeaderView::ResizeToContents);
+    }
     // 开启表头点击排序，并显式设定初始排序键：只调 setSortingEnabled() 时 sortColumn() 仍是 -1，
     // 后续按当前排序键重排会变成空操作（新模块不会归位）。
     m_tree->setSortingEnabled(true);

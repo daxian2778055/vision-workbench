@@ -18,7 +18,7 @@ namespace FlowCanvasStyle {
 inline constexpr qreal kCornerRadius = 8.0;
 inline constexpr qreal kAccentBarWidth = 4.0;
 inline constexpr qreal kCardMargin = 8.0;        ///< 拖拽幽灵四周透明边距（热点对齐）
-inline constexpr qreal kNodeWidth = 120.0;
+inline constexpr qreal kNodeWidth = 188.0;
 inline constexpr qreal kNodeHeight = 80.0;
 
 inline QColor canvasBackground() { return QColor(0x46, 0x47, 0x4a); }

@@ -41,6 +41,8 @@ private slots:
     void retire_unlocksWritesOnSuccess();
     void saveProject_allowedAfterRetire();
     void userTableWrites_allowedAfterRetire();
+    void changeAdminPassword_refusesWrongCurrentAndWeakNew();
+    void changeAdminPassword_updatesHashAfterRetire();
     void changePassword_failsForUnknownUser();
     // 第九轮复核 P1-1：读不到用户表时闸必须保持禁止，解锁通道也走不通（本腿排最后，
     // 它要 DROP users 表，前面每条腿的前提都是「这张表读得出来」）。
@@ -293,6 +295,55 @@ void FactoryPasswordGuardTest::userTableWrites_allowedAfterRetire()
                                               QStringLiteral("Xy7#mKp2q"), QStringLiteral("Operator")),
              "解锁后仍拒绝建用户：上一条用例的拒绝没有说服力");
     QVERIFY(AppDatabase::instance()->removeUser(QStringLiteral("gate_probe_ok")));
+}
+
+void FactoryPasswordGuardTest::changeAdminPassword_refusesWrongCurrentAndWeakNew()
+{
+    QVERIFY2(FactoryPasswordGuard::refreshWritesLock() == AdminPasswordState::Retired,
+             "前提：出厂口令已被改掉");
+
+    QString error;
+    QVERIFY2(!FactoryPasswordGuard::changeAdminPassword(
+                 QStringLiteral("wrong-pass"),
+                 QStringLiteral("Another9x"), QStringLiteral("Another9x"), &error),
+             "当前口令错误时仍改密成功");
+    QVERIFY2(!error.isEmpty(), "当前口令错误必须给出原因");
+    QVERIFY(AppDatabase::instance()->authenticateUser(QStringLiteral("admin"),
+                                                     QStringLiteral("N3wStrongPass")));
+
+    error.clear();
+    QVERIFY2(!FactoryPasswordGuard::changeAdminPassword(
+                 QStringLiteral("N3wStrongPass"),
+                 QStringLiteral("123"), QStringLiteral("123"), &error),
+             "过短新口令仍被接受");
+    QVERIFY(AppDatabase::instance()->authenticateUser(QStringLiteral("admin"),
+                                                     QStringLiteral("N3wStrongPass")));
+}
+
+void FactoryPasswordGuardTest::changeAdminPassword_updatesHashAfterRetire()
+{
+    QVERIFY2(FactoryPasswordGuard::refreshWritesLock() == AdminPasswordState::Retired,
+             "前提：出厂口令已被改掉");
+
+    QString error;
+    QVERIFY2(FactoryPasswordGuard::changeAdminPassword(
+                 QStringLiteral("N3wStrongPass"),
+                 QStringLiteral("R3tiredPass"), QStringLiteral("R3tiredPass"), &error),
+             qPrintable(error.isEmpty() ? QStringLiteral("停用后改密失败且未给出原因") : error));
+    QVERIFY(AppDatabase::instance()->authenticateUser(QStringLiteral("admin"),
+                                                     QStringLiteral("R3tiredPass")));
+    QVERIFY2(!AppDatabase::instance()->authenticateUser(QStringLiteral("admin"),
+                                                       QStringLiteral("N3wStrongPass")),
+             "旧口令仍能登录：哈希未被真正覆盖");
+    QVERIFY2(FactoryPasswordGuard::refreshWritesLock() == AdminPasswordState::Retired,
+             "停用后改密不得把写闸重新拉上");
+
+    // 后续 Unreadable 腿不依赖具体口令，但仍把口令改回，避免夹具状态 silently 漂移
+    error.clear();
+    QVERIFY2(FactoryPasswordGuard::changeAdminPassword(
+                 QStringLiteral("R3tiredPass"),
+                 QStringLiteral("N3wStrongPass"), QStringLiteral("N3wStrongPass"), &error),
+             qPrintable(error));
 }
 
 void FactoryPasswordGuardTest::changePassword_failsForUnknownUser()

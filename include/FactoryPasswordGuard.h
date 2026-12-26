@@ -30,4 +30,11 @@ bool retireFactoryPassword(const QString &factoryPasswordInput,
                            const QString &newPassword,
                            const QString &confirmPassword,
                            QString *error);
+
+/// 出厂口令已停用后，用当前 admin 口令改成新口令。
+/// 必须先校验当前口令；失败不改库、不改写闸，原因写入 error。
+bool changeAdminPassword(const QString &currentPassword,
+                         const QString &newPassword,
+                         const QString &confirmPassword,
+                         QString *error);
 }

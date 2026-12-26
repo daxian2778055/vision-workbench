@@ -5515,7 +5515,7 @@ void CommWritebackTest::commAddressSpaceAppearsForRegisterProtocols()
     QVERIFY2(!space->isHidden(), "Modbus 设备应展开地址空间");
     QCOMPARE(cfgTable->rowCount(), 3);
     // 三色口径（2026-11-17 自定并写进图例）：绿=轮询(Read)、橙=读/写(ReadWrite)、
-    // 青=关联(Write 只写)、白=未配置。必须逐色断言，否则「统一涂一个色」也会过。
+    // 青=关联(Write 只写)、深底=未配置。必须逐色断言，否则「统一涂一个色」也会过。
     QVERIFY(grid->item(0, 0));
     QCOMPARE(grid->item(0, 0)->background().color(), QColor(QStringLiteral("#4CAF50")));
     QVERIFY(grid->item(1, 1));
@@ -5523,7 +5523,7 @@ void CommWritebackTest::commAddressSpaceAppearsForRegisterProtocols()
     QVERIFY(grid->item(2, 5));
     QCOMPARE(grid->item(2, 5)->background().color(), QColor(QStringLiteral("#2196F3")));
     QVERIFY(grid->item(0, 1));
-    QCOMPARE(grid->item(0, 1)->background().color(), QColor(QStringLiteral("#ffffff")));
+    QCOMPARE(grid->item(0, 1)->background().color(), QColor(QStringLiteral("#252528")));
 
     // ③ 工具条补齐地址 → rowsChanged 必须让矩阵跟着刷新（不是死视图）
     const int before = cfgTable->rowCount();
@@ -5531,7 +5531,7 @@ void CommWritebackTest::commAddressSpaceAppearsForRegisterProtocols()
     QVERIFY2(added > 0, "工具条没有补齐任何地址");
     QCOMPARE(cfgTable->rowCount(), before + added);
     QVERIFY(grid->item(0, 2));
-    QCOMPARE(grid->item(0, 2)->background().color(), QColor(QStringLiteral("#ffffff")));
+    QCOMPARE(grid->item(0, 2)->background().color(), QColor(QStringLiteral("#252528")));
     // 工具条补的是「只有地址」的空白行，没有 accessMode，不该冒充已配置地址
 
     // ④ 2026-11-18：工具条改动必须即时写回 config["registers"]，
@@ -7963,6 +7963,22 @@ void CommWritebackTest::addDeviceRejectsInvalidRegisterSemantics()
                        QJsonObject{{QStringLiteral("address"), 0},
                                    {QStringLiteral("enabled"), true}}},
             "重复启用地址仍被接受");
+    rejects(QStringLiteral("Modbus"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
+                                   {QStringLiteral("dataType"), QStringLiteral("float")},
+                                   {QStringLiteral("enabled"), true}},
+                       QJsonObject{{QStringLiteral("address"), 1},
+                                   {QStringLiteral("dataType"), QStringLiteral("int16")},
+                                   {QStringLiteral("enabled"), true}}},
+            "float 与相邻 int16 的 word 区间重叠仍被接受");
+    rejects(QStringLiteral("FINS TCP"),
+            QJsonArray{QJsonObject{{QStringLiteral("address"), 65534},
+                                   {QStringLiteral("dataType"), QStringLiteral("int32")},
+                                   {QStringLiteral("enabled"), true}},
+                       QJsonObject{{QStringLiteral("address"), 65535},
+                                   {QStringLiteral("dataType"), QStringLiteral("uint16")},
+                                   {QStringLiteral("enabled"), true}}},
+            "int32 与 65535 处 uint16 区间重叠仍被接受");
     rejects(QStringLiteral("FINS TCP"),
             QJsonArray{QJsonObject{{QStringLiteral("address"), 0},
                                    {QStringLiteral("area"), QStringLiteral("BAD")}}},
@@ -7985,12 +8001,39 @@ void CommWritebackTest::addDeviceRejectsInvalidRegisterSemantics()
                     {QStringLiteral("enabled"), true}},
         QJsonObject{{QStringLiteral("address"), 0},
                     {QStringLiteral("enabled"), false}},
+        QJsonObject{{QStringLiteral("address"), 1},
+                    {QStringLiteral("dataType"), QStringLiteral("int16")},
+                    {QStringLiteral("enabled"), true}},
+        QJsonObject{{QStringLiteral("address"), 2},
+                    {QStringLiteral("dataType"), QStringLiteral("float")},
+                    {QStringLiteral("enabled"), false}},
         QJsonObject{{QStringLiteral("address"), 65535},
-                    {QStringLiteral("dataType"), QStringLiteral("uint16")}}};
+                    {QStringLiteral("dataType"), QStringLiteral("uint16")}},
+        QJsonObject{{QStringLiteral("address"), 2},
+                    {QStringLiteral("dataType"), QStringLiteral("int16")},
+                    {QStringLiteral("enabled"), true}}};
     QVERIFY2(comm->addDevice(name, QStringLiteral("Modbus"),
                              QJsonObject{{QStringLiteral("registers"), goodRegs}}),
              "合法寄存器表应接受");
     QVERIFY(comm->hasDevice(name));
+    comm->removeDevice(name, true);
+
+    const QString finsName = QStringLiteral("OP205_FINS_AREA");
+    comm->removeDevice(finsName, true);
+    const auto finsCleanup = qScopeGuard([comm, finsName] { comm->removeDevice(finsName, true); });
+    QVERIFY2(comm->addDevice(finsName, QStringLiteral("FINS TCP"),
+                             QJsonObject{{QStringLiteral("registers"),
+                                          QJsonArray{
+                                              QJsonObject{{QStringLiteral("area"), QStringLiteral("DM")},
+                                                          {QStringLiteral("address"), 0},
+                                                          {QStringLiteral("dataType"), QStringLiteral("int16")},
+                                                          {QStringLiteral("enabled"), true}},
+                                              QJsonObject{{QStringLiteral("area"), QStringLiteral("CIO")},
+                                                          {QStringLiteral("address"), 0},
+                                                          {QStringLiteral("dataType"), QStringLiteral("int16")},
+                                                          {QStringLiteral("enabled"), true}}}}}),
+             "FINS 不同 area 的同一地址应接受");
+    QVERIFY(comm->hasDevice(finsName));
 }
 
 QTEST_MAIN(CommWritebackTest)

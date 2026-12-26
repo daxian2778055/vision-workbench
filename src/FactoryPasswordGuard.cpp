@@ -2,6 +2,7 @@
 
 #include "AppDatabase.h"
 #include "SessionManager.h"
+#include "VmSharedText.h"
 
 namespace {
 
@@ -92,6 +93,61 @@ bool retireFactoryPassword(const QString &factoryPasswordInput,
     db->logOperation(SessionManager::instance()->currentUser(),
                      QStringLiteral("修改管理员口令"),
                      QStringLiteral("出厂口令已停用，写操作闸解除"));
+    return true;
+}
+
+bool changeAdminPassword(const QString &currentPassword,
+                         const QString &newPassword,
+                         const QString &confirmPassword,
+                         QString *error)
+{
+    auto fail = [error](const QString &reason) {
+        if (error) {
+            *error = reason;
+        }
+        return false;
+    };
+
+    auto *db = AppDatabase::instance();
+    const AdminPasswordState before = adminPasswordState();
+    if (before == AdminPasswordState::Unreadable) {
+        return fail(QStringLiteral("读不到用户表，无法修改管理员口令；")
+                    + db->lastDatabaseError());
+    }
+    if (before != AdminPasswordState::Retired) {
+        return fail(QStringLiteral("出厂默认口令仍在使用，请先走首次改密流程。"));
+    }
+
+    bool authReadFailed = false;
+    if (!db->authenticateUser(kFactoryUser, currentPassword, &authReadFailed)) {
+        return fail(authReadFailed
+                    ? QStringLiteral("数据库读不到，无法校验当前口令；") + db->lastDatabaseError()
+                    : QStringLiteral("当前口令校验失败。"));
+    }
+    if (newPassword.length() < kMinPasswordLength) {
+        return fail(QStringLiteral("新口令至少 %1 位。").arg(kMinPasswordLength));
+    }
+    if (newPassword == kFactoryPassword) {
+        return fail(QStringLiteral("新口令不能仍然是出厂口令。"));
+    }
+    if (newPassword != confirmPassword) {
+        return fail(QStringLiteral("两次输入的新口令不一致。"));
+    }
+    if (newPassword == currentPassword) {
+        return fail(QStringLiteral("新口令不能与当前口令相同。"));
+    }
+
+    if (!db->changeUserPassword(kFactoryUser, newPassword, /*privileged=*/true)) {
+        return fail(QStringLiteral("口令写入数据库失败：请检查数据库可写后重试。"));
+    }
+    if (refreshWritesLock() != AdminPasswordState::Retired) {
+        return fail(QStringLiteral("口令已修改，但复检没能确认出厂口令已停用：")
+                    + db->lastDatabaseError());
+    }
+
+    db->logOperation(SessionManager::instance()->currentUser(),
+                     QStringLiteral("修改管理员口令"),
+                     VmSharedText::adminPasswordUpdated());
     return true;
 }
 
