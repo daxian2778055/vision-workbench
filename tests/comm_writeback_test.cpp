@@ -167,6 +167,7 @@ private slots:
     void testCommunicationConfigSaveFailurePreservesExistingFile();
     void testRoiParamRoundTrip();
     void testRecipeTypeMismatchSkipped();
+    void testRecipePartialApplyReportsMismatches();
     // 对标 VM 4.4 通讯增强
     void testMultiFieldTemplateWithInjectedData();
     void testTextReceiveEventRegexParse();
@@ -1935,6 +1936,63 @@ void CommWritebackTest::testRecipeTypeMismatchSkipped()
                  .value(QStringLiteral("minPoints")).toInt(), 5);   // 未被 999 覆盖
 
     QVERIFY(rm->deleteRecipe(QStringLiteral("VFP_TYPE_RECIPE")));
+    RecipeManager::setStoragePathOverride(QString());
+}
+
+void CommWritebackTest::testRecipePartialApplyReportsMismatches()
+{
+    // 换型只套上一部分时，流程里会混着两个产品的参数：必须逐条说清，不能只报"已加载"
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    RecipeManager::setStoragePathOverride(tmp.filePath(QStringLiteral("recipes.json")));
+    auto *rm = RecipeManager::instance();
+    const QString recipeName = QStringLiteral("VFP_PARTIAL_RECIPE");
+
+    FlowScene source;
+    NodeBase *shared = source.createNode(NodeBase::OUTPUT, QPointF(20, 20), QStringLiteral("共有"));
+    NodeBase *gone = source.createNode(NodeBase::OUTPUT, QPointF(20, 120), QStringLiteral("已删除"));
+    QVERIFY(shared && gone);
+    shared->setName(QStringLiteral("共有"));   // createNode 可能落成默认名，这里显式命名
+    gone->setName(QStringLiteral("已删除"));
+    shared->setParam(QStringLiteral("sendText"), QStringLiteral("PRODUCT-B"));
+    QVERIFY(rm->saveRecipe(recipeName, QString(), &source));
+
+    // 完全匹配：没有遗漏项
+    QStringList mismatches{QStringLiteral("旧内容")};
+    QVERIFY(rm->loadRecipe(recipeName, &source, &mismatches));
+    QVERIFY2(mismatches.isEmpty(), qPrintable(mismatches.join(QLatin1Char('\n'))));
+
+    // 目标流程少了「已删除」、多了「新增」
+    FlowScene target;
+    NodeBase *targetShared = target.createNode(NodeBase::OUTPUT, QPointF(20, 20), QStringLiteral("共有"));
+    NodeBase *added = target.createNode(NodeBase::OUTPUT, QPointF(20, 120), QStringLiteral("新增"));
+    QVERIFY(targetShared && added);
+    targetShared->setName(QStringLiteral("共有"));
+    added->setName(QStringLiteral("新增"));
+    QVERIFY(rm->loadRecipe(recipeName, &target, &mismatches));
+    QCOMPARE(targetShared->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("PRODUCT-B"));
+    const QString report = mismatches.join(QLatin1Char('\n'));
+    QVERIFY2(mismatches.size() == 2, qPrintable(report));
+    QVERIFY2(report.contains(QStringLiteral("「已删除」")), qPrintable(report));
+    QVERIFY2(report.contains(QStringLiteral("「新增」")), qPrintable(report));
+
+    // 模块号撞号（重启后计数重来，旧配方就可能撞上）：「新增」恰好与配方里的「共有」同号，不得按模块号收下别的算子的参数
+    added->setModuleId(shared->moduleId());
+    added->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP"));
+    QVERIFY(rm->loadRecipe(recipeName, &target, &mismatches));
+    QCOMPARE(added->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("KEEP"));
+    QCOMPARE(mismatches.size(), 2);
+
+    // 名称不同但模块号、类型都对得上（多半是改过名）：照旧套用，但必须提示核对
+    shared->setName(QStringLiteral("改名后"));
+    shared->setParam(QStringLiteral("sendText"), QStringLiteral("CHANGED"));
+    QVERIFY(rm->loadRecipe(recipeName, &source, &mismatches));
+    QCOMPARE(shared->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("PRODUCT-B"));
+    QCOMPARE(mismatches.size(), 1);
+    QVERIFY(mismatches.first().contains(QStringLiteral("「改名后」"))
+            && mismatches.first().contains(QStringLiteral("「共有」")));
+
+    QVERIFY(rm->deleteRecipe(recipeName));
     RecipeManager::setStoragePathOverride(QString());
 }
 

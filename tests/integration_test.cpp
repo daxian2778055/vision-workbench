@@ -175,6 +175,9 @@ private slots:
     void testErrorHandling();
     void testResultNgRoundPublishesFreshImage();
     void testResultNgRoundRefreshesDownstream();
+    void testOutputImageSavesOnlyNgRounds();
+    void testStopOnFailureIsPerFlowAndLegacyKeepsOldBehaviour();
+    void testNgRoundRunsDownstreamOnlyWhenNotStopping();
     void testRuntimeViewDoubleApplyKeepsAlive();
     void testRemovedNodeLeavesSceneImmediately();
 
@@ -7787,6 +7790,154 @@ void IntegrationTest::testResultNgRoundPublishesFreshImage()
             QVERIFY(generation > 0);
             QVERIFY(generation <= exec.executionGeneration());
         }
+    }
+}
+
+// 输出图像「NG时保存」在真实流程里的两种接法：
+//  ① 引用「条件判断」的 conditionResult：默认设置即可用；
+//  ② 引用检测模块自己的 moduleStatus：模块判 NG 时必须读得到本轮判定（流程不因 NG 停止）。
+void IntegrationTest::testOutputImageSavesOnlyNgRounds()
+{
+    for (const bool useCondition : {true, false}) {
+        for (const bool ok : {true, false}) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            FlowScene scene;
+            auto execToken = FlowExecutorToken::create(new FlowExecutor());
+            FlowExecutor &exec = *execToken->executor();
+            exec.setFlowName(QStringLiteral("RegressionSaveOnNg"));
+            if (!useCondition)
+                exec.setStopOnFailure(false);
+
+            NodeBase *blob = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(0, 0),
+                                              QStringLiteral("Blob分析"));
+            NodeBase *saver = scene.createNode(NodeBase::IMAGE_ACQUISITION, QPointF(400, 0),
+                                               QStringLiteral("输出图像"));
+            QVERIFY(blob && saver);
+            blob->setParam(QStringLiteral("okWhenNumIsZero"), useCondition || ok);
+            auto input = QSharedPointer<DataObject>::create();
+            input->setImage(OpencvUtil::matToImage(cv::Mat(60, 60, CV_8UC1, cv::Scalar(0))));
+            blob->setInputData(0, input);
+            QVERIFY(scene.createConnection(blob->outputPorts().first(),
+                                           saver->inputPorts().first(), true));
+            QString trigger = QStringLiteral("{%1.moduleStatus}").arg(blob->moduleId());
+            if (useCondition) {
+                NodeBase *cond = scene.createNode(NodeBase::LOGIC, QPointF(200, 200),
+                                                  QStringLiteral("条件判断"));
+                QVERIFY(cond);
+                cond->setParam(QStringLiteral("condition"), ok);
+                QVERIFY(scene.createConnection(blob->outputPorts().first(),
+                                               cond->inputPorts().first(), true));
+                trigger = QStringLiteral("{%1.conditionResult}").arg(cond->moduleId());
+            }
+            saver->setParam(QStringLiteral("saveDir"), dir.path());
+            saver->setParam(QStringLiteral("namePattern"), QStringLiteral("part"));
+            saver->setParam(QStringLiteral("triggerSave"), true);
+            saver->setParam(QStringLiteral("saveCondition"), 2);
+            saver->setParam(QStringLiteral("triggerVar"), trigger);
+
+            exec.setFlowScene(&scene);
+            QStringList errors;
+            QObject::connect(&exec, &FlowExecutor::executionError, &exec,
+                             [&errors](const QString &message) { errors << message; },
+                             Qt::DirectConnection);
+            bool saverRan = false;
+            QObject::connect(&exec, &FlowExecutor::nodeExecuted, &exec,
+                             [&](NodeBase *n, bool) { saverRan = saverRan || n == saver; },
+                             Qt::DirectConnection);
+            exec.startExecution();
+            static_cast<void>(QTest::qWaitFor([&]() { return saverRan; }, 5000));   // 结果由下方 saverRan 断言报告
+            exec.stopExecution();
+            QVERIFY2(exec.wait(3000), "停止后一轮未在 3 秒内结束");
+            exec.setFlowScene(nullptr);
+            QCoreApplication::processEvents();
+
+            const QString what = QStringLiteral("条件接法=%1 OK=%2 错误=%3")
+                                     .arg(useCondition).arg(ok).arg(errors.join(QLatin1Char('|')));
+            QVERIFY2(saverRan, qPrintable(what));
+            QCOMPARE(saver->getParam(QStringLiteral("triggerVar")).toString(), trigger);
+            const bool saved = QFileInfo::exists(dir.filePath(QStringLiteral("NG/part_NG_001.png")));
+            QVERIFY2(saved == !ok, qPrintable(what + saver->getParam(QStringLiteral("lastError")).toString()));
+        }
+    }
+}
+
+void IntegrationTest::testStopOnFailureIsPerFlowAndLegacyKeepsOldBehaviour()
+{
+    // 新建流程默认关（VM 4.4 按需开启）
+    FlowScene fresh;
+    QVERIFY(!fresh.stopOnFailure());
+    QVERIFY(!fresh.hasStoredStopOnFailure());
+
+    // 设置随方案保存，每个流程一份
+    fresh.setStopOnFailure(true);
+    const QJsonObject saved = fresh.extrasToJson();
+    QVERIFY(saved.contains(QStringLiteral("stopOnFailure")));
+    FlowScene reloaded;
+    reloaded.extrasFromJson(saved);
+    QVERIFY(reloaded.stopOnFailure());
+    QVERIFY(reloaded.hasStoredStopOnFailure());
+
+    // 旧方案没有该键：未存过，打开时套用升级前的全局设置（缺省开，与旧版一致）
+    const QJsonObject legacy{{QStringLiteral("flowName"), QStringLiteral("旧方案")}};
+    FlowScene legacyOn;
+    legacyOn.extrasFromJson(legacy);
+    QVERIFY(!legacyOn.hasStoredStopOnFailure());
+    legacyOn.applyLegacyStopOnFailure(true);
+    QVERIFY(legacyOn.stopOnFailure());
+
+    FlowScene legacyOff;
+    legacyOff.extrasFromJson(legacy);
+    legacyOff.applyLegacyStopOnFailure(false);
+    QVERIFY(!legacyOff.stopOnFailure());
+
+    // 已存过自己设置的方案，不被全局设置覆盖
+    FlowScene stored;
+    stored.extrasFromJson(QJsonObject{{QStringLiteral("stopOnFailure"), false}});
+    stored.applyLegacyStopOnFailure(true);
+    QVERIFY(!stored.stopOnFailure());
+}
+
+void IntegrationTest::testNgRoundRunsDownstreamOnlyWhenNotStopping()
+{
+    // 判 NG 的模块之后，下游是否执行取决于本流程的「判 NG/失败时停止」：
+    // 关＝NG 结果照常传给下游（存图、发送都执行）；开＝流程停在该模块
+    for (const bool stopOnNg : {false, true}) {
+        FlowScene scene;
+        auto execToken = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor &exec = *execToken->executor();
+        exec.setFlowName(QStringLiteral("RegressionNgDownstream"));
+        exec.setFlowMode(FlowMode::SoftwareTrigger);
+        exec.setStopOnFailure(stopOnNg);
+
+        NodeBase *blob = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(0, 0),
+                                          QStringLiteral("Blob分析"));
+        NodeBase *sink = scene.createNode(NodeBase::LOGIC, QPointF(200, 0),
+                                          QStringLiteral("Delay"));
+        QVERIFY(blob && sink);
+        blob->setParam(QStringLiteral("okWhenNumIsZero"), false);   // 空图无 Blob ⇒ 判 NG
+        sink->setParam(QStringLiteral("delayMs"), 0);
+        auto input = QSharedPointer<DataObject>::create();
+        input->setImage(OpencvUtil::matToImage(cv::Mat(60, 60, CV_8UC1, cv::Scalar(0))));
+        blob->setInputData(0, input);
+        QVERIFY(scene.createConnection(blob->outputPorts().first(),
+                                       sink->inputPorts().first(), true) != nullptr);
+
+        exec.setFlowScene(&scene);
+        bool sinkRan = false;
+        QObject::connect(&exec, &FlowExecutor::nodeExecuted, &exec,
+                         [&](NodeBase *n, bool) { sinkRan = sinkRan || n == sink; },
+                         Qt::DirectConnection);
+        exec.startExecution();
+        const bool finished = exec.wait(5000);   // 软触发：一轮后自行结束
+        exec.setFlowScene(nullptr);
+        QCoreApplication::processEvents();
+
+        const QString what = QStringLiteral("判 NG 停止=%1").arg(stopOnNg);
+        QVERIFY2(finished, qPrintable(what + QStringLiteral("：一轮未在 5 秒内结束")));
+        QVERIFY2(!blob->getParam(QStringLiteral("moduleStatus")).toBool(),
+                 qPrintable(what + QStringLiteral("：前提不成立，Blob 没有判 NG")));
+        QCOMPARE(sinkRan, !stopOnNg);
     }
 }
 

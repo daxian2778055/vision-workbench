@@ -6,6 +6,7 @@
 #include "ProjectPaths.h"   // 179 行：文件路径参数执行侧锚定方案目录
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include "ImageFileIO.h"
 #include <QWidget>
 #include <QFileInfo>
 #include <QDir>
@@ -163,7 +164,7 @@ void OpencvDefectNode::run(bool)
                 QFileInfo fi(goldenPath);
                 if (!fi.dir().exists())
                     QDir().mkpath(fi.absolutePath());
-                if (cv::imwrite(goldenPath.toStdString(), golden))
+                if (ImageFileIO::write(goldenPath, golden))
                     m_params[QStringLiteral("trainStatus")] =
                         QStringLiteral("已保存黄金图: %1").arg(goldenPath);
                 else
@@ -172,7 +173,7 @@ void OpencvDefectNode::run(bool)
                 m_params[QStringLiteral("trainStatus")] = QStringLiteral("已从 ROI 教学（未落盘）");
             }
         } else if (!goldenPath.isEmpty()) {
-            golden = cv::imread(goldenPath.toStdString(), cv::IMREAD_GRAYSCALE);
+            golden = ImageFileIO::read(goldenPath, cv::IMREAD_GRAYSCALE);
             m_params[QStringLiteral("trainStatus")] = golden.empty()
                 ? QStringLiteral("黄金图加载失败") : QStringLiteral("已加载黄金图");
         }

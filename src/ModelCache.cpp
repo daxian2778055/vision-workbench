@@ -1,5 +1,6 @@
 #include <QStringList>
 #include "ModelCache.h"
+#include "ImageFileIO.h"
 #include "PathSafety.h"
 
 #include <QHash>
@@ -85,7 +86,7 @@ cv::Mat ModelCache::imageFor(const QString &absPath, int flags)
     e.mtime = mt;
     if (mt != 0) {
         try {
-            e.mat = cv::imread(path.toStdString(), flags);
+            e.mat = ImageFileIO::read(path, flags);
         } catch (...) {
             e.mat = cv::Mat();
         }

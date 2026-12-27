@@ -38,6 +38,7 @@
 #include <cmath>
 
 #include <opencv2/imgcodecs.hpp>
+#include "ImageFileIO.h"
 #include <opencv2/imgproc.hpp>
 
 namespace {
@@ -794,7 +795,7 @@ void TemplateConfigDialog::onPickOtherImage()
         QStringLiteral("图像 (*.png *.bmp *.jpg *.jpeg *.tif *.tiff)"));
     if (path.isEmpty())
         return;
-    cv::Mat img = cv::imread(path.toStdString(), cv::IMREAD_GRAYSCALE);
+    cv::Mat img = ImageFileIO::read(path, cv::IMREAD_GRAYSCALE);
     if (img.empty()) {
         QMessageBox::warning(this, QStringLiteral("选择其他图像"),
                              QStringLiteral("图像读取失败：%1").arg(path));
@@ -1516,7 +1517,7 @@ void TemplateConfigDialog::onConfirm()
     QString savePath;
     if (!ensureSavePath(&savePath))
         return;
-    if (!cv::imwrite(savePath.toStdString(), patch)) {
+    if (!ImageFileIO::write(savePath, patch)) {
         QMessageBox::warning(this, QStringLiteral("模板配置"),
                              QStringLiteral("模板写盘失败：%1").arg(savePath));
         return;

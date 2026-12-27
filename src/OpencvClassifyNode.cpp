@@ -82,7 +82,7 @@ void OpencvClassifyNode::run(bool /*autoSwitch*/)
         // 每轮 loadModel 同一个文件太贵（r19 P1-7）：按 (路径, mtime) 缓存，换文件自动重载
         ClsTrainer::Model m = cachedClassifyModel(modelPath);
         if (!m.loaded) {
-            m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(m.error.c_str());
+            m_params[QStringLiteral("lastError")] = QString::fromUtf8(m.error.c_str());
             m_params["moduleStatus"] = false;
             return;
         }
@@ -103,7 +103,7 @@ void OpencvClassifyNode::run(bool /*autoSwitch*/)
 
         ClsTrainer::PredictResult r = ClsTrainer::predict(m, gray);
         if (!r.ok) {
-            m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(r.error.c_str());
+            m_params[QStringLiteral("lastError")] = QString::fromUtf8(r.error.c_str());
             m_params["moduleStatus"] = false;
             return;
         }

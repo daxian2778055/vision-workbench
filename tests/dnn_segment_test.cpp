@@ -11,11 +11,14 @@
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QProcess>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QLabel>
 #include <QWidget>
 
 #include "DnnSegmentNode.h"
+#include "DnnNetCache.h"
 #include "OpencvUtil.h"
 #include "DataObject.h"
 #include <opencv2/core.hpp>
@@ -33,6 +36,7 @@ private slots:
     void testSigmoidAutoAndForced();        // sigmoid 三态 + 钉住"二次 sigmoid"实测缺陷
     void testSerialization();
     void testMissingAndBadModel();         // 缺模型 / 坏模型路径：降级且无残留输出
+    void testOnnxLoadsFromChineseDirectory();
     void testEndToEndOnnxSemantic();       // 最小 ONNX 模型端到端（语义路径，需 python + onnx）
     void testEndToEndLetterboxNonSquare(); // 端到端：非等比方图，钉住 letterbox 逆映射（裁灰边 + 缩放）
     void testEndToEndOnnxInstance();       // 端到端：YOLO-Seg 双输出，实例路径 + 按框裁剪
@@ -377,6 +381,23 @@ static QString ensureTestModel(const QString &scriptName, const QString &envVar)
         return QString();
     }
     return modelPath;
+}
+
+// 模型放在中文目录：OpenCV 用窄字符打开文件，路径编码不对就会报"读取异常"
+void DnnSegmentTest::testOnnxLoadsFromChineseDirectory()
+{
+    const QString modelPath = ensureTestModel(QStringLiteral("gen_min_seg_onnx.py"),
+                                              QStringLiteral("VFP_SEG_TEST_MODEL"));
+    if (modelPath.isEmpty())
+        QSKIP(qPrintable(g_modelGenReason));
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dir = tmp.filePath(QStringLiteral("产品甲/模型"));
+    QVERIFY(QDir().mkpath(dir));
+    const QString chinesePath = dir + QStringLiteral("/划痕分割.onnx");
+    QVERIFY(QFile::copy(modelPath, chinesePath));
+    QString error;
+    QVERIFY2(DnnNetCache::acquire(chinesePath, false, &error) != nullptr, qPrintable(error));
 }
 
 // 端到端（语义路径）：Conv3x3 均值 + Sigmoid 的最小模型 → 跑整条算子链 →

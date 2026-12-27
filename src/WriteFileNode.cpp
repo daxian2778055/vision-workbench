@@ -4,7 +4,7 @@
 #include "OpencvUtil.h"
 #include "ProjectPaths.h"   // 179 行：拾取与执行两侧的方案目录锚定
 #include "LargeFileImageStore.h"
-#include <opencv2/imgcodecs.hpp>
+#include "ImageFileIO.h"
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -84,9 +84,10 @@ void WriteFileNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        if (!cv::imwrite(path.toLocal8Bit().constData(), src)) {
+        QString why;
+        if (!ImageFileIO::write(path, src, &why)) {
             m_params[QStringLiteral("lastError")] =
-                QStringLiteral("写入文件失败（路径不可写？）：%1").arg(path);
+                QStringLiteral("写入文件未完成：%1（原因：%2）").arg(path, why);
             m_params[QStringLiteral("moduleStatus")] = false;
             m_outputImage.Clear();
             return;

@@ -29,7 +29,9 @@ public:
     bool saveRecipe(const QString &name, const QString &description, FlowScene *scene);
     
     /// Load a recipe into the given flow scene
-    bool loadRecipe(const QString &name, FlowScene *scene);
+    /// 至少套用一个算子即返回 true；mismatches 逐条列出需要核对的部分（配方有而流程没有、
+    /// 类型不符、流程有而配方没有、名称不同只按模块号对应）。非空时调用方不得报"成功"。
+    bool loadRecipe(const QString &name, FlowScene *scene, QStringList *mismatches = nullptr);
     
     /// Delete a recipe
     bool deleteRecipe(const QString &name);

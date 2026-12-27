@@ -128,13 +128,27 @@ void RecipeDialog::onLoadRecipe()
 
     // 以前这里只发信号、不真的加载，却无条件弹"已加载"——提示与实际脱节
     // （而且信号当时根本没人接）。现在同步加载，并按**真实结果**提示。
-    const bool loaded = RecipeManager::instance()->loadRecipe(name, m_scene);
+    QStringList mismatches;
+    const bool loaded = RecipeManager::instance()->loadRecipe(name, m_scene, &mismatches);
     m_scene->update();   // 参数已变，重绘画布上的算子摘要
 
     if (loaded) {
         emit recipeSelected(name);   // 仍发信号：MainWindow 可据此做后续刷新
-        QMessageBox::information(this, QStringLiteral("成功"),
-                                 QStringLiteral("配方「%1」已加载。").arg(name));
+        if (mismatches.isEmpty()) {
+            QMessageBox::information(this, QStringLiteral("成功"),
+                                     QStringLiteral("配方「%1」已加载。").arg(name));
+        } else {
+            // 只套上一部分时，流程里混着两个产品的参数，不能按"成功"提示后直接生产
+            constexpr int kMaxShown = 8;
+            QString detail = mismatches.mid(0, kMaxShown).join(QLatin1Char('\n'));
+            if (mismatches.size() > kMaxShown)
+                detail += QStringLiteral("\n…共 %1 项").arg(mismatches.size());
+            QMessageBox::warning(
+                this, QStringLiteral("配方未完整套用"),
+                QStringLiteral("配方「%1」与当前流程不完全一致，有 %2 项需要核对：\n\n%3\n\n"
+                               "没有套上的算子仍是原来的参数，请核对后再开始生产。")
+                    .arg(name).arg(mismatches.size()).arg(detail));
+        }
     } else {
         // 配方按算子 ID 匹配：换了工程/流程后 ID 对不上，就会一个都匹配不到。
         // 这时如实说清原因，比弹"已加载"有用得多。

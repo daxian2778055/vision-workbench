@@ -294,7 +294,8 @@ void TrainingWizardDialog::onTrain()
         QMessageBox::warning(this, QStringLiteral("失败"), QStringLiteral("数据集目录不存在"));
         return;
     }
-    const std::string savePath = modelPath().toStdString();
+    // ClsTrainer 按本地代码页处理路径与类名（与训练/分类节点一致）；给 UTF-8 时中文目录会报不存在
+    const QString savePath = modelPath();
     m_log->appendPlainText(QStringLiteral("开始训练：%1 …（后台运行，可取消）").arg(modelPath()));
     ClsTrainer::AugmentOptions aug;
     aug.enabled = m_augEnable->isChecked();
@@ -313,7 +314,8 @@ void TrainingWizardDialog::onTrain()
     m_watcher->setFuture(QtConcurrent::run([self, cancel, dir, savePath, featMode,
                                             hidden, iters, aug, valRatio]() {
         const ClsTrainer::TrainStats st = ClsTrainer::trainFromDir(
-            dir.toStdString(), savePath, featMode, hidden, iters, aug,
+            dir.toLocal8Bit().toStdString(), savePath.toLocal8Bit().toStdString(),
+            featMode, hidden, iters, aug,
             valRatio, 42,
             [self](int done, int) {
                 if (!self) return;
@@ -331,7 +333,7 @@ void TrainingWizardDialog::onTrain()
                 self->m_log->appendPlainText(
                     QStringLiteral("训练完成：%1 个样本 / %2 类 / 特征 %3 维\n模型已保存：%4")
                         .arg(st.samples).arg(st.classes).arg(st.featDim)
-                        .arg(QString::fromStdString(savePath)));
+                        .arg(savePath));
                 if (!st.warning.empty())
                     self->m_log->appendPlainText(
                         QStringLiteral("注意：%1").arg(QString::fromStdString(st.warning)));
@@ -377,7 +379,8 @@ void TrainingWizardDialog::onEvaluate()
     auto cancel = m_cancel;
     m_watcher->setFuture(QtConcurrent::run([self, cancel, mp, ds, featMode, valRatio]() {
         const ClsTrainer::EvalResult ev = ClsTrainer::evaluateFromDir(
-            mp.toStdString(), ds.toStdString(), featMode, valRatio, 42,
+            mp.toLocal8Bit().toStdString(), ds.toLocal8Bit().toStdString(),
+            featMode, valRatio, 42,
             [self](int done, int) {
                 if (!self) return;
                 QMetaObject::invokeMethod(self, [self, done]() {
@@ -420,11 +423,11 @@ void TrainingWizardDialog::onEvaluate()
             self->m_confusion->setColumnCount(n + 1);
             QStringList headers{QStringLiteral("真\\预")};
             for (const auto &c : ev.classNames)
-                headers << QString::fromStdString(c);
+                headers << QString::fromLocal8Bit(c.c_str());
             self->m_confusion->setHorizontalHeaderLabels(headers);
             for (int i = 0; i < n; ++i) {
                 self->m_confusion->setItem(i, 0,
-                    new QTableWidgetItem(QString::fromStdString(ev.classNames[size_t(i)])));
+                    new QTableWidgetItem(QString::fromLocal8Bit(ev.classNames[size_t(i)].c_str())));
                 for (int j = 0; j < n; ++j)
                     self->m_confusion->setItem(i, j + 1,
                         new QTableWidgetItem(QString::number(ev.confusion[size_t(i)][size_t(j)])));

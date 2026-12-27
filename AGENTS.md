@@ -11,9 +11,17 @@
 
 - C++17 / Qt 6 模块化单体，新内核渐进迁移，先契约/基线与标杆纵向切片，再扩大覆盖。
 - 保留既有节点状态体、运行上下文、令牌、资源排空、安全与工程恢复成果；不把它们当作尚未实施。
-- 遵守 `include/VisionIntegrationPolicy.h`：当前总线仍 HImage/DataObject，日常算法走 OpenCV，HALCON 算法仅 DeepOCR，既有读取/采集用途保留。
+- 遵守 `include/VisionIntegrationPolicy.h`：端口图像总线为 `ImageFrame`（内含 `cv::Mat`）/ `DataObject`（ADR-20261223），日常算法走 OpenCV；HALCON 仅 DeepOCR，且只在按需加载的 `vfp_deepocr_halcon` 插件内，主程序不得引入 HALCON 头文件或库。
 - 不自动新增通信协议、不放开运行中拓扑编辑、不恢复已退出产品的 HALCON 算子；Rust 和 craft-anything 不是当前生产实现路线。
 - 对真实设备的输出、外部上传/付费工具、破坏性迁移或改变既有产品范围，先取得相应授权。
+
+## 产品行为拿不准时：参考 VisionMaster 4.4
+
+- 界面、参数含义、默认流程等产品行为没有明确要求时，按 VM 4.4 的做法定，不向用户抛选择题。
+- 依据只认本机官方帮助：`D:\Program Files\VisionMaster4.4.0\Applications\Help\CH`（html）及同目录用户手册 PDF。先查原文再动手，在计划或台账中写明页面标题；查不到就写“VM 帮助未说明”，不得凭记忆描述 VM 行为。
+- 先核对本项目已有功能，已具备的不重做。功能放在 VM 对应的位置：存图规则属于「输出图像」算子参数，自启动属于「软件设置」，换方案属于「方案设置」和「全局触发」。
+- VM 有、但本文件或 `include/VisionIntegrationPolicy.h` 明确不做的（如新通信协议、FTP 上传、已退出的 HALCON 算子），仍按本项目限制执行。
+- 与 VM 不同的默认值会影响旧方案或真实设备输出时，先保留旧方案行为，并在台账写明差异。
 
 ## 实现与验证
 

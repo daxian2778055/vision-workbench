@@ -11,6 +11,7 @@
 #include "ProjectPaths.h"   // 179 行：文件路径参数执行侧锚定方案目录
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include "ImageFileIO.h"
 #include <opencv2/features2d.hpp>
 #include <opencv2/calib3d.hpp>
 #include <QWidget>
@@ -255,7 +256,7 @@ void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
                 QFileInfo fi(templatePath);
                 if (!fi.dir().exists())
                     QDir().mkpath(fi.absolutePath());
-                const bool saved = cv::imwrite(templatePath.toStdString(), tmpl);
+                const bool saved = ImageFileIO::write(templatePath, tmpl);
                 m_params[QStringLiteral("trainStatus")] =
                     saved ? QStringLiteral("已教学并保存: %1").arg(templatePath)
                           : QStringLiteral("模板保存失败: %1").arg(templatePath);

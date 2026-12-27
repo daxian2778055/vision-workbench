@@ -100,7 +100,8 @@ std::shared_ptr<DnnNetEntry> DnnNetCache::acquire(const QString &absPath, bool u
             return {};
         }
         try {
-            entry->net = cv::dnn::readNetFromONNX(path.toStdString());
+            // OpenCV 用窄字符打开文件，Windows 上须给本地代码页；给 UTF-8 时中文路径打不开
+            entry->net = cv::dnn::readNetFromONNX(path.toLocal8Bit().toStdString());
         } catch (const std::exception &e) {
             if (error)
                 *error = QStringLiteral("ONNX 模型读取异常：%1").arg(QString::fromUtf8(e.what()));

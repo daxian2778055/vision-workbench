@@ -146,6 +146,8 @@ set(SOURCES
     src/HalconEnvCheck.cpp
     src/HelpDialog.cpp
     src/OpencvUtil.cpp
+    src/ImageFileIO.cpp
+    src/SavedImageLedger.cpp
     src/PathSafety.cpp
     src/ComputeBackend.cpp
     src/FeatureSearchNode.cpp
@@ -387,6 +389,8 @@ set(HEADERS
     include/HalconEnvCheck.h
     include/HelpDialog.h
     include/OpencvUtil.h
+    include/ImageFileIO.h
+    include/SavedImageLedger.h
     include/OpencvThresholdNode.h
     include/OpencvAdaptiveThresholdNode.h
     include/OpencvAngleNode.h

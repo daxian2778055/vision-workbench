@@ -2702,8 +2702,10 @@ void ParamPanelBindingTest::testUnnamedFindChildSitesAreSingleCandidate()
     // → 584（2026-11-27）：X1 多相机标定隔离，OpencvCalibNode 补 calibKey（净 +1）
     // → 586（2026-11-27）：X3 去畸变补标定分辨率核对宽/高（净 +2）
     // → 587（2026-12-16）：WriteFileNode 的 filePath 改为标准表单字段容器（净 +1）
-    QVERIFY2(fieldSlots == 587,
-             qPrintable(QStringLiteral("字段槽位分母从 587 变成 %1 ⇒ 本闸口径已漂移，"
+    // → 596（2026-12-27）：OutputImageNode 对齐 VM 4.4：saveEnable/jpegQuality/dateDir/triggerSave/
+    //   triggerVar/saveCondition/storageMode/minFreeGB/maxSaveDays（净 +9）
+    QVERIFY2(fieldSlots == 596,
+             qPrintable(QStringLiteral("字段槽位分母从 596 变成 %1 ⇒ 本闸口径已漂移，"
                                        "先核对面板改动再把基准一起改").arg(fieldSlots)));
     QVERIFY2(badSlots.isEmpty(),
              qPrintable(QStringLiteral("U5-MULTI: %1 个字段槽位里同类型候选不止一个 ⇒ 站点 1 的无名 "

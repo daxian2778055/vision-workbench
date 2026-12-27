@@ -55,6 +55,7 @@
 #include <QPixmap>
 #include <QIcon>
 #include <opencv2/imgcodecs.hpp>
+#include "ImageFileIO.h"
 #include <opencv2/imgproc.hpp>
 
 
@@ -3024,7 +3025,7 @@ void ModuleEditorDialog::onSaveTemplate()
         if (!fi.dir().exists())
             QDir().mkpath(fi.absolutePath());
     }
-    const bool saved = cv::imwrite(path.toStdString(), crop);
+    const bool saved = ImageFileIO::write(path, crop);
     // 教学已经在这里落盘：成功就留在匹配模式，下一轮不必重教覆写；写失败才保留教学态重试
     tmplNode->setParam(QStringLiteral("trainFromImage"), !saved);
     refreshTemplatePreview();

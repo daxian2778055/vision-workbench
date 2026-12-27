@@ -390,7 +390,7 @@ void registerAllNodes()
     r.setDescription(QStringLiteral("MvsImageSourceNode"),
                      QStringLiteral("图像源：海康 MVS 相机取图，或读取本地图像文件/文件夹（支持多图轮换）"));
     r.setDescription(QStringLiteral("OutputImageNode"),
-                     QStringLiteral("把输入图像按命名规则保存到硬盘（支持大文件存图策略）"));
+                     QStringLiteral("把输入图像按命名规则保存到硬盘；可按 OK/NG 判定存图、按天数或磁盘空间清理旧图（支持大文件存图策略）"));
     r.setDescription(QStringLiteral("HalconImageSourceNode"),
                      QStringLiteral("HALCON 采集接口取图（需 HALCON 采集设备）"));
 

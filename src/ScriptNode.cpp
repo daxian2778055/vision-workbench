@@ -8,6 +8,7 @@
 #include <QTemporaryDir>
 #include <QFile>
 #include <opencv2/imgcodecs.hpp>
+#include "ImageFileIO.h"
 #include "FlowExecutor.h"
 #include <QWidget>
 #include <QElapsedTimer>
@@ -141,7 +142,7 @@ void ScriptNode::run(bool /*autoSwitch*/)
         if (!inMat.empty()) {
             imageInPath = imageIoDir.path() + QStringLiteral("/vfp_input.png");
             imageOutPath = imageIoDir.path() + QStringLiteral("/vfp_output.png");
-            if (cv::imwrite(imageInPath.toStdString(), inMat)) {
+            if (ImageFileIO::write(imageInPath, inMat)) {
                 // 预创建输出文件（受限令牌未必能建新文件），并把两个交换文件的 DACL 放开：
                 // 受限令牌要求 DACL 覆盖受限 SID，否则脚本一写就 Permission denied（实测）。
                 QFile preset(imageOutPath);
@@ -212,7 +213,7 @@ void ScriptNode::run(bool /*autoSwitch*/)
     // 脚本产出了图就用产出图，否则保持旧行为：透传输入图
     bool produced = false;
     if (!imageOutPath.isEmpty()) {
-        const cv::Mat outMat = cv::imread(imageOutPath.toStdString(), cv::IMREAD_UNCHANGED);
+        const cv::Mat outMat = ImageFileIO::read(imageOutPath, cv::IMREAD_UNCHANGED);
         if (!outMat.empty()) {
             ImageFrame out = OpencvUtil::matToImage(outMat);
             if (out.IsInitialized()) {

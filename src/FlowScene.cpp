@@ -1790,6 +1790,7 @@ QJsonObject FlowScene::extrasToJson() const
     o[QStringLiteral("subFlows")] = subFlows;
     o[QStringLiteral("flowName")] = m_flowName;   // S2：流程名随方案持久化，触发按名路由保持身份
     o[QStringLiteral("flowMode")] = m_flowMode;   // 每流程运行模式随方案持久化（不是所有流程都要连续）
+    o[QStringLiteral("stopOnFailure")] = m_stopOnFailure;   // 判 NG/失败时停止：每流程一份
 
     QJsonObject vars;
     for (auto it = m_flowVariables.constBegin(); it != m_flowVariables.constEnd(); ++it) {
@@ -1827,6 +1828,9 @@ void FlowScene::extrasFromJson(const QJsonObject &json, QStringList *rejected)
     m_subFlows.clear();
     m_flowName = json.value(QStringLiteral("flowName")).toString();   // S2：恢复流程名
     m_flowMode = json.value(QStringLiteral("flowMode")).toInt(1);     // 恢复每流程运行模式（默认软触发）
+    // 缺键＝旧方案：先按关处理，由 MainWindow 调 applyLegacyStopOnFailure 套用旧全局设置
+    m_stopOnFailureStored = json.contains(QStringLiteral("stopOnFailure"));
+    m_stopOnFailure = m_stopOnFailureStored && json.value(QStringLiteral("stopOnFailure")).toBool();
 
     const QJsonObject vars = json.value(QStringLiteral("flowVariables")).toObject();
     for (auto it = vars.constBegin(); it != vars.constEnd(); ++it) {

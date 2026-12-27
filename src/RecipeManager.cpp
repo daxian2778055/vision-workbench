@@ -7,6 +7,7 @@
 #include <QSaveFile>
 #include <QDir>
 #include <QHash>
+#include <QSet>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -261,8 +262,10 @@ bool RecipeManager::saveRecipe(const QString &name, const QString &description, 
     return true;
 }
 
-bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene)
+bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene, QStringList *mismatches)
 {
+    if (mismatches)
+        mismatches->clear();
     // OP-083：加载配方会写回节点参数（配置变更），必须与保存/删除/导入同过写权限闸。
     if (!recipeWriteAllowed()) return false;
     if (!m_recipes.contains(name) || !scene) return false;
@@ -273,9 +276,31 @@ bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene)
     QList<NodeBase *> sceneNodes = scene->nodes();
     sortByScreenOrder(sceneNodes);
 
+    // moduleId 兼容键与名称键是同一算子的两份索引（内容逐字相同），据此找回它的名称键
+    const QString typeIdSuffix = QStringLiteral("_typeid");
+    const auto ownerOfLegacyKey = [&r, &typeIdSuffix](const QString &legacy) {
+        const QVariant blob = r.parameters.value(legacy);
+        for (auto it = r.parameters.constBegin(); it != r.parameters.constEnd(); ++it) {
+            if (!it.key().endsWith(typeIdSuffix)) continue;
+            const QString nameKey = it.key().chopped(typeIdSuffix.size());
+            if (nameKey != legacy && r.parameters.value(nameKey) == blob)
+                return nameKey;
+        }
+        return QString();   // 旧版配方只有 moduleId 键
+    };
+    QSet<QString> sceneNameKeys;
+    {
+        QHash<QString, int> counts;
+        for (NodeBase *node : sceneNodes)
+            if (node && !node->name().isEmpty())
+                sceneNameKeys.insert(nodeKey(node->name(), counts[node->name()]++));
+    }
+
     QHash<QString, int> sameNameCount;
     int applied = 0;
     int skippedByType = 0;
+    QStringList problems;
+    QSet<QString> handledKeys;   // 已套用或已报过问题的配方名称键
     for (NodeBase *node : sceneNodes) {
         if (!node) continue;
 
@@ -297,6 +322,8 @@ bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene)
             const QString gotId = node->property("vfpNodeTypeId").toString();
             if (!wantId.isEmpty() && !gotId.isEmpty() && wantId != gotId) {
                 ++skippedByType;
+                handledKeys.insert(nameKey);
+                problems << QStringLiteral("「%1」：算子类型与配方不一致").arg(nameKey);
                 VFP_DEBUG << "配方跳过类型不匹配的算子:" << node->name()
                           << "配方类型:" << wantId << "当前类型:" << gotId;
                 continue;
@@ -306,14 +333,34 @@ bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene)
         if (key.isEmpty()) {
             const QString legacy = QString::number(node->moduleId());
             if (r.parameters.contains(legacy)) {
-                key = legacy;   // 旧配方（按 moduleId 存的）：名称没匹配上才退回这里
+                // 模块号跨工程会撞号：新版配方能查到这份参数原属于谁，只有"同类型且原名字
+                // 已不在流程里"才认。这仍分不清"改过名"和"恰好撞号"，所以套用后要求人工核对。
+                const QString owner = ownerOfLegacyKey(legacy);
+                const QString wantId = r.parameters.value(owner + typeIdSuffix).toString();
+                const QString gotId = node->property("vfpNodeTypeId").toString();
+                if (owner.isEmpty() || (!sceneNameKeys.contains(owner) && wantId == gotId)) {
+                    key = legacy;   // 旧配方（按 moduleId 存的）：名称没匹配上才退回这里
+                    if (!owner.isEmpty()) {
+                        handledKeys.insert(owner);
+                        problems << QStringLiteral("「%1」：名称对不上，按模块号套用了配方里「%2」的参数")
+                                        .arg(nameKey.isEmpty() ? node->fullName() : nameKey, owner);
+                    }
+                }
             }
         }
-        if (key.isEmpty()) continue;
+        if (key.isEmpty()) {
+            problems << QStringLiteral("「%1」：配方里没有它的参数")
+                            .arg(nameKey.isEmpty() ? node->fullName() : nameKey);
+            continue;
+        }
 
         const QByteArray jsonBytes = r.parameters[key].toString().toUtf8();
         QJsonDocument doc = QJsonDocument::fromJson(jsonBytes);
-        if (!doc.isObject()) continue;
+        handledKeys.insert(key);
+        if (!doc.isObject()) {
+            problems << QStringLiteral("「%1」：配方里的参数已损坏").arg(key);
+            continue;
+        }
         // P 复核：配方只应覆盖"配方参数"，不能把保存时那台算子的模块号/订阅写回目标节点。
         // 另三条复制路径（FlowScene/FlowSnippet/NodeTemplateStore）都显式剥掉这些身份键，
         // 否则目标节点号被改成源方案号，与 {模块号.参数名} 引用、结果表键全面错位。
@@ -325,6 +372,16 @@ bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene)
         node->fromJson(payload);
         ++applied;
     }
+    // 反向核对：配方有、当前流程没有的算子。名称键必带 "_typeid" 伴随项，
+    // 以此与 moduleId 兼容键区分（后者是同一算子的第二份索引，不能重复计）。
+    for (auto it = r.parameters.constBegin(); it != r.parameters.constEnd(); ++it) {
+        if (!it.key().endsWith(typeIdSuffix)) continue;
+        const QString recipeKey = it.key().chopped(typeIdSuffix.size());
+        if (r.parameters.contains(recipeKey) && !handledKeys.contains(recipeKey))
+            problems << QStringLiteral("「%1」：当前流程里没有这个算子").arg(recipeKey);
+    }
+    if (mismatches)
+        *mismatches = problems;
     VFP_DEBUG << "Applied recipe" << name << "to" << applied << "nodes (type mismatch skipped:"
               << skippedByType << ")";
     // 一个算子都没匹配上就是加载失败：以前这里无条件 return true，

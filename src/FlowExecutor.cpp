@@ -1372,7 +1372,7 @@ void FlowExecutor::run()
                     setRunState(ExecutionState::Stopped);
                 }
                 UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
-                emit executionError(QStringLiteral("节点 %1 执行失败，流程已停止（可在系统菜单关闭\"失败时停止\"）")
+                emit executionError(QStringLiteral("节点 %1 执行失败，流程已停止（可在流程标签右键菜单或「设置 → 运行策略」关闭「判 NG/失败时停止流程」）")
                                         .arg(node->fullName()), workerSession);
                 break;
             }

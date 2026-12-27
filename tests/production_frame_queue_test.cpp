@@ -1255,6 +1255,9 @@ void ProductionFrameQueueTest::waitLatestDeliversNewestAndKeepsConservation()
     });
     QVERIFY(queue.waitLatest(&out, 2000));
     producer.join();
+    // 两次 push 之间就被唤醒是合法的：此时最新帧确实是 4，5 必须仍在队列里
+    if (out.sequence == quint64(4))
+        QVERIFY(queue.waitLatest(&out, 100));
     QCOMPARE(out.sequence, quint64(5));
     stats = queue.stats();
     QCOMPARE(stats.taken + quint64(stats.depth), stats.pushed);

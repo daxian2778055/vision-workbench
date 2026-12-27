@@ -208,6 +208,10 @@ private:
     void addNode(const QString &nodeType);
     /// 多流程并发：获取场景专属执行器（不存在则创建并连接信号）
     FlowExecutor *executorForScene(FlowScene *scene);
+    /// 判 NG/失败时停止：同时写场景（随方案保存）与该流程的执行器
+    void applyStopOnFailure(FlowScene *scene, bool on);
+    /// 系统菜单复选框只反映当前流程的设置
+    void syncStopOnFailureAction();
     /// 词条切片 C P3b 期（销毁权归一）：执行器本体的**唯一拥有者**是令牌，令牌析构时执行收尾
     /// （停止 ＋ 有界等待 ＋ 回收；等待超时绝不 terminate——线程析构会硬杀，比随进程退出被回收
     /// 更危险，改挂 finished→deleteLater 自删）。界面侧只负责「把令牌放掉」，不再自己 delete

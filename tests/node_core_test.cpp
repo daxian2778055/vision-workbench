@@ -39,6 +39,12 @@
 #include "FeatureSearchNode.h"
 #include "DataObject.h"
 #include "OutputImageNode.h"
+#include "SavedImageLedger.h"
+#include <QDirIterator>
+#include <QRegularExpression>
+#include <QStorageInfo>
+#include "ModelCache.h"
+#include "ImageFileIO.h"
 #include "NodeRegistry.h"
 #include "ChannelSplitNode.h"
 #include "ChannelMergeNode.h"
@@ -163,6 +169,11 @@ private slots:
     void testMvsImageSourceStateCleanupContract();
     void testMvsLocalImageJsonRelPath();
     void testMvsSetFilePathSwitchesToLocalMode();
+    void testImageFileWriteFailureKeepsOldFile();
+    void testOutputImageSaveConditions();
+    void testOutputImageSequenceContinues();
+    void testOutputImageDiskPolicy();
+    void testSavedImageLedgerOnlyRemovesOwnFiles();
     void testMvsPixelFormatMapping();
     void testMvsProductionFrameMapping();
     void testMvsFlowModeTriggerSync();
@@ -172,6 +183,7 @@ private slots:
     void testFailedRoundClearsStaleModuleStatus();
     void testOutputImageSavesByRule();
     void testOutputImagePercentNExpands();    // P10：%n 必须展开为序号，不得留下字面量
+    void testImageFilesSupportChinesePath();  // 中文目录/文件名：真实落点正确且读得回来
     void testFitRoiBoundary_data();
     void testFitRoiBoundary();
     void testFitFailureClearsResults_data();
@@ -4528,6 +4540,329 @@ void NodeCoreTest::testOutputImageSavesByRule()
     empty.execute();
     QVERIFY2(!empty.getParam(QStringLiteral("moduleStatus")).toBool(), "无输入图却判绿");
     QVERIFY2(!empty.getParam(QStringLiteral("lastError")).toString().isEmpty(), "无输入图没有原因");
+}
+
+void NodeCoreTest::testImageFilesSupportChinesePath()
+{
+    // 工位电脑的方案目录/产品名常含中文。cv::imwrite/imread 在 Windows 上按 ANSI 代码页解释
+    // 路径，直接喂 UTF-8 会写到乱码文件名（且返回成功）或直接失败；这里核对真实落点。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dir = tmp.filePath(QStringLiteral("产品甲/不良图像"));
+    const cv::Mat img(8, 6, CV_8UC3, cv::Scalar(12, 34, 56));
+    auto imgObj = QSharedPointer<DataObject>::create();
+    imgObj->setImage(OpencvUtil::matToImage(img));
+
+    OutputImageNode node;
+    node.init();
+    node.setParam(QStringLiteral("saveDir"), dir);
+    node.setParam(QStringLiteral("namePattern"), QStringLiteral("划痕"));
+    node.setParam(QStringLiteral("overwrite"), false);
+    for (int i = 1; i <= 2; ++i) {
+        node.setInputData(0, imgObj);
+        QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        const QString expected = QDir(dir).filePath(QStringLiteral("划痕_%1.png").arg(i, 3, 10, QLatin1Char('0')));
+        QVERIFY2(QFileInfo::exists(expected), qPrintable(expected));
+        QCOMPARE(QFileInfo(node.getParam(QStringLiteral("lastSavedPath")).toString()).fileName(),
+                 QFileInfo(expected).fileName());
+    }
+    // 目录里只能有这两张：多出来的就是乱码文件名或残留临时文件
+    QCOMPARE(QDir(dir).entryList(QDir::Files).size(), 2);
+
+    // 读取侧（模板/黄金图共用 ModelCache）：同一中文路径必须读得回来且像素一致
+    const cv::Mat back = ModelCache::imageFor(QDir(dir).filePath(QStringLiteral("划痕_001.png")),
+                                              cv::IMREAD_COLOR);
+    QVERIFY2(!back.empty(), "中文路径的模板图读不回来");
+    QCOMPARE(back.size(), img.size());
+    QCOMPARE(cv::norm(back, img, cv::NORM_INF), 0.0);
+}
+
+void NodeCoreTest::testImageFileWriteFailureKeepsOldFile()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString path = tmp.filePath(QStringLiteral("模板.png"));
+    const cv::Mat first(8, 8, CV_8UC1, cv::Scalar(10));
+    const cv::Mat second(8, 8, CV_8UC1, cv::Scalar(200));
+    QString why;
+    QVERIFY2(ImageFileIO::write(path, first, &why), qPrintable(why));
+    QVERIFY2(ImageFileIO::write(path, second, &why), qPrintable(why));
+    QCOMPARE(int(ImageFileIO::read(path, cv::IMREAD_UNCHANGED).at<uchar>(0, 0)), 200);
+
+    // 只读文件替换失败：必须报原因，且旧图完好
+    QVERIFY(QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::ReadUser));
+    QVERIFY(!ImageFileIO::write(path, first, &why));
+    QVERIFY(!why.isEmpty());
+    QVERIFY(QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::ReadUser
+                                            | QFileDevice::WriteOwner | QFileDevice::WriteUser));
+    QCOMPARE(int(ImageFileIO::read(path, cv::IMREAD_UNCHANGED).at<uchar>(0, 0)), 200);
+
+    // 不认识的格式、空图、不存在的文件：报原因，不留垃圾文件
+    const QString bad = tmp.filePath(QStringLiteral("图.abc"));
+    QVERIFY(!ImageFileIO::write(bad, first, &why));
+    QVERIFY(!why.isEmpty() && !QFileInfo::exists(bad));
+    QVERIFY(!ImageFileIO::write(path, cv::Mat(), &why));
+    QVERIFY(!why.isEmpty());
+    QVERIFY(ImageFileIO::read(tmp.filePath(QStringLiteral("没有.png")), cv::IMREAD_COLOR, &why).empty());
+    QVERIFY(!why.isEmpty());
+}
+
+namespace {
+
+QSharedPointer<DataObject> smallImageObject()
+{
+    auto object = QSharedPointer<DataObject>::create();
+    object->setImage(OpencvUtil::matToImage(cv::Mat(8, 6, CV_8UC3, cv::Scalar(12, 34, 56))));
+    return object;
+}
+
+int countFiles(const QString &root, const QString &pattern)
+{
+    int count = 0;
+    QDirIterator it(root, {pattern}, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        ++count;
+    }
+    return count;
+}
+
+void writeSmallFile(const QString &path, const QByteArray &content = QByteArrayLiteral("image"))
+{
+    QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(content), content.size());
+}
+
+} // namespace
+
+void NodeCoreTest::testOutputImageSaveConditions()
+{
+    // 对标 VM 4.4「输出图像」：触发变量 + 保存条件决定存不存，文件名带 OK/NG。
+    enum { All = 0, WhenOk = 1, WhenNg = 2, Never = 3 };
+    struct Case { int condition; const char *trigger; const char *savedAs; };
+    const Case cases[] = {
+        {WhenNg, "false", "NG"}, {WhenNg, "0", "NG"},   {WhenNg, "true", ""},
+        {WhenOk, "true", "OK"},  {WhenOk, "1", "OK"},   {WhenOk, "NG", ""},
+        {All, "false", "NG"},    {All, "ok", "OK"},     {Never, "true", ""},
+    };
+    for (const Case &c : cases) {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        OutputImageNode node;
+        node.init();
+        node.setParam(QStringLiteral("saveDir"), tmp.path());
+        node.setParam(QStringLiteral("namePattern"), QStringLiteral("snap"));
+        node.setParam(QStringLiteral("triggerSave"), true);
+        node.setParam(QStringLiteral("saveCondition"), c.condition);
+        node.setParam(QStringLiteral("triggerVar"), QString::fromLatin1(c.trigger));
+        node.setInputData(0, smallImageObject());
+        const QString what = QStringLiteral("条件=%1 触发=%2").arg(c.condition)
+                                 .arg(QString::fromLatin1(c.trigger));
+        QVERIFY2(node.execute(), qPrintable(what + node.getParam(QStringLiteral("lastError")).toString()));
+        QVERIFY2(node.getOutputImage().IsInitialized(), "不存图时图像也必须照常传给下游");
+        const QString verdict = QString::fromLatin1(c.savedAs);
+        if (verdict.isEmpty()) {
+            QCOMPARE(countFiles(tmp.path(), QStringLiteral("*.png")), 0);
+            QVERIFY2(!node.getParam(QStringLiteral("saveNote")).toString().isEmpty(),
+                     "没存图必须说明原因");
+            QVERIFY(node.getParam(QStringLiteral("lastSavedPath")).toString().isEmpty());
+        } else {
+            const QString expected = tmp.filePath(QStringLiteral("%1/snap_%1_001.png").arg(verdict));
+            QVERIFY2(QFileInfo::exists(expected), qPrintable(what + expected));
+            QCOMPARE(countFiles(tmp.path(), QStringLiteral("*.png")), 1);
+        }
+    }
+
+    // 没设触发变量、变量认不出：判红说明原因，不能猜一个判定
+    for (const QString &bad : {QString(), QStringLiteral("nan"), QStringLiteral("划痕")}) {
+        QTemporaryDir tmp;
+        OutputImageNode node;
+        node.init();
+        node.setParam(QStringLiteral("saveDir"), tmp.path());
+        node.setParam(QStringLiteral("triggerSave"), true);
+        node.setParam(QStringLiteral("saveCondition"), WhenNg);
+        node.setParam(QStringLiteral("triggerVar"), bad);
+        node.setInputData(0, smallImageObject());
+        QVERIFY2(!node.execute(), qPrintable(bad));
+        QVERIFY(!node.getParam(QStringLiteral("lastError")).toString().isEmpty());
+        QCOMPARE(countFiles(tmp.path(), QStringLiteral("*.png")), 0);
+    }
+
+    // 存图使能关闭：只传图；日期目录与 jpg 质量生效
+    QTemporaryDir tmp;
+    OutputImageNode node;
+    node.init();
+    node.setParam(QStringLiteral("saveDir"), tmp.path());
+    node.setParam(QStringLiteral("namePattern"), QStringLiteral("snap"));
+    node.setParam(QStringLiteral("saveEnable"), false);
+    node.setInputData(0, smallImageObject());
+    QVERIFY(node.execute());
+    QCOMPARE(countFiles(tmp.path(), QStringLiteral("*")), 0);
+
+    cv::Mat noise(64, 64, CV_8UC1);
+    cv::randu(noise, 0, 255);
+    auto noisy = QSharedPointer<DataObject>::create();
+    noisy->setImage(OpencvUtil::matToImage(noise));
+    node.setParam(QStringLiteral("saveEnable"), true);
+    node.setParam(QStringLiteral("dateDir"), true);
+    node.setParam(QStringLiteral("format"), 2);
+    qint64 sizes[2] = {0, 0};
+    const int qualities[2] = {10, 100};
+    for (int i = 0; i < 2; ++i) {
+        node.setParam(QStringLiteral("jpegQuality"), qualities[i]);
+        node.setInputData(0, noisy);
+        QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        const QString saved = node.getParam(QStringLiteral("lastSavedPath")).toString();
+        QVERIFY2(QRegularExpression(QStringLiteral("/\\d{6}/\\d{8}/snap_00\\d\\.jpg$")).match(saved).hasMatch(),
+                 qPrintable(saved));
+        sizes[i] = QFileInfo(saved).size();
+    }
+    QVERIFY2(sizes[0] > 0 && sizes[0] < sizes[1], "图片压缩质量没有生效");
+}
+
+void NodeCoreTest::testOutputImageSequenceContinues()
+{
+    // 序号从上次位置继续，不再每次从 1 探测；被清理掉的旧序号不会立刻复用。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    OutputImageNode node;
+    node.init();
+    node.setParam(QStringLiteral("saveDir"), tmp.path());
+    node.setParam(QStringLiteral("namePattern"), QStringLiteral("snap"));
+    for (int i = 1; i <= 3; ++i) {
+        node.setInputData(0, smallImageObject());
+        QVERIFY(node.execute());
+    }
+    QVERIFY(QFile::remove(tmp.filePath(QStringLiteral("snap_001.png"))));
+    node.setInputData(0, smallImageObject());
+    QVERIFY(node.execute());
+    QVERIFY(QFileInfo::exists(tmp.filePath(QStringLiteral("snap_004.png"))));
+
+    // 别的程序占了下一个序号：跳过，不覆盖
+    writeSmallFile(tmp.filePath(QStringLiteral("snap_005.png")), QByteArrayLiteral("other"));
+    node.setInputData(0, smallImageObject());
+    QVERIFY(node.execute());
+    QVERIFY(QFileInfo::exists(tmp.filePath(QStringLiteral("snap_006.png"))));
+    QCOMPARE(QFileInfo(tmp.filePath(QStringLiteral("snap_005.png"))).size(), qint64(5));
+
+    // 换命名规则后从 1 重新开始
+    node.setParam(QStringLiteral("namePattern"), QStringLiteral("other"));
+    node.setInputData(0, smallImageObject());
+    QVERIFY(node.execute());
+    QVERIFY(QFileInfo::exists(tmp.filePath(QStringLiteral("other_001.png"))));
+}
+
+void NodeCoreTest::testOutputImageDiskPolicy()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QStorageInfo storage(tmp.path());
+    const double gb = 1024.0 * 1024.0 * 1024.0;
+    const double freeGb = double(storage.bytesAvailable()) / gb;
+    const double totalGb = double(storage.bytesTotal()) / gb;
+    if (totalGb - freeGb < 1.0)
+        QSKIP("测试盘几乎全空，构造不出「剩余空间不足」");
+
+    OutputImageNode node;
+    node.init();
+    node.setParam(QStringLiteral("saveDir"), tmp.path());
+    node.setParam(QStringLiteral("namePattern"), QStringLiteral("snap"));
+    node.setParam(QStringLiteral("minFreeGB"), 0.0);
+    for (int i = 0; i < 3; ++i) {
+        node.setInputData(0, smallImageObject());
+        QVERIFY(node.execute());
+    }
+    const QString foreign = tmp.filePath(QStringLiteral("客户自己的图.png"));
+    writeSmallFile(foreign);
+
+    // 停止存储：判红说明原因，已有图片一张不动
+    node.setParam(QStringLiteral("minFreeGB"), (freeGb + totalGb) / 2.0);
+    node.setInputData(0, smallImageObject());
+    QVERIFY(!node.execute());
+    QVERIFY(!node.getParam(QStringLiteral("lastError")).toString().isEmpty());
+    QCOMPARE(countFiles(tmp.path(), QStringLiteral("snap*.png")), 3);
+
+    // 盘满时过期图也要清，否则存图永远恢复不了；没过期的不动
+    const QString expired = tmp.filePath(QStringLiteral("过期.png"));
+    writeSmallFile(expired);
+    QVERIFY(SavedImageLedger::record(tmp.path(), expired, QDate::currentDate().addDays(-10)));
+    node.setParam(QStringLiteral("maxSaveDays"), 3);
+    node.setInputData(0, smallImageObject());
+    QVERIFY(!node.execute());
+    QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(expired), 5000);
+    QCOMPARE(countFiles(tmp.path(), QStringLiteral("snap*.png")), 3);
+
+    // 设定值超过磁盘总容量：清多少都没用，不能把历史图删光
+    node.setParam(QStringLiteral("storageMode"), 1);
+    node.setParam(QStringLiteral("minFreeGB"), totalGb + 1.0);
+    node.setInputData(0, smallImageObject());
+    QVERIFY(!node.execute());
+    QCOMPARE(countFiles(tmp.path(), QStringLiteral("snap*.png")), 3);
+
+    // 覆盖存储：清掉登记过的旧图后仍不足，判红；别人的文件必须还在
+    node.setParam(QStringLiteral("minFreeGB"), (freeGb + totalGb) / 2.0);
+    node.setInputData(0, smallImageObject());
+    QVERIFY(!node.execute());
+    QCOMPARE(countFiles(tmp.path(), QStringLiteral("snap*.png")), 0);
+    QVERIFY(QFileInfo::exists(foreign));
+}
+
+void NodeCoreTest::testSavedImageLedgerOnlyRemovesOwnFiles()
+{
+    QTemporaryDir tmp;
+    QTemporaryDir outside;
+    QVERIFY(tmp.isValid() && outside.isValid());
+    const QString root = tmp.path();
+    const QDate today(2026, 12, 27);
+    const auto add = [&root](const QString &relative, const QDate &day) {
+        const QString path = QDir(root).filePath(relative);
+        writeSmallFile(path);
+        return SavedImageLedger::record(root, path, day);
+    };
+    QVERIFY(add(QStringLiteral("202612/20261220/旧图.png"), today.addDays(-7)));
+    QVERIFY(add(QStringLiteral("改过.png"), today.addDays(-7)));
+    QVERIFY(add(QStringLiteral("刚好三天.png"), today.addDays(-3)));
+    QVERIFY(add(QStringLiteral("今天.png"), today));
+    writeSmallFile(QDir(root).filePath(QStringLiteral("没登记.png")));
+    writeSmallFile(QDir(root).filePath(QStringLiteral("改过.png")), QByteArrayLiteral("edited by user"));
+    const QString outsideFile = outside.filePath(QStringLiteral("外面.png"));
+    writeSmallFile(outsideFile);
+    QVERIFY2(!SavedImageLedger::record(root, outsideFile, today.addDays(-7)), "目录外的文件不得登记");
+
+    QCOMPARE(SavedImageLedger::purgeOlderThan(root, 0, today), 0);   // 0 = 不清理
+    QCOMPARE(SavedImageLedger::purgeOlderThan(root, 3, today), 1);
+    QVERIFY(!QFileInfo::exists(QDir(root).filePath(QStringLiteral("202612"))));   // 空日期目录一并收掉
+    for (const QString &kept : {QStringLiteral("改过.png"), QStringLiteral("刚好三天.png"),
+                                QStringLiteral("今天.png"), QStringLiteral("没登记.png")})
+        QVERIFY2(QFileInfo::exists(QDir(root).filePath(kept)), qPrintable(kept));
+    QVERIFY(QFileInfo::exists(outsideFile));
+
+    // 按空间回收：从最旧的开始，删到够用为止
+    for (int i = 0; i < 5; ++i)
+        QVERIFY(add(QStringLiteral("批%1.png").arg(i), today.addDays(-2)));
+    int budget = 2;
+    QCOMPARE(SavedImageLedger::reclaim(root, [&budget]() { return budget-- <= 0; }, 100), 1);
+    QVERIFY(!QFileInfo::exists(QDir(root).filePath(QStringLiteral("刚好三天.png"))));
+    QCOMPARE(SavedImageLedger::reclaim(root, []() { return false; }, 2), 2);
+    QCOMPARE(countFiles(root, QStringLiteral("批*.png")), 3);
+    QCOMPARE(SavedImageLedger::reclaim(root, []() { return false; }, 100), 4);   // 剩余 3 张 + 今天
+    QCOMPARE(countFiles(root, QStringLiteral("*.png")), 2);   // 改过的、没登记的
+
+    // 图清光后，OK/NG 目录和当天目录要留着：别的模块可能刚建好正要写
+    const QString todayDir = QStringLiteral("NG/")
+        + QDate::currentDate().toString(QStringLiteral("yyyyMM/yyyyMMdd"));
+    QVERIFY(add(todayDir + QStringLiteral("/a.png"), today.addDays(-9)));
+    QVERIFY(add(QStringLiteral("OK/b.png"), today.addDays(-9)));
+    QCOMPARE(SavedImageLedger::purgeOlderThan(root, 3, today), 2);
+    QVERIFY(QFileInfo::exists(QDir(root).filePath(todayDir)));
+    QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("OK"))));
+
+    // 超过一批（200 张）也要清完
+    for (int i = 0; i < 450; ++i)
+        QVERIFY(add(QStringLiteral("量/%1.png").arg(i), today.addDays(-9)));
+    QCOMPARE(SavedImageLedger::purgeOlderThan(root, 3, today), 450);
 }
 
 void NodeCoreTest::testMvsSetFilePathSwitchesToLocalMode()

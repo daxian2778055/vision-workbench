@@ -185,6 +185,7 @@ void layoutSchemaContractRejectsFutureVersionsAndBadSubPageGraphs();
     void communicationManagerFitsScreenAndShowsFullNavLabels();
     void reportDialogShowsBusyAndPaintsChart();
     void trainingWizardDefaultsToExistingAnnotationsDir();
+    void trainingWizardTrainsInChineseDirectory();
     void boxAnnotatorShowsEmptyHintAndClampsToHost();
     void trainingRunnerClampsToHost();
     void helpManualOpensAtStartWithoutHorizontalScroll();
@@ -5940,6 +5941,50 @@ void UiGuardsTest::trainingWizardDefaultsToExistingAnnotationsDir()
              "默认目录建好后不得再报目录不存在");
     QVERIFY2(log->toPlainText().contains(QStringLiteral("个类别")),
              "默认空目录必须给出类别统计，而不是停在目录不存在");
+}
+
+void UiGuardsTest::trainingWizardTrainsInChineseDirectory()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dataset = tmp.filePath(QStringLiteral("产品甲样本"));
+    const QStringList classes{QStringLiteral("划痕"), QStringLiteral("合格")};
+    for (int c = 0; c < classes.size(); ++c) {
+        const QDir dir(dataset + QLatin1Char('/') + classes.at(c));
+        QVERIFY(QDir().mkpath(dir.path()));
+        for (int i = 0; i < 8; ++i) {
+            QImage img(64, 64, QImage::Format_Grayscale8);
+            img.fill(c == 0 ? 20 + i : 220 + i);
+            QVERIFY(img.save(dir.filePath(QStringLiteral("样本%1.png").arg(i))));
+        }
+    }
+
+    TrainingWizardDialog dlg(nullptr, dataset);
+    auto *log = dlg.findChild<QPlainTextEdit *>();
+    QVERIFY(log);
+    QPushButton *train = nullptr;
+    QPushButton *evaluate = nullptr;
+    for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+        if (b->text() == QStringLiteral("训练")) train = b;
+        if (b->text() == QStringLiteral("评估")) evaluate = b;
+    }
+    QVERIFY(train && evaluate);
+
+    train->click();
+    QTRY_VERIFY_WITH_TIMEOUT(train->isEnabled(), 60000);
+    QVERIFY2(log->toPlainText().contains(QStringLiteral("训练完成")), qPrintable(log->toPlainText()));
+    QVERIFY(QFileInfo::exists(dataset + QStringLiteral("/model.yaml")));
+
+    evaluate->click();
+    QTRY_VERIFY_WITH_TIMEOUT(evaluate->isEnabled(), 60000);
+    QVERIFY2(!log->toPlainText().contains(QStringLiteral("评估失败")), qPrintable(log->toPlainText()));
+    bool classNamesReadable = false;
+    for (const QTableWidget *t : dlg.findChildren<QTableWidget *>()) {
+        if (t->columnCount() == 3 && t->rowCount() == 2 && t->item(0, 0) && t->item(1, 0))
+            classNamesReadable = classes.contains(t->item(0, 0)->text())
+                                 && classes.contains(t->item(1, 0)->text());
+    }
+    QVERIFY2(classNamesReadable, "混淆矩阵里的中文类别名必须可读");
 }
 
 void UiGuardsTest::boxAnnotatorShowsEmptyHintAndClampsToHost()

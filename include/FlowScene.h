@@ -269,6 +269,18 @@ public:
     int flowMode() const { return m_flowMode; }
     void setFlowMode(int mode) { m_flowMode = mode; }
 
+    /// 判 NG/失败时停止流程（每流程一份，随方案保存）。新建流程默认关（VM 4.4 按需开启）。
+    /// 旧方案没有该键：打开时由 applyLegacyStopOnFailure 套用升级前的全局设置（缺省开）。
+    bool stopOnFailure() const { return m_stopOnFailure; }
+    void setStopOnFailure(bool on) { m_stopOnFailure = on; m_stopOnFailureStored = true; }
+    /// 方案里是否写过该设置（旧方案为 false）
+    bool hasStoredStopOnFailure() const { return m_stopOnFailureStored; }
+    /// 仅对未存过设置的旧方案生效；已存过的方案不被全局设置覆盖
+    void applyLegacyStopOnFailure(bool legacyValue) {
+        if (!m_stopOnFailureStored)
+            m_stopOnFailure = legacyValue;
+    }
+
     QJsonObject extrasToJson() const;
     /// M1 图文档与编辑场景之间的显式投影；非法文档在清空场景前拒绝。
     vfp::domain::GraphDocument toGraphDocument(QString *error = nullptr);
@@ -359,6 +371,8 @@ private:
     QMap<QString, FlowFixture> m_fixtures;
     QString m_flowName;          /// 流程名称（方案持久化 + 触发按名路由，S2）
     int m_flowMode = 1;          /// 运行模式（0=连续 1=软触发 2=硬触发；默认软触发，随方案持久化）
+    bool m_stopOnFailure = false;        /// 判 NG/失败时停止（每流程，默认关）
+    bool m_stopOnFailureStored = false;  /// 方案里是否写过该设置（旧方案为 false）
     bool m_editLocked = false;   /// 编辑锁定（连续模式运行时禁止布图操作）
     bool m_userLocked = false;   /// 用户显式锁定（与运行态锁取或，见 setUserLocked）
 

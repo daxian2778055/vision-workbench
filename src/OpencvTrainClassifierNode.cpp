@@ -75,7 +75,7 @@ void OpencvTrainClassifierNode::run(bool /*autoSwitch*/)
             trainDir.toLocal8Bit().constData(), savePath.toLocal8Bit().constData(),
             featureMode, hidden, maxIter);
         if (!st.ok) {
-            m_params[QStringLiteral("lastError")] = QString::fromLocal8Bit(st.error.c_str());
+            m_params[QStringLiteral("lastError")] = QString::fromUtf8(st.error.c_str());
             m_params["moduleStatus"] = false;
             return;
         }

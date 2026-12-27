@@ -1330,12 +1330,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
         m_flowExecutors.insert(nullptr, FlowExecutorToken::create(new FlowExecutor()));
         m_executor = m_flowExecutors.value(nullptr)->executor();  // 占位：首个流程创建时复用
         installProductionCapturePort(m_executor);
-        // 应用失败中断策略（setupDockWidgets 早于此处调用，故在此真正生效）
-        {
-            QSettings settings;
-            m_executor->setStopOnFailure(
-                settings.value(QStringLiteral("flow/stopOnFailure"), true).toBool());
-        }
+        // 判 NG/失败时停止是每流程设置：绑定场景时由 executorForScene 套用，这里不再读全局开关
         // 启动恢复阶段可能已按上次的显隐把性能面板打开（那时 m_executor 还不存在），
         // 这里补一次绑定，否则面板会一直是空表。
         if (auto *pp = m_auxPanels->performancePanel()) {
@@ -2167,18 +2162,45 @@ FlowExecutor *MainWindow::executorForScene(FlowScene *scene)
     if (reuse && reuse->executor()->flowScene() == nullptr) {
         m_flowExecutors.remove(nullptr);
         m_flowExecutors.insert(scene, reuse);
+        reuse->executor()->setStopOnFailure(scene->stopOnFailure());
         return reuse->executor();
     }
     // 词条切片 C P3b 期：新建即建令牌（令牌接管本体的所有权，删除权归令牌）；
     // P3c 期起经 create 建——它同时把弱引用挂到本体（节点归属与触发路由据此取用）。
     std::shared_ptr<FlowExecutorToken> token = FlowExecutorToken::create(new FlowExecutor());
     FlowExecutor *ex = token->executor();
+    if (scene)
+        ex->setStopOnFailure(scene->stopOnFailure());
     if (m_planDrivenAction)
         ex->setPlanDrivenEnabled(m_planDrivenAction->isChecked());
     connectExecutorSignals(ex);
     installProductionCapturePort(ex);
     m_flowExecutors.insert(scene, token);
     return ex;
+}
+
+void MainWindow::applyStopOnFailure(FlowScene *scene, bool on)
+{
+    if (!scene)
+        return;
+    scene->setStopOnFailure(on);   // 随方案保存（每流程一份）
+    if (FlowExecutor *ex = executorForScene(scene))
+        ex->setStopOnFailure(on);  // 运行中改动在下一次判定时生效
+    syncStopOnFailureAction();
+    const QString name = scene->flowName().isEmpty() ? QStringLiteral("未命名流程") : scene->flowName();
+    logMessage(on ? QStringLiteral("「%1」已启用：判 NG 或失败时停止流程").arg(name)
+                  : QStringLiteral("「%1」已关闭：判 NG 或失败时流程继续执行").arg(name));
+}
+
+void MainWindow::syncStopOnFailureAction()
+{
+    QAction *act = ui->actionStopOnFailure;
+    if (!act)
+        return;
+    FlowScene *scene = currentFlowScene();
+    QSignalBlocker blocker(act);   // 只同步勾选，不触发 toggled（否则会把值写回别的流程）
+    act->setChecked(scene && scene->stopOnFailure());
+    act->setEnabled(scene != nullptr);
 }
 
 void MainWindow::releaseExecutorToken(std::shared_ptr<FlowExecutorToken> &token)
@@ -5730,6 +5752,10 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
         m_flowScenes.append(scene);
         const QString flowName = scene->flowName();
 
+        // 旧方案没有「判 NG/失败时停止」键：沿用升级前的全局设置（缺省开，与旧版一致）；
+        // 保存后即记入该流程自己的设置
+        scene->applyLegacyStopOnFailure(
+            QSettings().value(QStringLiteral("flow/stopOnFailure"), true).toBool());
         // 每流程运行模式：优先用方案里存的（不是所有流程都要连续），缺失/越界再回落软触发；
         // 同时写回 m_flowModes（组合框/按钮态都读它）并同步给该流程的执行器。
         const int persistedMode = scene->flowMode();
@@ -5761,6 +5787,7 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
         FlowExecutor *flowEx = executorForScene(scene);
         if (flowEx) {
             flowEx->setFlowScene(scene);
+            flowEx->setStopOnFailure(scene->stopOnFailure());
             flowEx->setFlowName(flowName);
             flowEx->setFlowMode(flowMode);   // 载入即按方案里的模式（连续/软触发/硬触发）生效
             GlobalTriggerManager::instance()->registerFlow(flowName, scene,
@@ -6119,8 +6146,6 @@ void MainWindow::showFlowTabContextMenu(const QPoint &pos)
     FlowScene *scene = m_flowScenes[index];
     if (!scene)
         return;
-    FlowExecutor *ex = executorForScene(scene);
-
     QMenu menu(this);
     QAction *renameAct = menu.addAction(QStringLiteral("重命名流程"));
     QAction *copyAct = menu.addAction(QStringLiteral("拷贝流程"));
@@ -6130,9 +6155,9 @@ void MainWindow::showFlowTabContextMenu(const QPoint &pos)
     menu.addSeparator();
     QAction *intervalAct = menu.addAction(
         QStringLiteral("运行间隔：%1 ms").arg(m_flowRunIntervals.value(scene, 0)));
-    QAction *ngAct = menu.addAction(QStringLiteral("NG 时停止流程"));
+    QAction *ngAct = menu.addAction(QStringLiteral("判 NG/失败时停止流程"));
     ngAct->setCheckable(true);
-    ngAct->setChecked(ex && ex->stopOnFailure());
+    ngAct->setChecked(scene->stopOnFailure());
     QAction *timeoutAct = menu.addAction(
         QStringLiteral("流程超时：%1 s").arg(m_flowTimeouts.value(scene, 0) / 1000));
 
@@ -6151,10 +6176,7 @@ void MainWindow::showFlowTabContextMenu(const QPoint &pos)
         if (FlowExecutor *e = executorForScene(scene))
             e->setLoopIntervalMs(ms);
     });
-    connect(ngAct, &QAction::toggled, this, [this, scene](bool on) {
-        if (FlowExecutor *e = executorForScene(scene))
-            e->setStopOnFailure(on);
-    });
+    connect(ngAct, &QAction::toggled, this, [this, scene](bool on) { applyStopOnFailure(scene, on); });
     connect(timeoutAct, &QAction::triggered, this, [this, scene]() {
         bool ok = false;
         const int secs = QInputDialog::getInt(this, QStringLiteral("流程超时"),
@@ -7834,6 +7856,7 @@ void MainWindow::onCurrentTabChanged(int index)
         const QString modeName = (mi >= 0 && mi < 3) ? modeNames[mi] : tr("未知");
         ui->statusBar->showMessage(tr("流程 %1 — %2").arg(index + 1).arg(modeName), 5000);
     }
+    syncStopOnFailureAction();
     updateEditLockForCurrentScene();
     syncCanvasLockAction();
     updateZoomStatus();   // P2：切流程后状态栏缩放到新画布的真实值
@@ -8502,23 +8525,10 @@ void MainWindow::setupDockWidgets()
                 &MainWindow::openRuntimeInterfaceDesigner);
     }
 
-    // 失败中断策略（对标 VisionMaster：失败默认停止，可配置继续）
+    // 判 NG/失败时停止是每流程设置（随方案保存）：菜单只改动当前流程，勾选由 onCurrentTabChanged 同步
     if (ui->actionStopOnFailure) {
-        QSettings settings;
-        const bool stopOnFail =
-            settings.value(QStringLiteral("flow/stopOnFailure"), true).toBool();
-        ui->actionStopOnFailure->setChecked(stopOnFail);
-        // 注意：setupDockWidgets 在 FlowExecutor 创建之前调用，此处判空；
-        // 实际设置在 FlowExecutor 创建后应用（见构造函数"初始化执行器"处）
-        if (m_executor)
-            m_executor->setStopOnFailure(stopOnFail);
         connect(ui->actionStopOnFailure, &QAction::toggled, this, [this](bool on) {
-            if (m_executor)
-                m_executor->setStopOnFailure(on);
-            QSettings s;
-            s.setValue(QStringLiteral("flow/stopOnFailure"), on);
-            logMessage(on ? QStringLiteral("已启用：节点失败时停止流程")
-                          : QStringLiteral("已关闭：节点失败时流程继续执行"));
+            applyStopOnFailure(currentFlowScene(), on);
         });
     }
 

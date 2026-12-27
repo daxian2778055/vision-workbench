@@ -9,6 +9,7 @@
 #include "ProjectPaths.h"   // 179 行：文件路径参数执行侧锚定方案目录
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include "ImageFileIO.h"
 #include <QWidget>
 #include <QFileInfo>
 #include <QDir>
@@ -1973,7 +1974,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
                 try {
                     QFileInfo fi(templatePath);
                     if (!fi.dir().exists()) QDir().mkpath(fi.absolutePath());
-                    if (cv::imwrite(templatePath.toStdString(), tmpl)) {
+                    if (ImageFileIO::write(templatePath, tmpl)) {
                         m_params[QStringLiteral("trainStatus")] =
                             QStringLiteral("已训练并保存: %1").arg(templatePath);
                         // 教学是一次性动作：落盘成功后回到匹配模式，此后每轮读文件而不是重教覆写。
