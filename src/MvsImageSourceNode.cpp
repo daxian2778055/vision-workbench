@@ -664,6 +664,27 @@ bool MvsImageSourceNode::buildFrameMatFromPixelType(unsigned int pixelType, int 
     }
 }
 
+MvsImageSourceNode::HardwareWaitOutcome MvsImageSourceNode::waitHardwareFrame(
+    const std::function<std::optional<int>()> &grabOnce,
+    const std::function<bool()> &cancelled,
+    int okCode, int noDataCode, int *lastRet)
+{
+    for (;;) {
+        if (cancelled())
+            return HardwareWaitOutcome::Cancelled;
+        const std::optional<int> ret = grabOnce();
+        if (!ret)
+            return HardwareWaitOutcome::HandleLost;
+        if (lastRet)
+            *lastRet = *ret;
+        if (*ret == okCode)
+            return HardwareWaitOutcome::Frame;
+        if (*ret != noDataCode)
+            return HardwareWaitOutcome::Failed;
+        // 超时（尚未触发）：继续等；每圈先看是否已停止
+    }
+}
+
 bool MvsImageSourceNode::buildProductionFrame(unsigned int pixelType, int width, int height,
                                               const unsigned char *data, quint64 frameNumber,
                                               qint64 hostTimestampMs, quint64 frameLen,
@@ -1076,7 +1097,8 @@ bool MvsImageSourceNode::grabImage()
             constexpr int kHardwarePollMs = 200;
             const bool hardwareWait = (effectiveTrigger == HARDWARE_TRIGGER);
 
-            int nRet = MV_OK;
+            // 未取到帧前不得当作成功（WS-18：旧写法 nRet 初值为 MV_OK，等待循环一次也不执行）。
+            int nRet = static_cast<int>(MV_E_NODATA);
             if (hardwareWait) {
                 // 硬触发：整段持有采集租约直到取到帧/流程停止，杜绝等待间隙另一流程插入
                 // ClearImageBuffer 或抢帧；代价是共享同一全局相机的另一流程可能等 5s 超时
@@ -1093,18 +1115,25 @@ bool MvsImageSourceNode::grabImage()
                     }
                     lease.held = true;
                 }
-                while (nRet != MV_OK) {
-                    if (!ctx || ctx->state() != ExecutionState::Running)
-                        break;
-                    {
+                // 等待循环见 waitHardwareFrame：超时继续等，流程停止即退出，非超时错误交给下方重连。
+                const HardwareWaitOutcome outcome = waitHardwareFrame(
+                    [&]() -> std::optional<int> {
                         QMutexLocker sdkLocker(&GlobalCameraManager::sdkMutexFor(hCamera));
                         if (!handleCurrent())
-                            return false;
-                        nRet = MV_CC_GetOneFrameTimeout(hCamera, imgBuf, nDataSize,
+                            return std::nullopt;
+                        return MV_CC_GetOneFrameTimeout(hCamera, imgBuf, nDataSize,
                                                         &frameInfo, kHardwarePollMs);
-                    }
-                }
+                    },
+                    [&ctx]() { return !ctx || ctx->state() != ExecutionState::Running; },
+                    MV_OK, static_cast<int>(MV_E_NODATA), &nRet);
                 lease.release();
+                if (outcome == HardwareWaitOutcome::HandleLost)
+                    return false;
+                if (outcome == HardwareWaitOutcome::Cancelled) {
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = QStringLiteral("硬触发等待期间流程已停止，未取到帧");
+                    return false;
+                }
             } else {
                 if (!lease.camera.isEmpty()) {
                     QString leaseWhy;
@@ -1134,6 +1163,11 @@ bool MvsImageSourceNode::grabImage()
             }
             if (nRet != MV_OK) {
                 VFP_DEBUG << "取图失败，错误码:" << nRet;
+                {
+                    QMutexLocker locker(&m_mutex);
+                    m_lastGrabError = QStringLiteral("取图失败（SDK 错误码 0x%1）")
+                                          .arg(QString::number(static_cast<quint32>(nRet), 16).toUpper());
+                }
 
                 // 取图失败自动重连（连续/软触发模式下相机断开后自动恢复）
                 lease.release();

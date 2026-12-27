@@ -2,6 +2,8 @@
 #define MVSIMAGESOURCENODE_H
 
 // 工业相机取图：使用真实海康 MVS SDK（MvCameraControl.h + CameraParams.h）
+#include <functional>
+#include <optional>
 #include <vector>
 #include "VisionIntegrationPolicy.h"
 #include "HalconNode.h"
@@ -90,6 +92,20 @@ public:
                                      const unsigned char *data, quint64 frameNumber,
                                      qint64 hostTimestampMs, quint64 frameLen,
                                      ProductionFrame *out, QString *why);
+    /// 硬触发同步取图的等待结果（WS-18）。
+    enum class HardwareWaitOutcome {
+        Frame,       ///< 取到一帧（SDK 返回 MV_OK）
+        Cancelled,   ///< 流程已停止：退出等待，不走重连
+        HandleLost,  ///< 句柄已被拆除：不再等待
+        Failed,      ///< 非超时错误（断线、句柄异常等）：交给调用方走重连
+    };
+    /// 硬触发同步取图的等待循环（WS-18）；静态纯函数，公开供离线单测模拟取图。
+    /// grabOnce 调一次 SDK 取帧并返回错误码，返回空表示句柄已失效；noDataCode（超时，尚未触发）
+    /// 时继续等，其它非 okCode 的码立即返回 Failed；cancelled 为真时返回 Cancelled。
+    /// lastRet 回填最后一次 SDK 返回码，可为 nullptr。
+    static HardwareWaitOutcome waitHardwareFrame(const std::function<std::optional<int>()> &grabOnce,
+                                                 const std::function<bool()> &cancelled,
+                                                 int okCode, int noDataCode, int *lastRet);
     /// OP-040 SDK 回调入口（回调线程调用；公开供离线单测直接驱动）：把借来的 SDK 缓冲
     /// 复制成自有 ProductionFrame 并入队 m_ingressQueue；无效帧只计数不入队。
     void onSdkFrame(const unsigned char *pData, const MV_FRAME_OUT_INFO_EX *pFrameInfo);

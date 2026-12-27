@@ -536,6 +536,20 @@ void SoakTest::testPipelineBench()
             .arg(cpuUsed).arg(cpuPerRound, 0, 'f', 3).arg(cpuPct, 0, 'f', 1)
             .arg(s1.processHandleCount).arg(s1.processWorkingSetBytes / (1024 * 1024));
     qInfo().noquote() << line;
+    // 各算子平均耗时：判断一轮的时间花在算法、解码还是框架上。
+    QStringList nodeNames = s1.nodes.keys();
+    nodeNames.sort();
+    for (const QString &name : nodeNames) {
+        const NodeRuntimeStat a = s0.nodes.value(name);
+        const NodeRuntimeStat b = s1.nodes.value(name);
+        const quint64 runs = b.executions - a.executions;
+        if (runs == 0)
+            continue;
+        qInfo().noquote() << QStringLiteral("BENCH-NODE name=%1 runs=%2 mean_ms=%3 max_ms=%4")
+                                 .arg(name).arg(runs)
+                                 .arg(double(b.totalMs - a.totalMs) / double(runs), 0, 'f', 2)
+                                 .arg(b.maxMs);
+    }
     // OP-070：夹具标识独立成行，脚本据此确认二进制确实跑了请求的夹具，
     // 缺行或值不符都判红，不能把旧二进制/退化夹具的读数记到新夹具上。
     const QString fixtureLine = QStringLiteral("BENCH-FIXTURE fixture=%1").arg(fixtureName);
@@ -558,11 +572,11 @@ void SoakTest::testPipelineBench()
             summarizePhaseProfile(OpencvUtil::conversionPhaseProfile());
         conversion.phase = QStringLiteral("image_convert");
         phaseArray.append(phaseProfileToJson(conversion));
-        // OP-070 细分：转换方向分别成段（h2m/m2h），键固定 ASCII 便于脚本跨版本解析。
+        // OP-070 细分：转换方向分别成段（to_mat/from_mat），键固定 ASCII 便于脚本跨版本解析。
         const QHash<QString, PhaseProfile> directions = OpencvUtil::conversionDirectionProfiles();
         const QList<QPair<QString, QString>> directionKeys = {
-            { QStringLiteral("himage_to_mat"), QStringLiteral("image_convert_h2m") },
-            { QStringLiteral("mat_to_himage"), QStringLiteral("image_convert_m2h") },
+            { QStringLiteral("image_to_mat"), QStringLiteral("image_convert_to_mat") },
+            { QStringLiteral("mat_to_image"), QStringLiteral("image_convert_from_mat") },
         };
         for (const auto &pair : directionKeys) {
             PhaseProfileSummary direction = summarizePhaseProfile(directions.value(pair.first));
@@ -575,9 +589,7 @@ void SoakTest::testPipelineBench()
         const QHash<QString, OpencvUtil::ConversionCopyAccounting> copyAccounting =
             OpencvUtil::conversionCopyAccounting();
         const QStringList copyKeys = {
-            QStringLiteral("himage_to_mat_copy"),
-            QStringLiteral("mat_to_himage_split"),
-            QStringLiteral("mat_to_himage_gen"),
+            QStringLiteral("image_to_mat_copy"),
         };
         QJsonObject copyAccountingJson;
         for (const QString &key : copyKeys) {
@@ -605,9 +617,9 @@ void SoakTest::testPipelineBench()
         root.insert(QStringLiteral("phases"), phaseArray);
         root.insert(QStringLiteral("conversion_copy"), copyAccountingJson);
         // 结构锁（复核最终写入 root 的内容，而不是本地构造对象的自证）：
-        // ① 即使当前灰度基准没有 split 调用，三个阶段键也必须都在 phases 与 conversion_copy 里；
+        // ① 拷贝阶段键必须同时出现在 phases 与 conversion_copy 里；
         // ② 每个核算对象必须带三个数值字段，避免脚本/看板拿到缺字段的旧 schema 后把“未采集”误读成 0；
-        // ③ 该链路每轮必然发生 ImageFrame→Mat 与 Mat→ImageFrame：两个阶段的 allocations/copied_bytes
+        // ③ 该链路每轮必然发生 ImageFrame→Mat 深拷贝（Mat→ImageFrame 只转移引用，不拷贝）：allocations/copied_bytes
         //    必须为正，否则是转换画像未开启或阶段键漂移，不能静默当成“本轮没有分配”。
         QSet<QString> emittedPhaseNames;
         for (const QJsonValue &entry : phaseArray)
@@ -634,26 +646,19 @@ void SoakTest::testPipelineBench()
                      qPrintable(QStringLiteral("conversion_copy.%1.copied_bytes 缺失").arg(key)));
         }
         const OpencvUtil::ConversionCopyAccounting matCopy =
-            copyAccounting.value(QStringLiteral("himage_to_mat_copy"));
-        const OpencvUtil::ConversionCopyAccounting matGen =
-            copyAccounting.value(QStringLiteral("mat_to_himage_gen"));
+            copyAccounting.value(QStringLiteral("image_to_mat_copy"));
         QVERIFY2(matCopy.allocations > 0 && matCopy.copiedBytes > 0,
-                 "灰度基准链未记录到 himage_to_mat_copy 的分配/拷贝：转换画像未开启或阶段键漂移");
-        QVERIFY2(matGen.allocations > 0 && matGen.copiedBytes > 0,
-                 "灰度基准链未记录到 mat_to_himage_gen 的分配/拷贝：转换画像未开启或阶段键漂移");
+                 "灰度基准链未记录到 image_to_mat_copy 的分配/拷贝：转换画像未开启或阶段键漂移");
         QVERIFY2(root.value(QStringLiteral("fixture")).toString() == fixtureName,
                  "phase JSON fixture 与本次基准夹具不一致");
         if (fiveMp) {
-            // 全链路 5MP 三通道：每轮至少一次 3 通道 merge（3P 字节），
-            // 若夹具退化为 640x480 灰度则 himage_to_mat_copy 总字节会低于该下界。
-            // 画像在预热后开启、窗口末与执行线程并发，最多有一个跨窗口边界的在途轮
-            // 未计入转换样本但仍完成并计入 rounds，因此按 rounds-1 保守取整轮下界。
+            // 5MP 链里灰度段的深拷贝每次都应是整幅图：平均每次拷贝低于一幅灰度图的字节数，
+            // 说明夹具退化成了小图。颜色转换只读输入、不再深拷贝，因此不按三通道字节数核对。
             const quint64 pixels = quint64(2448) * quint64(2048);
-            const quint64 syncedRounds = qMax<quint64>(1, rounds - 1);
-            const quint64 minCopyBytes = syncedRounds * pixels * 3;
-            QVERIFY2(matCopy.copiedBytes >= minCopyBytes,
-                     qPrintable(QStringLiteral("5MP 全链路 himage_to_mat_copy 字节过少：%1 < %2")
-                                    .arg(matCopy.copiedBytes).arg(minCopyBytes)));
+            const quint64 meanCopyBytes = matCopy.copiedBytes / matCopy.allocations;
+            QVERIFY2(meanCopyBytes >= pixels,
+                     qPrintable(QStringLiteral("5MP 链路平均每次拷贝字节过少：%1 < %2")
+                                    .arg(meanCopyBytes).arg(pixels)));
         }
         const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
         if (!phaseJsonPath.isEmpty()) {

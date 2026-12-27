@@ -178,6 +178,8 @@ private slots:
     void testOutputImageSavesOnlyNgRounds();
     void testStopOnFailureIsPerFlowAndLegacyKeepsOldBehaviour();
     void testNgRoundRunsDownstreamOnlyWhenNotStopping();
+    void testRunIntervalStopsWithoutWaitingForInterval();
+    void testRunIntervalAndRoundTimeoutArePerFlowAndSaved();
     void testRuntimeViewDoubleApplyKeepsAlive();
     void testRemovedNodeLeavesSceneImmediately();
 
@@ -4874,7 +4876,9 @@ void IntegrationTest::testExternalTriggerIdQueueStaysAligned()
 
     QSignalSpy roundSpy(&exec, &FlowExecutor::roundFinished);
     exec.startExecution();
-    QTRY_VERIFY_WITH_TIMEOUT(ids.size() >= 1, 5000);   // 首轮（无外部触发号）
+    // roundFinished 晚于报告回调投递：只等 ids 不够，须等首轮信号到达再清计数，
+    // 否则首轮的迟到信号会被计入后面的轮数，导致提前通过而 ids 少一笔（偶发失败）。
+    QTRY_VERIFY_WITH_TIMEOUT(roundSpy.count() >= 1, 5000);   // 首轮（无外部触发号）
     ids.clear();
     roundSpy.clear();
 
@@ -7939,6 +7943,77 @@ void IntegrationTest::testNgRoundRunsDownstreamOnlyWhenNotStopping()
                  qPrintable(what + QStringLiteral("：前提不成立，Blob 没有判 NG")));
         QCOMPARE(sinkRan, !stopOnNg);
     }
+}
+
+// WS-18：运行间隔是可取消的等待。间隔设为 60 秒，第一轮结束后进入间隔时点停止，
+// 必须在 200 ms 内返回；旧写法 QThread::msleep 会一直睡满 60 秒。
+void IntegrationTest::testRunIntervalStopsWithoutWaitingForInterval()
+{
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowName(QStringLiteral("RegressionRunIntervalStop"));
+    exec.setFlowMode(FlowMode::Continuous);
+    exec.setStopOnFailure(false);
+    NodeBase *formula = scene.createNode(NodeBase::LOGIC, QPointF(0, 0), QStringLiteral("Formula"));
+    QVERIFY(formula != nullptr);
+    formula->setParam(QStringLiteral("expression"), QStringLiteral("1"));
+    exec.setFlowScene(&scene);
+    exec.setLoopIntervalMs(60000);
+
+    QSignalSpy finishedSpy(&exec, &FlowExecutor::executionFinished);
+    QCOMPARE(exec.startExecution(), FlowExecutor::StartOutcome::Started);
+    QVERIFY(finishedSpy.wait(5000));   // 第一轮结束，随即进入 60 秒的间隔
+    QTest::qWait(50);                  // 让执行线程进入间隔等待
+
+    QElapsedTimer timer;
+    timer.start();
+    exec.stopExecution();
+    const bool exited = exec.wait(5000);
+    const qint64 stopMs = timer.elapsed();
+    exec.setFlowScene(nullptr);
+    exec.setLoopIntervalMs(0);
+    QVERIFY2(exited, "停止后执行器线程未退出");
+    QVERIFY2(stopMs < 200,
+             qPrintable(QStringLiteral("停止耗时 %1 ms，超过 200 ms：运行间隔未能中断").arg(stopMs)));
+}
+
+// WS-18：运行间隔与单轮超时随方案保存，每流程一份；缺键＝0（与升级前一致）；越界值夹到界面范围。
+void IntegrationTest::testRunIntervalAndRoundTimeoutArePerFlowAndSaved()
+{
+    FlowScene fresh;
+    QCOMPARE(fresh.runIntervalMs(), 0);
+    QCOMPARE(fresh.roundTimeoutMs(), 0);
+
+    fresh.setRunIntervalMs(1500);
+    fresh.setRoundTimeoutMs(30000);
+    const QJsonObject saved = fresh.extrasToJson();
+    FlowScene reloaded;
+    reloaded.extrasFromJson(saved);
+    QCOMPARE(reloaded.runIntervalMs(), 1500);
+    QCOMPARE(reloaded.roundTimeoutMs(), 30000);
+
+    FlowScene clamped;
+    clamped.setRunIntervalMs(999999);
+    QCOMPARE(clamped.runIntervalMs(), FlowScene::kMaxRunIntervalMs);
+    clamped.setRoundTimeoutMs(99999999);
+    QCOMPARE(clamped.roundTimeoutMs(), FlowScene::kMaxRoundTimeoutMs);
+    clamped.setRunIntervalMs(-5);
+    QCOMPARE(clamped.runIntervalMs(), 0);
+
+    FlowScene dirty;
+    dirty.extrasFromJson(QJsonObject{{QStringLiteral("runIntervalMs"), -1},
+                                     {QStringLiteral("roundTimeoutMs"), 999999999}});
+    QCOMPARE(dirty.runIntervalMs(), 0);
+    QCOMPARE(dirty.roundTimeoutMs(), FlowScene::kMaxRoundTimeoutMs);
+
+    // 旧方案没有这两个键：载入后回到 0，不残留场景里原来的值
+    FlowScene legacy;
+    legacy.setRunIntervalMs(500);
+    legacy.setRoundTimeoutMs(5000);
+    legacy.extrasFromJson(QJsonObject{{QStringLiteral("flowName"), QStringLiteral("旧方案")}});
+    QCOMPARE(legacy.runIntervalMs(), 0);
+    QCOMPARE(legacy.roundTimeoutMs(), 0);
 }
 
 // P0：判 NG 但结果有效的轮次，结果快照与下游数据必须是**本轮**的，不能是上一轮旧值。

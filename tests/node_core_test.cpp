@@ -175,6 +175,7 @@ private slots:
     void testOutputImageDiskPolicy();
     void testSavedImageLedgerOnlyRemovesOwnFiles();
     void testMvsPixelFormatMapping();
+    void testHardwareWaitHoldsUntilFrameOrStop();
     void testMvsProductionFrameMapping();
     void testMvsFlowModeTriggerSync();
     void testMvsFollowFlowModeCompatibility();
@@ -2177,6 +2178,75 @@ void NodeCoreTest::testMvsLocalImageJsonRelPath()
     QCOMPARE(dst.localImageFiles().size(), 1);
     QCOMPARE(dst.localImageFiles().at(0), newImg);
     ProjectPaths::setCurrentSchemeFilePath(QString());   // 腿尾净态
+}
+
+void NodeCoreTest::testHardwareWaitHoldsUntilFrameOrStop()
+{
+    // WS-18：硬触发同步取图的等待语义，用模拟的 SDK 取帧代替真相机（真机取证见执行清单）。
+    // 码值与 MvErrorDefine.h 一致：MV_OK=0；MV_E_NODATA=超时、尚未触发；MV_E_HANDLE=句柄/断线类错误。
+    using Outcome = MvsImageSourceNode::HardwareWaitOutcome;
+    const int kOk = 0;
+    const int kNoData = 0x80000007;
+    const int kHandleErr = 0x80000000;
+    const auto never = []() { return false; };
+    const auto runWait = [&](const std::function<std::optional<int>()> &grab,
+                             const std::function<bool()> &stop, int *lastRet) {
+        return MvsImageSourceNode::waitHardwareFrame(grab, stop, kOk, kNoData, lastRet);
+    };
+
+    // 1) 没有触发：超时码反复返回，第 5 次才有帧 → 一直等，最终取到
+    {
+        int calls = 0;
+        int last = -1;
+        const Outcome r = runWait([&]() -> std::optional<int> { return ++calls < 5 ? kNoData : kOk; },
+                                  never, &last);
+        QCOMPARE(static_cast<int>(r), static_cast<int>(Outcome::Frame));
+        QCOMPARE(calls, 5);
+        QCOMPARE(last, kOk);
+    }
+    // 2) 第一次就有帧：必须真正调用取帧（旧写法 nRet 初值为 MV_OK，等待循环根本不执行）
+    {
+        int calls = 0;
+        const Outcome r = runWait([&]() -> std::optional<int> { ++calls; return kOk; }, never, nullptr);
+        QCOMPARE(static_cast<int>(r), static_cast<int>(Outcome::Frame));
+        QCOMPARE(calls, 1);
+    }
+    // 3) 无触发时流程被停止：退出等待，结果是 Cancelled（调用方据此不走重连）
+    {
+        int calls = 0;
+        bool stopped = false;
+        const Outcome r = runWait([&]() -> std::optional<int> {
+                                      if (++calls == 3)
+                                          stopped = true;
+                                      return kNoData;
+                                  },
+                                  [&]() { return stopped; }, nullptr);
+        QCOMPARE(static_cast<int>(r), static_cast<int>(Outcome::Cancelled));
+        QCOMPARE(calls, 3);
+    }
+    // 4) 启动时已停止：一次都不取
+    {
+        int calls = 0;
+        const Outcome r = runWait([&]() -> std::optional<int> { ++calls; return kOk; },
+                                  []() { return true; }, nullptr);
+        QCOMPARE(static_cast<int>(r), static_cast<int>(Outcome::Cancelled));
+        QCOMPARE(calls, 0);
+    }
+    // 5) 断线（非超时错误）：立即返回 Failed 并带出错误码，由调用方走重连
+    {
+        int calls = 0;
+        int last = -1;
+        const Outcome r = runWait([&]() -> std::optional<int> { ++calls; return kHandleErr; },
+                                  never, &last);
+        QCOMPARE(static_cast<int>(r), static_cast<int>(Outcome::Failed));
+        QCOMPARE(calls, 1);
+        QCOMPARE(last, kHandleErr);
+    }
+    // 6) 句柄已拆除：不再取帧
+    {
+        const Outcome r = runWait([]() -> std::optional<int> { return std::nullopt; }, never, nullptr);
+        QCOMPARE(static_cast<int>(r), static_cast<int>(Outcome::HandleLost));
+    }
 }
 
 void NodeCoreTest::testMvsPixelFormatMapping()

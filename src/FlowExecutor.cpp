@@ -1630,9 +1630,11 @@ void FlowExecutor::run()
             }
 
             // 连续/硬触发：按可配置节拍调度（默认 0，由相机/触发事件驱动），不再固定限速（E6）
-            if (m_loopIntervalMs > 0) {
-                QThread::msleep(static_cast<unsigned long>(m_loopIntervalMs));
-            }
+            // WS-18：用可取消等待，停止即刻返回（旧写法 QThread::msleep 最长要等满一个间隔）。
+            // 返回 false 表示已被停止，下一圈顶部的状态检查会退出循环。
+            const int intervalMs = m_loopIntervalMs.load(std::memory_order_relaxed);
+            if (intervalMs > 0)
+                interruptibleSleep(intervalMs);
             continue;
         }
 

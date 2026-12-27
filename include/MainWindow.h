@@ -210,6 +210,9 @@ private:
     FlowExecutor *executorForScene(FlowScene *scene);
     /// 判 NG/失败时停止：同时写场景（随方案保存）与该流程的执行器
     void applyStopOnFailure(FlowScene *scene, bool on);
+    /// 把场景保存的运行设置推给其执行器（判 NG 停止、运行间隔、运行模式），并记入模式映射（WS-18）。
+    /// 运行模式会触发 flowModeChanged 同步相机触发模式，须在执行器信号连接之后调用。
+    void applySceneRunSettings(FlowScene *scene, FlowExecutor *ex);
     /// 系统菜单复选框只反映当前流程的设置
     void syncStopOnFailureAction();
     /// 词条切片 C P3b 期（销毁权归一）：执行器本体的**唯一拥有者**是令牌，令牌析构时执行收尾
@@ -564,9 +567,7 @@ protected:
     QString m_lastDeletedFlowName;
     int m_lastDeletedFlowMode = 1;
 
-    // ---- P1-3 流程栏运行配置（按场景，UI 侧持有；不写入执行器核心状态）----
-    QMap<FlowScene *, int> m_flowRunIntervals;   ///< 运行间隔 ms（0=连续不停顿）
-    QMap<FlowScene *, int> m_flowTimeouts;       ///< 流程超时 ms（0=不限）
+    // ---- P1-3 流程栏运行配置：运行间隔与流程超时存于 FlowScene，随方案保存（WS-18）----
     FlowScene *m_timeoutScene = nullptr;         ///< 本次超时计时对应的流程（切页签后仍停对应流程）
     QTimer *m_flowTimeoutTimer = nullptr;        ///< 当前流程超时监控（单次触发）
 

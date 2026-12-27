@@ -281,6 +281,15 @@ public:
             m_stopOnFailure = legacyValue;
     }
 
+    /// 每轮之间的间隔（ms，0＝连续不停顿），每流程一份，随方案保存（WS-18）。上限与界面一致。
+    static constexpr int kMaxRunIntervalMs = 60000;
+    int runIntervalMs() const { return m_runIntervalMs; }
+    void setRunIntervalMs(int ms) { m_runIntervalMs = qBound(0, ms, kMaxRunIntervalMs); }
+    /// 单轮超时（ms，0＝不限），每流程一份，随方案保存（WS-18）。上限 1 小时，与界面一致。
+    static constexpr int kMaxRoundTimeoutMs = 3600 * 1000;
+    int roundTimeoutMs() const { return m_roundTimeoutMs; }
+    void setRoundTimeoutMs(int ms) { m_roundTimeoutMs = qBound(0, ms, kMaxRoundTimeoutMs); }
+
     QJsonObject extrasToJson() const;
     /// M1 图文档与编辑场景之间的显式投影；非法文档在清空场景前拒绝。
     vfp::domain::GraphDocument toGraphDocument(QString *error = nullptr);
@@ -373,6 +382,8 @@ private:
     int m_flowMode = 1;          /// 运行模式（0=连续 1=软触发 2=硬触发；默认软触发，随方案持久化）
     bool m_stopOnFailure = false;        /// 判 NG/失败时停止（每流程，默认关）
     bool m_stopOnFailureStored = false;  /// 方案里是否写过该设置（旧方案为 false）
+    int m_runIntervalMs = 0;             /// 每轮间隔 ms（每流程，默认 0）
+    int m_roundTimeoutMs = 0;            /// 单轮超时 ms（每流程，默认 0＝不限）
     bool m_editLocked = false;   /// 编辑锁定（连续模式运行时禁止布图操作）
     bool m_userLocked = false;   /// 用户显式锁定（与运行态锁取或，见 setUserLocked）
 

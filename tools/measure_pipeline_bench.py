@@ -189,7 +189,7 @@ def check(row, baseline):
     return findings
 
 
-COPY_STAGES = ("himage_to_mat_copy", "mat_to_himage_split", "mat_to_himage_gen")
+COPY_STAGES = ("image_to_mat_copy",)
 COPY_FIELDS = ("allocations", "allocated_bytes", "copied_bytes")
 UI_PROFILE_SCHEMA = "vfp-ui-profile-v1"
 UI_PROFILE_KINDS = (
@@ -431,19 +431,19 @@ def selfcheck():
         ("copy_missing_object", {"phases": []}, True),
         ("copy_missing_stage", {"phases": [], "conversion_copy": {
             stage: {"allocations": 1, "allocated_bytes": 1, "copied_bytes": 1}
-            for stage in COPY_STAGES[:2]}}, True),
+            for stage in COPY_STAGES[1:]}}, True),
         ("copy_missing_field", {"phases": [], "conversion_copy": dict(
             good_copy["conversion_copy"],
-            himage_to_mat_copy={"allocations": 1, "allocated_bytes": 1})}, True),
+            image_to_mat_copy={"allocations": 1, "allocated_bytes": 1})}, True),
         ("copy_negative", {"phases": [], "conversion_copy": dict(
             good_copy["conversion_copy"],
-            himage_to_mat_copy={"allocations": -1, "allocated_bytes": 1, "copied_bytes": 1})}, True),
+            image_to_mat_copy={"allocations": -1, "allocated_bytes": 1, "copied_bytes": 1})}, True),
         ("copy_float_count", {"phases": [], "conversion_copy": dict(
             good_copy["conversion_copy"],
-            himage_to_mat_copy={"allocations": 1.5, "allocated_bytes": 1, "copied_bytes": 1})}, True),
+            image_to_mat_copy={"allocations": 1.5, "allocated_bytes": 1, "copied_bytes": 1})}, True),
         ("copy_huge_int", {"phases": [], "conversion_copy": dict(
             good_copy["conversion_copy"],
-            himage_to_mat_copy={"allocations": 1, "allocated_bytes": 10 ** 400, "copied_bytes": 1})}, True),
+            image_to_mat_copy={"allocations": 1, "allocated_bytes": 10 ** 400, "copied_bytes": 1})}, True),
     ]
     for name, profile, want_problem in copy_cases:
         if bool(phase_profile_problems(profile)) != want_problem:

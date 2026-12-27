@@ -2163,14 +2163,17 @@ FlowExecutor *MainWindow::executorForScene(FlowScene *scene)
         m_flowExecutors.remove(nullptr);
         m_flowExecutors.insert(scene, reuse);
         reuse->executor()->setStopOnFailure(scene->stopOnFailure());
+        reuse->executor()->setLoopIntervalMs(scene->runIntervalMs());
         return reuse->executor();
     }
     // 词条切片 C P3b 期：新建即建令牌（令牌接管本体的所有权，删除权归令牌）；
     // P3c 期起经 create 建——它同时把弱引用挂到本体（节点归属与触发路由据此取用）。
     std::shared_ptr<FlowExecutorToken> token = FlowExecutorToken::create(new FlowExecutor());
     FlowExecutor *ex = token->executor();
-    if (scene)
+    if (scene) {
         ex->setStopOnFailure(scene->stopOnFailure());
+        ex->setLoopIntervalMs(scene->runIntervalMs());
+    }
     if (m_planDrivenAction)
         ex->setPlanDrivenEnabled(m_planDrivenAction->isChecked());
     connectExecutorSignals(ex);
@@ -2190,6 +2193,23 @@ void MainWindow::applyStopOnFailure(FlowScene *scene, bool on)
     const QString name = scene->flowName().isEmpty() ? QStringLiteral("未命名流程") : scene->flowName();
     logMessage(on ? QStringLiteral("「%1」已启用：判 NG 或失败时停止流程").arg(name)
                   : QStringLiteral("「%1」已关闭：判 NG 或失败时流程继续执行").arg(name));
+}
+
+void MainWindow::applySceneRunSettings(FlowScene *scene, FlowExecutor *ex)
+{
+    if (!scene)
+        return;
+    // 运行模式：越界脏值（手工改文件写入 7）规范化为软触发，并写回场景（F-2）
+    const int raw = scene->flowMode();
+    const FlowMode mode = (raw >= 0 && raw <= 2) ? static_cast<FlowMode>(raw)
+                                                 : FlowMode::SoftwareTrigger;
+    scene->setFlowMode(static_cast<int>(mode));
+    m_flowModes[scene] = mode;   // 切换页签时据此恢复执行器模式
+    if (!ex)
+        return;
+    ex->setStopOnFailure(scene->stopOnFailure());
+    ex->setLoopIntervalMs(scene->runIntervalMs());
+    ex->setFlowMode(mode);   // 触发 flowModeChanged（同步相机触发模式），须在信号连接之后
 }
 
 void MainWindow::syncStopOnFailureAction()
@@ -5787,7 +5807,7 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
         FlowExecutor *flowEx = executorForScene(scene);
         if (flowEx) {
             flowEx->setFlowScene(scene);
-            flowEx->setStopOnFailure(scene->stopOnFailure());
+            applySceneRunSettings(scene, flowEx);
             flowEx->setFlowName(flowName);
             flowEx->setFlowMode(flowMode);   // 载入即按方案里的模式（连续/软触发/硬触发）生效
             GlobalTriggerManager::instance()->registerFlow(flowName, scene,
@@ -6109,6 +6129,7 @@ void MainWindow::restoreLastDeletedFlow()
     if (!scene)
         return;
     pm->sceneFromJson(m_lastDeletedFlowJson, scene);
+    applySceneRunSettings(scene, executorForScene(scene));   // 同拷贝：恢复的设置同步到执行器
 
     // 尽量恢复原名；若已被占用（例如删除后又新建了同名流程），改用全局唯一名。
     QString name = m_lastDeletedFlowName;
@@ -6154,12 +6175,12 @@ void MainWindow::showFlowTabContextMenu(const QPoint &pos)
     QAction *exportAct = menu.addAction(QStringLiteral("导出 Prc…"));
     menu.addSeparator();
     QAction *intervalAct = menu.addAction(
-        QStringLiteral("运行间隔：%1 ms").arg(m_flowRunIntervals.value(scene, 0)));
+        QStringLiteral("运行间隔：%1 ms").arg(scene->runIntervalMs()));
     QAction *ngAct = menu.addAction(QStringLiteral("判 NG/失败时停止流程"));
     ngAct->setCheckable(true);
     ngAct->setChecked(scene->stopOnFailure());
     QAction *timeoutAct = menu.addAction(
-        QStringLiteral("流程超时：%1 s").arg(m_flowTimeouts.value(scene, 0) / 1000));
+        QStringLiteral("流程超时：%1 s").arg(scene->roundTimeoutMs() / 1000));
 
     connect(renameAct, &QAction::triggered, this, [this, index]() { renameFlow(index); });
     connect(copyAct, &QAction::triggered, this, [this, index]() { duplicateFlow(index); });
@@ -6169,22 +6190,24 @@ void MainWindow::showFlowTabContextMenu(const QPoint &pos)
         bool ok = false;
         const int ms = QInputDialog::getInt(this, QStringLiteral("运行间隔"),
                                             QStringLiteral("每轮之间的间隔（毫秒，0 = 连续运行）："),
-                                            m_flowRunIntervals.value(scene, 0), 0, 60000, 100, &ok);
+                                            scene->runIntervalMs(), 0, FlowScene::kMaxRunIntervalMs,
+                                            100, &ok);
         if (!ok)
             return;
-        m_flowRunIntervals[scene] = ms;
+        scene->setRunIntervalMs(ms);   // 随方案保存（WS-18）
         if (FlowExecutor *e = executorForScene(scene))
-            e->setLoopIntervalMs(ms);
+            e->setLoopIntervalMs(scene->runIntervalMs());
     });
     connect(ngAct, &QAction::toggled, this, [this, scene](bool on) { applyStopOnFailure(scene, on); });
     connect(timeoutAct, &QAction::triggered, this, [this, scene]() {
         bool ok = false;
         const int secs = QInputDialog::getInt(this, QStringLiteral("流程超时"),
                                               QStringLiteral("单轮超时（秒，0 = 不限）："),
-                                              m_flowTimeouts.value(scene, 0) / 1000, 0, 3600, 1, &ok);
+                                              scene->roundTimeoutMs() / 1000, 0,
+                                              FlowScene::kMaxRoundTimeoutMs / 1000, 1, &ok);
         if (!ok)
             return;
-        m_flowTimeouts[scene] = secs * 1000;
+        scene->setRoundTimeoutMs(secs * 1000);   // 随方案保存（WS-18）
     });
     // P9 修复：Operator 只保留只读的「导出 Prc」，写操作项不进菜单（原全部无角色闸）
     if (!SessionManager::instance()->canEditScheme()) {
@@ -6249,7 +6272,8 @@ void MainWindow::duplicateFlow(int index)
     if (!dst)
         return;
     pm->sceneFromJson(json, dst);
-    m_flowModes[dst] = static_cast<FlowMode>(dst->flowMode());
+    // 拷贝的运行设置（判 NG 停止、间隔、模式）同步到新执行器；旧写法只改了标签，执行器仍是默认值
+    applySceneRunSettings(dst, executorForScene(dst));
 
     // 副本命名：原名 + _副本，重名时追加序号。
     const QString base = src->flowName().isEmpty() ? QStringLiteral("流程") : src->flowName();
@@ -6387,7 +6411,7 @@ void MainWindow::onFlowTimeout()
     FlowExecutor *ex = executorForScene(scene);
     if (!ex || !ex->isRunning())
         return;
-    const int timeoutMs = m_flowTimeouts.value(scene, 0);
+    const int timeoutMs = scene->roundTimeoutMs();
     if (timeoutMs <= 0)
         return;
     logMessage(QStringLiteral("流程「%1」单轮超时（%2 ms），已请求停止")
@@ -7379,7 +7403,7 @@ void MainWindow::onExecutionStarted(quint64 sessionGeneration)
     // 流程超时：从本次运行开始计时（0 = 不限）
     if (m_flowTimeoutTimer) {
         FlowScene *scene = currentFlowScene();
-        const int timeoutMs = scene ? m_flowTimeouts.value(scene, 0) : 0;
+        const int timeoutMs = scene ? scene->roundTimeoutMs() : 0;
         m_timeoutScene = timeoutMs > 0 ? scene : nullptr;
         if (timeoutMs > 0)
             m_flowTimeoutTimer->start(timeoutMs);
@@ -7430,7 +7454,7 @@ void MainWindow::restartFlowTimeoutForCurrentRound()
     if (!m_flowTimeoutTimer)
         return;
     FlowScene *scene = currentFlowScene();
-    const int timeoutMs = scene ? m_flowTimeouts.value(scene, 0) : 0;
+    const int timeoutMs = scene ? scene->roundTimeoutMs() : 0;
     if (timeoutMs > 0) {
         m_timeoutScene = scene;
         m_flowTimeoutTimer->start(timeoutMs);   // 单发计时器：按轮重启

@@ -1644,11 +1644,11 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
              "closeCamera 回调排空超时也必须走到尾部撤闸 m_closing=false，不能让相机永久卡在 closing");
     const QString hardwareLeaseImplSrc = x2src("src/MvsImageSourceNode.cpp");
     const int hwPos = hardwareLeaseImplSrc.indexOf(QStringLiteral("if (hardwareWait) {"));
-    QString hwBranch = hwPos >= 0 ? hardwareLeaseImplSrc.mid(hwPos, 1600) : QString();
+    // 分支范围取到本 if 自己的 "} else {"，不用固定字数窗口：等待注释变长后固定窗口会串进 else 分支。
+    const int hwElsePos = hwPos >= 0 ? hardwareLeaseImplSrc.indexOf(QStringLiteral("} else {"), hwPos) : -1;
+    QString hwBranch = hwElsePos > hwPos ? hardwareLeaseImplSrc.mid(hwPos, hwElsePos - hwPos) : QString();
     hwBranch.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    const int hwEnd = hwBranch.indexOf(QStringLiteral("} else {"));
-    if (hwEnd > 0)
-        hwBranch.truncate(hwEnd);
+    const int hwEnd = hwBranch.size();
     QVERIFY2(hwPos >= 0 && hwEnd > 0
              && hwBranch.contains(QStringLiteral("kLeaseWaitMs"))
              && hwBranch.count(QStringLiteral("lease.release();")) == 1,

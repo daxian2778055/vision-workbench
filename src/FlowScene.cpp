@@ -1791,6 +1791,8 @@ QJsonObject FlowScene::extrasToJson() const
     o[QStringLiteral("flowName")] = m_flowName;   // S2：流程名随方案持久化，触发按名路由保持身份
     o[QStringLiteral("flowMode")] = m_flowMode;   // 每流程运行模式随方案持久化（不是所有流程都要连续）
     o[QStringLiteral("stopOnFailure")] = m_stopOnFailure;   // 判 NG/失败时停止：每流程一份
+    o[QStringLiteral("runIntervalMs")] = m_runIntervalMs;     // 每轮间隔：每流程一份（WS-18）
+    o[QStringLiteral("roundTimeoutMs")] = m_roundTimeoutMs;   // 单轮超时：每流程一份（WS-18）
 
     QJsonObject vars;
     for (auto it = m_flowVariables.constBegin(); it != m_flowVariables.constEnd(); ++it) {
@@ -1831,6 +1833,9 @@ void FlowScene::extrasFromJson(const QJsonObject &json, QStringList *rejected)
     // 缺键＝旧方案：先按关处理，由 MainWindow 调 applyLegacyStopOnFailure 套用旧全局设置
     m_stopOnFailureStored = json.contains(QStringLiteral("stopOnFailure"));
     m_stopOnFailure = m_stopOnFailureStored && json.value(QStringLiteral("stopOnFailure")).toBool();
+    // 旧方案没有这两项：缺键即 0（与升级前一致：不间隔、不限时）；手工改坏的越界值夹到界面范围
+    setRunIntervalMs(json.value(QStringLiteral("runIntervalMs")).toInt(0));
+    setRoundTimeoutMs(json.value(QStringLiteral("roundTimeoutMs")).toInt(0));
 
     const QJsonObject vars = json.value(QStringLiteral("flowVariables")).toObject();
     for (auto it = vars.constBegin(); it != vars.constEnd(); ++it) {
