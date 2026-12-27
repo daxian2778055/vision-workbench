@@ -28,10 +28,18 @@ public:
     /// Save the current flow scene as a recipe
     bool saveRecipe(const QString &name, const QString &description, FlowScene *scene);
     
+    /// 配方套用方式（WS-02b）
+    enum class LoadMode {
+        Partial,       ///< 能套多少套多少，差异写进 mismatches（WS-02a）
+        AllOrNothing,  ///< 先校验全部算子，任一差异都不写回任何节点并返回 false
+    };
+
     /// Load a recipe into the given flow scene
     /// 至少套用一个算子即返回 true；mismatches 逐条列出需要核对的部分（配方有而流程没有、
     /// 类型不符、流程有而配方没有、名称不同只按模块号对应）。非空时调用方不得报"成功"。
-    bool loadRecipe(const QString &name, FlowScene *scene, QStringList *mismatches = nullptr);
+    /// AllOrNothing：任一算子校验不通过时全部放弃，所有参数保持套用前状态。
+    bool loadRecipe(const QString &name, FlowScene *scene, QStringList *mismatches = nullptr,
+                    LoadMode mode = LoadMode::Partial);
     
     /// Delete a recipe
     bool deleteRecipe(const QString &name);

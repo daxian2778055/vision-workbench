@@ -288,6 +288,15 @@ void OutputImageNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("saveNote")] = verdict.isEmpty()
                 ? QStringLiteral("按设置不存图")
                 : QStringLiteral("本轮为 %1，不满足保存条件，未存图").arg(verdict);
+            // 存图使能开着、只是本轮被条件过滤时，过期图仍要按天数清理（有每小时节流），
+            // 否则「OK时保存」但一直 NG 时旧图永远不会被删。
+            if (m_params.value(QStringLiteral("saveEnable"), true).toBool()) {
+                const QString root = ProjectPaths::resolveExecutionPath(
+                    m_params.value(QStringLiteral("saveDir")).toString().trimmed());
+                if (!root.isEmpty())
+                    SavedImageLedger::schedulePurge(
+                        root, m_params.value(QStringLiteral("maxSaveDays"), 0).toInt());
+            }
             m_params[QStringLiteral("moduleStatus")] = true;
             m_outputImage = m_inputImage;
             return;

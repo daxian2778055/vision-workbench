@@ -13,6 +13,9 @@
   python tools/measure_pipeline_bench.py --emit-baseline     # 显式重冻（需人工审阅）
   python tools/measure_pipeline_bench.py --ui-profile build/ui_profile.json
                                                              # 校验 UI 画像导出结构并输出摘要
+  python tools/measure_pipeline_bench.py --fixture color_5mp --scenario save
+  python tools/measure_pipeline_bench.py --fixture color_5mp --scenario multi_flow --flows 2
+                                                             # WS-25：500 万像素三场景
 
 退出码：0=GREEN，1=RED，2=工具自身异常。
 """
@@ -43,6 +46,15 @@ FIXTURES = {
     "gray_640x480": None,
     "color_5mp": "1",
 }
+# WS-25：场景名 -> SoakTest 的 VFP_BENCH_SCENARIO 值；默认流程数按场景固定。
+DEFAULT_SCENARIO = "no_save"
+SCENARIOS = ("no_save", "save", "multi_flow")
+SCENARIO_DEFAULT_FLOWS = {"no_save": 1, "save": 1, "multi_flow": 2}
+MAX_FLOWS = 16
+SCENARIO_RE = re.compile(r"BENCH-SCENARIO\s+scenario=(\S+)\s+flows=(\d+)\s*$", re.MULTILINE)
+NODE_RE = re.compile(
+    r"BENCH-NODE\s+name=(\S+)\s+runs=(\d+)\s+mean_ms=(-?\d+(?:\.\d+)?)\s+max_ms=(-?\d+)\s*$",
+    re.MULTILINE)
 
 # Re-frozen 2026-11-27 AG1：同机同口径（640x480 合成图、6 节点链、满速、预热 1s、
 # 窗口 8s），DB 两臂分别取一次实测。重冻必须人工审阅并保持日期/原因注释。
@@ -54,6 +66,32 @@ BASELINE = {
               "cpu_ms_per_round": 14.751},
         "1": {"rounds_per_s": 134.82, "ms_per_round": 6.891,
               "cpu_ms_per_round": 15.133},
+    },
+    # WS-25：500 万像素全链路三场景（无存图/存图/多流程），同机同口径冻结。
+    # 每场景两臂各取两轮 8 秒实测（无画像）均值；重冻必须人工审阅并保持日期/原因注释。
+    "scenarios": {
+        "color_5mp": {
+            "date": "2026-12-27",
+            "reason": "WS-25 冻结：500 万像素全链路三场景（无存图/存图/多流程），两轮 8 秒实测均值，只拦相对回归",
+            "no_save": {
+                "0": {"rounds_per_s": 7.39, "ms_per_round": 135.167,
+                      "cpu_ms_per_round": 211.777},
+                "1": {"rounds_per_s": 7.87, "ms_per_round": 127.485,
+                      "cpu_ms_per_round": 207.938},
+            },
+            "save": {
+                "0": {"rounds_per_s": 7.00, "ms_per_round": 143.463,
+                      "cpu_ms_per_round": 227.237},
+                "1": {"rounds_per_s": 6.88, "ms_per_round": 145.003,
+                      "cpu_ms_per_round": 228.921},
+            },
+            "multi_flow": {
+                "0": {"rounds_per_s": 14.01, "ms_per_round": 142.695,
+                      "cpu_ms_per_round": 217.850},
+                "1": {"rounds_per_s": 13.84, "ms_per_round": 144.534,
+                      "cpu_ms_per_round": 216.194},
+            },
+        },
     },
 }
 
@@ -92,15 +130,84 @@ def fixture_line_problem(text, expected_fixture):
     return ""
 
 
+def parse_scenario(text):
+    hits = SCENARIO_RE.findall(text)
+    if not hits:
+        return None
+    scenario, flows = hits[-1]
+    return scenario, int(flows)
+
+
+def scenario_line_problem(text, expected_scenario, expected_flows):
+    actual = parse_scenario(text)
+    if actual is None:
+        return "BENCH-SCENARIO missing"
+    scenario, flows = actual
+    if scenario != expected_scenario:
+        return "scenario mismatch: requested %s, got %s" % (expected_scenario, scenario)
+    if flows != expected_flows:
+        return "flows mismatch: requested %d, got %d" % (expected_flows, flows)
+    return ""
+
+
+def parse_nodes(text):
+    """解析 BENCH-NODE 行；缺字段的行忽略（不拿默认值补）。"""
+    nodes = {}
+    for name, runs, mean_ms, max_ms in NODE_RE.findall(text):
+        nodes[name] = {"runs": int(runs), "mean_ms": float(mean_ms), "max_ms": int(max_ms)}
+    return nodes
+
+
+BASELINE_FIELDS = ("rounds_per_s", "ms_per_round", "cpu_ms_per_round")
+
+
+def _valid_baseline_arms(arms):
+    """两臂基线必须齐全且为正数；空/缺字段返回 False，不能当成“已对照”。"""
+    if not isinstance(arms, dict) or not arms:
+        return False
+    for arm in ("0", "1"):
+        entry = arms.get(arm)
+        if not isinstance(entry, dict):
+            return False
+        for field in BASELINE_FIELDS:
+            value = entry.get(field)
+            if not _is_finite_number(value) or value <= 0:
+                return False
+    return True
+
+
+def baseline_arms(fixture, scenario, flows):
+    """返回该夹具/场景/流程数对应的冻结基线两臂；未冻结或口径不同返回 None。"""
+    if fixture == DEFAULT_FIXTURE:
+        if scenario == DEFAULT_SCENARIO and flows == SCENARIO_DEFAULT_FLOWS[DEFAULT_SCENARIO]:
+            arms = BASELINE["arms"]
+            return arms if _valid_baseline_arms(arms) else None
+        return None
+    entry = BASELINE.get("scenarios", {}).get(fixture)
+    if not isinstance(entry, dict):
+        return None
+    if flows != SCENARIO_DEFAULT_FLOWS.get(scenario):
+        return None
+    arms = entry.get(scenario)
+    return arms if _valid_baseline_arms(arms) else None
+
+
 def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_driven=False,
-            fixture=DEFAULT_FIXTURE):
+            fixture=DEFAULT_FIXTURE, scenario=DEFAULT_SCENARIO, flows=None):
     if fixture not in FIXTURES:
         return None, "unknown fixture: %s (db=%d)" % (fixture, with_db)
+    if scenario not in SCENARIOS:
+        return None, "unknown scenario: %s (db=%d)" % (scenario, with_db)
+    if flows is None:
+        flows = SCENARIO_DEFAULT_FLOWS[scenario]
+    tag = "db%d" % with_db if scenario == DEFAULT_SCENARIO else "%s_db%d" % (scenario, with_db)
     os.makedirs(log_dir, exist_ok=True)
-    report = os.path.join(log_dir, "pipeline_bench_db%d.txt" % with_db)
+    report = os.path.join(log_dir, "pipeline_bench_%s.txt" % tag)
     env = os.environ.copy()
     env["VFP_BENCH_SECONDS"] = str(seconds)
     env["VFP_BENCH_DB"] = "1" if with_db else "0"
+    env["VFP_BENCH_SCENARIO"] = scenario
+    env["VFP_BENCH_FLOWS"] = str(flows)
     # 旧报告文件必须先删：本次二进制若未写入报告却退出 0，不能把上次读数/夹具记到本次臂上。
     try:
         os.remove(report)
@@ -117,7 +224,7 @@ def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_d
         env["VFP_BENCH_PLAN_DRIVEN"] = "1"
     else:
         env.pop("VFP_BENCH_PLAN_DRIVEN", None)
-    phase_json = os.path.join(log_dir, "phase_profile_db%d.json" % with_db)
+    phase_json = os.path.join(log_dir, "phase_profile_%s.json" % tag)
     if phases:
         # 旧画像文件必须先删：被测二进制若不认识 VFP_BENCH_PHASE_JSON 却仍退出 0，
         # 读取会命中上一次的 JSON，把旧画像记到本次臂上。
@@ -136,7 +243,7 @@ def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_d
     env["QT_PLUGIN_PATH"] = deploy
     env["PATH"] = os.pathsep.join([deploy, opencv,
                                    os.path.dirname(os.path.abspath(exe)), env.get("PATH", "")])
-    out = os.path.join(log_dir, "pipeline_bench_db%d.log" % with_db)
+    out = os.path.join(log_dir, "pipeline_bench_%s.log" % tag)
     cmd = [exe, "-maxwarnings", "10000", "-o", out + ",txt", "testPipelineBench"]
     try:
         p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE,
@@ -146,9 +253,11 @@ def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_d
     except subprocess.TimeoutExpired:
         return None, "bench timed out (db=%d)" % with_db
     text = p.stdout.decode("utf-8", "replace")
+    report_text = ""
     if os.path.isfile(report):
         with open(report, "r", encoding="utf-8", errors="replace") as fh:
-            text += "\n" + fh.read()
+            report_text = fh.read()
+        text += "\n" + report_text
     if p.returncode != 0:
         return None, "bench exit %d (db=%d)" % (p.returncode, with_db)
     row = parse_reading(text)
@@ -157,7 +266,15 @@ def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_d
     fixture_problem = fixture_line_problem(text, fixture)
     if fixture_problem:
         return None, "%s (db=%d)" % (fixture_problem, with_db)
+    scenario_problem = scenario_line_problem(text, scenario, flows)
+    if scenario_problem:
+        return None, "%s (db=%d)" % (scenario_problem, with_db)
     row["fixture"] = parse_fixture(text)
+    row["scenario"] = scenario
+    row["flows"] = flows
+    # 报告文件按 UTF-8 写入；QTest 的 stdout 在 Windows 走本地代码页，中文节点名会乱码，
+    # 所以优先从报告文件解析 BENCH-NODE，报告缺失时才退回 stdout。
+    row["nodes"] = parse_nodes(report_text if NODE_RE.search(report_text) else text)
     if phases:
         if not os.path.isfile(phase_json):
             return None, "phase profile JSON missing (db=%d)" % with_db
@@ -169,7 +286,7 @@ def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_d
     return row, ""
 
 
-def check(row, baseline):
+def check(row, baseline, scenario=DEFAULT_SCENARIO, flows=1):
     findings = []
     if row is None:
         return ["reading_missing"]
@@ -179,6 +296,16 @@ def check(row, baseline):
         findings.append("failed_rounds")
     if row["cpu_ms"] <= 0 or row["cpu_ms_per_round"] <= 0:
         findings.append("cpu_not_sampled")
+    nodes = row.get("nodes")
+    if not isinstance(nodes, dict) or not nodes:
+        findings.append("nodes_missing")
+    else:
+        # 每个节点每轮执行一次（本链无分支）；窗口边界可能有一轮在途，允许少 flows 次。
+        min_runs = max(1, int(row["rounds"]) - int(flows))
+        if any(node["runs"] < min_runs for node in nodes.values()):
+            findings.append("node_runs_below_rounds")
+        if scenario == "save" and "输出图像" not in nodes:
+            findings.append("save_node_missing")
     if baseline:
         if row["ms_per_round"] > baseline["ms_per_round"] * MAX_MS_PER_ROUND_RATIO:
             findings.append("ms_per_round_regressed")
@@ -401,8 +528,10 @@ def phase_profile_problems(phase_profile, expected_fixture=None):
 
 
 def selfcheck():
+    good_nodes = {"读取图像": {"runs": 100, "mean_ms": 1.0, "max_ms": 5},
+                  "延时": {"runs": 100, "mean_ms": 0.0, "max_ms": 0}}
     good = {"rounds": 100, "failed": 0, "cpu_ms": 1000, "cpu_ms_per_round": 10,
-            "ms_per_round": 6.0, "rounds_per_s": 150.0}
+            "ms_per_round": 6.0, "rounds_per_s": 150.0, "nodes": good_nodes}
     base = BASELINE["arms"]["0"]
     problems = []
     if check(good, base):
@@ -412,6 +541,9 @@ def selfcheck():
         ("rounds_too_few", dict(good, rounds=1), base),
         ("failed_rounds", dict(good, failed=1), base),
         ("cpu_not_sampled", dict(good, cpu_ms=0, cpu_ms_per_round=0), base),
+        ("nodes_missing", dict(good, nodes={}), base),
+        ("node_runs_below_rounds", dict(good, nodes={
+            "读取图像": {"runs": 50, "mean_ms": 1.0, "max_ms": 5}}), base),
         ("ms_per_round_regressed", dict(good, ms_per_round=base["ms_per_round"] * 2), base),
         ("throughput_regressed", dict(good, rounds_per_s=base["rounds_per_s"] * 0.5), base),
         ("cpu_per_round_regressed", dict(good, cpu_ms_per_round=base["cpu_ms_per_round"] * 2), base),
@@ -422,6 +554,31 @@ def selfcheck():
             say("[SELFCHECK] case=%s FAIL (gate did not fire)" % name)
         else:
             say("[SELFCHECK] case=%s ok" % name)
+    save_good = dict(good, nodes={"输出图像": {"runs": 100, "mean_ms": 2.0, "max_ms": 9}})
+    if check(save_good, None, scenario="save", flows=1):
+        problems.append("save_node_present_red")
+        say("[SELFCHECK] case=save_node_present FAIL (unexpected verdict)")
+    else:
+        say("[SELFCHECK] case=save_node_present ok")
+    if "save_node_missing" not in check(good, None, scenario="save", flows=1):
+        problems.append("save_node_missing_dead")
+        say("[SELFCHECK] case=save_node_missing FAIL (gate did not fire)")
+    else:
+        say("[SELFCHECK] case=save_node_missing ok")
+    multi_good = dict(good, rounds=200, nodes={
+        "延时": {"runs": 200, "mean_ms": 0.0, "max_ms": 0}})
+    if check(multi_good, None, scenario="multi_flow", flows=2):
+        problems.append("multi_flow_good_red")
+        say("[SELFCHECK] case=multi_flow_good FAIL (unexpected verdict)")
+    else:
+        say("[SELFCHECK] case=multi_flow_good ok")
+    if "node_runs_below_rounds" not in check(
+            dict(good, rounds=200, nodes={"延时": {"runs": 100, "mean_ms": 0.0, "max_ms": 0}}),
+            None, scenario="multi_flow", flows=2):
+        problems.append("multi_flow_runs_dead")
+        say("[SELFCHECK] case=multi_flow_runs FAIL (gate did not fire)")
+    else:
+        say("[SELFCHECK] case=multi_flow_runs ok")
     good_copy = {"phases": [], "fixture": DEFAULT_FIXTURE,
                  "conversion_copy": {stage: {"allocations": 2, "allocated_bytes": 100,
                                              "copied_bytes": 100}
@@ -477,6 +634,53 @@ def selfcheck():
         if bool(fixture_line_problem(text, expected_fixture)) != want_problem:
             problems.append(name + "_dead")
             say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
+        else:
+            say("[SELFCHECK] case=%s ok" % name)
+    scenario_line_cases = [
+        ("scenario_line_missing", "BENCH-RESULT rounds=1\n", "save", 1, True),
+        ("scenario_line_mismatch",
+         "BENCH-RESULT rounds=1\nBENCH-SCENARIO scenario=no_save flows=1\n",
+         "save", 1, True),
+        ("scenario_line_flows_mismatch",
+         "BENCH-RESULT rounds=1\nBENCH-SCENARIO scenario=multi_flow flows=2\n",
+         "multi_flow", 3, True),
+        ("scenario_line_match",
+         "BENCH-RESULT rounds=1\nBENCH-SCENARIO scenario=multi_flow flows=2\n",
+         "multi_flow", 2, False),
+    ]
+    for name, text, expected_scenario, expected_flows, want_problem in scenario_line_cases:
+        if bool(scenario_line_problem(text, expected_scenario, expected_flows)) != want_problem:
+            problems.append(name + "_dead")
+            say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
+        else:
+            say("[SELFCHECK] case=%s ok" % name)
+    node_text = ("BENCH-NODE name=Blob分析 runs=12 mean_ms=74.50 max_ms=84\n"
+                 "BENCH-NODE name=延时 runs=12 mean_ms=0.00 max_ms=0\n")
+    if parse_nodes(node_text) != {
+            "Blob分析": {"runs": 12, "mean_ms": 74.5, "max_ms": 84},
+            "延时": {"runs": 12, "mean_ms": 0.0, "max_ms": 0}}:
+        problems.append("node_parse_mismatch")
+        say("[SELFCHECK] case=node_parse FAIL (unexpected parse result)")
+    else:
+        say("[SELFCHECK] case=node_parse ok")
+    if parse_nodes("BENCH-NODE name=Blob分析 runs=12 mean_ms=74.50\n"):
+        problems.append("node_parse_incomplete_accepted")
+        say("[SELFCHECK] case=node_parse_incomplete FAIL (incomplete line accepted)")
+    else:
+        say("[SELFCHECK] case=node_parse_incomplete ok")
+    baseline_cases = [
+        ("baseline_gray_default", "gray_640x480", "no_save", 1, True),
+        ("baseline_gray_save_none", "gray_640x480", "save", 1, False),
+        ("baseline_5mp_no_save", "color_5mp", "no_save", 1, True),
+        ("baseline_5mp_save", "color_5mp", "save", 1, True),
+        ("baseline_5mp_multi_flow", "color_5mp", "multi_flow", 2, True),
+        ("baseline_5mp_multi_flow_wrong_flows", "color_5mp", "multi_flow", 3, False),
+        ("baseline_5mp_no_save_wrong_flows", "color_5mp", "no_save", 2, False),
+    ]
+    for name, fixture, scenario, flows, want in baseline_cases:
+        if (baseline_arms(fixture, scenario, flows) is not None) != want:
+            problems.append(name + "_dead")
+            say("[SELFCHECK] case=%s FAIL (unexpected baseline selection)" % name)
         else:
             say("[SELFCHECK] case=%s ok" % name)
     def ui_stage(kind, calls=0, total_us=0, mean_us=0.0, p50_us=0, p95_us=0,
@@ -571,7 +775,13 @@ def main():
                          "与默认冻结基线不可比，只做结构校验与画像读数")
     ap.add_argument("--fixture", choices=sorted(FIXTURES), default=DEFAULT_FIXTURE,
                     help="OP-070：基准夹具（默认 gray_640x480 对应冻结基线；color_5mp 为 "
-                         "2448x2048 三通道全链路，不套用冻结基线，仅做结构校验与画像读数）")
+                         "2448x2048 三通道全链路，WS-25 三场景各自有冻结基线）")
+    ap.add_argument("--scenario", choices=list(SCENARIOS), default=DEFAULT_SCENARIO,
+                    help="WS-25：基准场景（no_save 无存图 / save 存图 / multi_flow 多流程；"
+                         "默认 no_save 对应既有冻结基线）")
+    ap.add_argument("--flows", type=int, default=None,
+                    help="WS-25：并发流程数（multi_flow 默认 2，其余场景固定 1；"
+                         "非默认流程数不套用冻结基线）")
     args = ap.parse_args()
 
     if args.selfcheck:
@@ -582,27 +792,46 @@ def main():
         say("[PB] --emit-baseline is intentional: edit BASELINE in this file with a dated reason.")
         return 2
 
+    flows = args.flows if args.flows is not None else SCENARIO_DEFAULT_FLOWS[args.scenario]
+    if flows < 1 or flows > MAX_FLOWS:
+        say("[PB] invalid --flows %d (must be 1..%d)" % (flows, MAX_FLOWS))
+        return 2
+    if args.scenario == "multi_flow" and flows < 2:
+        say("[PB] invalid --flows %d for scenario multi_flow (must be >= 2)" % flows)
+        return 2
+    if args.scenario != "multi_flow" and flows != 1:
+        say("[PB] invalid --flows %d for scenario %s (must be 1)" % (flows, args.scenario))
+        return 2
+
     all_findings = []
     rows = {}
-    use_baseline = (args.fixture == DEFAULT_FIXTURE and args.warmup_ms == 1000
-                    and not args.plan_driven)
+    arms_baseline = baseline_arms(args.fixture, args.scenario, flows)
+    use_baseline = (args.warmup_ms == 1000 and not args.plan_driven
+                    and arms_baseline is not None)
     if not use_baseline:
-        say("[PB] fixture=%s warmup_ms=%d plan_driven=%d: 跳过冻结热态基线对照，"
+        say("[PB] fixture=%s scenario=%s flows=%d warmup_ms=%d plan_driven=%d: 跳过冻结热态基线对照，"
             "仅采集画像与结构校验"
-            % (args.fixture, args.warmup_ms, 1 if args.plan_driven else 0))
+            % (args.fixture, args.scenario, flows, args.warmup_ms,
+               1 if args.plan_driven else 0))
     for arm in ("0", "1"):
         row, err = run_arm(args.exe, args.seconds, arm == "1", args.log_dir,
                            phases=args.phases, warmup_ms=args.warmup_ms,
-                           plan_driven=args.plan_driven, fixture=args.fixture)
+                           plan_driven=args.plan_driven, fixture=args.fixture,
+                           scenario=args.scenario, flows=flows)
         if err:
             say("[PB] arm=%s error=%s" % (arm, err))
         if row:
             rows[arm] = row
-            say("[PB] arm=%s db=%s fixture=%s warmup_ms=%d plan_driven=%d rounds=%d "
+            say("[PB] arm=%s db=%s fixture=%s scenario=%s flows=%d warmup_ms=%d plan_driven=%d rounds=%d "
                 "rounds_per_s=%.2f ms_per_round=%.3f cpu_ms_per_round=%.3f"
-                % (arm, row["db"], row["fixture"], args.warmup_ms, 1 if args.plan_driven else 0,
+                % (arm, row["db"], row["fixture"], row["scenario"], row["flows"],
+                   args.warmup_ms, 1 if args.plan_driven else 0,
                    row["rounds"], row["rounds_per_s"], row["ms_per_round"],
                    row["cpu_ms_per_round"]))
+            for name in sorted(row.get("nodes") or {}):
+                node = row["nodes"][name]
+                say("[NODE] db=%s %-12s runs=%d mean_ms=%.2f max_ms=%d"
+                    % (arm, name, node["runs"], node["mean_ms"], node["max_ms"]))
             if args.phases and "phase_profile" in row:
                 profile = row["phase_profile"]
                 for problem in phase_profile_problems(profile, args.fixture):
@@ -629,8 +858,8 @@ def main():
                     say("[COPY]  db=%s %-22s allocations=%d allocated_bytes=%d copied_bytes=%d"
                         % (arm, name, int(acc["allocations"]),
                            int(acc["allocated_bytes"]), int(acc["copied_bytes"])))
-        baseline = BASELINE["arms"].get(arm) if use_baseline else None
-        findings = check(row, baseline)
+        baseline = arms_baseline.get(arm) if use_baseline else None
+        findings = check(row, baseline, scenario=args.scenario, flows=flows)
         for f in findings:
             all_findings.append("db%s:%s" % (arm, f))
             say("[PB] finding=db%s:%s" % (arm, f))
@@ -638,8 +867,10 @@ def main():
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump({"baseline": BASELINE, "fixture": args.fixture,
+                       "scenario": args.scenario, "flows": flows,
                        "warmup_ms": args.warmup_ms,
                        "plan_driven": bool(args.plan_driven),
+                       "baseline_applied": bool(use_baseline),
                        "rows": rows, "findings": all_findings},
                       fh, ensure_ascii=False, indent=2)
 

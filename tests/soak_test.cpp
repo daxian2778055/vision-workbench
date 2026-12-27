@@ -34,6 +34,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
+#include <QDir>
+#include <QStringConverter>
+#include <memory>
+#include <vector>
 
 #if defined(Q_OS_WIN)
 #  include <windows.h>   // GetProcessTimes：进程累计 CPU 时间（O-1 节拍基线用）
@@ -120,6 +124,20 @@ struct FlowStep {
     const char *name;
     QPointF pos;
 };
+
+/// 基准节点名去掉尾部模块号（"读取图像 [3]" → "读取图像"）：模块号随测试顺序变化，
+/// 多流程场景下各流程的模块号也不同，按节点名聚合才能跨流程/跨运行对比。
+QString benchNodeBaseName(const QString &fullName)
+{
+    const int open = fullName.lastIndexOf(QStringLiteral(" ["));
+    if (open > 0 && fullName.endsWith(QLatin1Char(']'))) {
+        bool ok = false;
+        fullName.mid(open + 2, fullName.size() - open - 3).toInt(&ok);
+        if (ok)
+            return fullName.left(open);
+    }
+    return fullName;
+}
 
 } // namespace
 
@@ -385,6 +403,8 @@ void SoakTest::testPipelineBench()
     // AG1：与 testContinuousSoak 同一条真实链路（读盘 → HALCON → OpenCV → 逻辑），
     // 但输出的是可冻结的绝对读数，供 tools/measure_pipeline_bench.py 做相对回归判定。
     // 这里只做结构性自检（必须有轮次、CPU 采样推进、失败轮为 0），不设机器相关的毫秒阈值。
+    // WS-25：VFP_BENCH_SCENARIO 选场景（no_save 无存图 / save 存图 / multi_flow 多流程），
+    // VFP_BENCH_FLOWS 指定并发流程数（multi_flow 默认 2，其余场景固定 1）。
     bool ok = false;
     int seconds = qEnvironmentVariable("VFP_BENCH_SECONDS").toInt(&ok);
     if (!ok || seconds <= 0)
@@ -407,6 +427,29 @@ void SoakTest::testPipelineBench()
     // OP-070：VFP_BENCH_PLAN_DRIVEN=1 时开启计划模式，量出每轮 plan_compile 固定开销。
     const bool planDrivenBench =
         (qEnvironmentVariable("VFP_BENCH_PLAN_DRIVEN") == QStringLiteral("1"));
+    // WS-25：场景与并发流程数。未知场景/非法流程数必须判红，不能静默退回无存图单流程。
+    const QString scenario =
+        qEnvironmentVariable("VFP_BENCH_SCENARIO", QStringLiteral("no_save")).trimmed();
+    const bool knownScenario = (scenario == QStringLiteral("no_save")
+                                || scenario == QStringLiteral("save")
+                                || scenario == QStringLiteral("multi_flow"));
+    QVERIFY2(knownScenario,
+             qPrintable(QStringLiteral("未知基准场景 VFP_BENCH_SCENARIO=%1（支持 no_save/save/multi_flow）")
+                            .arg(scenario)));
+    const bool withSave = (scenario == QStringLiteral("save"));
+    const bool multiFlow = (scenario == QStringLiteral("multi_flow"));
+    int flows = multiFlow ? 2 : 1;
+    if (qEnvironmentVariableIsSet("VFP_BENCH_FLOWS")) {
+        bool flowsOk = false;
+        const int envFlows = qEnvironmentVariableIntValue("VFP_BENCH_FLOWS", &flowsOk);
+        QVERIFY2(flowsOk && envFlows >= 1 && envFlows <= 16,
+                 qPrintable(QStringLiteral("VFP_BENCH_FLOWS 非法：%1（需 1~16 的整数）")
+                                .arg(qEnvironmentVariable("VFP_BENCH_FLOWS"))));
+        flows = envFlows;
+    }
+    QVERIFY2(multiFlow ? flows >= 2 : flows == 1,
+             qPrintable(QStringLiteral("场景 %1 的流程数不合法：%2（multi_flow 需 ≥2，其余场景固定 1）")
+                            .arg(scenario).arg(flows)));
 
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -428,99 +471,189 @@ void SoakTest::testPipelineBench()
             QVERIFY2(cv::imwrite(imgPath.toStdString(), img), "造图失败");
         }
     }
+    const QString saveDir = tmp.filePath(QStringLiteral("captures"));
 
-    FlowScene scene;
-    auto execToken = FlowExecutorToken::create(new FlowExecutor());
-    FlowExecutor &exec = *execToken->executor();
-    exec.setFlowName(QStringLiteral("PipelineBench"));
-    exec.setFlowMode(FlowMode::Continuous);
-    exec.setLoopIntervalMs(0);
-    exec.setStatsLogIntervalMs(0);
-    exec.setPlanDrivenEnabled(planDrivenBench);
-
-    QList<FlowStep> steps = {
-        { NodeBase::IMAGE_ACQUISITION, "读取图像", QPointF(0, 0) },
-        { NodeBase::IMAGE_PROCESSING,  "形态学",   QPointF(180, 0) },
-        { NodeBase::IMAGE_PROCESSING,  "Blob分析", QPointF(360, 0) },
-        { NodeBase::LOGIC,             "公式计算", QPointF(540, 0) },
-        { NodeBase::LOGIC,             "条件计数", QPointF(720, 0) },
-        { NodeBase::LOGIC,             "延时",     QPointF(900, 0) },
+    struct BenchFlow {
+        std::unique_ptr<FlowScene> scene;
+        std::shared_ptr<FlowExecutorToken> token;
+        FlowExecutor *exec = nullptr;
     };
-    if (fiveMp) {
-        // 三通道输入经颜色转换 → 灰度，再进入既有形态学/Blob 链，覆盖真实全链路转换。
-        steps.insert(1, { NodeBase::IMAGE_PROCESSING, "颜色转换", QPointF(180, 0) });
-        for (int i = 2; i < steps.size(); ++i)
-            steps[i].pos = QPointF(180.0 * i, 0);
-    }
-    QList<NodeBase *> nodes;
-    for (const FlowStep &s : steps) {
-        NodeBase *n = scene.createNode(s.category, s.pos, QString::fromUtf8(s.name));
-        QVERIFY2(n != nullptr, qPrintable(QStringLiteral("创建节点失败: %1").arg(QString::fromUtf8(s.name))));
-        nodes.append(n);
-    }
-    nodes[0]->setParam(QStringLiteral("filePath"), imgPath);
-    nodes.last()->setParam(QStringLiteral("delayMs"), 0);
-    nodes[nodes.size() - 3]->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 2"));
-    // 计划模式编译依赖 vfpNodeTypeId；测试夹具直接按分类建节点时补齐（生产注册表建节点已写入）。
-    for (NodeBase *n : nodes) {
-        if (n && n->property("vfpNodeTypeId").toString().isEmpty())
-            n->setProperty("vfpNodeTypeId", QString::fromLatin1(n->metaObject()->className()));
-    }
-    for (int i = 0; i + 1 < nodes.size(); ++i) {
-        bool linked = false;
-        for (Port *out : nodes[i]->outputPorts()) {
-            for (Port *in : nodes[i + 1]->inputPorts()) {
-                if (PortConnectivity::canConnectPorts(out, in) && scene.createConnection(out, in)) {
-                    linked = true;
+    std::vector<BenchFlow> benchFlows;
+    for (int fi = 0; fi < flows; ++fi) {
+        BenchFlow bf;
+        bf.scene.reset(new FlowScene());
+        bf.token = FlowExecutorToken::create(new FlowExecutor());
+        bf.exec = bf.token->executor();
+        bf.exec->setFlowName(flows > 1 ? QStringLiteral("PipelineBench-%1").arg(fi + 1)
+                                       : QStringLiteral("PipelineBench"));
+        bf.exec->setFlowMode(FlowMode::Continuous);
+        bf.exec->setLoopIntervalMs(0);
+        bf.exec->setStatsLogIntervalMs(0);
+        bf.exec->setPlanDrivenEnabled(planDrivenBench);
+
+        QList<FlowStep> steps = {
+            { NodeBase::IMAGE_ACQUISITION, "读取图像", QPointF(0, 0) },
+            { NodeBase::IMAGE_PROCESSING,  "形态学",   QPointF(180, 0) },
+            { NodeBase::IMAGE_PROCESSING,  "Blob分析", QPointF(360, 0) },
+            { NodeBase::LOGIC,             "公式计算", QPointF(540, 0) },
+            { NodeBase::LOGIC,             "条件计数", QPointF(720, 0) },
+            { NodeBase::LOGIC,             "延时",     QPointF(900, 0) },
+        };
+        if (fiveMp) {
+            // 三通道输入经颜色转换 → 灰度，再进入既有形态学/Blob 链，覆盖真实全链路转换。
+            steps.insert(1, { NodeBase::IMAGE_PROCESSING, "颜色转换", QPointF(180, 0) });
+            for (int i = 2; i < steps.size(); ++i)
+                steps[i].pos = QPointF(180.0 * i, 0);
+        }
+        if (withSave) {
+            // 存图场景：在形态学之后插入「输出图像」，处理后的图落盘后再继续下游分析。
+            int insertAt = -1;
+            for (int i = 0; i < steps.size(); ++i) {
+                if (QString::fromUtf8(steps[i].name) == QStringLiteral("形态学")) {
+                    insertAt = i + 1;
                     break;
                 }
             }
-            if (linked)
-                break;
+            QVERIFY2(insertAt > 0, "存图场景未找到形态学节点");
+            steps.insert(insertAt, { NodeBase::IMAGE_ACQUISITION, "输出图像", QPointF(180.0 * insertAt, 0) });
+            for (int i = insertAt + 1; i < steps.size(); ++i)
+                steps[i].pos = QPointF(180.0 * i, 0);
         }
-        QVERIFY2(linked, qPrintable(QStringLiteral("无法建立 %1 -> %2 连线")
-                                         .arg(nodes[i]->fullName(), nodes[i + 1]->fullName())));
+        QList<NodeBase *> nodes;
+        for (const FlowStep &s : steps) {
+            NodeBase *n = bf.scene->createNode(s.category, s.pos, QString::fromUtf8(s.name));
+            QVERIFY2(n != nullptr, qPrintable(QStringLiteral("创建节点失败: %1").arg(QString::fromUtf8(s.name))));
+            nodes.append(n);
+        }
+        nodes[0]->setParam(QStringLiteral("filePath"), imgPath);
+        nodes.last()->setParam(QStringLiteral("delayMs"), 0);
+        nodes[nodes.size() - 3]->setParam(QStringLiteral("expression"), QStringLiteral("p0 * 2"));
+        if (withSave) {
+            NodeBase *saveNode = nullptr;
+            for (NodeBase *n : nodes) {
+                if (n->name() == QStringLiteral("输出图像")) {
+                    saveNode = n;
+                    break;
+                }
+            }
+            QVERIFY2(saveNode != nullptr, "存图场景未找到输出图像节点");
+            saveNode->setParam(QStringLiteral("saveDir"), saveDir);
+            saveNode->setParam(QStringLiteral("namePattern"), QStringLiteral("bench_%n"));
+            saveNode->setParam(QStringLiteral("saveEnable"), true);
+            saveNode->setParam(QStringLiteral("minFreeGB"), 0.0);
+            saveNode->setParam(QStringLiteral("maxSaveDays"), 0);
+        }
+        // 计划模式编译依赖 vfpNodeTypeId；测试夹具直接按分类建节点时补齐（生产注册表建节点已写入）。
+        for (NodeBase *n : nodes) {
+            if (n && n->property("vfpNodeTypeId").toString().isEmpty())
+                n->setProperty("vfpNodeTypeId", QString::fromLatin1(n->metaObject()->className()));
+        }
+        for (int i = 0; i + 1 < nodes.size(); ++i) {
+            bool linked = false;
+            for (Port *out : nodes[i]->outputPorts()) {
+                for (Port *in : nodes[i + 1]->inputPorts()) {
+                    if (PortConnectivity::canConnectPorts(out, in) && bf.scene->createConnection(out, in)) {
+                        linked = true;
+                        break;
+                    }
+                }
+                if (linked)
+                    break;
+            }
+            QVERIFY2(linked, qPrintable(QStringLiteral("无法建立 %1 -> %2 连线")
+                                             .arg(nodes[i]->fullName(), nodes[i + 1]->fullName())));
+        }
+        bf.exec->setFlowScene(bf.scene.get());
+        // 热态：画像在预热后开启，使 phase 样本与 s1-s0 的基准窗口严格同窗。
+        // 冷态：从启动第一轮起开启画像，首轮懒初始化/读图也计入样本与窗口。
+        bf.exec->setPhaseProfilingEnabled(withPhases && coldWindow);
+        benchFlows.push_back(std::move(bf));
     }
 
-    exec.setFlowScene(&scene);
-    // 热态：画像在预热后开启，使 phase 样本与 s1-s0 的基准窗口严格同窗。
-    // 冷态：从启动第一轮起开启画像，首轮懒初始化/读图也计入样本与窗口。
-    exec.setPhaseProfilingEnabled(withPhases && coldWindow);
     OpencvUtil::resetConversionPhaseProfile();
     OpencvUtil::setConversionProfilingEnabled(withPhases && coldWindow);
-    exec.resetRuntimeStats();
+    for (BenchFlow &bf : benchFlows)
+        bf.exec->resetRuntimeStats();
     QElapsedTimer timer;
     qint64 cpu0 = -1;
     if (coldWindow) {
         cpu0 = processCpuMs();
         timer.start();
     }
-    exec.startExecution();
-    QTRY_VERIFY_WITH_TIMEOUT(exec.getState() == ExecutionState::Running, 5000);
+    for (BenchFlow &bf : benchFlows)
+        bf.exec->startExecution();
+    for (BenchFlow &bf : benchFlows)
+        QTRY_VERIFY_WITH_TIMEOUT(bf.exec->getState() == ExecutionState::Running, 5000);
     if (!coldWindow) {
         QTest::qWait(warmupMs);   // 预热：首轮读图/懒初始化不进基线
-        exec.setPhaseProfilingEnabled(withPhases);
+        for (BenchFlow &bf : benchFlows)
+            bf.exec->setPhaseProfilingEnabled(withPhases);
         // OP-070：同一窗口采集 ImageFrame↔Mat 转换画像（默认关闭，关闭时零业务影响）。
         OpencvUtil::resetConversionPhaseProfile();
         OpencvUtil::setConversionProfilingEnabled(withPhases);
         cpu0 = processCpuMs();
         timer.start();
     }
-    const FlowRuntimeStats s0 = coldWindow ? FlowRuntimeStats() : exec.runtimeStats();
+    QList<FlowRuntimeStats> s0List;
+    for (BenchFlow &bf : benchFlows)
+        s0List.append(coldWindow ? FlowRuntimeStats() : bf.exec->runtimeStats());
     while (timer.elapsed() < qint64(seconds) * 1000)
         QTest::qWait(100);
     const qint64 windowMs = timer.elapsed();
-    const FlowRuntimeStats s1 = exec.runtimeStats();
+    QList<FlowRuntimeStats> s1List;
+    for (BenchFlow &bf : benchFlows)
+        s1List.append(bf.exec->runtimeStats());
     const qint64 cpu1 = processCpuMs();
 
-    exec.stopExecution();
-    QVERIFY2(exec.wait(8000), "基准结束后执行器线程未退出");
-    exec.setFlowScene(nullptr);
+    for (BenchFlow &bf : benchFlows)
+        bf.exec->stopExecution();
+    for (BenchFlow &bf : benchFlows)
+        QVERIFY2(bf.exec->wait(8000), "基准结束后执行器线程未退出");
+    for (BenchFlow &bf : benchFlows)
+        bf.exec->setFlowScene(nullptr);
     QCoreApplication::processEvents();
 
-    const quint64 rounds = s1.rounds - s0.rounds;
-    const qint64 roundMs = qint64(s1.totalRoundMs - s0.totalRoundMs);
-    const quint64 failed = s1.failedRounds - s0.failedRounds;
+    // 多流程：轮次/轮耗时/失败轮/节点耗时按流程求和，节点按去掉模块号的名字聚合；
+    // 阶段画像合并各流程样本（转换画像本身是进程级全局，已覆盖全部流程）。
+    quint64 rounds = 0;
+    qint64 roundMs = 0;
+    quint64 failed = 0;
+    QHash<QString, NodeRuntimeStat> nodeAgg;
+    QHash<QString, PhaseProfile> phaseAgg;
+    for (int fi = 0; fi < benchFlows.size(); ++fi) {
+        const FlowRuntimeStats &a = s0List.at(fi);
+        const FlowRuntimeStats &b = s1List.at(fi);
+        rounds += b.rounds - a.rounds;
+        roundMs += qint64(b.totalRoundMs - a.totalRoundMs);
+        failed += b.failedRounds - a.failedRounds;
+        for (auto it = b.nodes.constBegin(); it != b.nodes.constEnd(); ++it) {
+            const NodeRuntimeStat before = a.nodes.value(it.key());
+            const NodeRuntimeStat &after = it.value();
+            NodeRuntimeStat &agg = nodeAgg[benchNodeBaseName(it.key())];
+            agg.executions += after.executions - before.executions;
+            agg.failures += after.failures - before.failures;
+            agg.skipped += after.skipped - before.skipped;
+            agg.totalMs += after.totalMs - before.totalMs;
+            agg.maxMs = qMax(agg.maxMs, after.maxMs);
+        }
+        if (withPhases) {
+            for (auto it = b.phases.constBegin(); it != b.phases.constEnd(); ++it) {
+                const PhaseProfile &after = it.value();
+                const PhaseProfile before = a.phases.value(it.key());
+                PhaseProfile &agg = phaseAgg[it.key()];
+                if (agg.phase.isEmpty())
+                    agg.phase = it.key();
+                agg.calls += after.calls - before.calls;
+                agg.totalUs += after.totalUs - before.totalUs;
+                agg.maxUs = qMax(agg.maxUs, after.maxUs);
+                agg.samplesTruncated = agg.samplesTruncated || after.samplesTruncated;
+                const int beforeCount = before.samplesUs.size();
+                if (after.samplesUs.size() > beforeCount)
+                    agg.samplesUs += after.samplesUs.mid(beforeCount);
+            }
+        }
+    }
+    const FlowRuntimeStats &s1 = s1List.last();
     const qint64 cpuUsed = (cpu0 >= 0 && cpu1 >= 0) ? (cpu1 - cpu0) : -1;
     const double roundsPerS = double(rounds) * 1000.0 / double(qMax<qint64>(1, windowMs));
     const double msPerRound = double(roundMs) / double(qMax<quint64>(1, rounds));
@@ -530,43 +663,55 @@ void SoakTest::testPipelineBench()
     const QString line =
         QStringLiteral("BENCH-RESULT db=%1 seconds=%2 window_ms=%3 rounds=%4 failed=%5 "
                        "rounds_per_s=%6 ms_per_round=%7 cpu_ms=%8 cpu_ms_per_round=%9 cpu_core_pct=%10 "
-                       "handles=%11 working_set_mb=%12")
+                       "handles=%11 working_set_mb=%12 scenario=%13 flows=%14")
             .arg(withDb ? 1 : 0).arg(seconds).arg(windowMs).arg(rounds).arg(failed)
             .arg(roundsPerS, 0, 'f', 2).arg(msPerRound, 0, 'f', 3)
             .arg(cpuUsed).arg(cpuPerRound, 0, 'f', 3).arg(cpuPct, 0, 'f', 1)
-            .arg(s1.processHandleCount).arg(s1.processWorkingSetBytes / (1024 * 1024));
+            .arg(s1.processHandleCount).arg(s1.processWorkingSetBytes / (1024 * 1024))
+            .arg(scenario).arg(flows);
     qInfo().noquote() << line;
     // 各算子平均耗时：判断一轮的时间花在算法、解码还是框架上。
-    QStringList nodeNames = s1.nodes.keys();
+    QStringList nodeLines;
+    QStringList nodeNames = nodeAgg.keys();
     nodeNames.sort();
     for (const QString &name : nodeNames) {
-        const NodeRuntimeStat a = s0.nodes.value(name);
-        const NodeRuntimeStat b = s1.nodes.value(name);
-        const quint64 runs = b.executions - a.executions;
-        if (runs == 0)
+        const NodeRuntimeStat &st = nodeAgg.value(name);
+        if (st.executions == 0)
             continue;
-        qInfo().noquote() << QStringLiteral("BENCH-NODE name=%1 runs=%2 mean_ms=%3 max_ms=%4")
-                                 .arg(name).arg(runs)
-                                 .arg(double(b.totalMs - a.totalMs) / double(runs), 0, 'f', 2)
-                                 .arg(b.maxMs);
+        const QString nodeLine = QStringLiteral("BENCH-NODE name=%1 runs=%2 mean_ms=%3 max_ms=%4")
+                                     .arg(name).arg(st.executions)
+                                     .arg(double(st.totalMs) / double(st.executions), 0, 'f', 2)
+                                     .arg(st.maxMs);
+        nodeLines.append(nodeLine);
+        qInfo().noquote() << nodeLine;
     }
     // OP-070：夹具标识独立成行，脚本据此确认二进制确实跑了请求的夹具，
     // 缺行或值不符都判红，不能把旧二进制/退化夹具的读数记到新夹具上。
     const QString fixtureLine = QStringLiteral("BENCH-FIXTURE fixture=%1").arg(fixtureName);
     qInfo().noquote() << fixtureLine;
+    // WS-25：场景与流程数同样独立成行，脚本核对请求场景，避免把无存图读数记到存图/多流程上。
+    const QString scenarioLine = QStringLiteral("BENCH-SCENARIO scenario=%1 flows=%2")
+                                     .arg(scenario).arg(flows);
+    qInfo().noquote() << scenarioLine;
     if (!reportPath.isEmpty()) {
         QFile f(reportPath);
         if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
-            QTextStream(&f) << line << '\n' << fixtureLine << '\n';
+            // 报告文件按 UTF-8 写入（QTest 的 stdout 在 Windows 走本地代码页，中文节点名会乱码），
+            // 脚本优先从报告文件解析 BENCH-NODE。
+            QTextStream out(&f);
+            out.setEncoding(QStringConverter::Utf8);
+            out << line << '\n' << fixtureLine << '\n' << scenarioLine << '\n';
+            for (const QString &nodeLine : nodeLines)
+                out << nodeLine << '\n';
         }
     }
 
     if (withPhases) {
         QJsonArray phaseArray;
-        QStringList keys = s1.phases.keys();
+        QStringList keys = phaseAgg.keys();
         keys.sort();
         for (const QString &key : keys)
-            phaseArray.append(phaseProfileToJson(summarizePhaseProfile(s1.phases.value(key))));
+            phaseArray.append(phaseProfileToJson(summarizePhaseProfile(phaseAgg.value(key))));
         OpencvUtil::setConversionProfilingEnabled(false);
         PhaseProfileSummary conversion =
             summarizePhaseProfile(OpencvUtil::conversionPhaseProfile());
@@ -609,6 +754,8 @@ void SoakTest::testPipelineBench()
         root.insert(QStringLiteral("db"), withDb ? 1 : 0);
         root.insert(QStringLiteral("plan_driven"), planDrivenBench ? 1 : 0);
         root.insert(QStringLiteral("fixture"), fixtureName);
+        root.insert(QStringLiteral("scenario"), scenario);
+        root.insert(QStringLiteral("flows"), flows);
         root.insert(QStringLiteral("seconds"), seconds);
         root.insert(QStringLiteral("warmup_ms"), warmupMs);
         root.insert(QStringLiteral("window_ms"), windowMs);
@@ -651,6 +798,10 @@ void SoakTest::testPipelineBench()
                  "灰度基准链未记录到 image_to_mat_copy 的分配/拷贝：转换画像未开启或阶段键漂移");
         QVERIFY2(root.value(QStringLiteral("fixture")).toString() == fixtureName,
                  "phase JSON fixture 与本次基准夹具不一致");
+        QVERIFY2(root.value(QStringLiteral("scenario")).toString() == scenario,
+                 "phase JSON scenario 与本次基准场景不一致");
+        QVERIFY2(root.value(QStringLiteral("flows")).toInt() == flows,
+                 "phase JSON flows 与本次并发流程数不一致");
         if (fiveMp) {
             // 5MP 链里灰度段的深拷贝每次都应是整幅图：平均每次拷贝低于一幅灰度图的字节数，
             // 说明夹具退化成了小图。颜色转换只读输入、不再深拷贝，因此不按三通道字节数核对。
@@ -673,9 +824,15 @@ void SoakTest::testPipelineBench()
 
     QVERIFY2(rounds >= 3,
              qPrintable(QStringLiteral("基准窗口内轮次过少：%1；计划诊断=%2")
-                            .arg(rounds).arg(exec.lastPlanDiagnostic())));
+                            .arg(rounds).arg(benchFlows.front().exec->lastPlanDiagnostic())));
     QVERIFY2(failed == 0, qPrintable(QStringLiteral("基准窗口内出现失败轮：%1").arg(failed)));
     QVERIFY2(cpuUsed > 0 && cpuPerRound > 0, "CPU 采样未推进，读数不可用");
+    if (withSave) {
+        const QStringList saved = QDir(saveDir).entryList(QDir::Files);
+        QVERIFY2(quint64(saved.size()) >= rounds,
+                 qPrintable(QStringLiteral("存图场景落盘数量不足：%1 < 轮次 %2")
+                                .arg(saved.size()).arg(rounds)));
+    }
 }
 
 QTEST_MAIN(SoakTest)

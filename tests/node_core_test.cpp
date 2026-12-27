@@ -4790,6 +4790,29 @@ void NodeCoreTest::testOutputImageSaveConditions()
         sizes[i] = QFileInfo(saved).size();
     }
     QVERIFY2(sizes[0] > 0 && sizes[0] < sizes[1], "图片压缩质量没有生效");
+
+    // 存图使能开着但本轮被条件过滤：过期图仍要按天数清理，不能等存图成功才清
+    {
+        QTemporaryDir filteredTmp;
+        QVERIFY(filteredTmp.isValid());
+        const QString expired = filteredTmp.filePath(QStringLiteral("过期.png"));
+        writeSmallFile(expired);
+        QVERIFY(SavedImageLedger::record(filteredTmp.path(), expired,
+                                         QDate::currentDate().addDays(-10)));
+        OutputImageNode filtered;
+        filtered.init();
+        filtered.setParam(QStringLiteral("saveDir"), filteredTmp.path());
+        filtered.setParam(QStringLiteral("namePattern"), QStringLiteral("snap"));
+        filtered.setParam(QStringLiteral("triggerSave"), true);
+        filtered.setParam(QStringLiteral("saveCondition"), WhenNg);
+        filtered.setParam(QStringLiteral("triggerVar"), QStringLiteral("true"));   // OK：不满足 NG 保存
+        filtered.setParam(QStringLiteral("maxSaveDays"), 3);
+        filtered.setInputData(0, smallImageObject());
+        QVERIFY2(filtered.execute(),
+                 qPrintable(filtered.getParam(QStringLiteral("lastError")).toString()));
+        QCOMPARE(countFiles(filteredTmp.path(), QStringLiteral("snap*.png")), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(expired), 5000);
+    }
 }
 
 void NodeCoreTest::testOutputImageSequenceContinues()

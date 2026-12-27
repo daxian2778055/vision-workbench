@@ -3,9 +3,12 @@
 //   ② 可分小数据集上准确率应当高（证明训练+特征+评估链路通）；
 //   ③ 空/单类数据集给可读错误。
 #include "ClassifierTrainer.h"
+#include "ImageFileIO.h"
 
 #include <QDir>
 #include <QFile>
+#include <QImage>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 #include <opencv2/imgcodecs.hpp>
@@ -28,6 +31,7 @@ private slots:
     void missingMetaWarns();
     void changedDatasetWarns();
     void unchangedDatasetDoesNotWarn();
+    void chinesePathErrorMessageIsUtf8();
 
 private:
     static cv::Mat makeSample(int cls, int seed);
@@ -369,6 +373,53 @@ void TrainingEvalTest::unchangedDatasetDoesNotWarn()
     QVERIFY2(ev.warning.empty(),
              qPrintable(QStringLiteral("数据集未改动却告警：%1")
                             .arg(QString::fromStdString(ev.warning))));
+}
+
+void TrainingEvalTest::chinesePathErrorMessageIsUtf8()
+{
+    // 错误文案里的中文路径/类名必须可读：ClsTrainer 的路径与类名是本地代码页窄字符串，
+    // 拼进 UTF-8 字面量后调用方按 UTF-8 解码，混用会让中文变成替换符。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString missingDir = dir.filePath(QStringLiteral("产品甲/不存在"));
+    const ClsTrainer::TrainStats st = ClsTrainer::trainFromDir(
+        missingDir.toLocal8Bit().toStdString(),
+        dir.filePath(QStringLiteral("模型.yaml")).toLocal8Bit().toStdString(), 0, 16, 100);
+    QVERIFY(!st.ok);
+    const QString trainError = QString::fromStdString(st.error);
+    QVERIFY2(trainError.contains(missingDir), qPrintable(trainError));
+
+    // 类别名不一致：模型类别与评估目录类别都要可读
+    const QString datasetA = dir.filePath(QStringLiteral("数据集甲"));
+    const QString datasetB = dir.filePath(QStringLiteral("数据集乙"));
+    // 首类同名（ASCII 开头排在最前），第二类不同：报错应同时带出两个中文类名
+    const QStringList classesA{QStringLiteral("A类"), QStringLiteral("合格")};
+    const QStringList classesB{QStringLiteral("A类"), QStringLiteral("污点")};
+    const auto writeDataset = [](const QString &root, const QStringList &classes) {
+        for (int c = 0; c < classes.size(); ++c) {
+            const QDir d(root + QLatin1Char('/') + classes.at(c));
+            if (!QDir().mkpath(d.path()))
+                return false;
+            for (int i = 0; i < 4; ++i) {
+                const QString file = d.filePath(QStringLiteral("样本%1.png").arg(i));
+                if (!ImageFileIO::write(file, makeSample(c, i)))
+                    return false;
+            }
+        }
+        return true;
+    };
+    QVERIFY(writeDataset(datasetA, classesA));
+    QVERIFY(writeDataset(datasetB, classesB));
+    const QString model = dir.filePath(QStringLiteral("模型.yaml"));
+    const ClsTrainer::TrainStats trained = ClsTrainer::trainFromDir(
+        datasetA.toLocal8Bit().toStdString(), model.toLocal8Bit().toStdString(), 0, 16, 100);
+    QVERIFY2(trained.ok, qPrintable(QString::fromStdString(trained.error)));
+    const ClsTrainer::EvalResult ev = ClsTrainer::evaluateFromDir(
+        model.toLocal8Bit().toStdString(), datasetB.toLocal8Bit().toStdString(), 0, 0.3, 42);
+    QVERIFY(!ev.ok);
+    const QString evalError = QString::fromStdString(ev.error);
+    QVERIFY2(evalError.contains(QStringLiteral("合格")) && evalError.contains(QStringLiteral("污点")),
+             qPrintable(evalError));
 }
 
 QTEST_MAIN(TrainingEvalTest)

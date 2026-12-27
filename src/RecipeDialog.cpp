@@ -7,6 +7,7 @@
 #include <QMessageBox>
 #include <QInputDialog>
 #include <QFileDialog>
+#include <QCheckBox>
 #include <QLabel>
 
 RecipeDialog::RecipeDialog(QWidget *parent)
@@ -40,6 +41,14 @@ void RecipeDialog::setupUI()
     m_infoLabel->setStyleSheet("color: gray;");
     m_infoLabel->hide();
     mainLayout->addWidget(m_infoLabel);
+
+    // WS-02b：换型时流程里混着两个产品的参数有误判风险，默认整体套用；需要时再取消勾选
+    m_allOrNothingCheck = new QCheckBox(QStringLiteral("整体套用（任一算子对不上则全部放弃）"), this);
+    m_allOrNothingCheck->setObjectName(QStringLiteral("recipeAllOrNothingCheck"));
+    m_allOrNothingCheck->setChecked(true);
+    m_allOrNothingCheck->setToolTip(QStringLiteral(
+        "勾选：先校验全部算子，有任何差异都不改动参数；取消勾选：只套用能对上的算子，其余保持原值"));
+    mainLayout->addWidget(m_allOrNothingCheck);
 
     auto *buttonLayout = new QHBoxLayout();
 
@@ -129,7 +138,11 @@ void RecipeDialog::onLoadRecipe()
     // 以前这里只发信号、不真的加载，却无条件弹"已加载"——提示与实际脱节
     // （而且信号当时根本没人接）。现在同步加载，并按**真实结果**提示。
     QStringList mismatches;
-    const bool loaded = RecipeManager::instance()->loadRecipe(name, m_scene, &mismatches);
+    const RecipeManager::LoadMode mode =
+        (m_allOrNothingCheck && m_allOrNothingCheck->isChecked())
+            ? RecipeManager::LoadMode::AllOrNothing
+            : RecipeManager::LoadMode::Partial;
+    const bool loaded = RecipeManager::instance()->loadRecipe(name, m_scene, &mismatches, mode);
     m_scene->update();   // 参数已变，重绘画布上的算子摘要
 
     if (loaded) {
@@ -149,6 +162,17 @@ void RecipeDialog::onLoadRecipe()
                                "没有套上的算子仍是原来的参数，请核对后再开始生产。")
                     .arg(name).arg(mismatches.size()).arg(detail));
         }
+    } else if (mode == RecipeManager::LoadMode::AllOrNothing && !mismatches.isEmpty()) {
+        // 整体套用：任一算子对不上就全部放弃，参数一个都不改
+        constexpr int kMaxShown = 8;
+        QString detail = mismatches.mid(0, kMaxShown).join(QLatin1Char('\n'));
+        if (mismatches.size() > kMaxShown)
+            detail += QStringLiteral("\n…共 %1 项").arg(mismatches.size());
+        QMessageBox::warning(
+            this, QStringLiteral("配方未套用"),
+            QStringLiteral("配方「%1」与当前流程有 %2 项对不上，已整体放弃：所有算子参数保持套用前的值。\n\n%3\n\n"
+                           "如需只套用能对上的部分，取消勾选「整体套用」后再加载。")
+                .arg(name).arg(mismatches.size()).arg(detail));
     } else {
         // 配方按算子 ID 匹配：换了工程/流程后 ID 对不上，就会一个都匹配不到。
         // 这时如实说清原因，比弹"已加载"有用得多。

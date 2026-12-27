@@ -16,6 +16,7 @@ Functional gates prove correctness and fail-closed behavior, not speed. This pro
 - Window: 8 seconds by default (`VFP_BENCH_SECONDS`), executor stats snapshot polled every 100 ms; does not depend on the performance panel UI.
 - Two arms: `VFP_BENCH_DB=0/1` measure without and with per-round batched DB writes. The singleton cannot switch paths inside one process, so the script starts the executable twice.
 - Output: one ASCII `BENCH-RESULT ...` line plus a `BENCH-FIXTURE fixture=<name>` line, stably parsed by `tools/measure_pipeline_bench.py` (missing or mismatched fixture is an error, not a default); optionally appended to `VFP_BENCH_REPORT`.
+- Scenarios (WS-25): `VFP_BENCH_SCENARIO` selects `no_save` (default, the chain above), `save` (inserts an `OutputImageNode` after morphology, writing PNG files into a temp directory with `minFreeGB=0`/`maxSaveDays=0` so disk state cannot affect the reading) or `multi_flow` (N independent `FlowScene`+`FlowExecutor` pairs run the same chain concurrently; `VFP_BENCH_FLOWS`, default 2). Each run prints `BENCH-SCENARIO scenario=<name> flows=<n>` and one `BENCH-NODE name=<node> runs=<n> mean_ms=<ms> max_ms=<ms>` line per operator; node names are aggregated across flows without the module-id suffix, and the report file is UTF-8 because QTest stdout uses the local code page on Windows. Multi-flow rounds, round time, failed rounds and node stats are summed across flows; phase samples are merged.
 
 ## 3. Frozen baseline (2026-11-27, measured on this host)
 
@@ -26,14 +27,27 @@ Functional gates prove correctness and fail-closed behavior, not speed. This pro
 
 These numbers are **not** acceptance targets; they are reference readings frozen on this host. Re-freeze explicitly when moving to another machine; never impose them on a field machine.
 
+### 5MP three-scenario baseline (2026-12-27, WS-25, measured on this host)
+
+| Scenario | Flows | Arm | rounds/s | wall ms per round | process CPU ms per round |
+|---|---:|---|---:|---:|---:|
+| no_save | 1 | no DB | 7.39 | 135.167 | 211.777 |
+| no_save | 1 | with DB | 7.87 | 127.485 | 207.938 |
+| save | 1 | no DB | 7.00 | 143.463 | 227.237 |
+| save | 1 | with DB | 6.88 | 145.003 | 228.921 |
+| multi_flow | 2 | no DB | 14.01 | 142.695 | 217.850 |
+| multi_flow | 2 | with DB | 13.84 | 144.534 | 216.194 |
+
+Each value is the mean of two 8 s unprofiled runs per arm (fixture `color_5mp`, warm-up 1 s). The same relative tolerances apply. `save` adds the `OutputImageNode` PNG write (about 17 ms per 5MP gray image on this host); `multi_flow` runs two flows concurrently and reports aggregate rounds/s (about 1.9x the single-flow rate on this 4-core/8-thread host) with per-round wall time close to the single-flow value. A non-default `--flows` value skips the frozen baseline (structure checks only).
+
 ## 4. Gate semantics
 
-- Entry: `tools/ci.ps1` runs `tools/measure_pipeline_bench.py` after all ctest suites pass; failure exits with code **20**.
+- Entry: `tools/ci.ps1` runs `tools/measure_pipeline_bench.py` after all ctest suites pass (default `gray_640x480`/`no_save`, then `color_5mp` with `no_save`, `save` and `multi_flow`); any failure exits with code **20**.
 - Judgement (only significant regressions are red):
   - wall ms per round <= baseline x 1.30
   - throughput >= baseline x 0.75
   - CPU ms per round <= baseline x 1.50
-  - structural hard conditions: complete reading, >=3 rounds in the window, zero failed rounds, CPU sampling advanced
+  - structural hard conditions: complete reading, >=3 rounds in the window, zero failed rounds, CPU sampling advanced, `BENCH-NODE` lines present, every node ran at least `rounds - flows` times, and the `save` scenario must report the `输出图像` node
 - Self-proof: `python tools/measure_pipeline_bench.py --selfcheck` proves every judgement can fail on its own, so GREEN cannot mean "not wired".
 - Re-freeze: after a performance-affecting change, run both arms with `--seconds 8`, write the new numbers plus date and reason into `BASELINE` in the script, and update the table above. Widening tolerances alone is not a re-freeze.
 
@@ -76,3 +90,12 @@ These numbers are **not** acceptance targets; they are reference readings frozen
   ```
   Validation used an 18 s smoke (`verdict=PASS`, 19 report samples, handles 478→481 Δ3, working set 50→50 MB Δ0, failed_rounds 0), two red arms (5 s window exits 1 → `FAIL` with `test_exit_nonzero:1`; `-ForbidProcess System` exits 4 → `BLOCKED` with `forbidden_process_running:System`), and the 1 h run above (`verdict=PASS`, exit 0). The 1 h run is hours-scale evidence for this synthetic chain only; it is NOT 8 h/72 h or real-camera/DB evidence, and CSV is wall-clock process sampling while verdict thresholds use the test-clock report samples.
 - 2026-12-17 soak collection fail-closed hardening (same tooling boundary; 1 h run passed, 8 h/72 h still NOT executed): `tools/soak.ps1` now defines explicit exit codes 0=PASS, 1=FAIL (nonzero test exit or script finding; earlier nonzero child codes such as 1 are preserved), 2=timeout/exit-code unavailable, 3=report missing on an otherwise clean exit, 4=preflight BLOCKED, 5=record JSON write failure when no earlier failure code applies. Stale report/CSV/record artifacts are removed before preflight; cleanup failure adds `artifact_cleanup_failed:<label>` and blocks with exit 4 instead of reusing old data. A requested CSV always writes its header (even with zero rows); CSV availability is derived from the current run's summary with `csv_unavailable`/`csv_write_failed` findings instead of reading an old file. Forbidden-process enumeration uses `Get-Process -ErrorAction Stop` with case-insensitive name matching; enumeration failure records `forbidden_process_check_failed` and `preflight.forbidden_process_check_error` and blocks with exit 4. Timeout records `test_exit_code=2` with `soak_timeout` (and `soak_timeout_kill_unconfirmed` if Kill is not confirmed within 5 s); normal runs record the child's actual exit code. Post-run findings and verdict are always printed even without `-RecordJsonPath`, any FAIL verdict forces a nonzero exit when the prior exit code was 0, and record JSON is written via a temp file (`record_write_failed` plus exit 5 on failure when no earlier failure code applies; preflight BLOCKED remains exit 4 and prints its blocked-record write failure). Fault-injection arms verified the timeout branch and the forbidden-process enumeration failure branch. This remains tooling validation plus a single 1 h synthetic window, not 8 h/72 h stability evidence.
+
+## 8. WS-25: 5MP three-scenario baseline (2026-12-27)
+
+- Scenarios: `no_save` (7-node chain: read -> color conversion -> morphology -> Blob -> formula -> count -> delay), `save` (same chain with `OutputImageNode` inserted after morphology, PNG into a temp directory, `minFreeGB=0`, `maxSaveDays=0`), `multi_flow` (two independent flow scenes/executors running the `no_save` chain concurrently).
+- Commands: `python tools/measure_pipeline_bench.py --fixture color_5mp --scenario no_save|save|multi_flow --seconds 8 [--phases] [--json out.json]`.
+- Output: `BENCH-RESULT ... scenario=<name> flows=<n>`, `BENCH-FIXTURE fixture=color_5mp`, `BENCH-SCENARIO scenario=<name> flows=<n>`, and `BENCH-NODE name=<node> runs=<n> mean_ms=<ms> max_ms=<ms>` per operator. The script rejects a missing/mismatched fixture or scenario line, prints `[NODE]` lines, and with `--phases` prints `[PHASE]`/`[COPY]` lines plus the phase JSON (root carries `scenario` and `flows`).
+- Repeatability: two unprofiled 8 s runs per arm before freezing; a third run per scenario after freezing stayed within 2% of the frozen values and all three scenarios returned `findings=0 verdict=GREEN` (no_save 7.42/7.81 rounds/s, save 6.81/6.93, multi_flow 13.90/13.75). The default `gray_640x480` gate also stayed GREEN (150.11/144.06 rounds/s).
+- Operator readings (no_save, db0, 8 s): Blob 69.32 ms, MVS image source 46.25 ms, morphology 12.52 ms, color conversion 2.98 ms, formula 0.07 ms, count/delay 0.00 ms; `save` adds OutputImageNode 17.48 ms; `multi_flow` (2 flows) Blob 72.86 ms, source 48.69 ms, morphology 13.98 ms, conversion 3.71 ms.
+- Not covered: the baseline is frozen on the development host; a field machine must re-freeze explicitly. The save scenario writes to a temp directory and does not exercise disk-full/queue-full behavior (that is WS-19); multi-flow is two executor threads inside one process on one host, not a multi-camera production line.

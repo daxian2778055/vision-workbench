@@ -168,6 +168,7 @@ private slots:
     void testRoiParamRoundTrip();
     void testRecipeTypeMismatchSkipped();
     void testRecipePartialApplyReportsMismatches();
+    void testRecipeAllOrNothingLeavesParametersUntouched();
     // 对标 VM 4.4 通讯增强
     void testMultiFieldTemplateWithInjectedData();
     void testTextReceiveEventRegexParse();
@@ -1991,6 +1992,98 @@ void CommWritebackTest::testRecipePartialApplyReportsMismatches()
     QCOMPARE(mismatches.size(), 1);
     QVERIFY(mismatches.first().contains(QStringLiteral("「改名后」"))
             && mismatches.first().contains(QStringLiteral("「共有」")));
+
+    QVERIFY(rm->deleteRecipe(recipeName));
+    RecipeManager::setStoragePathOverride(QString());
+}
+
+void CommWritebackTest::testRecipeAllOrNothingLeavesParametersUntouched()
+{
+    // WS-02b：整体套用——任一算子校验不通过时全部放弃，所有参数保持套用前状态
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    RecipeManager::setStoragePathOverride(tmp.filePath(QStringLiteral("recipes.json")));
+    auto *rm = RecipeManager::instance();
+    const QString recipeName = QStringLiteral("VFP_ATOMIC_RECIPE");
+
+    FlowScene source;
+    NodeBase *shared = source.createNode(NodeBase::OUTPUT, QPointF(20, 20), QStringLiteral("共有"));
+    NodeBase *gone = source.createNode(NodeBase::OUTPUT, QPointF(20, 120), QStringLiteral("已删除"));
+    QVERIFY(shared && gone);
+    shared->setName(QStringLiteral("共有"));
+    gone->setName(QStringLiteral("已删除"));
+    shared->setParam(QStringLiteral("sendText"), QStringLiteral("PRODUCT-B"));
+    gone->setParam(QStringLiteral("sendText"), QStringLiteral("GONE-B"));
+    QVERIFY(rm->saveRecipe(recipeName, QString(), &source));
+    const QString typeId = shared->property("vfpNodeTypeId").toString();
+
+    // 目标流程少了「已删除」、多了「新增」：整体套用必须一个参数都不改
+    FlowScene target;
+    NodeBase *targetShared = target.createNode(NodeBase::OUTPUT, QPointF(20, 20), QStringLiteral("共有"));
+    NodeBase *added = target.createNode(NodeBase::OUTPUT, QPointF(20, 120), QStringLiteral("新增"));
+    QVERIFY(targetShared && added);
+    targetShared->setName(QStringLiteral("共有"));
+    added->setName(QStringLiteral("新增"));
+    targetShared->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP"));
+    added->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP2"));
+
+    QStringList mismatches;
+    QVERIFY(!rm->loadRecipe(recipeName, &target, &mismatches, RecipeManager::LoadMode::AllOrNothing));
+    QCOMPARE(mismatches.size(), 2);
+    QCOMPARE(targetShared->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("KEEP"));
+    QCOMPARE(added->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("KEEP2"));
+
+    // 同一流程改用部分套用：能对上的照常套用（WS-02a 行为不变）
+    QVERIFY(rm->loadRecipe(recipeName, &target, &mismatches, RecipeManager::LoadMode::Partial));
+    QCOMPARE(targetShared->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("PRODUCT-B"));
+    QCOMPARE(added->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("KEEP2"));
+
+    // 流程与配方完全一致：整体套用成功，所有参数写回
+    FlowScene exact;
+    NodeBase *exactShared = exact.createNode(NodeBase::OUTPUT, QPointF(20, 20), QStringLiteral("共有"));
+    NodeBase *exactGone = exact.createNode(NodeBase::OUTPUT, QPointF(20, 120), QStringLiteral("已删除"));
+    QVERIFY(exactShared && exactGone);
+    exactShared->setName(QStringLiteral("共有"));
+    exactGone->setName(QStringLiteral("已删除"));
+    exactShared->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP"));
+    exactGone->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP3"));
+    mismatches.clear();
+    QVERIFY(rm->loadRecipe(recipeName, &exact, &mismatches, RecipeManager::LoadMode::AllOrNothing));
+    QVERIFY2(mismatches.isEmpty(), qPrintable(mismatches.join(QLatin1Char('\n'))));
+    QCOMPARE(exactShared->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("PRODUCT-B"));
+    QCOMPARE(exactGone->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("GONE-B"));
+
+    // 参数损坏：整体套用放弃，另一个能对上的算子也不得被改动
+    const QString corruptFile = tmp.filePath(QStringLiteral("corrupt.json"));
+    {
+        QJsonObject params;
+        params[QStringLiteral("共有")] = QStringLiteral("{not json");
+        params[QStringLiteral("共有_typeid")] = typeId;
+        params[QStringLiteral("已删除")] = QStringLiteral("{}");
+        params[QStringLiteral("已删除_typeid")] = typeId;
+        QJsonObject root;
+        root[QStringLiteral("name")] = QStringLiteral("VFP_CORRUPT_RECIPE");
+        root[QStringLiteral("parameters")] = params;
+        QFile f(corruptFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QJsonDocument(root).toJson());
+    }
+    QVERIFY(rm->importRecipe(corruptFile));
+    FlowScene corruptTarget;
+    NodeBase *c1 = corruptTarget.createNode(NodeBase::OUTPUT, QPointF(20, 20), QStringLiteral("共有"));
+    NodeBase *c2 = corruptTarget.createNode(NodeBase::OUTPUT, QPointF(20, 120), QStringLiteral("已删除"));
+    QVERIFY(c1 && c2);
+    c1->setName(QStringLiteral("共有"));
+    c2->setName(QStringLiteral("已删除"));
+    c1->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP"));
+    c2->setParam(QStringLiteral("sendText"), QStringLiteral("KEEP2"));
+    mismatches.clear();
+    QVERIFY(!rm->loadRecipe(QStringLiteral("VFP_CORRUPT_RECIPE"), &corruptTarget, &mismatches,
+                            RecipeManager::LoadMode::AllOrNothing));
+    QVERIFY(!mismatches.isEmpty());
+    QCOMPARE(c1->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("KEEP"));
+    QCOMPARE(c2->getParam(QStringLiteral("sendText")).toString(), QStringLiteral("KEEP2"));
+    QVERIFY(rm->deleteRecipe(QStringLiteral("VFP_CORRUPT_RECIPE")));
 
     QVERIFY(rm->deleteRecipe(recipeName));
     RecipeManager::setStoragePathOverride(QString());

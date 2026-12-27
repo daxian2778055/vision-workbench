@@ -262,7 +262,8 @@ bool RecipeManager::saveRecipe(const QString &name, const QString &description, 
     return true;
 }
 
-bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene, QStringList *mismatches)
+bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene, QStringList *mismatches,
+                               LoadMode mode)
 {
     if (mismatches)
         mismatches->clear();
@@ -297,10 +298,11 @@ bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene, QStringLis
     }
 
     QHash<QString, int> sameNameCount;
-    int applied = 0;
     int skippedByType = 0;
     QStringList problems;
     QSet<QString> handledKeys;   // 已套用或已报过问题的配方名称键
+    // 先校验、后写回：AllOrNothing 模式下任一差异都不得改动任何节点（WS-02b）
+    QList<QPair<NodeBase *, QJsonObject>> pending;
     for (NodeBase *node : sceneNodes) {
         if (!node) continue;
 
@@ -369,8 +371,7 @@ bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene, QStringLis
         payload.remove(QStringLiteral("inputBindings"));
         payload.remove(QStringLiteral("id"));
         payload.remove(QStringLiteral("executionSuccess"));
-        node->fromJson(payload);
-        ++applied;
+        pending.append(qMakePair(node, payload));
     }
     // 反向核对：配方有、当前流程没有的算子。名称键必带 "_typeid" 伴随项，
     // 以此与 moduleId 兼容键区分（后者是同一算子的第二份索引，不能重复计）。
@@ -380,8 +381,29 @@ bool RecipeManager::loadRecipe(const QString &name, FlowScene *scene, QStringLis
         if (r.parameters.contains(recipeKey) && !handledKeys.contains(recipeKey))
             problems << QStringLiteral("「%1」：当前流程里没有这个算子").arg(recipeKey);
     }
+    // 旧版配方（只有 moduleId 键、没有名称键）里没被任何节点用上的条目也要报出来
+    for (auto it = r.parameters.constBegin(); it != r.parameters.constEnd(); ++it) {
+        const QString key = it.key();
+        if (key.endsWith(typeIdSuffix) || key.endsWith(QStringLiteral("_type")))
+            continue;
+        bool numeric = false;
+        key.toInt(&numeric);
+        if (!numeric || handledKeys.contains(key) || !ownerOfLegacyKey(key).isEmpty())
+            continue;
+        problems << QStringLiteral("「模块 %1」：当前流程里没有这个算子（旧版配方按模块号）").arg(key);
+    }
     if (mismatches)
         *mismatches = problems;
+    if (mode == LoadMode::AllOrNothing && !problems.isEmpty()) {
+        VFP_DEBUG << "Recipe" << name << "not applied (all-or-nothing):" << problems.size()
+                  << "mismatches";
+        return false;
+    }
+    int applied = 0;
+    for (const auto &item : pending) {
+        item.first->fromJson(item.second);
+        ++applied;
+    }
     VFP_DEBUG << "Applied recipe" << name << "to" << applied << "nodes (type mismatch skipped:"
               << skippedByType << ")";
     // 一个算子都没匹配上就是加载失败：以前这里无条件 return true，

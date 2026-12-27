@@ -1036,17 +1036,29 @@ Write-Ok "zero-HALCON runtime boundary OK"
 # ------------------------------------------------- 5b. pipeline performance baseline
 # AG5: protect optimizations with a same-host relative regression gate. Absolute
 # milliseconds are machine-dependent; only significant degradation is red.
+# WS-25: the 5MP fixture is gated in all three scenarios (no_save/save/multi_flow).
 Write-Step "Pipeline performance baseline"
 $benchLog = Join-Path $RepoRoot 'ci-pipeline-bench.log'
 $benchJson = Join-Path $RepoRoot 'ci-pipeline-bench.json'
+$benchFailed = @()
 & $hygieneExe @hygienePre 'tools/measure_pipeline_bench.py' --seconds 8 --json $benchJson 2>&1 | Tee-Object -FilePath $benchLog | Out-Null
-$benchCode = $LASTEXITCODE
-if ($benchCode -ne 0) {
-    Write-Err "pipeline performance baseline failed (exit $benchCode); see $benchLog"
+if ($LASTEXITCODE -ne 0) {
+    $benchFailed += "gray_640x480/no_save (exit $LASTEXITCODE, $benchLog)"
+}
+foreach ($scenario in @('no_save', 'save', 'multi_flow')) {
+    $bench5Log = Join-Path $RepoRoot "ci-pipeline-bench-5mp-$scenario.log"
+    $bench5Json = Join-Path $RepoRoot "ci-pipeline-bench-5mp-$scenario.json"
+    & $hygieneExe @hygienePre 'tools/measure_pipeline_bench.py' --fixture color_5mp --scenario $scenario --seconds 8 --json $bench5Json 2>&1 | Tee-Object -FilePath $bench5Log | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $benchFailed += "color_5mp/$scenario (exit $LASTEXITCODE, $bench5Log)"
+    }
+}
+if ($benchFailed.Count -gt 0) {
+    Write-Err "pipeline performance baseline failed: $($benchFailed -join '; ')"
     Pop-Location
     exit 20
 }
-Write-Ok "pipeline performance baseline OK"
+Write-Ok "pipeline performance baseline OK (gray_640x480 + color_5mp no_save/save/multi_flow)"
 
 # ---------------------------------------------------------------- 6. summary
 Write-Step 'Summary'

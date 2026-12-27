@@ -20,6 +20,17 @@
 
 namespace ClsTrainer {
 
+/// 路径与类名来自 std::filesystem / OpenCV 的窄字符串（Windows 上是本地代码页）。
+/// 拼进错误文案前转成 UTF-8，避免与 UTF-8 字面量混用后界面显示乱码。
+inline std::string messageText(const std::string &local)
+{
+    try {
+        return std::filesystem::path(local).u8string();
+    } catch (...) {
+        return local;
+    }
+}
+
 struct TrainStats {
     bool ok = false;
     int samples = 0;
@@ -229,7 +240,7 @@ inline TrainStats trainFromDir(const std::string &dir, const std::string &savePa
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
-        st.error = "训练目录不存在: " + dir;
+        st.error = "训练目录不存在: " + messageText(dir);
         return st;
     }
     // 收集类别目录（按名字排序，保证标签稳定）
@@ -342,7 +353,7 @@ inline TrainStats trainFromDir(const std::string &dir, const std::string &savePa
     }
         cv::FileStorage fs(savePath, cv::FileStorage::APPEND);
         if (!fs.isOpened()) {
-            st.error = "无法写入模型文件: " + savePath;
+            st.error = "无法写入模型文件: " + messageText(savePath);
             return st;
         }
         fs << "featureMode" << featureMode;
@@ -382,7 +393,7 @@ inline Model loadModel(const std::string &path)
     Model m;
     cv::FileStorage fs(path, cv::FileStorage::READ);
     if (!fs.isOpened()) {
-        m.error = "无法打开模型文件: " + path;
+        m.error = "无法打开模型文件: " + messageText(path);
         return m;
     }
     m.featureMode = (int)fs["featureMode"];
@@ -498,11 +509,11 @@ inline EvalResult evaluateFromDir(const std::string &modelPath, const std::strin
     }
     Model m = loadModel(modelPath);
     if (!m.loaded) {
-        ev.error = m.error.empty() ? ("模型加载失败: " + modelPath) : m.error;
+        ev.error = m.error.empty() ? ("模型加载失败: " + messageText(modelPath)) : m.error;
         return ev;
     }
     if (!fs::is_directory(dir, ec)) {
-        ev.error = "评估目录不存在: " + dir;
+        ev.error = "评估目录不存在: " + messageText(dir);
         return ev;
     }
 
@@ -531,7 +542,8 @@ inline EvalResult evaluateFromDir(const std::string &modelPath, const std::strin
     for (size_t i = 0; i < C; ++i) {
         if (m.classNames[i] != classDirs[i]) {
             ev.error = "模型类别与评估目录不一致（第 " + std::to_string(i + 1)
-                       + " 个）：模型=" + m.classNames[i] + " 目录=" + classDirs[i];
+                       + " 个）：模型=" + messageText(m.classNames[i])
+                       + " 目录=" + messageText(classDirs[i]);
             return ev;
         }
     }

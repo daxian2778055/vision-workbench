@@ -8,6 +8,7 @@
 #include <QLabel>
 
 class FlowScene;
+class QCheckBox;
 
 class RecipeDialog : public QDialog
 {
@@ -45,5 +46,6 @@ private:
     QPushButton *m_importButton;
     QPushButton *m_closeButton;
     QLabel *m_infoLabel;
+    QCheckBox *m_allOrNothingCheck = nullptr;   ///< 整体套用：任一算子对不上则全部放弃（WS-02b）
     FlowScene *m_scene = nullptr;   ///< 当前流程场景（由 MainWindow 注入，见 setFlowScene）
 };

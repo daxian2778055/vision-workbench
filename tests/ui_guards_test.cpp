@@ -23,6 +23,7 @@
 #include "StatisticsReportDialog.h"
 #include "TrainingRunnerDialog.h"
 #include "TrainingWizardDialog.h"
+#include "RecipeDialog.h"
 #include "VisionWorkbenchStyle.h"
 #include "NodeFailureRecord.h"
 #include "RoundSummaryRecord.h"
@@ -186,6 +187,7 @@ void layoutSchemaContractRejectsFutureVersionsAndBadSubPageGraphs();
     void reportDialogShowsBusyAndPaintsChart();
     void trainingWizardDefaultsToExistingAnnotationsDir();
     void trainingWizardTrainsInChineseDirectory();
+    void recipeDialogDefaultsToAllOrNothing();
     void boxAnnotatorShowsEmptyHintAndClampsToHost();
     void trainingRunnerClampsToHost();
     void helpManualOpensAtStartWithoutHorizontalScroll();
@@ -5985,6 +5987,22 @@ void UiGuardsTest::trainingWizardTrainsInChineseDirectory()
                                  && classes.contains(t->item(1, 0)->text());
     }
     QVERIFY2(classNamesReadable, "混淆矩阵里的中文类别名必须可读");
+}
+
+void UiGuardsTest::recipeDialogDefaultsToAllOrNothing()
+{
+    // WS-02b：配方加载默认整体套用（任一算子对不上则全部放弃），需要时才取消勾选
+    RecipeDialog dlg;
+    auto *check = dlg.findChild<QCheckBox *>(QStringLiteral("recipeAllOrNothingCheck"));
+    QVERIFY2(check, "配方对话框缺少「整体套用」勾选框");
+    QVERIFY2(check->isChecked(), "配方加载默认应为整体套用");
+    QFile f(QStringLiteral(SRC_DIR "/src/RecipeDialog.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "读不到 RecipeDialog.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    QVERIFY2(src.contains(QStringLiteral("LoadMode::AllOrNothing")),
+             "加载配方必须按勾选走整体套用");
+    QVERIFY2(src.contains(QStringLiteral("已整体放弃")),
+             "整体放弃时必须明确告诉用户参数未改动");
 }
 
 void UiGuardsTest::boxAnnotatorShowsEmptyHintAndClampsToHost()
