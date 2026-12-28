@@ -143,6 +143,7 @@ set(SOURCES
     src/StatisticsReport.cpp
     src/StatisticsReportDialog.cpp
     src/ConsecutiveNgMonitor.cpp
+    src/OperatorBoard.cpp
     src/AppDatabase.cpp
     src/HalconEnvCheck.cpp
     src/HelpDialog.cpp
@@ -270,6 +271,8 @@ src/ModelCache.cpp
     src/DatabaseSettings.cpp
     src/SchemeSwitchTable.cpp
     src/HalconWindow.cpp
+    src/OverlayRenderer.cpp
+    src/NodeOverlayCollector.cpp
     src/DisplayImageConverter.cpp
     src/DisplayFrameMailbox.cpp
     src/Connection.cpp
@@ -545,6 +548,8 @@ set(HEADERS
     include/NodeTemplateStore.h
     include/FlowExecutor.h
     include/HalconWindow.h
+    include/OverlayRenderer.h
+    include/NodeOverlayCollector.h
     include/Connection.h
     include/ConnectionGraphicsItem.h
        include/NodeGraphicsItem.h
@@ -563,6 +568,7 @@ set(HEADERS
     include/FlowSnippet.h
     include/YieldMonitor.h
     include/ConsecutiveNgMonitor.h
+    include/OperatorBoard.h
     include/GlobalVariableManager.h
     include/GlobalVariableDialog.h
     include/GlobalCameraManager.h
@@ -1091,6 +1097,22 @@ if(MSVC)
     target_link_libraries(database_settings_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
     vfp_add_qtest(NAME DatabaseSettingsTest TARGET database_settings_test)
     vfp_configure_gui_test(DatabaseSettingsTest)
+endif()
+
+# WS-11：操作员看板（产量看板数值口径 + 运行界面控件渲染 + 与统计报表同源）
+if(MSVC)
+    add_executable(operator_board_test tests/operator_board_test.cpp)
+    target_link_libraries(operator_board_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME OperatorBoardTest TARGET operator_board_test)
+    vfp_configure_gui_test(OperatorBoardTest)
+endif()
+
+# WS-17：输出图像渲染图保存与存图间隔（渲染内容与界面一致；写盘走 WS-19 队列）
+if(MSVC)
+    add_executable(output_image_render_test tests/output_image_render_test.cpp)
+    target_link_libraries(output_image_render_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME OutputImageRenderTest TARGET output_image_render_test)
+    vfp_configure_gui_test(OutputImageRenderTest)
 endif()
 
 # WS-06：图片路径写入轮次记录（DB 往返 / 旧库升级 / JSONL 兜底 / 真实流程轮末记录）

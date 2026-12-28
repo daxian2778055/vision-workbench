@@ -857,6 +857,27 @@ void DesignerControlFrame::paintEvent(QPaintEvent *event)
                    Qt::AlignCenter, QStringLiteral("NG\n0"));
         break;
     }
+    case RuntimeControlType::StatsBoard: {
+        const QString captions[6] = {QStringLiteral("总轮数"), QStringLiteral("OK"),
+                                     QStringLiteral("NG"), QStringLiteral("良率"),
+                                     QStringLiteral("节拍"), QStringLiteral("UPH")};
+        const int gap = 4;
+        const int tw = qMax(20, (body.width() - gap * 2) / 3);
+        const int th = qMax(16, (body.height() - gap) / 2);
+        QFont sf = p.font();
+        sf.setPointSizeF(9);
+        p.setFont(sf);
+        for (int i = 0; i < 6; ++i) {
+            const QRect tile(body.left() + (i % 3) * (tw + gap),
+                             body.top() + (i / 3) * (th + gap), tw, th);
+            p.setPen(QPen(QColor(0x3a, 0x3a, 0x4a), 1));
+            p.setBrush(QColor(0x20, 0x26, 0x2a));
+            p.drawRoundedRect(tile, 3, 3);
+            p.setPen(QColor(0x9a, 0x9e, 0xac));
+            p.drawText(tile, Qt::AlignCenter, captions[i] + QStringLiteral("\n--"));
+        }
+        break;
+    }
     case RuntimeControlType::ConditionalLight: {
         const int r = qMin(16, body.height() / 2 - 4);
         QPoint c(body.left() + r + 4, body.center().y());
@@ -1311,6 +1332,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
             { "基础", "运行控制", RuntimeControlType::RunControl },
             { "基础", "运行状态", RuntimeControlType::RunStatus },
             { "基础", "OK/NG",    RuntimeControlType::OkNgCount },
+            { "基础", "产量看板", RuntimeControlType::StatsBoard },
             { "基础", "界面日志", RuntimeControlType::UiLog },
             { "布局", "组合框",   RuntimeControlType::ComboBox },
             { "布局", "Tab页",    RuntimeControlType::TabPage },
@@ -2007,6 +2029,39 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
     }
 
+    m_statsGroup = new QGroupBox(QStringLiteral("产量看板"), this);
+    m_statsGroup->setObjectName(QStringLiteral("designerStatsBoardGroup"));
+    {
+        auto *statsForm = new QFormLayout(m_statsGroup);
+        m_statsFlowCombo = new QComboBox(m_statsGroup);
+        m_statsFlowCombo->setObjectName(QStringLiteral("designerStatsFlowCombo"));
+        m_statsPeriodCombo = new QComboBox(m_statsGroup);
+        m_statsPeriodCombo->setObjectName(QStringLiteral("designerStatsPeriodCombo"));
+        m_statsPeriodCombo->addItem(QStringLiteral("今日"), 0);
+        m_statsPeriodCombo->addItem(QStringLiteral("近 7 天"), 1);
+        m_statsPeriodCombo->addItem(QStringLiteral("近 30 天"), 2);
+        m_statsPeriodCombo->addItem(QStringLiteral("全部"), 3);
+        statsForm->addRow(QStringLiteral("统计流程"), m_statsFlowCombo);
+        statsForm->addRow(QStringLiteral("统计区间"), m_statsPeriodCombo);
+        propOuter->addWidget(m_statsGroup);
+        connect(m_statsFlowCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+            if (m_updatingProps) return;
+            markPropertyEdit();
+            RuntimeControl *c = selectedControl();
+            if (!c || c->type != RuntimeControlType::StatsBoard) return;
+            c->statsFlow = m_statsFlowCombo->currentData().toString();
+            rebuildCanvas();
+        });
+        connect(m_statsPeriodCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+            if (m_updatingProps) return;
+            markPropertyEdit();
+            RuntimeControl *c = selectedControl();
+            if (!c || c->type != RuntimeControlType::StatsBoard) return;
+            c->statsPeriod = m_statsPeriodCombo->currentData().toInt();
+            rebuildCanvas();
+        });
+    }
+
     m_logGroup = new QGroupBox(QStringLiteral("界面日志"), this);
     m_logGroup->setObjectName(QStringLiteral("designerUiLogGroup"));
     {
@@ -2630,6 +2685,7 @@ if (type == RuntimeControlType::IoStatus)   { geo.setWidth(260); geo.setHeight(8
 if (type == RuntimeControlType::SetVariable)      { geo.setWidth(300); geo.setHeight(96); }
 if (type == RuntimeControlType::RunControl)       { geo.setWidth(320); geo.setHeight(56); }
 if (type == RuntimeControlType::OkNgCount)        { geo.setWidth(320); geo.setHeight(110); }
+if (type == RuntimeControlType::StatsBoard)       { geo.setWidth(520); geo.setHeight(150); }
 if (type == RuntimeControlType::ConditionalLight) { geo.setWidth(260); geo.setHeight(80); }
 if (type == RuntimeControlType::MultiImage)       { geo.setWidth(440); geo.setHeight(300); }
 if (type == RuntimeControlType::RunStatus)        { geo.setWidth(240); geo.setHeight(80); }
@@ -3736,6 +3792,7 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
         if (m_lightCondGroup) m_lightCondGroup->setVisible(false);
         if (m_multiGroup) m_multiGroup->setVisible(false);
         if (m_statusGroup) m_statusGroup->setVisible(false);
+        if (m_statsGroup) m_statsGroup->setVisible(false);
         if (m_logGroup) m_logGroup->setVisible(false);
         if (m_textEntryGroup) m_textEntryGroup->setVisible(false);
         if (m_subGroup) m_subGroup->setVisible(false);
@@ -3787,6 +3844,7 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
     const bool isCondLight = (ctrl->type == RuntimeControlType::ConditionalLight);
     const bool isMulti = (ctrl->type == RuntimeControlType::MultiImage);
     const bool isStatus = (ctrl->type == RuntimeControlType::RunStatus);
+    const bool isStats = (ctrl->type == RuntimeControlType::StatsBoard);
     const bool isLog = (ctrl->type == RuntimeControlType::UiLog);
     const bool isTextEntry = (ctrl->type == RuntimeControlType::TextEntryCombo);
     const bool isSub = (ctrl->type == RuntimeControlType::SubInterface);
@@ -3796,11 +3854,11 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
         m_dataForm->setRowVisible(m_bindTypeCombo,
                                   !isButton && !isParam && !isSwitch && !isCombo
                                       && !isSetter && !isOkNg && !isRun
-                                      && !isMulti && !isStatus && !isLog && !isTextEntry
-                                      && !isSub);
-        m_dataForm->setRowVisible(m_bindKeyCombo,
-                                  !isButton && !isRun && !isMulti && !isStatus && !isLog
+                                      && !isMulti && !isStatus && !isStats && !isLog
                                       && !isTextEntry && !isSub);
+        m_dataForm->setRowVisible(m_bindKeyCombo,
+                                  !isButton && !isRun && !isMulti && !isStatus && !isStats
+                                      && !isLog && !isTextEntry && !isSub);
         if (m_bindKey2Combo) m_dataForm->setRowVisible(m_bindKey2Combo, isOkNg);
         if (m_paramKeyEdit)
             m_dataForm->setRowVisible(m_paramKeyEdit, isParam || isSwitch || isCombo);
@@ -3982,6 +4040,25 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
             }
             m_statusSource->setCurrentIndex(idx);
             m_statusRadius->setValue(ctrl->cornerRadius);
+        }
+    }
+    if (m_statsGroup) {
+        m_statsGroup->setVisible(isStats);
+        m_statsGroup->setEnabled(isStats);
+        if (isStats) {
+            m_statsFlowCombo->clear();
+            m_statsFlowCombo->addItem(QStringLiteral("全部流程"), QString());
+            for (const QString &f : GlobalTriggerManager::instance()->registeredFlowNames())
+                m_statsFlowCombo->addItem(f, f);
+            int fi = m_statsFlowCombo->findData(ctrl->statsFlow);
+            if (fi < 0 && !ctrl->statsFlow.isEmpty()) {
+                m_statsFlowCombo->addItem(
+                    QStringLiteral("（已失效：%1）").arg(ctrl->statsFlow), ctrl->statsFlow);
+                fi = m_statsFlowCombo->count() - 1;
+            }
+            m_statsFlowCombo->setCurrentIndex(fi >= 0 ? fi : 0);
+            const int pi = m_statsPeriodCombo->findData(ctrl->statsPeriod);
+            m_statsPeriodCombo->setCurrentIndex(pi >= 0 ? pi : 0);
         }
     }
     if (m_logGroup) {

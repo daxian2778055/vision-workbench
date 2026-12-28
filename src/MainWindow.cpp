@@ -109,6 +109,8 @@
 #include "ReportDialog.h"
 #include "RuntimeInterfaceDesigner.h"
 #include "RuntimeInterfaceView.h"
+#include "OperatorBoard.h"
+#include "StatisticsReport.h"
 #include <QShortcut>
 #include "HeartbeatManager.h"
 #include "GlobalCameraManager.h"
@@ -1927,6 +1929,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
         // 否则全新启动（包首次运行）在这里解引用 nullptr，表现为双击打不开。
         m_recovery.markSaved(projectManager()->buildProjectJson(m_flowScenes));
         initReportAutoExport();
+        initStatsBoardTimer();
 
         // P1-3：流程超时监控（UI 层计时，单次触发；执行不会因监控而阻塞）
         m_flowTimeoutTimer = new QTimer(this);
@@ -5096,6 +5099,69 @@ void MainWindow::autoSaveTick()
         // 用户全程以为有备份，崩溃时才发现根本没有恢复文件。
         ui->statusBar->showMessage(tr("自动保存失败：当前改动尚未形成恢复文件，请检查应用数据目录是否可写"), 8000);
         logMessage(tr("自动保存失败：恢复文件未写入，请检查应用数据目录权限或磁盘空间"));
+    }
+}
+
+void MainWindow::initStatsBoardTimer()
+{
+    if (!m_statsBoardTimer) {
+        m_statsBoardTimer = new QTimer(this);
+        m_statsBoardTimer->setInterval(1000);
+        connect(m_statsBoardTimer, &QTimer::timeout, this, &MainWindow::statsBoardTick);
+    }
+    m_statsBoardTimer->start();
+}
+
+void MainWindow::statsBoardTick()
+{
+    if (!m_runtimeViewVisible)
+        return;
+    updateStatsBoardsNow();
+}
+
+void MainWindow::updateStatsBoardsNow()
+{
+    if (!m_runtimeView)
+        return;
+    const QStringList keys = m_runtimeView->statsBoardKeys();
+    if (keys.isEmpty())
+        return;
+    AppDatabase *db = AppDatabase::instance();
+    if (db->databasePath().isEmpty())
+        return;
+    const QDateTime now = QDateTime::currentDateTime();
+    const QDate today = QDate::currentDate();
+    for (const QString &key : keys) {
+        const QStringList parts = key.split(QChar(0x1f));
+        if (parts.size() != 2)
+            continue;
+        const QString flow = parts.at(0);
+        const int period = parts.at(1).toInt();
+        QDateTime from;
+        switch (period) {
+        case 0: from = QDateTime(today, QTime(0, 0, 0)); break;
+        case 1: from = QDateTime(today.addDays(-6), QTime(0, 0, 0)); break;
+        case 2: from = QDateTime(today.addDays(-29), QTime(0, 0, 0)); break;
+        default: break;   // 全部：from 无效，与统计报表对话框同一查询口径
+        }
+        // 与统计报表对话框同一取数接口与上限（kMaxRecords = 200000）
+        const QList<InspectionRecord> records = db->queryResults(from, now, 200000, flow);
+        const StatisticsReport::Summary summary =
+            StatisticsReport::compute(records, flow, StatisticsReport::Granularity::ByDay);
+        FlowExecutor *ex = nullptr;
+        if (flow.isEmpty()) {
+            ex = m_executor;
+        } else {
+            for (FlowScene *scene : m_flowScenes) {
+                if (scene && scene->flowName() == flow) {
+                    ex = executorForScene(scene);
+                    break;
+                }
+            }
+        }
+        const double avgMs = ex ? ex->runtimeStats().avgRoundMs() : 0.0;
+        RuntimeInterfaceView::broadcastStatsBoard(flow, period,
+                                                  OperatorBoard::compute(summary, avgMs, flow));
     }
 }
 
@@ -9679,6 +9745,8 @@ void MainWindow::switchToRuntimeMode()
         }
     }
     
+    // WS-11：进入运行模式立即刷新一次产量看板，不等 1 秒定时器
+    updateStatsBoardsNow();
     logMessage(tr("已切换至运行模式"));
 }
 

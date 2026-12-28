@@ -124,6 +124,7 @@ private:
     friend class StartupSettingsTest;
     friend class SchemeSwitchTest;
     friend class DatabaseSettingsTest;
+    friend class OperatorBoardTest;
     // 下列访问器仅供 MainWindowPlanUiTest 断言真实菜单/执行器/轮末结果，不转移所有权。
     QVector<FlowExecutor *> registeredExecutorsForDiagnostics() const;
     int flowSceneCountForDiagnostics() const;
@@ -383,6 +384,10 @@ private:
     void checkYieldTarget(FlowExecutor *executor);
     /// WS-10：逐轮判定连续 NG 报警（不查库，直接用轮末最终判定；默认关闭）
     void checkConsecutiveNg(FlowExecutor *executor, bool roundPassed);
+    /// WS-11：操作员看板（产量看板）定时取数与推送
+    void initStatsBoardTimer();
+    void statsBoardTick();
+    void updateStatsBoardsNow();
 
     // ---- 子图复用：复制/粘贴选中子图（含连线）+ 片段文件导入导出（FR15.10 的设计期复用半步）----
     /// 视图中心（场景坐标）：粘贴/导入时把片段放在用户正在看的位置；无视图时给一个稳妥兜底
@@ -581,6 +586,7 @@ protected:
     QTimer *m_autoSaveTimer = nullptr;
     /// 报表定时导出定时器（每分钟检查一次；是否导出见 reporting/autoExport*）
     QTimer *m_reportTimer = nullptr;
+    QTimer *m_statsBoardTimer = nullptr;   ///< WS-11：产量看板 1 秒刷新（仅运行界面可见时取数）
     /// 算子分组菜单项（FR1.9；文案在 retranslateUi 里随语言切换）
     /// 系统菜单「脚本安全：执行前确认脚本」开关（2026-10-25）：权限收口要按角色灰掉，
     /// 故须留成员指针（applyPermissionRestrictions 里统一处理）

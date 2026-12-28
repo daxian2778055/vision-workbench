@@ -1,4 +1,5 @@
 #include "HalconWindow.h"
+#include "OverlayRenderer.h"
 #include "RoiGeometry.h"   // 切片 B 图元族首抽：ROI 手柄命中与拖拽判定（判据见头件）
 #include "OpencvUtil.h"
 #include "DisplayImageConverter.h"
@@ -519,94 +520,9 @@ void HalconWindow::paintEvent(QPaintEvent *event)
 
         // 结果叠加层（测量线/圆/点/标注，图像坐标系 → 视图坐标系）
         if (!m_overlay.isEmpty()) {
-            const double sx = imageWidth / static_cast<double>(imgSize.width());
-            const double sy = imageHeight / static_cast<double>(imgSize.height());
-            auto toView = [&](const QPointF &p) {
-                return QPointF(m_imageOffsetX + p.x() * sx, m_imageOffsetY + p.y() * sy);
-            };
             const QRectF imageRect(m_imageOffsetX, m_imageOffsetY, imageWidth, imageHeight);
             const QFont baseFont = painter.font();
-            for (const OverlayShape &s : m_overlay) {
-                // VM「结果显示」样式：每个图元独立的不透明度 / 线宽 / 字号（2026-11-06）
-                painter.setOpacity(qBound(0, s.opacity, 100) / 100.0);
-                if (s.fontSize > 0) {
-                    QFont f = baseFont;
-                    f.setPixelSize(s.fontSize);
-                    painter.setFont(f);
-                } else {
-                    painter.setFont(baseFont);
-                }
-                painter.setPen(QPen(s.color, qMax(1, s.lineWidth)));
-                switch (s.type) {
-                case OverlayShape::Type::Line:
-                    painter.drawLine(toView(s.p1), toView(s.p2));
-                    break;
-                case OverlayShape::Type::Circle: {
-                    const QPointF c = toView(s.p1);
-                    const double r = s.radius > 0 ? s.radius * sx
-                                                  : std::hypot((s.p2.x() - s.p1.x()) * sx,
-                                                               (s.p2.y() - s.p1.y()) * sy);
-                    painter.drawEllipse(c, r, r);
-                    break;
-                }
-                case OverlayShape::Type::Point: {
-                    const QPointF c = toView(s.p1);
-                    painter.drawLine(c.x() - 8, c.y(), c.x() + 8, c.y());
-                    painter.drawLine(c.x(), c.y() - 8, c.x(), c.y() + 8);
-                    if (!s.text.isEmpty()) {
-                        painter.setPen(QPen(s.color, 1));
-                        painter.drawText(QPointF(c.x() + 10, c.y() - 8), s.text);
-                    }
-                    break;
-                }
-                case OverlayShape::Type::Points: {
-                    for (const QPointF &p : s.points) {
-                        const QPointF c = toView(p);
-                        painter.drawLine(c.x() - 4, c.y(), c.x() + 4, c.y());
-                        painter.drawLine(c.x(), c.y() - 4, c.x(), c.y() + 4);
-                    }
-                    break;
-                }
-                case OverlayShape::Type::Text: {
-                    painter.setPen(QPen(s.color, 1));
-                    // 四角锚点（VM「结果显示 → 文本显示」的位置选项）：文字固定贴在显示图像角上；
-                    // -1 = 旧口径（跟随 p1），保持既有标注（缺陷面积/边对宽度…）的位置不变。
-                    if (s.textPosition >= 0 && s.textPosition <= 3) {
-                        const Qt::Alignment align =
-                            ((s.textPosition & 1) ? Qt::AlignRight : Qt::AlignLeft)
-                            | ((s.textPosition >= 2) ? Qt::AlignBottom : Qt::AlignTop);
-                        painter.drawText(imageRect.adjusted(8, 6, -8, -6),
-                                         align | Qt::TextWordWrap, s.text);
-                    } else {
-                        painter.drawText(toView(s.p1), s.text);
-                    }
-                    break;
-                }
-                case OverlayShape::Type::RotatedRect: {
-                    RoiShape rs;
-                    rs.type = RoiType::RotatedRect;
-                    rs.p1 = s.p1;
-                    rs.width = s.width;
-                    rs.height = s.height;
-                    rs.angleDeg = s.angleDeg;
-                    const auto corners = rotatedRectCorners(rs);
-                    if (corners.size() == 4) {
-                        QPolygonF poly;
-                        for (const QPointF &p : corners)
-                            poly.append(toView(p));
-                        painter.drawPolygon(poly);
-                    }
-                    if (!s.text.isEmpty()) {
-                        painter.setPen(QPen(s.color, 1));
-                        painter.drawText(toView(s.p1) + QPointF(8, -8), s.text);
-                    }
-                    break;
-                }
-                }
-            }
-            // 图元样式只作用于叠加层，后续掩膜/ROI 仍用默认字体与全不透明
-            painter.setFont(baseFont);
-            painter.setOpacity(1.0);
+            OverlayRenderer::drawShapes(painter, m_overlay, imageRect, imgSize, baseFont);
         }
 
         // 掩膜覆盖层（排除区半透明品红）

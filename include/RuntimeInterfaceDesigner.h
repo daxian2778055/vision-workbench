@@ -253,6 +253,10 @@ QLabel *m_geometryLabel = nullptr;   /// 布局组只读显示尺寸/位置（�
     QGroupBox *m_statusGroup = nullptr;
     QComboBox *m_statusSource = nullptr;
     QSpinBox *m_statusRadius = nullptr;
+    // 产量看板（WS-11）：统计流程 + 统计区间
+    QGroupBox *m_statsGroup = nullptr;
+    QComboBox *m_statsFlowCombo = nullptr;
+    QComboBox *m_statsPeriodCombo = nullptr;
     QGroupBox *m_logGroup = nullptr;
     QCheckBox *m_logShowTitle = nullptr;
     QSpinBox *m_logMaxLines = nullptr;

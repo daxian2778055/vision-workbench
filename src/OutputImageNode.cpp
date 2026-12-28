@@ -3,6 +3,11 @@
 #include "ProjectPaths.h"
 #include "LargeFileImageStore.h"
 #include "DataObject.h"
+#include "FlowScene.h"
+#include "Connection.h"
+#include "Port.h"
+#include "NodeOverlayCollector.h"
+#include "OverlayRenderer.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -61,6 +66,7 @@ void OutputImageNode::init()
     };
     const QString triggerGroup = QStringLiteral("存图条件");
     const QString storageGroup = QStringLiteral("存储管理");
+    const QString renderGroup = QStringLiteral("渲染图");
     registerParams({
         makeBoolParam(QStringLiteral("saveEnable"), true, QStringLiteral("存图使能")),
         makeFilePathParam(QStringLiteral("saveDir"), QStringLiteral("captures"),
@@ -84,6 +90,10 @@ void OutputImageNode::init()
                               { QStringLiteral("全部保存"), QStringLiteral("OK时保存"),
                                 QStringLiteral("NG时保存"), QStringLiteral("不保存") },
                               QStringLiteral("保存条件")), triggerGroup),
+        grouped(makeIntParam(QStringLiteral("saveInterval"), 1, 1, 10,
+                             QStringLiteral("存图间隔（触发存图时缓存的图像张数）")), triggerGroup),
+        grouped(makeBoolParam(QStringLiteral("saveRendered"), false,
+                              QStringLiteral("保存渲染图（叠加结果图元，与界面一致）")), renderGroup),
         grouped(makeEnumParam(QStringLiteral("storageMode"), StopWhenFull,
                               { QStringLiteral("停止存储"), QStringLiteral("覆盖存储") },
                               QStringLiteral("存储方式")), storageGroup),
@@ -122,6 +132,12 @@ void OutputImageNode::init()
                                    "写盘失败会报警并记到对应轮次。开启后在本轮内写完，写失败本轮判红"));
     setParamTooltip(QStringLiteral("queueWaitMs"),
                     QStringLiteral("后台存图队列满时最多等待多久；仍满则本轮存图判红并写原因"));
+    setParamTooltip(QStringLiteral("saveInterval"),
+                    QStringLiteral("仅在开启「触发保存」时生效：缓存最近 N 帧（1~10），触发条件满足时"
+                                   "把缓存帧一起存盘并清空缓存；1 表示只存当前帧"));
+    setParamTooltip(QStringLiteral("saveRendered"),
+                    QStringLiteral("开启后保存叠加了结果图元（测量线/圆/点/标注、文本显示）的渲染图，"
+                                   "叠加内容与界面图像显示一致；关闭时保存原图。传给下游的仍是原图"));
 }
 
 bool OutputImageNode::evaluateSaveTrigger(bool *shouldSave, QString *verdict, QString *error) const
@@ -213,6 +229,12 @@ QString OutputImageNode::nextFreePath(const QString &key,
 
 QString OutputImageNode::resolveSavePath(QString *error, const QString &verdict) const
 {
+    return resolveSavePathFor(m_inputImage, error, verdict);
+}
+
+QString OutputImageNode::resolveSavePathFor(const ImageFrame &frame, QString *error,
+                                            const QString &verdict) const
+{
     const QString dirRaw = m_params.value(QStringLiteral("saveDir")).toString().trimmed();
     QString dir = ProjectPaths::resolveExecutionPath(dirRaw);
     if (dir.isEmpty()) {
@@ -234,7 +256,7 @@ QString OutputImageNode::resolveSavePath(QString *error, const QString &verdict)
     name.replace(QStringLiteral("%yyyyMMdd%"), now.toString(QStringLiteral("yyyyMMdd")));
     name.replace(QStringLiteral("%HHmmss%"), now.toString(QStringLiteral("HHmmss")));
     // WS-21：帧号从图像帧信息取（相机帧号/本地图源文件序号；未知为 0），存图文件名可回查帧号。
-    name.replace(QStringLiteral("%f"), QString::number(m_inputImage.frameNumber()));
+    name.replace(QStringLiteral("%f"), QString::number(frame.frameNumber()));
     // 清掉路径分隔符与非法字符，避免命名规则越出保存目录
     name.remove(QLatin1Char('/'));
     name.remove(QLatin1Char('\\'));
@@ -276,6 +298,154 @@ QString OutputImageNode::lastSavedImagePath() const
     return path;
 }
 
+NodeBase *OutputImageNode::upstreamSourceNode() const
+{
+    FlowScene *scene = flowSceneRef();
+    if (!scene)
+        return nullptr;
+    const QList<Port *> ports = inputPorts();
+    if (ports.isEmpty() || !ports.first())
+        return nullptr;
+    Port *inPort = ports.first();
+    for (MyProject::Connection *conn : scene->connections()) {
+        if (conn && conn->targetPort() == inPort)
+            return conn->getSourceNode();
+    }
+    return nullptr;
+}
+
+ImageFrame OutputImageNode::frameForSave(const ImageFrame &frame) const
+{
+    if (!m_params.value(QStringLiteral("saveRendered"), false).toBool())
+        return frame;
+    NodeBase *source = upstreamSourceNode();
+    QVector<OverlayShape> shapes;
+    if (source) {
+        // 与界面同一份结果图元收集（ImageDisplayController::collectOverlayFromNode 同实现）；
+        // 执行线程里拿不到界面缓存的 vars 快照，用上游节点自己的公共结果字段补 elapsedMs。
+        const QVariantMap vars = source->commonResultFields(source->lastElapsedMs());
+        shapes = collectNodeOverlay(source, vars);
+    }
+    ImageFrame rendered = OverlayRenderer::renderFrame(frame, shapes);
+    if (!rendered.IsInitialized())
+        return ImageFrame();
+    return rendered;
+}
+
+bool OutputImageNode::saveFrames(const QVector<ImageFrame> &frames, const QString &verdict,
+                                 QString *error, QString *note, QString *lastPath)
+{
+    if (frames.isEmpty()) {
+        *error = QStringLiteral("没有待保存的图像");
+        return false;
+    }
+    // 大文件存图策略：开启后忽略本节点路径，攒批写 .dat（与 WriteFileNode 同口径）
+    if (LargeFileImageStore *store = LargeFileImageStore::instance(); store->enabled()) {
+        QString batch;
+        QString why;
+        for (int i = 0; i < frames.size(); ++i) {
+            cv::Mat src = OpencvUtil::imageToMatView(frames.at(i));
+            if (src.empty()) {
+                *error = QStringLiteral("输入图像为空");
+                return false;
+            }
+            QString entryName = verdict.isEmpty()
+                ? fullName() : fullName() + QLatin1Char('_') + verdict;
+            if (frames.size() > 1)
+                entryName += QStringLiteral("_%1").arg(i + 1);
+            if (!store->append(src, entryName, &batch, &why)) {
+                *error = LargeFileImageStore::failureMessage(why);
+                return false;
+            }
+        }
+        *lastPath = batch.isEmpty() ? QStringLiteral("（待写入批次）") : batch;
+        return true;
+    }
+
+    const QString root = ProjectPaths::resolveExecutionPath(
+        m_params.value(QStringLiteral("saveDir")).toString().trimmed());
+    const int maxSaveDays = m_params.value(QStringLiteral("maxSaveDays"), 0).toInt();
+    // 先查空间再建本轮子目录：覆盖存储清旧图时会收掉空的日期目录
+    const bool rootReady = QDir().mkpath(root);
+    if (rootReady && !ensureFreeSpace(root, error)) {
+        // 过期图必须照清，否则盘满后存图不成功、清理也永远轮不到
+        SavedImageLedger::schedulePurge(root, maxSaveDays);
+        return false;
+    }
+    const bool syncSave = m_params.value(QStringLiteral("syncSave"), false).toBool();
+    const int waitMs = qBound(0, m_params.value(QStringLiteral("queueWaitMs"), 500).toInt(), 60000);
+    QStringList savedPaths;
+    for (const ImageFrame &frame : frames) {
+        QString why;
+        const QString path = resolveSavePathFor(frame, &why, verdict);
+        if (path.isEmpty()) {
+            *error = why;
+            return false;
+        }
+        if (!rootReady || !QDir().mkpath(QFileInfo(path).absolutePath())) {
+            *error = QStringLiteral("无法创建保存目录");
+            return false;
+        }
+        std::vector<int> encodeParams;
+        if (path.endsWith(QStringLiteral(".jpg"), Qt::CaseInsensitive))
+            encodeParams = { cv::IMWRITE_JPEG_QUALITY,
+                             m_params.value(QStringLiteral("jpegQuality"), 95).toInt() };
+        // WS-19：默认异步存图——编码与写盘交给后台队列，检测线程只入队；
+        // 勾选「同步保存」时保持旧行为（本轮确认写完，写失败本轮判红）。
+        if (!syncSave) {
+            ImageSaveQueue::Job job;
+            job.path = path;
+            job.root = root;
+            job.nodeName = fullName();
+            job.maxSaveDays = maxSaveDays;
+            job.encodeParams = encodeParams;
+            job.image = frame;
+            if (auto ctx = ownerContext()) {
+                const FlowRunContext::RoundIdentity identity = ctx->roundIdentity();
+                job.runId = identity.runId;
+                job.roundId = identity.roundId;
+                job.flowName = ctx->flowName();
+            }
+            QString enqueueError;
+            if (!ImageSaveQueue::instance()->enqueue(std::move(job), waitMs, &enqueueError)) {
+                *error = enqueueError;
+                return false;
+            }
+            savedPaths.append(path);
+            continue;
+        }
+        cv::Mat src = OpencvUtil::imageToMatView(frame);
+        if (src.empty()) {
+            *error = QStringLiteral("输入图像为空");
+            return false;
+        }
+        if (!ImageFileIO::write(path, src, &why, encodeParams)) {
+            *error = QStringLiteral("图像写入失败：%1（%2）").arg(path, why);
+            return false;
+        }
+        if (!SavedImageLedger::record(root, path))
+            *note = QStringLiteral("图片已保存，但登记失败，不会被自动清理");
+        savedPaths.append(path);
+    }
+    if (syncSave)
+        SavedImageLedger::schedulePurge(root, maxSaveDays);
+    *lastPath = savedPaths.last();
+    if (!syncSave)
+        *note = savedPaths.size() > 1
+            ? QStringLiteral("已进入存图队列（%1 张）").arg(savedPaths.size())
+            : QStringLiteral("已进入存图队列");
+    else if (savedPaths.size() > 1 && note->isEmpty())
+        *note = QStringLiteral("已保存 %1 张（含缓存帧）").arg(savedPaths.size());
+    return true;
+}
+
+void OutputImageNode::fromJson(const QJsonObject &json)
+{
+    HalconNode::fromJson(json);
+    m_recentFrames.clear();
+    m_cacheRendered = false;
+}
+
 void OutputImageNode::run(bool /*autoSwitch*/)
 {
     m_params[QStringLiteral("moduleStatus")] = false;
@@ -306,124 +476,86 @@ void OutputImageNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        if (!shouldSave) {
-            // 不存图也是正常结果：图像照常传给下游，并说明本轮为什么没有文件
-            m_params[QStringLiteral("saveNote")] = verdict.isEmpty()
-                ? QStringLiteral("按设置不存图")
-                : QStringLiteral("本轮为 %1，不满足保存条件，未存图").arg(verdict);
-            // 存图使能开着、只是本轮被条件过滤时，过期图仍要按天数清理（有每小时节流），
-            // 否则「OK时保存」但一直 NG 时旧图永远不会被删。
-            if (m_params.value(QStringLiteral("saveEnable"), true).toBool()) {
+
+        // WS-17 存图间隔：触发保存开启且间隔 > 1 时，缓存最近 N 帧（VM 4.4：触发存图时缓存的
+        // 图像张数，最多 10 张）；触发条件满足时把缓存帧一起存盘并清空缓存，避免重复保存。
+        const bool saveEnable = m_params.value(QStringLiteral("saveEnable"), true).toBool();
+        const bool triggerSave = m_params.value(QStringLiteral("triggerSave"), false).toBool();
+        const int saveInterval = qBound(1, m_params.value(QStringLiteral("saveInterval"), 1).toInt(), 10);
+        const bool cacheMode = saveEnable && triggerSave && saveInterval > 1;
+        QVector<ImageFrame> framesToSave;
+        if (cacheMode) {
+            const bool saveRendered = m_params.value(QStringLiteral("saveRendered"), false).toBool();
+            if (m_cacheRendered != saveRendered) {
+                m_recentFrames.clear();
+                m_cacheRendered = saveRendered;
+            }
+            const ImageFrame cached = frameForSave(m_inputImage);
+            if (!cached.IsInitialized()) {
+                m_params[QStringLiteral("lastError")] = QStringLiteral("渲染图生成失败");
+                m_outputImage.Clear();
+                return;
+            }
+            m_recentFrames.append(cached);
+            while (m_recentFrames.size() > saveInterval)
+                m_recentFrames.removeFirst();
+            if (!shouldSave) {
+                m_params[QStringLiteral("saveNote")] =
+                    verdict.isEmpty()
+                        ? QStringLiteral("按设置不存图（已缓存 %1 张）").arg(m_recentFrames.size())
+                        : QStringLiteral("本轮为 %1，不满足保存条件，未存图（已缓存 %2 张）")
+                              .arg(verdict).arg(m_recentFrames.size());
+                // 存图使能开着、只是本轮被条件过滤时，过期图仍要按天数清理（有每小时节流），
+                // 否则「OK时保存」但一直 NG 时旧图永远不会被删。
                 const QString root = ProjectPaths::resolveExecutionPath(
                     m_params.value(QStringLiteral("saveDir")).toString().trimmed());
                 if (!root.isEmpty())
                     SavedImageLedger::schedulePurge(
                         root, m_params.value(QStringLiteral("maxSaveDays"), 0).toInt());
+                m_params[QStringLiteral("moduleStatus")] = true;
+                m_outputImage = m_inputImage;
+                return;
             }
-            m_params[QStringLiteral("moduleStatus")] = true;
-            m_outputImage = m_inputImage;
-            return;
-        }
-
-        // 大文件存图策略：开启后忽略本节点路径，攒批写 .dat（与 WriteFileNode 同口径）
-        if (LargeFileImageStore *store = LargeFileImageStore::instance(); store->enabled()) {
-            cv::Mat src = OpencvUtil::imageToMatView(m_inputImage);
-            if (src.empty()) {
-                m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
+            framesToSave = m_recentFrames;
+            m_recentFrames.clear();
+        } else {
+            if (!shouldSave) {
+                // 不存图也是正常结果：图像照常传给下游，并说明本轮为什么没有文件
+                m_params[QStringLiteral("saveNote")] = verdict.isEmpty()
+                    ? QStringLiteral("按设置不存图")
+                    : QStringLiteral("本轮为 %1，不满足保存条件，未存图").arg(verdict);
+                // 存图使能开着、只是本轮被条件过滤时，过期图仍要按天数清理（有每小时节流），
+                // 否则「OK时保存」但一直 NG 时旧图永远不会被删。
+                if (saveEnable) {
+                    const QString root = ProjectPaths::resolveExecutionPath(
+                        m_params.value(QStringLiteral("saveDir")).toString().trimmed());
+                    if (!root.isEmpty())
+                        SavedImageLedger::schedulePurge(
+                            root, m_params.value(QStringLiteral("maxSaveDays"), 0).toInt());
+                }
+                m_params[QStringLiteral("moduleStatus")] = true;
+                m_outputImage = m_inputImage;
+                return;
+            }
+            const ImageFrame frame = frameForSave(m_inputImage);
+            if (!frame.IsInitialized()) {
+                m_params[QStringLiteral("lastError")] = QStringLiteral("渲染图生成失败");
                 m_outputImage.Clear();
                 return;
             }
-            QString batch;
-            const QString entryName = verdict.isEmpty()
-                ? fullName() : fullName() + QLatin1Char('_') + verdict;
-            if (!store->append(src, entryName, &batch, &why)) {
-                m_params[QStringLiteral("lastError")] =
-                    LargeFileImageStore::failureMessage(why);
-                m_outputImage.Clear();
-                return;
-            }
-            m_params[QStringLiteral("lastSavedPath")] =
-                batch.isEmpty() ? QStringLiteral("（待写入批次）") : batch;
-            m_params[QStringLiteral("moduleStatus")] = true;
-            m_outputImage = m_inputImage;
-            return;
+            framesToSave.append(frame);
         }
 
-        const QString path = resolveSavePath(&why, verdict);
-        if (path.isEmpty()) {
+        QString note;
+        QString lastPath;
+        if (!saveFrames(framesToSave, verdict, &why, &note, &lastPath)) {
             m_params[QStringLiteral("lastError")] = why;
             m_outputImage.Clear();
             return;
         }
-        const QString root = ProjectPaths::resolveExecutionPath(
-            m_params.value(QStringLiteral("saveDir")).toString().trimmed());
-        const int maxSaveDays = m_params.value(QStringLiteral("maxSaveDays"), 0).toInt();
-        // 先查空间再建本轮子目录：覆盖存储清旧图时会收掉空的日期目录
-        const bool rootReady = QDir().mkpath(root);
-        if (rootReady && !ensureFreeSpace(root, &why)) {
-            // 过期图必须照清，否则盘满后存图不成功、清理也永远轮不到
-            SavedImageLedger::schedulePurge(root, maxSaveDays);
-            m_params[QStringLiteral("lastError")] = why;
-            m_outputImage.Clear();
-            return;
-        }
-        if (!rootReady || !QDir().mkpath(QFileInfo(path).absolutePath())) {
-            m_params[QStringLiteral("lastError")] = QStringLiteral("无法创建保存目录");
-            m_outputImage.Clear();
-            return;
-        }
-        std::vector<int> encodeParams;
-        if (path.endsWith(QStringLiteral(".jpg"), Qt::CaseInsensitive))
-            encodeParams = { cv::IMWRITE_JPEG_QUALITY,
-                             m_params.value(QStringLiteral("jpegQuality"), 95).toInt() };
-
-        // WS-19：默认异步存图——编码与写盘交给后台队列，检测线程只入队；
-        // 勾选「同步保存」时保持旧行为（本轮确认写完，写失败本轮判红）。
-        const bool syncSave = m_params.value(QStringLiteral("syncSave"), false).toBool();
-        if (!syncSave) {
-            ImageSaveQueue::Job job;
-            job.path = path;
-            job.root = root;
-            job.nodeName = fullName();
-            job.maxSaveDays = maxSaveDays;
-            job.encodeParams = encodeParams;
-            job.image = m_inputImage;
-            if (auto ctx = ownerContext()) {
-                const FlowRunContext::RoundIdentity identity = ctx->roundIdentity();
-                job.runId = identity.runId;
-                job.roundId = identity.roundId;
-                job.flowName = ctx->flowName();
-            }
-            const int waitMs = qBound(0, m_params.value(QStringLiteral("queueWaitMs"), 500).toInt(), 60000);
-            QString enqueueError;
-            if (!ImageSaveQueue::instance()->enqueue(std::move(job), waitMs, &enqueueError)) {
-                m_params[QStringLiteral("lastError")] = enqueueError;
-                m_outputImage.Clear();
-                return;
-            }
-            m_params[QStringLiteral("saveNote")] = QStringLiteral("已进入存图队列");
-            m_params[QStringLiteral("lastSavedPath")] = path;
-            m_params[QStringLiteral("moduleStatus")] = true;
-            m_outputImage = m_inputImage;
-            return;
-        }
-
-        cv::Mat src = OpencvUtil::imageToMatView(m_inputImage);
-        if (src.empty()) {
-            m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
-            m_outputImage.Clear();
-            return;
-        }
-        if (!ImageFileIO::write(path, src, &why, encodeParams)) {
-            m_params[QStringLiteral("lastError")] = QStringLiteral("图像写入失败：%1（%2）").arg(path, why);
-            m_outputImage.Clear();
-            return;
-        }
-        if (!SavedImageLedger::record(root, path))
-            m_params[QStringLiteral("saveNote")] =
-                QStringLiteral("图片已保存，但登记失败，不会被自动清理");
-        SavedImageLedger::schedulePurge(root, maxSaveDays);
-        m_params[QStringLiteral("lastSavedPath")] = path;
+        if (!note.isEmpty())
+            m_params[QStringLiteral("saveNote")] = note;
+        m_params[QStringLiteral("lastSavedPath")] = lastPath;
         m_params[QStringLiteral("moduleStatus")] = true;
         m_outputImage = m_inputImage;
     } catch (const std::exception &e) {

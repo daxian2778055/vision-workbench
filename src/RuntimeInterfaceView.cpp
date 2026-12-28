@@ -4,6 +4,7 @@
 #  endif
 #endif
 #include "RuntimeInterfaceView.h"
+#include "OperatorBoard.h"
 #include "HalconWindow.h"
 #include "GlobalVariableManager.h"
 #include "GlobalTriggerManager.h"
@@ -630,6 +631,7 @@ void RuntimeInterfaceView::clearWidgets()
     m_nodeMultiImageMap.clear();
     m_statusLabels.clear();
     m_statusCtrls.clear();
+    m_statsBoards.clear();
     m_textEntryLabels.clear();
     m_textEntryCtrls.clear();
     m_textEntryRows.clear();
@@ -759,6 +761,19 @@ void RuntimeInterfaceView::rebuildWidgets()
                     m_statusLabels.append(lbl);
                     m_statusCtrls.append(&ctrl);
                 }
+            }
+            // 登记产量看板（WS-11）
+            else if (ctrl.type == RuntimeControlType::StatsBoard) {
+                StatsBoardWidgets board;
+                board.ctrl = &ctrl;
+                board.total = w->findChild<QLabel *>(QStringLiteral("RuntimeStatsTotal"));
+                board.ok = w->findChild<QLabel *>(QStringLiteral("RuntimeStatsOk"));
+                board.ng = w->findChild<QLabel *>(QStringLiteral("RuntimeStatsNg"));
+                board.yield = w->findChild<QLabel *>(QStringLiteral("RuntimeStatsYield"));
+                board.cycle = w->findChild<QLabel *>(QStringLiteral("RuntimeStatsCycle"));
+                board.uph = w->findChild<QLabel *>(QStringLiteral("RuntimeStatsUph"));
+                if (board.total && board.ok && board.ng && board.yield && board.cycle && board.uph)
+                    m_statsBoards.append(board);
             }
             // 登记文本框组合（每行一个标签）
             else if (ctrl.type == RuntimeControlType::TextEntryCombo) {
@@ -1196,6 +1211,33 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
                                 QStringLiteral("#3db97a"), ctrl.bindKey), 1);
         lay->addWidget(makeSide(QStringLiteral("RuntimeNgValue"), QStringLiteral("NG"),
                                 QStringLiteral("#e74c4c"), ctrl.bindKey2), 1);
+        return host;
+    }
+    case RuntimeControlType::StatsBoard: {
+        // WS-11 产量看板：与统计报表同源的轮次/良率 + 执行器节拍/UPH
+        auto *host = new QWidget();
+        auto *grid = new QGridLayout(host);
+        grid->setContentsMargins(4, 4, 4, 4);
+        grid->setSpacing(4);
+        struct Tile { const char *object; const char *caption; const char *color; };
+        const Tile tiles[6] = {
+            {"RuntimeStatsTotal", "总轮数", "#d8d8e0"},
+            {"RuntimeStatsOk", "OK", "#3db97a"},
+            {"RuntimeStatsNg", "NG", "#e74c4c"},
+            {"RuntimeStatsYield", "良率", "#4fc3f7"},
+            {"RuntimeStatsCycle", "节拍", "#f0c36d"},
+            {"RuntimeStatsUph", "UPH", "#b48ef0"},
+        };
+        for (int i = 0; i < 6; ++i) {
+            auto *box = new QLabel(QString::fromUtf8(tiles[i].caption) + QStringLiteral("\n--"), host);
+            box->setObjectName(QString::fromLatin1(tiles[i].object));
+            box->setAlignment(Qt::AlignCenter);
+            box->setStyleSheet(QStringLiteral(
+                "QLabel { background:#20262a; color:%1; font-size:16px; font-weight:bold;"
+                " border:1px solid #3a3a5c; border-radius:4px; }")
+                .arg(QString::fromLatin1(tiles[i].color)));
+            grid->addWidget(box, i / 3, i % 3);
+        }
         return host;
     }
     case RuntimeControlType::ConditionalLight: {
@@ -1833,6 +1875,49 @@ void RuntimeInterfaceView::updateRunStatusLabels()
                  busy ? ctrl.busyFgColor : ctrl.idleFgColor)
             .arg(ctrl.fontSize).arg(ctrl.cornerRadius));
     }
+}
+
+void RuntimeInterfaceView::updateStatsBoard(const QString &flowName, int period,
+                                            const OperatorBoardValues &values)
+{
+    for (const StatsBoardWidgets &board : m_statsBoards) {
+        if (!board.ctrl)
+            continue;
+        if (board.ctrl->statsFlow != flowName || board.ctrl->statsPeriod != period)
+            continue;
+        board.total->setText(QStringLiteral("总轮数\n%1").arg(OperatorBoard::totalRoundsText(values)));
+        board.ok->setText(QStringLiteral("OK\n%1").arg(OperatorBoard::okRoundsText(values)));
+        board.ng->setText(QStringLiteral("NG\n%1").arg(OperatorBoard::ngRoundsText(values)));
+        board.yield->setText(QStringLiteral("良率\n%1").arg(OperatorBoard::yieldText(values)));
+        board.cycle->setText(QStringLiteral("节拍\n%1").arg(OperatorBoard::cycleText(values)));
+        board.uph->setText(QStringLiteral("UPH\n%1").arg(OperatorBoard::uphText(values)));
+    }
+}
+
+void RuntimeInterfaceView::broadcastStatsBoard(const QString &flowName, int period,
+                                               const OperatorBoardValues &values)
+{
+    for (RuntimeInterfaceView *v : liveViews())
+        if (v) v->updateStatsBoard(flowName, period, values);
+}
+
+QStringList RuntimeInterfaceView::statsBoardKeys() const
+{
+    QStringList keys;
+    auto scan = [&keys](const RuntimeInterfacePage &page) {
+        for (const RuntimeControl &c : page.controls) {
+            if (c.type != RuntimeControlType::StatsBoard)
+                continue;
+            const QString key = c.statsFlow + QChar(0x1f) + QString::number(c.statsPeriod);
+            if (!keys.contains(key))
+                keys.append(key);
+        }
+    };
+    for (const RuntimeInterfacePage &page : m_current.pages)
+        scan(page);
+    for (auto it = m_current.subPages.constBegin(); it != m_current.subPages.constEnd(); ++it)
+        scan(it.value());
+    return keys;
 }
 
 void RuntimeInterfaceView::updateValueLabel(QLabel *label, const RuntimeControl &ctrl, const QVariant &value)

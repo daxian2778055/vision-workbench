@@ -39,6 +39,7 @@ QString runtimeControlTypeName(RuntimeControlType type)
     case RuntimeControlType::UiLog:       return QStringLiteral("界面日志");
     case RuntimeControlType::TextEntryCombo: return QStringLiteral("文本框组合");
     case RuntimeControlType::SubInterface: return QStringLiteral("子界面");
+    case RuntimeControlType::StatsBoard:   return QStringLiteral("产量看板");
     }
     return QStringLiteral("未知");
 }
@@ -178,6 +179,7 @@ bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)
     if (name == QStringLiteral("界面日志")) { out = RuntimeControlType::UiLog; return true; }
     if (name == QStringLiteral("文本框组合")) { out = RuntimeControlType::TextEntryCombo; return true; }
     if (name == QStringLiteral("子界面"))   { out = RuntimeControlType::SubInterface; return true; }
+    if (name == QStringLiteral("产量看板")) { out = RuntimeControlType::StatsBoard; return true; }
     return false;
 }
 
@@ -405,6 +407,10 @@ static QJsonObject controlToJson(const RuntimeControl &c)
         o["imagePanels"] = panels;
         o["multiImageLayout"] = c.multiImageLayout;
     }
+    if (c.type == RuntimeControlType::StatsBoard) {
+        o["statsFlow"] = c.statsFlow;
+        o["statsPeriod"] = c.statsPeriod;
+    }
     if (c.type == RuntimeControlType::RunStatus) {
         o["statusSource"] = c.statusSource;
         o["statusFlow"] = c.statusFlow;
@@ -592,6 +598,10 @@ static RuntimeControl controlFromJson(const QJsonObject &o, RuntimeControlType t
             ctrl.imagePanels.append(p);
         }
         ctrl.multiImageLayout = qBound(0, o["multiImageLayout"].toInt(0), 2);
+    }
+    if (ctrl.type == RuntimeControlType::StatsBoard) {
+        ctrl.statsFlow = o["statsFlow"].toString();
+        ctrl.statsPeriod = qBound(0, o["statsPeriod"].toInt(0), 3);
     }
     if (ctrl.type == RuntimeControlType::RunStatus) {
         ctrl.statusSource = o["statusSource"].toString(QStringLiteral("all"))

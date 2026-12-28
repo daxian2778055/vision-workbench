@@ -18,6 +18,8 @@ class QTimer;
 class HalconWindow;
 
 /// 运行模式下的自定义运行界面：按 RuntimeInterface 布局实时渲染控件（多页 Tab）
+struct OperatorBoardValues;
+
 class RuntimeInterfaceView : public QWidget
 {
     Q_OBJECT
@@ -46,6 +48,11 @@ public:
     void updateNodeOutput(const QString &nodeFullName, const QVariant &value);
     /// 更新节点全部输出端口（按端口名取数；IO 状态控件消费"成功/值/错误"）
     void updateNodePortMap(const QString &nodeFullName, const QVariantMap &ports);
+    /// WS-11：广播产量看板数值到所有运行视图（主界面 + 子界面弹窗），按流程/区间匹配控件
+    static void broadcastStatsBoard(const QString &flowName, int period,
+                                    const OperatorBoardValues &values);
+    /// WS-11：当前布局里产量看板需要的 (流程, 区间) 键（"流程\x1f区间"），供主窗口按需取数
+    QStringList statsBoardKeys() const;
 
     /// 控件数量（用于判断是否已配置运行界面）
     int controlCount() const { return m_current.totalControlCount(); }
@@ -167,6 +174,18 @@ private:
     QList<QLabel *> m_statusLabels;
     QList<const RuntimeControl *> m_statusCtrls;
     QTimer *m_statusTimer = nullptr;
+    // 产量看板（WS-11）：每块看板 6 个数值格
+    struct StatsBoardWidgets {
+        const RuntimeControl *ctrl = nullptr;
+        QLabel *total = nullptr;
+        QLabel *ok = nullptr;
+        QLabel *ng = nullptr;
+        QLabel *yield = nullptr;
+        QLabel *cycle = nullptr;
+        QLabel *uph = nullptr;
+    };
+    QList<StatsBoardWidgets> m_statsBoards;
+    void updateStatsBoard(const QString &flowName, int period, const OperatorBoardValues &values);
     // 文本框组合（官方「文本框组合」）：每行一个标签，各自绑定变量/节点并支持颜色条件
     QList<QLabel *> m_textEntryLabels;
     QList<const RuntimeControl *> m_textEntryCtrls;

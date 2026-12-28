@@ -29,6 +29,8 @@ public:
     /// WS-06：本轮实际写入/入队的图片路径；未存图或大文件批次尚未落盘时返回空串。
     QString lastSavedImagePath() const;
 
+    void fromJson(const QJsonObject &json) override;
+
 private:
     /// 按「触发保存」设置决定本轮是否存图。返回 false 表示配置或触发变量无效（error 有原因）。
     bool evaluateSaveTrigger(bool *shouldSave, QString *verdict, QString *error) const;
@@ -37,7 +39,20 @@ private:
     /// 从上次用过的序号继续找空闲名，避免目录里图越多、每次存图探测越久。
     /// nameForSeq 给出某序号对应的完整路径；1~99999 都被占用时返回空串。
     QString nextFreePath(const QString &key, const std::function<QString(int)> &nameForSeq) const;
+    /// 按帧号展开保存路径（resolveSavePath 的内部实现；%f 用该帧帧号）。
+    QString resolveSavePathFor(const ImageFrame &frame, QString *error, const QString &verdict) const;
+    /// 输入端口 0 的上游节点（渲染图叠加图元来源）；无连线/无场景返回空。
+    NodeBase *upstreamSourceNode() const;
+    /// WS-17：按「保存渲染图」生成待存帧——开启时把上游节点结果图元按界面同一套绘制画到原图上，
+    /// 关闭时返回原帧；渲染失败返回空帧（不静默回退原图）。
+    ImageFrame frameForSave(const ImageFrame &frame) const;
+    /// WS-17：保存一批帧（存图间隔>1 时是缓存的最近 N 帧，否则只有当前帧）。
+    /// 大文件存图 / 异步存图队列 / 同步写盘三条路径与单帧时一致；失败 error 写原因。
+    bool saveFrames(const QVector<ImageFrame> &frames, const QString &verdict,
+                    QString *error, QString *note, QString *lastPath);
 
     mutable QString m_seqKey;   ///< 序号所属的「目录+文件名主干」
     mutable int m_seqHint = 1;  ///< 该主干下次开始探测的序号
+    QVector<ImageFrame> m_recentFrames;   ///< WS-17 存图间隔缓存（触发保存开启且间隔>1 时保留最近 N 帧）
+    bool m_cacheRendered = false;         ///< 缓存帧是否为渲染图（切换「保存渲染图」时清缓存）
 };

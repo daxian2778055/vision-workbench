@@ -37,7 +37,8 @@ enum class RuntimeControlType {
     RunStatus,    /// 运行状态：显示全流程/单一流程的运行中与停止运行（官方「运行状态」）
     UiLog,        /// 界面日志：实时显示软件日志（官方「界面日志」）
     TextEntryCombo, /// 文本框组合：多行「字符信息 + 数据绑定 + 数据类型 + 颜色编辑」
-    SubInterface  /// 子界面：点击弹出新的运行界面窗口（官方「子界面」，最多嵌套 3 层）
+    SubInterface, /// 子界面：点击弹出新的运行界面窗口（官方「子界面」，最多嵌套 3 层）
+    StatsBoard    /// 产量看板（WS-11）：轮次/OK/NG/良率与统计报表同源，节拍/UPH 取执行器统计
 };
 
 /// 多图像的一个画面（官方：画面名称 + 图像源）
@@ -196,6 +197,10 @@ struct RuntimeControl {
     bool showChartTitle = true;   ///< 官方「显示标题栏」
     QString chartBgColor = QStringLiteral("#1e1e24");
     QString chartAxisColor = QStringLiteral("#9aa0b0");
+    /// StatsBoard 专用（WS-11）：统计流程（空 = 全部流程）与统计区间
+    /// （0 = 今日，1 = 近 7 天，2 = 近 30 天，3 = 全部，与统计报表对话框一致）。
+    QString statsFlow;
+    int statsPeriod = 0;
     /// 所属区域（官方固定栏）。geometry 的坐标系随区域而定：
     /// Canvas → 相对画布区左上角、随窗口缩放；固定栏 → 相对该栏左上角、1:1 不缩放。
     RuntimeZone zone = RuntimeZone::Canvas;
@@ -233,6 +238,7 @@ struct RuntimeControl {
         case RuntimeControlType::UiLog:       return QStringLiteral("界面日志");
         case RuntimeControlType::TextEntryCombo: return QStringLiteral("文本框组合");
         case RuntimeControlType::SubInterface: return QStringLiteral("子界面");
+        case RuntimeControlType::StatsBoard:   return QStringLiteral("产量看板");
         }
         return QStringLiteral("控件");
     }
