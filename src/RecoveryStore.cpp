@@ -62,6 +62,12 @@ QString RecoveryStore::runtimeDataRoot()
 
 QString RecoveryStore::defaultDirPath()
 {
+    // 测试/排障：VFP_RECOVERY_DIR 指定恢复文件目录（不设时走 <应用目录>/data/recovery）
+    const QString overrideDir = qEnvironmentVariable("VFP_RECOVERY_DIR");
+    if (!overrideDir.isEmpty()) {
+        QDir().mkpath(overrideDir);
+        return overrideDir;
+    }
     const QString dir = runtimeDataRoot() + QStringLiteral("/recovery");
     QDir().mkpath(dir);   // 调用方（saveRecovery / info）假定目录已存在，这里保证
     return dir;

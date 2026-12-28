@@ -531,7 +531,45 @@ FlowExecutor::StartOutcome FlowExecutor::startExecution()
     return outcome;
 }
 
-FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked(QString *errorMessage)
+FlowExecutor::StartOutcome FlowExecutor::startSingleRoundExecution()
+{
+    StartOutcome outcome = StartOutcome::DeferredRejected;
+    QString errorMessage;
+    quint64 errorSession = 0;
+    {
+        QMutexLocker locker(&m_mutex);
+        outcome = startExecutionLocked(&errorMessage, /*singleRound=*/true,
+                                       /*continuousOverride=*/false);
+        errorSession = controlSignalSession();
+    }
+    if (!errorMessage.isEmpty()) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
+        emit executionError(errorMessage, errorSession);
+    }
+    return outcome;
+}
+
+FlowExecutor::StartOutcome FlowExecutor::startContinuousExecution()
+{
+    StartOutcome outcome = StartOutcome::DeferredRejected;
+    QString errorMessage;
+    quint64 errorSession = 0;
+    {
+        QMutexLocker locker(&m_mutex);
+        outcome = startExecutionLocked(&errorMessage, /*singleRound=*/false,
+                                       /*continuousOverride=*/true);
+        errorSession = controlSignalSession();
+    }
+    if (!errorMessage.isEmpty()) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
+        emit executionError(errorMessage, errorSession);
+    }
+    return outcome;
+}
+
+FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked(QString *errorMessage,
+                                                              bool singleRound,
+                                                              bool continuousOverride)
 {
     if (errorMessage)
         errorMessage->clear();
@@ -595,6 +633,8 @@ FlowExecutor::StartOutcome FlowExecutor::startExecutionLocked(QString *errorMess
     // 不使用流程名/路径/时间戳，避免改名、另存、同秒启动或多实例造成身份碰撞。
     m_activeRunId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_runRoundSequence.store(0, std::memory_order_release);
+    m_singleRoundSession.store(singleRound, std::memory_order_release);
+    m_continuousOverrideSession.store(continuousOverride, std::memory_order_release);
     setRunState(ExecutionState::Running);
     resetState();
     
@@ -761,7 +801,8 @@ bool FlowExecutor::requestExternalRound(quint64 triggerId, QString *rejectionRea
         //    现场已按 B 方案"载入即自动连续跑"，若不收口就是全天候幻影计数（统计失真）。
         // 返回 false = "未受理" → GTM 不计数、不发 triggerFired（与"超界丢弃"同一口径，
         // 也与本函数"会不会真的多跑一轮"的语义严格一致）。
-        if (m_runContext->flowMode() != FlowMode::SoftwareTrigger) {
+        if (m_runContext->flowMode() != FlowMode::SoftwareTrigger
+            || m_continuousOverrideSession.load(std::memory_order_acquire)) {
             const FlowMode mode = m_runContext->flowMode();
             locker.unlock();
             VFP_DEBUG << "External round ignored: flow mode is not software-trigger:" << static_cast<int>(mode);
@@ -794,7 +835,8 @@ bool FlowExecutor::requestExternalRound(quint64 triggerId, QString *rejectionRea
     // AH2p：状态判断、启动与入队全部在同一把锁内完成，不再依赖有限次重试处理状态回转。
     QMutexLocker locker(&m_mutex);
     // 模式可能在两次加锁之间被切换：入队/起轮前按当前值复核一次。
-    if (m_runContext->flowMode() != FlowMode::SoftwareTrigger) {
+    if (m_runContext->flowMode() != FlowMode::SoftwareTrigger
+        || m_continuousOverrideSession.load(std::memory_order_acquire)) {
         locker.unlock();
         return rejectExternal(QStringLiteral("流程不是软触发模式，外部触发不受理"));
     }
@@ -1619,7 +1661,12 @@ void FlowExecutor::run()
             QMutexLocker ml(&m_mutex);
             currentMode = m_runContext->flowMode();
         }
-        if (currentMode == FlowMode::Continuous || currentMode == FlowMode::HardwareTrigger) {
+        const bool singleRound = m_singleRoundSession.load(std::memory_order_acquire);
+        const bool continuousOverride =
+            m_continuousOverrideSession.load(std::memory_order_acquire);
+        if (!singleRound
+            && (currentMode == FlowMode::Continuous || currentMode == FlowMode::HardwareTrigger
+                || continuousOverride)) {
             // 检查是否已被手动停止
             {
                 QMutexLocker ml(&m_mutex);
@@ -1664,7 +1711,8 @@ void FlowExecutor::run()
                 // 旧轮结算期间已接受新启动请求：不得写 Idle 或消费新会话的排队触发。
                 continue;
             }
-            if (currentMode == FlowMode::SoftwareTrigger && m_pendingExternalRounds > 0
+            if (!singleRound && currentMode == FlowMode::SoftwareTrigger
+                && m_pendingExternalRounds > 0
                 && m_runContext->state() == ExecutionState::Running) {
                 --m_pendingExternalRounds;
                 // 待补跑轮对应的触发号移入下一轮槽位（无触发号的旧调用保持 0）。

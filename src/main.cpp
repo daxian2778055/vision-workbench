@@ -25,11 +25,14 @@
 #include <QCheckBox>
 #include <QSettings>
 #include "HalconEnvCheck.h"
+#include "StartupSettings.h"
 #include <exception>
 #include <csignal>
 #include <cstring>
 #include <string>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 #include <windows.h>
@@ -373,6 +376,17 @@ int main(int argc, char *argv[])
         }
     }
 
+    // WS-04：开机软件自启动（注册表 Run 项带 --autostart --delay=N）。
+    // 延时在单实例锁之前等待：延时期间用户手动启动可立即进入；延时到点后发现已有实例则走"已在运行"分支退出。
+    QStringList startupArgs;
+    for (int i = 1; i < argc; ++i)
+        startupArgs << QString::fromLocal8Bit(argv[i]);
+    int autostartDelaySec = 0;
+    const bool autostartLaunch = StartupSettings::parseAutostartArgs(startupArgs, &autostartDelaySec);
+    if (autostartLaunch && !selftestMode && autostartDelaySec > 0) {
+        std::this_thread::sleep_for(std::chrono::seconds(autostartDelaySec));
+    }
+
     if (!selftestMode && !instanceLock.tryLock(100)) {
         // 已有一个实例在运行：把它的窗口提到前台，然后自己退出（不再弹需要点确认的框）。
         // ⚠ 该分支必须先于 QApplication（要在最早期挡住多开），因此**不能用 QMessageBox**：在
@@ -410,6 +424,16 @@ int main(int argc, char *argv[])
         SymInitialize(GetCurrentProcess(), nullptr, TRUE);
 
         QApplication a(argc, argv);
+
+        // WS-04：--autostart 只在「开机软件自启动」仍开启时生效（防止残留注册表项在关闭后仍自启）
+        if (autostartLaunch) {
+            const StartupSettings::LoadResult startupCfg = StartupSettings::loadConfig();
+            if (!startupCfg.config.autostartEnabled) {
+                qWarning("VisionFlowPlatform: --autostart ignored: autostart is disabled in settings");
+                return 0;
+            }
+            qWarning("VisionFlowPlatform: autostart launch (delay %d s)", autostartDelaySec);
+        }
 
         // ADR-20261223：非 OCR 启动路径不设置/不加载任何 HALCON 组件；
         // 便携部署的 HALCONROOT 自举由 DeepOCR 插件按需加载时自行处理。

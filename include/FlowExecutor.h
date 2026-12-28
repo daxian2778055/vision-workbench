@@ -134,6 +134,16 @@ public:
     QString lastStartRejectionReason() const;
     /// AH2i/AH2l：外部触发据此决定是否计数/发 triggerFired
     StartOutcome startExecution();
+    /// WS-04：静默执行（只跑一轮）——连续/硬触发模式也按单轮收口，软件触发模式同 startExecution。
+    StartOutcome startSingleRoundExecution();
+    /// WS-04：连续执行——软件触发模式也按连续循环运行（不改流程持久化模式与相机触发模式）。
+    StartOutcome startContinuousExecution();
+    /// WS-04：当前会话是否为单轮/强制连续（诊断与测试用）。
+    bool singleRoundSession() const { return m_singleRoundSession.load(std::memory_order_acquire); }
+    bool continuousOverrideSession() const
+    {
+        return m_continuousOverrideSession.load(std::memory_order_acquire);
+    }
 
     /// 非轮执行（本地同步 executeUpTo/executeFrom、GUI 手工单节点、自动预览）的统一闸门：
     /// 与 worker 轮互斥。返回 false = 当前有轮或其它执行在跑，调用方必须放弃本次执行。
@@ -539,6 +549,8 @@ private:
     QString m_lastPlanDiagnostic;
     bool m_stepMode = false;       /// 单步执行模式（每执行一个节点后暂停）
     std::atomic<int> m_loopIntervalMs { 0 };      /// 连续/硬触发循环节拍间隔（ms），0=无额外限速（E6）
+    std::atomic<bool> m_singleRoundSession { false };       /// WS-04：本次会话只跑一轮（静默执行）
+    std::atomic<bool> m_continuousOverrideSession { false }; /// WS-04：本次会话强制连续循环（连续执行）
     /// 运行期统计（跨轮累计）
     FlowRuntimeStats m_stats;
     mutable QMutex m_statsMutex;      /// 统计读写锁（执行线程写 / 界面线程读）
@@ -557,7 +569,8 @@ private:
     /// AH2p：startExecution 的无锁包裹版本——调用方必须已持 m_mutex，供外部触发在同一把锁内
     /// 完成"状态判断 + 启动/入队"的原子决策。
     /// errorMessage 同 drainDeferredSendBeforeRound：由最外层调用方在锁外发射。
-    StartOutcome startExecutionLocked(QString *errorMessage = nullptr);
+    StartOutcome startExecutionLocked(QString *errorMessage = nullptr, bool singleRound = false,
+                                      bool continuousOverride = false);
 
     bool m_roundAborted = false;      /// 本轮是否被中途停止（仅执行线程访问）：半截流程不得计入整轮 OK
     /// 人为停止请求（界面线程置、执行线程读）：轮末据此判"中止"，而不是看 Stopped 状态

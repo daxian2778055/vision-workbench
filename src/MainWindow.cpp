@@ -98,6 +98,7 @@
 #include <QScopeGuard>
 #include <QActionGroup>   // 系统菜单「脚本安全：执行前确认」开关
 #include "FactoryPasswordGuard.h"
+#include "StartupSettings.h"
 #include "DprIcon.h"
 #include "OperationLogDialog.h"
 #include "ParameterSearchDialog.h"
@@ -1909,6 +1910,9 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
         // 恢复询问延到窗口显示之后（见 showEvent → checkRecoveryOnStartup），
         // 否则构造期的模态框会挡住登录框。
         initCrashRecovery();
+        // WS-04：构造时采集「启动时存在未处理的崩溃恢复文件」——早于恢复询问与启动编排，
+        // 恢复询问/丢弃/恢复都不会改写这个事实（有恢复文件时只加载、不自动运行）。
+        m_startupRecoveryFileAtStartup = m_recovery.info().exists;
         // 新建空方案也要建立内容基线：否则 hasUnsavedChanges 退化成"只看场景节点"，
         // 仅改全局变量/布局时既无自动保存也无未保存提示（T1 复核）。
         // 注意只标基线、不清恢复文件——启动时的恢复询问还要读它。
@@ -1923,14 +1927,30 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
         connect(m_flowTimeoutTimer, &QTimer::timeout, this, &MainWindow::onFlowTimeout);
         
         // Phase 4: 登录 / 界面预览（--preview-ui）
+        // WS-04：启动关闭设置「选择身份」——仅操作员、由管理员在设置里开启；配置了自动加载且
+        // 方案存在时免登录以操作员身份进入（改参数仍需登录：操作员无编辑权，可经右上角切换用户）。
+        const StartupSettings::LoadResult startupLoginCfg = StartupSettings::loadConfig();
+        const QString startupLoginPath = StartupSettings::resolveAutoLoadPath(
+            startupLoginCfg.config, m_recentFiles ? m_recentFiles->files() : QStringList());
+        const bool startupLoginSchemeExists =
+            !startupLoginPath.isEmpty() && QFileInfo::exists(startupLoginPath);
+        const bool operatorAutoLogin = StartupSettings::shouldSkipLoginAsOperator(
+            startupLoginCfg.config, startupLoginCfg.error, startupLoginPath,
+            startupLoginSchemeExists);
         if (m_uiSmoke) {
             // 无人值守 UI 冒烟：只建立内存会话，不读用户表、不弹任何模态框。
             // 正式程序入口不会传 uiSmoke=true，登录与出厂口令策略保持原样。
-            m_loginAccepted = true;
-            SessionManager *session = SessionManager::instance();
-            session->login(QStringLiteral("ui-smoke"), QStringLiteral("Engineer"));
-            session->setWritesBlocked(false);
-            applyPermissionRestrictions();
+            // WS-04：冒烟模式下若启动关闭设置要求「以操作员身份进入」且配置了自动加载，
+            // 走与正式启动相同的免登录操作员分支（供启动编排测试覆盖该分支）。
+            if (operatorAutoLogin) {
+                enterOperatorStartupSession();
+            } else {
+                m_loginAccepted = true;
+                SessionManager *session = SessionManager::instance();
+                session->login(QStringLiteral("ui-smoke"), QStringLiteral("Engineer"));
+                session->setWritesBlocked(false);
+                applyPermissionRestrictions();
+            }
         } else if (m_previewOnly) {
             // 预览模式跳过模态登录，但会话固定为**只读**：Viewer 角色（roleLevel 0）+ 写闸开启
             // ⇒ 方案编辑/保存、用户管理、通信配置、发起运行在权限层全部被拒；
@@ -1954,6 +1974,8 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                 ui->actionStopExecution->setEnabled(false);
             ui->statusBar->showMessage(
                 tr("界面预览模式：只读、未登录；保存 / 打开方案 / 运行均已禁用"), 0);
+        } else if (operatorAutoLogin) {
+            enterOperatorStartupSession();
         } else {
             VFP_DEBUG << "Showing login dialog";
             UserLoginDialog loginDialog(this);
@@ -1973,20 +1995,7 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
             setWindowTitle(tr("视觉方案工作台 - %1 [%2]").arg(user, role));
             updateUserButton();
             applyPermissionRestrictions();
-            // P10：会话/写闸信号此前有 emit 无消费者，权限只靠显式调用维持——任何绕过
-            // 调用点的动态变更都会让菜单滞后。接上后登录/切用户/闸变都会自动重算。
-            if (!m_sessionSignalsConnected) {
-                m_sessionSignalsConnected = true;
-                auto *session = SessionManager::instance();
-                connect(session, &SessionManager::sessionChanged, this,
-                        [this](const QString &user, const QString &role) {
-                    setWindowTitle(tr("视觉方案工作台 - %1 [%2]").arg(user, role));
-                    updateUserButton();
-                    applyPermissionRestrictions();
-                });
-                connect(session, &SessionManager::writesLockChanged, this,
-                        [this]() { applyPermissionRestrictions(); });
-            }
+            connectSessionSignals();
             // 脚本确认处于关闭态时的提示：**登录后**才写状态栏（构造期写会在窗口出现前过期）。
             // 写闸开启时这条会被合并进写闸的常驻提示，这里不再单独写（避免互相顶掉）。
             if (!ScriptSecurityPolicy::instance().requireConfirmation()
@@ -5181,6 +5190,12 @@ void MainWindow::checkRecoveryOnStartup()
         return;
     }
 
+    if (m_uiSmoke) {
+        // 无人值守 UI 冒烟：不弹模态恢复框（测试直接调用启动编排并核对结果）
+        logMessage(tr("检测到未处理的崩溃恢复文件（冒烟模式不弹恢复框）：%1").arg(filePath));
+        return;
+    }
+
     QSettings settings;
     if (!settings.value(QStringLiteral("recovery/promptOnStartup"), true).toBool())
         return;   // 现场可关掉启动询问；此时保留文件，不静默丢弃内容
@@ -5232,6 +5247,7 @@ void MainWindow::checkRecoveryOnStartup()
     QFile::remove(restorePath);
     projectManager()->setLastFilePath(info.originalPath);
     updateSchemeLabel(info.originalPath);   // 标题不能停留在已删除的临时恢复文件名
+    m_startupRecoveryRestored = true;       // WS-04：已恢复内容，启动编排不再自动加载覆盖
 
     logMessage(tr("已从自动保存内容恢复（原方案：%1；自动保存时间：%2）。"
                   "请确认后用「保存」写回方案文件")
@@ -5601,11 +5617,14 @@ void MainWindow::onLoadProject()
 }
 
 bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
-                                 const QString &schemeAnchorPath)
+                                 const QString &schemeAnchorPath, bool autoStartContinuous,
+                                 const QString &passphraseOverride, bool startupAutoLoad)
 {
     // V1 复核：欢迎页/打开示例绕开菜单灰化直达这里的角色闸。
     // 启动期的崩溃恢复（recoveryRestore=true，尚未登录）不受限，否则恢复链会被打断。
-    if (!recoveryRestore && SessionManager::instance()->isLoggedIn()
+    // WS-04：启动自动加载（startupAutoLoad=true）由管理员在启动关闭设置里配置，
+    // 免登录操作员会话也要能载入（操作员仍无编辑权，改参数需登录）。
+    if (!recoveryRestore && !startupAutoLoad && SessionManager::instance()->isLoggedIn()
         && !SessionManager::instance()->canEditScheme()) {
         logMessage(tr("当前角色无权打开或新建方案"));
         return false;
@@ -5614,7 +5633,8 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     // 不写"加载项目"日志、不记入最近文件、不把内容标为已落盘（详见函数末尾）。
     if (!recoveryRestore) {
         // 打开方案会替换当前方案：有未保存改动时先确认（该检查覆盖"最近打开"等所有入口）
-        if (!confirmDiscardUnsavedChanges(tr("打开方案")))
+        // WS-04：启动自动加载不弹确认框（启动时当前是空方案，无人值守不能卡在模态框）
+        if (!startupAutoLoad && !confirmDiscardUnsavedChanges(tr("打开方案")))
             return false;
         logMessage(tr("加载项目: %1").arg(fileName));
     }
@@ -5623,20 +5643,32 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     ProjectManager *pm = projectManager();
 
     // 加密信封：打开前若需口令则弹窗索取；取消则放弃本次打开（保持当前方案）。
-    QString passphrase;
+    // WS-04：启动自动加载使用已存口令（passphraseOverride），不弹输入框；缺口令即失败。
+    QString passphrase = passphraseOverride;
     if (ProjectManager::fileNeedsPassphrase(fileName)) {
-        bool ok = false;
-        passphrase = QInputDialog::getText(this, tr("打开加密方案"),
-            tr("该方案已加密，请输入口令："), QLineEdit::Password, QString(), &ok);
-        if (!ok)
-            return false; // 用户取消
+        if (passphrase.isEmpty()) {
+            if (startupAutoLoad)
+                return false;
+            bool ok = false;
+            passphrase = QInputDialog::getText(this, tr("打开加密方案"),
+                tr("该方案已加密，请输入口令："), QLineEdit::Password, QString(), &ok);
+            if (!ok)
+                return false; // 用户取消
+        }
+    } else {
+        passphrase.clear();
     }
 
     // U-201 载入门禁：方案目录外路径须显式确认（模态，逐条列路径；U-215 含相对逃逸形态）；
     // 未确认即拒载——当前方案保持不变，窗口侧不接管任何半装载内容。
-    pm->setOutsidePathConfirmer([this](const ProjectPaths::PathReview &review) {
-        return confirmOutsideSchemePaths(review);
-    });
+    // WS-04：启动自动加载无人值守，不能弹确认框：一律拒载并停在界面说明原因。
+    if (startupAutoLoad) {
+        pm->setOutsidePathConfirmer([](const ProjectPaths::PathReview &) { return false; });
+    } else {
+        pm->setOutsidePathConfirmer([this](const ProjectPaths::PathReview &review) {
+            return confirmOutsideSchemePaths(review);
+        });
+    }
 
     // P9：loadProject 内部会提前提交 lastFilePath/只读标志。若后续执行器停止超时而
     // 中止打开，这些元数据会被污染成"未成功打开的方案"。先存旧值，超时分支回滚。
@@ -5876,7 +5908,11 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     // 规则：只对**连续**模式自动开始；软触发/硬触发仍由操作员显式点「开始执行」
     // （硬触发是"点开始进入等待"，自动进入等待会让流程在无人确认时等待触发，故不自动）。
     // 延到事件循环下一拍执行：让载入/建标签页/注册执行器先收尾，避免在载入过程中就起线程跑图。
-    QMetaObject::invokeMethod(this, [this]() {
+    // WS-04：启动自动加载由「启动状态」决定是否运行（不执行/静默执行/连续执行），
+    // 不走这里的连续模式自启动；手动打开方案保持原行为。
+    QMetaObject::invokeMethod(this, [this, autoStartContinuous]() {
+        if (!autoStartContinuous)
+            return;
         for (FlowScene *scene : m_flowScenes) {
             if (!scene)
                 continue;
@@ -5911,7 +5947,26 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
         ui->flowTabs->setCurrentIndex(0);
         syncVariablePanelModules(m_flowScenes[0]);
     }
-    checkHalconNodesHint();
+    if (startupAutoLoad) {
+        // WS-04：启动自动加载不弹模态提示框（无人值守）；有 DeepOCR 节点时只写日志
+        bool hasDeepOcr = false;
+        for (FlowScene *scene : m_flowScenes) {
+            if (!scene)
+                continue;
+            for (NodeBase *node : scene->nodes()) {
+                if (qobject_cast<DeepOcrNode *>(node)) {
+                    hasDeepOcr = true;
+                    break;
+                }
+            }
+            if (hasDeepOcr)
+                break;
+        }
+        if (hasDeepOcr)
+            logMessage(tr("提示：自动加载的方案含 DeepOCR 节点，请确认已部署 HALCON 运行时与模型"));
+    } else {
+        checkHalconNodesHint();
+    }
 
     // 打开方案默认回到设计态：工具箱/图像显示/参数/日志四个面板必须可见。
     // 现场反馈：上次停在运行态时打开方案，画布铺满、左侧工具箱和右侧图像都不见了。
@@ -5941,8 +5996,15 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     // 记录"当前内容已落盘"基线（内容此时与刚读入的文件一致）。
     // 崩溃恢复例外：恢复出来的内容还没写回原方案文件，必须保持"未保存"状态，
     // 否则关窗时不会提示保存，用户会以为已经存好了——丢工作的经典路径。
-    if (!recoveryRestore)
-        markProjectSaved();
+    if (!recoveryRestore) {
+        if (startupAutoLoad && m_startupRecoveryFileAtStartup) {
+            // WS-04：启动时存在未处理的崩溃恢复文件——只更新内容基线，不清恢复现场
+            // （只加载、不自动运行；恢复文件留给用户处理，不能被自动加载顺手删掉）。
+            m_recovery.markSaved(pm->buildProjectJson(m_flowScenes));
+        } else {
+            markProjectSaved();
+        }
+    }
     return true;
 }
 
@@ -6624,11 +6686,147 @@ void MainWindow::refreshResourceUsage()
                                       fmt(diskPercent, QStringLiteral("硬盘"))));
 }
 
+void MainWindow::connectSessionSignals()
+{
+    // P10：会话/写闸信号此前有 emit 无消费者，权限只靠显式调用维持——任何绕过
+    // 调用点的动态变更都会让菜单滞后。接上后登录/切用户/闸变都会自动重算。
+    if (m_sessionSignalsConnected)
+        return;
+    m_sessionSignalsConnected = true;
+    auto *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this,
+            [this](const QString &user, const QString &role) {
+        setWindowTitle(tr("视觉方案工作台 - %1 [%2]").arg(user, role));
+        updateUserButton();
+        applyPermissionRestrictions();
+    });
+    connect(session, &SessionManager::writesLockChanged, this,
+            [this]() { applyPermissionRestrictions(); });
+}
+
+void MainWindow::enterOperatorStartupSession()
+{
+    m_loginAccepted = true;
+    SessionManager *session = SessionManager::instance();
+    session->login(tr("操作员"), QStringLiteral("Operator"));
+    setWindowTitle(tr("视觉方案工作台 - %1 [%2]").arg(session->currentUser(), session->currentRole()));
+    updateUserButton();
+    applyPermissionRestrictions();
+    connectSessionSignals();
+    // 出厂默认口令仍在使用时只开写闸，不弹强制改密框：免登录操作员无法改管理员口令，
+    // 由启动编排在界面说明「只加载、不自动运行」的原因。
+    FactoryPasswordGuard::refreshWritesLock();
+    logMessage(tr("启动关闭设置：已按「选择身份」以操作员身份进入（改参数请切换用户登录）"));
+}
+
+void MainWindow::showStartupNotice(const QString &text, bool warning)
+{
+    if (text.isEmpty())
+        return;
+    logMessage(text);
+    if (ui && ui->statusBar)
+        ui->statusBar->showMessage(text, 0);
+    if (m_uiSmoke)
+        return;   // 无人值守冒烟：不弹非阻塞提示框（测试直接读 startupNoticeForDiagnostics）
+    auto *box = new QMessageBox(warning ? QMessageBox::Warning : QMessageBox::Information,
+                                tr("启动关闭设置"), text, QMessageBox::Ok, this);
+    box->setObjectName(QStringLiteral("startupNoticeBox"));
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->open();
+}
+
+bool MainWindow::applyStartupRunState(StartupSettings::StartupState state)
+{
+    if (state == StartupSettings::StartupState::NoRun)
+        return false;
+    bool anyStarted = false;
+    for (FlowScene *scene : m_flowScenes) {
+        if (!scene)
+            continue;
+        FlowExecutor *ex = executorForScene(scene);
+        if (!ex)
+            continue;
+        const ExecutionState st = ex->getState();
+        if (st == ExecutionState::Running || st == ExecutionState::Paused)
+            continue;
+        if (!SessionManager::instance()->canRunFlow()) {
+            logMessage(tr("启动关闭设置：写闸开启或未登录，不自动运行「%1」")
+                           .arg(scene->flowName()));
+            continue;
+        }
+        const FlowExecutor::StartOutcome outcome =
+            (state == StartupSettings::StartupState::SilentOnce)
+                ? ex->startSingleRoundExecution()
+                : ex->startContinuousExecution();
+        if (outcome == FlowExecutor::StartOutcome::DeferredRejected) {
+            logMessage(tr("启动关闭设置：流程「%1」未能自动开始：%2")
+                           .arg(scene->flowName(), ex->lastStartRejectionReason()));
+            continue;
+        }
+        anyStarted = true;
+        logMessage(state == StartupSettings::StartupState::SilentOnce
+                       ? tr("启动关闭设置：流程「%1」静默执行（单次）已开始").arg(scene->flowName())
+                       : tr("启动关闭设置：流程「%1」连续执行已开始").arg(scene->flowName()));
+    }
+    return anyStarted;
+}
+
 void MainWindow::maybeShowWelcomeOnStartup()
 {
-    if (QSettings().value(QStringLiteral("welcome/dontShow"), false).toBool())
-        return;
-    showWelcomePage();
+    // WS-04：启动关闭设置（自动加载方案 / 启动状态 / 默认启动运行界面）。
+    // 全部默认关闭时与旧行为一致：只按「启动时显示欢迎页」决定是否弹欢迎页。
+    const StartupSettings::LoadResult loaded = StartupSettings::loadConfig();
+    StartupSettings::StartupContext ctx;
+    ctx.recoveryFileAtStartup = m_startupRecoveryFileAtStartup;
+    ctx.recoveryRestored = m_startupRecoveryRestored;
+    ctx.factoryPasswordRetired =
+        FactoryPasswordGuard::adminPasswordState() == AdminPasswordState::Retired;
+    ctx.recentFiles = m_recentFiles ? m_recentFiles->files() : QStringList();
+    ctx.loggedIn = SessionManager::instance()->isLoggedIn();
+    ctx.currentRole = SessionManager::instance()->currentRole();
+    const QString resolvedPath =
+        StartupSettings::resolveAutoLoadPath(loaded.config, ctx.recentFiles);
+    ctx.schemeExists = !resolvedPath.isEmpty() && QFileInfo::exists(resolvedPath);
+    ctx.schemeNeedsPassphrase =
+        ctx.schemeExists && ProjectManager::fileNeedsPassphrase(resolvedPath);
+
+    const StartupSettings::Plan plan =
+        StartupSettings::planStartup(loaded.config, loaded.error, ctx);
+
+    m_startupNotice = plan.notice;
+    m_startupAutoLoaded = false;
+    m_startupAutoRan = false;
+    if (!plan.notice.isEmpty())
+        showStartupNotice(plan.notice, plan.noticeIsWarning);
+
+    bool loadOk = true;
+    if (plan.autoLoad) {
+        loadOk = loadProjectFile(plan.loadPath, /*recoveryRestore=*/false, QString(),
+                                 /*autoStartContinuous=*/false, plan.loadPassphrase,
+                                 /*startupAutoLoad=*/true);
+        m_startupAutoLoaded = loadOk;
+        if (!loadOk) {
+            // 方案缺失/口令错误/损坏/目录外路径：停在界面并说明原因（当前方案保持不变）
+            QString reason;
+            if (projectManager()->lastLoadRefusedForOutsidePaths())
+                reason = tr("自动加载失败：方案含方案目录外路径，需人工确认，已停在界面");
+            else if (projectManager()->lastLoadRefusedForIntegrity())
+                reason = tr("自动加载失败：旧明文打包格式（无完整性校验位）本版本不再接收，已停在界面");
+            else if (ProjectManager::fileNeedsPassphrase(plan.loadPath))
+                reason = tr("自动加载失败：方案口令错误或文件损坏，已停在界面（当前方案保持不变）");
+            else
+                reason = tr("自动加载失败：方案不存在、格式损坏或内容为空，已停在界面（当前方案保持不变）");
+            m_startupNotice = reason;
+            showStartupNotice(reason, true);
+        }
+    }
+    if (loadOk && plan.autoRun)
+        m_startupAutoRan = applyStartupRunState(plan.runState);
+    if (loadOk && plan.enterRuntimeUi)
+        switchToRuntimeMode();
+    if (!plan.skipWelcome
+        && !QSettings().value(QStringLiteral("welcome/dontShow"), false).toBool())
+        showWelcomePage();
 }
 
 void MainWindow::showWelcomePage()
@@ -6875,16 +7073,16 @@ void MainWindow::resetDockLayout()
     ensureWorkbenchDocksUsable();
 }
 
-void MainWindow::openSoftwareSettings()
+QDialog *MainWindow::createSoftwareSettingsDialog()
 {
-    QDialog dialog(this);
-    dialog.setObjectName(QStringLiteral("softwareSettingsDialog"));
-    dialog.setWindowTitle(tr("软件设置"));
-    dialog.setMinimumWidth(480);
-    auto *root = new QVBoxLayout(&dialog);
+    auto *dialog = new QDialog(this);
+    dialog->setObjectName(QStringLiteral("softwareSettingsDialog"));
+    dialog->setWindowTitle(tr("软件设置"));
+    dialog->setMinimumWidth(560);
+    auto *root = new QVBoxLayout(dialog);
 
     auto *intro = new QLabel(
-        tr("软件级选项：即时生效并保存在本机配置（不写入当前方案文件）。"), &dialog);
+        tr("软件级选项：即时生效并保存在本机配置（不写入当前方案文件）。"), dialog);
     intro->setWordWrap(true);
     root->addWidget(intro);
 
@@ -6892,16 +7090,16 @@ void MainWindow::openSoftwareSettings()
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
     // 启动
-    auto *welcomeCheck = new QCheckBox(tr("启动时显示欢迎页"), &dialog);
+    auto *welcomeCheck = new QCheckBox(tr("启动时显示欢迎页"), dialog);
     welcomeCheck->setChecked(
         !QSettings().value(QStringLiteral("welcome/dontShow"), false).toBool());
-    connect(welcomeCheck, &QCheckBox::toggled, &dialog, [](bool on) {
+    connect(welcomeCheck, &QCheckBox::toggled, dialog, [](bool on) {
         QSettings().setValue(QStringLiteral("welcome/dontShow"), !on);
     });
     form->addRow(tr("启动"), welcomeCheck);
 
     // 日志
-    auto *logCheck = new QCheckBox(tr("日志栏默认展开显示全量"), &dialog);
+    auto *logCheck = new QCheckBox(tr("日志栏默认展开显示全量"), dialog);
     logCheck->setChecked(m_logExpanded);
     connect(logCheck, &QCheckBox::toggled, this, [this](bool on) {
         setLogExpanded(on);
@@ -6910,7 +7108,7 @@ void MainWindow::openSoftwareSettings()
     form->addRow(tr("日志"), logCheck);
 
     // 自动保存（0 = 关闭；即时生效）
-    auto *autoSaveSpin = new QSpinBox(&dialog);
+    auto *autoSaveSpin = new QSpinBox(dialog);
     autoSaveSpin->setRange(0, 3600);
     autoSaveSpin->setSuffix(tr(" 秒"));
     autoSaveSpin->setSpecialValueText(tr("关闭"));
@@ -6934,23 +7132,23 @@ void MainWindow::openSoftwareSettings()
     form->addRow(tr("自动保存"), autoSaveSpin);
 
     // 崩溃恢复提示
-    auto *promptStartCheck = new QCheckBox(tr("启动时提示可恢复的未保存改动"), &dialog);
+    auto *promptStartCheck = new QCheckBox(tr("启动时提示可恢复的未保存改动"), dialog);
     promptStartCheck->setChecked(
         QSettings().value(QStringLiteral("recovery/promptOnStartup"), true).toBool());
-    connect(promptStartCheck, &QCheckBox::toggled, &dialog, [](bool on) {
+    connect(promptStartCheck, &QCheckBox::toggled, dialog, [](bool on) {
         QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), on);
     });
-    auto *promptCloseCheck = new QCheckBox(tr("关闭时提示未保存改动"), &dialog);
+    auto *promptCloseCheck = new QCheckBox(tr("关闭时提示未保存改动"), dialog);
     promptCloseCheck->setChecked(
         QSettings().value(QStringLiteral("recovery/promptOnClose"), true).toBool());
-    connect(promptCloseCheck, &QCheckBox::toggled, &dialog, [](bool on) {
+    connect(promptCloseCheck, &QCheckBox::toggled, dialog, [](bool on) {
         QSettings().setValue(QStringLiteral("recovery/promptOnClose"), on);
     });
     form->addRow(tr("崩溃恢复"), promptStartCheck);
     form->addRow(promptCloseCheck);
 
     // 资源诊断（超限告警）
-    auto *diagCheck = new QCheckBox(tr("资源诊断模式（CPU/内存/硬盘超限告警）"), &dialog);
+    auto *diagCheck = new QCheckBox(tr("资源诊断模式（CPU/内存/硬盘超限告警）"), dialog);
     diagCheck->setChecked(m_resourceDiagnosticMode);
     connect(diagCheck, &QCheckBox::toggled, this, [this](bool on) {
         m_resourceDiagnosticMode = on;
@@ -6960,16 +7158,270 @@ void MainWindow::openSoftwareSettings()
     form->addRow(tr("诊断"), diagCheck);
 
     root->addLayout(form);
+
+    // ── 启动关闭设置（WS-04，对齐 VM 4.4「软件设置 › 启动关闭设置」，全部默认关闭）──
+    const StartupSettings::LoadResult startupLoaded = StartupSettings::loadConfig();
+    const StartupSettings::Config startupCfg = startupLoaded.config;
+    SessionManager *session = SessionManager::instance();
+    const bool canEditStartup = session->canEditScheme();   // Engineer/Admin 且写闸未开
+    const bool canEditIdentity =
+        canEditStartup && session->hasRoleLevel(QStringLiteral("Admin"));
+
+    auto *startupGroup = new QGroupBox(tr("启动关闭设置"), dialog);
+    startupGroup->setObjectName(QStringLiteral("startupSettingsGroup"));
+    auto *startupForm = new QFormLayout(startupGroup);
+    startupForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    // 开机软件自启动 + 延时启动
+    auto *autostartCheck = new QCheckBox(tr("开机软件自启动"), startupGroup);
+    autostartCheck->setObjectName(QStringLiteral("startupAutostartCheck"));
+    autostartCheck->setChecked(startupCfg.autostartEnabled);
+    autostartCheck->setEnabled(canEditStartup);
+    auto *autostartDelaySpin = new QSpinBox(startupGroup);
+    autostartDelaySpin->setObjectName(QStringLiteral("startupAutostartDelaySpin"));
+    autostartDelaySpin->setRange(0, 600);
+    autostartDelaySpin->setSuffix(tr(" 秒"));
+    autostartDelaySpin->setValue(qBound(0, startupCfg.autostartDelaySec, 600));
+    autostartDelaySpin->setToolTip(tr("开机后延时多少秒再启动软件（0–600 秒）"));
+    autostartDelaySpin->setEnabled(canEditStartup && startupCfg.autostartEnabled);
+    startupForm->addRow(tr("开机自启动"), autostartCheck);
+    startupForm->addRow(tr("延时启动"), autostartDelaySpin);
+
+    // 自动加载指定方案
+    auto *specificCheck = new QCheckBox(tr("自动加载指定方案"), startupGroup);
+    specificCheck->setObjectName(QStringLiteral("startupAutoLoadSpecificCheck"));
+    specificCheck->setChecked(startupCfg.autoLoadSpecific);
+    specificCheck->setEnabled(canEditStartup);
+    startupForm->addRow(tr("自动加载"), specificCheck);
+
+    auto *specificPathEdit = new QLineEdit(startupCfg.specificPath, startupGroup);
+    specificPathEdit->setObjectName(QStringLiteral("startupSpecificPathEdit"));
+    specificPathEdit->setPlaceholderText(tr("选择或输入 .vfp 方案文件路径"));
+    specificPathEdit->setEnabled(canEditStartup);
+    auto *specificBrowseBtn = new QPushButton(tr("选择…"), startupGroup);
+    specificBrowseBtn->setObjectName(QStringLiteral("startupSpecificBrowseButton"));
+    specificBrowseBtn->setEnabled(canEditStartup);
+    auto *pathRow = new QWidget(startupGroup);
+    auto *pathRowLay = new QHBoxLayout(pathRow);
+    pathRowLay->setContentsMargins(0, 0, 0, 0);
+    pathRowLay->addWidget(specificPathEdit, 1);
+    pathRowLay->addWidget(specificBrowseBtn);
+    startupForm->addRow(tr("载入路径"), pathRow);
+
+    auto *specificPasswordEdit = new QLineEdit(startupGroup);
+    specificPasswordEdit->setObjectName(QStringLiteral("startupSchemePasswordEdit"));
+    specificPasswordEdit->setEchoMode(QLineEdit::Password);
+    specificPasswordEdit->setPlaceholderText(tr("方案未加密可留空；加密保存，不写日志"));
+    specificPasswordEdit->setEnabled(canEditStartup);
+    QString storedPlain;
+    const bool passwordDecryptFailed =
+        !startupCfg.schemePasswordProtected.isEmpty()
+        && (!StartupSettings::unprotectPassword(startupCfg.schemePasswordProtected, &storedPlain)
+            || storedPlain.isEmpty());
+    if (!passwordDecryptFailed)
+        specificPasswordEdit->setText(storedPlain);
+    startupForm->addRow(tr("方案密码"), specificPasswordEdit);
+
+    // 自动加载最近打开方案（与指定方案互斥）
+    auto *recentCheck = new QCheckBox(tr("自动加载最近打开方案"), startupGroup);
+    recentCheck->setObjectName(QStringLiteral("startupAutoLoadRecentCheck"));
+    recentCheck->setChecked(startupCfg.autoLoadRecent);
+    recentCheck->setEnabled(canEditStartup);
+    startupForm->addRow(tr("最近打开"), recentCheck);
+
+    // 启动状态（不执行 / 静默执行（跑一次）/ 连续执行）
+    auto *stateCombo = new QComboBox(startupGroup);
+    stateCombo->setObjectName(QStringLiteral("startupStateCombo"));
+    stateCombo->addItem(tr("不执行"), static_cast<int>(StartupSettings::StartupState::NoRun));
+    stateCombo->addItem(tr("静默执行（跑一次）"),
+                        static_cast<int>(StartupSettings::StartupState::SilentOnce));
+    stateCombo->addItem(tr("连续执行"),
+                        static_cast<int>(StartupSettings::StartupState::Continuous));
+    {
+        const int idx = stateCombo->findData(static_cast<int>(startupCfg.startupState));
+        stateCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    stateCombo->setEnabled(canEditStartup);
+    startupForm->addRow(tr("启动状态"), stateCombo);
+
+    // 默认启动运行界面
+    auto *defaultRuntimeCheck = new QCheckBox(tr("默认启动运行界面"), startupGroup);
+    defaultRuntimeCheck->setObjectName(QStringLiteral("startupDefaultRuntimeUiCheck"));
+    defaultRuntimeCheck->setChecked(startupCfg.defaultRuntimeUi);
+    defaultRuntimeCheck->setEnabled(canEditStartup);
+    startupForm->addRow(tr("运行界面"), defaultRuntimeCheck);
+
+    // 选择身份：仅操作员，由管理员在设置里开启
+    auto *operatorIdentityCheck =
+        new QCheckBox(tr("自动加载后以操作员身份进入（免登录）"), startupGroup);
+    operatorIdentityCheck->setObjectName(QStringLiteral("startupOperatorIdentityCheck"));
+    operatorIdentityCheck->setChecked(startupCfg.operatorIdentity);
+    operatorIdentityCheck->setEnabled(canEditIdentity);
+    operatorIdentityCheck->setToolTip(
+        tr("仅管理员可开启；操作员只能操作运行界面，改参数仍需登录（右上角切换用户）"));
+    startupForm->addRow(tr("选择身份"), operatorIdentityCheck);
+
+    auto *startupHint = new QLabel(startupGroup);
+    startupHint->setObjectName(QStringLiteral("startupHintLabel"));
+    startupHint->setWordWrap(true);
+    startupHint->setStyleSheet(QStringLiteral("color:#b0b0b0;"));
+    if (!canEditStartup) {
+        startupHint->setText(tr("启动关闭设置需工程师及以上登录且已修改出厂默认口令后修改。"));
+    } else if (!canEditIdentity) {
+        startupHint->setText(tr("「选择身份」仅管理员可开启；其余启动关闭设置已可修改。"));
+    } else if (!startupLoaded.error.isEmpty()) {
+        startupHint->setText(tr("当前启动关闭设置无效：%1").arg(startupLoaded.error));
+    } else {
+        startupHint->setText(tr("全部默认关闭；有未处理的崩溃恢复文件或出厂默认口令仍在使用时只加载、不自动运行。"));
+    }
+    startupForm->addRow(startupHint);
+
+    root->addWidget(startupGroup);
+
+    // 启动关闭设置即时生效：每次改动都把当前界面值写回本机配置（校验失败弹原因、不落盘）
+    const auto syncing = std::make_shared<bool>(false);
+    const auto lastDelay = std::make_shared<int>(autostartDelaySpin->value());
+    const auto saveStartupUi = [=]() {
+        if (*syncing)
+            return;
+        StartupSettings::Config cfg = StartupSettings::loadConfig().config;
+        cfg.autostartEnabled = autostartCheck->isChecked();
+        cfg.autostartDelaySec = autostartDelaySpin->value();
+        cfg.autoLoadSpecific = specificCheck->isChecked();
+        cfg.specificPath = specificPathEdit->text().trimmed();
+        cfg.autoLoadRecent = recentCheck->isChecked();
+        cfg.startupState = static_cast<StartupSettings::StartupState>(
+            stateCombo->currentData().toInt());
+        cfg.defaultRuntimeUi = defaultRuntimeCheck->isChecked();
+        if (canEditIdentity)
+            cfg.operatorIdentity = operatorIdentityCheck->isChecked();
+        const QString plain = specificPasswordEdit->text();
+        if (plain.isEmpty()) {
+            // 已存口令但当前 Windows 用户解不开：保留原值，不因改别的选项把口令清掉
+            if (!passwordDecryptFailed)
+                cfg.schemePasswordProtected.clear();
+        } else {
+            QString protectedText;
+            if (!StartupSettings::protectPassword(plain, &protectedText)) {
+                QMessageBox::warning(dialog, tr("软件设置"),
+                                     tr("方案密码保护失败，未保存本次修改。"));
+                return;
+            }
+            cfg.schemePasswordProtected = protectedText;
+        }
+        QString error;
+        if (!StartupSettings::saveConfig(cfg, canEditIdentity, &error))
+            QMessageBox::warning(dialog, tr("软件设置"), error);
+    };
+    const auto applyAutostart = [=](bool showError) {
+        const bool enabled = autostartCheck->isChecked();
+        const int delay = autostartDelaySpin->value();
+        QString error;
+        if (!StartupSettings::applyAutostartRegistry(
+                enabled, QCoreApplication::applicationFilePath(), delay, &error)) {
+            if (showError)
+                QMessageBox::warning(dialog, tr("软件设置"),
+                                     tr("开机自启动设置失败：%1").arg(error));
+            logMessage(tr("开机自启动设置失败：%1").arg(error));
+            return false;
+        }
+        logMessage(enabled ? tr("开机自启动已开启（延时 %1 秒）").arg(delay)
+                           : tr("开机自启动已关闭"));
+        return true;
+    };
+
+    connect(autostartCheck, &QCheckBox::toggled, dialog, [=](bool on) {
+        if (*syncing)
+            return;
+        autostartDelaySpin->setEnabled(canEditStartup && on);
+        saveStartupUi();
+        if (!applyAutostart(true)) {
+            // 注册表写入失败：回滚勾选与配置，避免界面显示已开启而实际未登记
+            *syncing = true;
+            autostartCheck->setChecked(!on);
+            autostartDelaySpin->setEnabled(canEditStartup && !on);
+            *syncing = false;
+            StartupSettings::Config cfg = StartupSettings::loadConfig().config;
+            cfg.autostartEnabled = !on;
+            QString err;
+            StartupSettings::saveConfig(cfg, false, &err);
+        }
+    });
+    connect(autostartDelaySpin, &QSpinBox::editingFinished, dialog, [=]() {
+        if (*syncing)
+            return;
+        const int value = autostartDelaySpin->value();
+        if (value == *lastDelay)
+            return;
+        saveStartupUi();
+        if (applyAutostart(true)) {
+            *lastDelay = value;
+        } else {
+            *syncing = true;
+            autostartDelaySpin->setValue(*lastDelay);
+            *syncing = false;
+            StartupSettings::Config cfg = StartupSettings::loadConfig().config;
+            cfg.autostartDelaySec = *lastDelay;
+            QString err;
+            StartupSettings::saveConfig(cfg, false, &err);
+        }
+    });
+    connect(specificCheck, &QCheckBox::toggled, dialog, [=](bool on) {
+        if (*syncing)
+            return;
+        if (on && recentCheck->isChecked()) {
+            *syncing = true;
+            recentCheck->setChecked(false);
+            *syncing = false;
+        }
+        saveStartupUi();
+    });
+    connect(recentCheck, &QCheckBox::toggled, dialog, [=](bool on) {
+        if (*syncing)
+            return;
+        if (on && specificCheck->isChecked()) {
+            *syncing = true;
+            specificCheck->setChecked(false);
+            *syncing = false;
+        }
+        saveStartupUi();
+    });
+    connect(specificPathEdit, &QLineEdit::editingFinished, dialog, [=]() { saveStartupUi(); });
+    connect(specificBrowseBtn, &QPushButton::clicked, dialog, [=]() {
+        const QString current = specificPathEdit->text().trimmed();
+        const QString startDir = current.isEmpty() ? QDir::homePath()
+                                                   : QFileInfo(current).absolutePath();
+        const QString path = QFileDialog::getOpenFileName(
+            dialog, tr("选择自动加载方案"), startDir, tr("方案文件 (*.vfp);;所有文件 (*)"));
+        if (path.isEmpty())
+            return;
+        specificPathEdit->setText(QDir::toNativeSeparators(path));
+        saveStartupUi();
+    });
+    connect(specificPasswordEdit, &QLineEdit::editingFinished, dialog,
+            [=]() { saveStartupUi(); });
+    connect(stateCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), dialog,
+            [=](int) { saveStartupUi(); });
+    connect(defaultRuntimeCheck, &QCheckBox::toggled, dialog, [=](bool) { saveStartupUi(); });
+    connect(operatorIdentityCheck, &QCheckBox::toggled, dialog, [=](bool) { saveStartupUi(); });
+
     root->addStretch();
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
     buttons->button(QDialogButtonBox::Close)->setText(tr("关闭"));
     QPushButton *resetBtn =
         buttons->addButton(tr("恢复默认停靠布局"), QDialogButtonBox::ResetRole);
     connect(resetBtn, &QPushButton::clicked, this, [this]() { resetDockLayout(); });
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     root->addWidget(buttons);
-    dialog.exec();
+    return dialog;
+}
+
+void MainWindow::openSoftwareSettings()
+{
+    QDialog *dialog = createSoftwareSettingsDialog();
+    dialog->exec();
+    delete dialog;
 }
 
 void MainWindow::openSchemeSettings()

@@ -265,6 +265,7 @@ src/ModelCache.cpp
     src/FlowCachePurgeLedger.cpp
     src/ExecutionControlPolicy.cpp
     src/OpenCvThreadPolicy.cpp
+    src/StartupSettings.cpp
     src/HalconWindow.cpp
     src/DisplayImageConverter.cpp
     src/DisplayFrameMailbox.cpp
@@ -391,6 +392,7 @@ set(HEADERS
     include/UiEventProfiler.h
     include/FlowCanvasStyle.h
     include/OpenCvThreadPolicy.h
+    include/StartupSettings.h
     include/StatisticsReport.h
     include/StatisticsReportDialog.h
     include/AppDatabase.h
@@ -726,6 +728,8 @@ endif()
 # Windows CNG（迁移态，与 SchemeCrypto 头注同源）：AES 单块原语与 PBKDF2 派生走 BCrypt
 if(WIN32)
     target_link_libraries(vfp_core PUBLIC bcrypt)
+    # WS-04：启动关闭设置的方案密码用 DPAPI（CryptProtectData/CryptUnprotectData）保护
+    target_link_libraries(vfp_core PUBLIC crypt32)
 endif()
 
 # Windows 平台：彻底解决 UTF-8 警告与 PDB 并发写冲突
@@ -1063,6 +1067,16 @@ if(MSVC)
     target_link_libraries(opencv_thread_policy_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
     vfp_add_qtest(NAME OpenCvThreadPolicyTest TARGET opencv_thread_policy_test)
     vfp_configure_gui_test(OpenCvThreadPolicyTest)
+endif()
+
+# WS-04：启动关闭设置（配置/校验/密码保护/自启动命令与注册表/启动编排 + 真实 MainWindow 启动路径）
+if(MSVC)
+    add_executable(startup_settings_test tests/startup_settings_test.cpp)
+    target_link_libraries(startup_settings_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" VFP_STARTUP_SRC_DIR)
+    target_compile_definitions(startup_settings_test PRIVATE SRC_DIR="${VFP_STARTUP_SRC_DIR}")
+    vfp_add_qtest(NAME StartupSettingsTest TARGET startup_settings_test)
+    vfp_configure_gui_test(StartupSettingsTest)
 endif()
 
 # 模块编辑窗「自动重算」挂钩：参数控件变更 → 去抖 → 请求重算下游

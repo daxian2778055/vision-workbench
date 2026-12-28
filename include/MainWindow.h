@@ -37,6 +37,7 @@ class DisplayFrameMailbox;
 #include "NodeBase.h"
 #include "RoundResult.h"
 #include "RecoveryStore.h"   // 自动保存/崩溃恢复（值成员，需要完整类型）
+#include "StartupSettings.h" // WS-04：启动关闭设置（配置/编排决策，值类型）
 #include "YieldMonitor.h"    // 良率目标监控（QHash 值类型，需要完整类型）
 #include "I18n.h"            // 国际化（G-P1-5）
 #include "AuxDialogMenuRouter.h"   // 菜单对话框路由面（值成员，需要完整类型）
@@ -102,13 +103,20 @@ public:
     /// 帮助菜单：检测 HALCON 图像层（读图/显示）
     void runHalconEnvCheck();
     /// P2-1：启动时按设置决定是否弹欢迎页（main 在窗口 show 之后调用，避免测试/无界面场景被打断）
+    /// WS-04：同时执行启动关闭设置（自动加载方案 / 启动状态 / 默认启动运行界面）。
     void maybeShowWelcomeOnStartup();
+    /// WS-04：最近一次启动编排的界面说明（空 = 无说明；测试/排障用）
+    QString startupNoticeForDiagnostics() const { return m_startupNotice; }
+    bool startupAutoLoadedForDiagnostics() const { return m_startupAutoLoaded; }
+    bool startupAutoRanForDiagnostics() const { return m_startupAutoRan; }
+    bool runtimeViewVisibleForDiagnostics() const { return m_runtimeViewVisible; }
 
 private:
     /// 自动化 UI 冒烟专用：跳过登录/改密模态框并建立 Engineer 内存会话。
     /// 正式入口只走两参构造，uiSmoke 恒 false。
     MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke);
     friend class MainWindowPlanUiTest;
+    friend class StartupSettingsTest;
     // 下列访问器仅供 MainWindowPlanUiTest 断言真实菜单/执行器/轮末结果，不转移所有权。
     QVector<FlowExecutor *> registeredExecutorsForDiagnostics() const;
     int flowSceneCountForDiagnostics() const;
@@ -385,8 +393,14 @@ private:
     /// 恢复出来的内容还没写回原方案文件，关闭时仍须提示保存。
     /// 返回本次接管是否真正成功——崩溃恢复链据此决定是否删临时件/改锚/报成功。
     /// schemeAnchorPath 非空时用作路径门禁锚点（崩溃恢复传原方案路径而非临时导出路径）。
+    /// WS-04：autoStartContinuous=false 时载入后不按连续模式自启动（启动关闭设置自行决定）；
+    /// passphraseOverride 非空时直接用作加密方案口令（自动加载已存口令，不弹输入框）；
+    /// startupAutoLoad=true 表示启动自动加载（绕过角色闸、不弹确认/提示框、保留未处理恢复文件）。
     bool loadProjectFile(const QString &fileName, bool recoveryRestore = false,
-                         const QString &schemeAnchorPath = QString());
+                         const QString &schemeAnchorPath = QString(),
+                         bool autoStartContinuous = true,
+                         const QString &passphraseOverride = QString(),
+                         bool startupAutoLoad = false);
     /// U-201 载入门禁：本次载入含方案目录外绝对路径时弹模态确认（逐条列路径）；
     /// 返回 true = 操作员放行；false = 拒载（当前方案保持不变）。
     bool confirmOutsideSchemePaths(const ProjectPaths::PathReview &review);
@@ -452,6 +466,16 @@ private:
     void openComprehensiveConfig();
     /// P2：设置菜单「软件设置」——软件级选项（欢迎页/日志/自动保存/崩溃提示/诊断），即时生效
     void openSoftwareSettings();
+    /// WS-04：构建「软件设置」对话框（含启动关闭设置）；openSoftwareSettings 与测试共用
+    QDialog *createSoftwareSettingsDialog();
+    /// WS-04：启动关闭设置「选择身份」——免登录以操作员身份进入（仅管理员开启且配置了自动加载）
+    void enterOperatorStartupSession();
+    /// 登录/切换用户后统一接上会话与写闸信号（标题/按钮/权限自动刷新）
+    void connectSessionSignals();
+    /// WS-04：在界面说明启动编排结果（日志 + 状态栏 + 非阻塞提示框）
+    void showStartupNotice(const QString &text, bool warning);
+    /// WS-04：按启动状态自动开始运行（静默执行=单轮；连续执行=连续循环）
+    bool applyStartupRunState(StartupSettings::StartupState state);
     /// P2：设置菜单「方案设置」——当前方案信息、流程模式清单与保存/导出/打包入口
     void openSchemeSettings();
     /// 工具菜单「标定配置引导」——静态/动态/映射三类选择与官方步骤引导
@@ -526,6 +550,14 @@ protected:
     RecentFilesMenu *m_recentFiles = nullptr;
     /// 自动保存/崩溃恢复的落盘逻辑（无 GUI 依赖，其本身由 recovery_store_test 覆盖）
     RecoveryStore m_recovery;
+    /// WS-04：启动时存在未处理的崩溃恢复文件（构造时采集，早于恢复询问）
+    bool m_startupRecoveryFileAtStartup = false;
+    /// WS-04：本次启动已从恢复文件恢复（不再自动加载覆盖恢复内容）
+    bool m_startupRecoveryRestored = false;
+    /// WS-04：最近一次启动编排的界面说明 / 是否自动加载 / 是否自动开始运行
+    QString m_startupNotice;
+    bool m_startupAutoLoaded = false;
+    bool m_startupAutoRan = false;
     /// 自动保存定时器（间隔/开关见 QSettings recovery/autoSaveIntervalSec）
     QTimer *m_autoSaveTimer = nullptr;
     /// 报表定时导出定时器（每分钟检查一次；是否导出见 reporting/autoExport*）
