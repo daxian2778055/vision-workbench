@@ -1144,10 +1144,10 @@ bool MvsImageSourceNode::grabImage()
         unsigned int pixelType = 0;
         cv::Mat frameMat;
         QString pixelWhy;
-        // WS-21：帧信息（帧号/时间戳/触发号）随图像走；0 = 未知，不伪造。
+        // WS-21：帧信息（帧号/时间戳）随图像走；0 = 未知，不伪造。
+        // 触发号不在这里取：统一由执行器轮次身份（外部触发号）写进帧信息（WS-22）。
         quint64 frameNumber = 0;
         qint64 frameTimestampMs = 0;
-        quint64 frameTriggerId = 0;
 
         if (callbackMode) {
             // 回调线程已把帧复制进 m_ingressQueue；轮内按触发模式取帧。
@@ -1268,7 +1268,6 @@ bool MvsImageSourceNode::grabImage()
             pixelType = static_cast<unsigned int>(ingressFrame.pixelType);
             frameNumber = ingressFrame.sequence;
             frameTimestampMs = ingressFrame.timestampMs;
-            frameTriggerId = ingressFrame.triggerId;
             VFP_DEBUG << "回调取图成功: " << width << "x" << height
                       << " pixelType=0x" << QString::number(static_cast<int>(pixelType), 16);
             if (productionSink) {
@@ -1293,7 +1292,6 @@ bool MvsImageSourceNode::grabImage()
                 }
                 frameNumber = taken.sequence;
                 frameTimestampMs = taken.timestampMs;
-                frameTriggerId = taken.triggerId;
                 if (!wrapProductionFrame(taken, &frameMat, &pixelWhy)) {
                     VFP_DEBUG << "取图失败:" << pixelWhy;
                     QMutexLocker locker(&m_mutex);
@@ -1473,7 +1471,6 @@ bool MvsImageSourceNode::grabImage()
                 }
                 frameNumber = taken.sequence;
                 frameTimestampMs = taken.timestampMs;
-                frameTriggerId = taken.triggerId;
                 if (!wrapProductionFrame(taken, &frameMat, &pixelWhy)) {
                     VFP_DEBUG << "取图失败:" << pixelWhy;
                     QMutexLocker locker(&m_mutex);
@@ -1495,11 +1492,14 @@ bool MvsImageSourceNode::grabImage()
         ImageFrame image(frameMat);
         {
             // WS-21：帧信息跟着图像走（帧号/相机时间戳/相机号/触发号/有效位深），发布前写好。
+            // WS-22：触发号取执行器轮次身份里的外部触发号（GTM 单调序号）；无外部触发为 0，
+            // 不拿采集端口的轮级关联令牌冒充触发号。
+            const auto identity = ctx ? ctx->roundIdentity() : FlowRunContext::RoundIdentity{};
             FrameInfo info;
             info.frameNumber = frameNumber;
             info.timestampMs = frameTimestampMs;
             info.cameraId = productionCameraId();
-            info.triggerId = frameTriggerId;
+            info.triggerId = identity.triggerId;
             info.validBits = validBitsForPixelType(pixelType);
             image.setFrameInfo(info);
         }
@@ -1558,10 +1558,14 @@ bool MvsImageSourceNode::loadImageFromFile()
         m_outputImage = loaded.image;
         {
             // WS-21：本地图源帧信息——帧号=文件序号（1 起），时间戳=文件修改时间，相机号=file。
+            // WS-22：触发号取执行器轮次身份里的外部触发号（外部触发轮才有，无则 0）。
+            const auto ctx = ownerContext() ? ownerContext() : FlowExecutor::currentContext();
+            const auto identity = ctx ? ctx->roundIdentity() : FlowRunContext::RoundIdentity{};
             FrameInfo info;
             info.frameNumber = quint64(m_currentImageIndex + 1);
             info.timestampMs = QFileInfo(filePath).lastModified().toMSecsSinceEpoch();
             info.cameraId = QStringLiteral("file");
+            info.triggerId = identity.triggerId;
             info.validBits = loaded.image.depth() == CV_16U ? 16 : 8;
             m_outputImage.setFrameInfo(info);
         }

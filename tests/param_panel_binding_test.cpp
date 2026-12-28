@@ -2705,7 +2705,8 @@ void ParamPanelBindingTest::testUnnamedFindChildSitesAreSingleCandidate()
     // → 596（2026-12-27）：OutputImageNode 对齐 VM 4.4：saveEnable/jpegQuality/dateDir/triggerSave/
     //   triggerVar/saveCondition/storageMode/minFreeGB/maxSaveDays（净 +9）
     // → 598（2026-12-27）：WS-19 后台存图：syncSave/queueWaitMs（净 +2）
-    QVERIFY2(fieldSlots == 598,
+    // → 599（2026-12-28）：WS-22 WriteFileNode 命名规则 namePattern（净 +1）
+    QVERIFY2(fieldSlots == 599,
              qPrintable(QStringLiteral("字段槽位分母从 598 变成 %1 ⇒ 本闸口径已漂移，"
                                        "先核对面板改动再把基准一起改").arg(fieldSlots)));
     QVERIFY2(badSlots.isEmpty(),

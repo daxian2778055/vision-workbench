@@ -14,6 +14,7 @@
 #include "RuntimeInterface.h"
 #include "RuntimeInterfaceView.h"
 #include "HalconWindow.h"
+#include "DisplayImageConverter.h"
 #include "UiLogBus.h"
 #include "ExportWriteCheck.h"
 #include "FocusGuard.h"
@@ -31,6 +32,8 @@
 #include "HelpDialog.h"
 #include "HelpViewer.h"
 #include <QPointer>
+#include <QPainter>
+#include <QElapsedTimer>
 
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -193,6 +196,8 @@ void layoutSchemaContractRejectsFutureVersionsAndBadSubPageGraphs();
     void helpManualOpensAtStartWithoutHorizontalScroll();
     void innerTabDialogChineseButtonsAssignsControlsAndKeepsLabelsVisible();
     void designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap();
+    void halconWindowConvertsLargeImageInBackground();
+    void halconWindowZoomUsesOriginalPixels();
 };
 
 void UiGuardsTest::annotationLabelAcceptsSafeNames()
@@ -1374,7 +1379,10 @@ void UiGuardsTest::p10CrossCutGuards()
     QVERIFY2(oi.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 OutputImageNode.cpp");
     const QString oiSrc = QString::fromUtf8(oi.readAll());
     oi.close();
-    QVERIFY2(oiSrc.count(QStringLiteral("序号已用尽")) >= 2,
+    // WS-22：%n 用尽文案抽到 ImageFileIO::nameSequenceExhaustedReason() 与「写入文件」共用，
+    // 两条路径（%n 与自动加序）仍须各自判红返回。
+    QVERIFY2(oiSrc.count(QStringLiteral("序号已用尽"))
+                 + oiSrc.count(QStringLiteral("ImageFileIO::nameSequenceExhaustedReason()")) >= 2,
              "%n 与自动加序两条路径都必须在序号用尽时判红返回，不覆盖已有文件");
 }
 
@@ -2186,10 +2194,15 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     QVERIFY2(tokSrc.contains(QStringLiteral("finalizeBackground"))
              && !tokSrc.contains(QStringLiteral("QMetaObject::invokeMethod")),
              "执行器删除不得投递到可能已停止的事件循环，须由 GUI 侧同步收口");
-    // AC3：跨线程信号当前仍传裸 NodeBase*，五处生产订阅必须逐一经 isNodeLive 守卫；
-    // 守卫钉死后再评估全量改值签名的收益（测试侧改动面很大）。
-    QVERIFY2(agSrc("src/MainWindow.cpp").count(QStringLiteral("isNodeLive(node")) == 5,
-             "裸节点指针的全部生产订阅点须保留存活守卫");
+    // AC3：跨线程信号当前仍传裸 NodeBase*，生产订阅点必须逐一经 isNodeLive 守卫；
+    // WS-22：imageReady/imageAvailable 改为直连投递“最新一帧”信箱（订阅 lambda 不再解引用节点），
+    // 存活守卫集中到 GUI 线程 drainDisplayFrames()，故直接守卫点由 5 处变为 4 处（3 处订阅 + 1 处信箱分发）。
+    const QString mwGuardSrc = agSrc("src/MainWindow.cpp");
+    QVERIFY2(mwGuardSrc.count(QStringLiteral("isNodeLive(node")) == 4
+             && mwGuardSrc.contains(QStringLiteral("if (ex != m_executor || !isNodeLive(node, ex->flowScene()))"))
+             && mwGuardSrc.count(QStringLiteral("m_displayMailbox->post(")) == 2
+             && !mwGuardSrc.contains(QStringLiteral("isNodeLive(frame.node")),
+             "裸节点指针的全部生产订阅点须保留存活守卫（图像订阅经信箱分发时由 drainDisplayFrames 守卫）");
     // OP-033：订阅解析失败的两个提前返回也发送 nodeExecuted(false)，故弱句柄构造点由 8 增至 10；
     // 计数覆盖节点开始/完成、输出、图像与跳过等全部 QPointer 信号发送，不允许退回裸指针。
     QVERIFY2(ahHead("include/FlowExecutor.h").contains(QStringLiteral("void nodeExecuted(QPointer<NodeBase>"))
@@ -6310,6 +6323,158 @@ void UiGuardsTest::designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverla
                      "按钮添加的控件不得互相重叠");
         }
     }
+}
+
+void UiGuardsTest::halconWindowConvertsLargeImageInBackground()
+{
+    // WS-22：500 万像素彩色图在界面线程只保存帧引用并请求后台按显示尺寸转换（≤ 3 ms）；
+    // 预览就绪后界面线程贴图（≤ 3 ms）；currentQImage() 仍是原始分辨率与原始像素。
+    const int w = 2448;
+    const int h = 2048;
+    cv::Mat bgr(h, w, CV_8UC3, cv::Scalar(10, 20, 30));   // B=10,G=20,R=30
+    bgr(cv::Rect(100, 100, 50, 50)).setTo(cv::Scalar(200, 100, 50));   // B=200,G=100,R=50
+    const ImageFrame frame(bgr);
+
+    HalconWindow view;
+    view.resize(800, 600);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+
+    // 后台转换器在应用启动时已预热（MainWindow 构造即创建）；这里同样先建好再计时，
+    // 只测每帧界面线程的收图/投递耗时，不把一次性工作线程创建算进单帧预算。
+    DisplayImageConverter::instance();
+    // 预热：小图先走一遍 setImage（字幕/缩放标签首次显示与样式 polish 是一次性开销）
+    view.setImage(ImageFrame(cv::Mat(8, 8, CV_8UC1, cv::Scalar(0))), QStringLiteral("warm"));
+    QCoreApplication::processEvents();
+    QElapsedTimer timer;
+    timer.start();
+    view.setImage(frame, QStringLiteral("5MP"));
+    const double setImageMs = double(timer.nsecsElapsed()) / 1.0e6;
+    QElapsedTimer timer2;
+    timer2.start();
+    view.setImage(frame, QStringLiteral("5MP"));
+    const double setImageMs2 = double(timer2.nsecsElapsed()) / 1.0e6;
+    qInfo("HALCON_WINDOW_BENCH set_image_ms=%.3f set_image2_ms=%.3f", setImageMs, setImageMs2);
+    QVERIFY2(setImageMs <= 3.0,
+             qPrintable(QStringLiteral("500 万像素彩色图 setImage 界面线程耗时 %1 ms 超过 3 ms")
+                            .arg(setImageMs, 0, 'f', 2)));
+
+    // 后台转换完成：预览按显示尺寸缩小（不超过控件设备像素），未放大前不转换全分辨率
+    QTRY_VERIFY_WITH_TIMEOUT(view.hasPreview(), 5000);
+    QVERIFY2(view.previewScale() > 0.1 && view.previewScale() < 0.5,
+             qPrintable(QStringLiteral("预览倍率 %1 不在按显示尺寸缩小的范围")
+                            .arg(view.previewScale(), 0, 'f', 3)));
+    QVERIFY2(!view.hasFullResolution(), "未放大查看前不应转换全分辨率图");
+
+    // 预览就绪后界面线程贴图耗时（取 5 次最好值，排除宿主瞬时调度抖动）
+    QImage target(view.size(), QImage::Format_ARGB32_Premultiplied);
+    {
+        QPainter warm(&target);
+        view.render(&warm);
+    }
+    double bestPaintMs = 1.0e9;
+    for (int i = 0; i < 5; ++i) {
+        target.fill(Qt::transparent);
+        QElapsedTimer t;
+        t.start();
+        QPainter p(&target);
+        view.render(&p);
+        p.end();
+        bestPaintMs = qMin(bestPaintMs, double(t.nsecsElapsed()) / 1.0e6);
+    }
+    qInfo("HALCON_WINDOW_BENCH paint_ms=%.3f", bestPaintMs);
+    QVERIFY2(bestPaintMs <= 3.0,
+             qPrintable(QStringLiteral("500 万像素彩色图预览贴图界面线程耗时 %1 ms 超过 3 ms")
+                            .arg(bestPaintMs, 0, 'f', 2)));
+
+    // 原始像素：currentQImage() 仍是 2448×2048，颜色为原始 BGR→RGB
+    const QImage full = view.currentQImage();
+    QCOMPARE(full.size(), QSize(w, h));
+    QCOMPARE(full.pixelColor(0, 0).red(), 30);
+    QCOMPARE(full.pixelColor(0, 0).green(), 20);
+    QCOMPARE(full.pixelColor(0, 0).blue(), 10);
+    QCOMPARE(full.pixelColor(120, 120).red(), 50);
+    QCOMPARE(full.pixelColor(120, 120).green(), 100);
+    QCOMPARE(full.pixelColor(120, 120).blue(), 200);
+}
+
+void UiGuardsTest::halconWindowZoomUsesOriginalPixels()
+{
+    // WS-22：放大查看仍是原始像素——500 万像素 1px 棋盘格图，适应窗口时预览被缩小平均成灰；
+    // 切到 100% 后绘制必须来自全分辨率原图（相邻像素仍是纯黑/纯白，不是灰）。
+    const int w = 2448;
+    const int h = 2048;
+    cv::Mat bgr(h, w, CV_8UC3);
+    for (int y = 0; y < h; ++y) {
+        cv::Vec3b *row = bgr.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < w; ++x) {
+            const uchar v = ((x + y) & 1) ? 255 : 0;
+            row[x] = cv::Vec3b(v, v, v);
+        }
+    }
+    const ImageFrame frame(bgr);
+
+    HalconWindow view;
+    view.resize(800, 600);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    view.setImage(frame, QStringLiteral("checker"));
+    QTRY_VERIFY_WITH_TIMEOUT(view.hasPreview(), 5000);
+
+    const auto renderCenter = [&view]() {
+        QImage shot(view.size(), QImage::Format_ARGB32_Premultiplied);
+        shot.fill(Qt::transparent);
+        QPainter p(&shot);
+        view.render(&p);
+        p.end();
+        return shot;
+    };
+
+    // 适应窗口：预览缩小后 1px 棋盘格被平均成中灰（不是纯黑/纯白）
+    const QImage fitShot = renderCenter();
+    int fitDark = 0;
+    int fitLight = 0;
+    for (int y = 200; y < 400; ++y) {
+        for (int x = 200; x < 600; ++x) {
+            const int gray = qGray(fitShot.pixel(x, y));
+            if (gray < 40) ++fitDark;
+            if (gray > 215) ++fitLight;
+        }
+    }
+    QVERIFY2(fitDark < 400 && fitLight < 400,
+             qPrintable(QStringLiteral("适应窗口预览不应保留 1px 棋盘格原像素（暗=%1 亮=%2）")
+                            .arg(fitDark).arg(fitLight)));
+
+    // 100% 实际大小：后台转换全分辨率原图，绘制保留原始像素
+    view.setActualSize();
+    QTRY_VERIFY_WITH_TIMEOUT(view.hasFullResolution(), 5000);
+    QCoreApplication::processEvents();
+    const QImage zoomShot = renderCenter();
+    // 100% 时控件 (x,y) 对应图像 (x - offsetX, y - offsetY)；棋盘格相邻像素必须一黑一白
+    const int offX = (view.width() - w) / 2;
+    const int offY = (view.height() - h) / 2;
+    int pureDark = 0;
+    int pureLight = 0;
+    int mismatched = 0;
+    for (int y = 200; y < 400; ++y) {
+        for (int x = 200; x < 600; ++x) {
+            const int imgX = x - offX;
+            const int imgY = y - offY;
+            const int expected = ((imgX + imgY) & 1) ? 255 : 0;
+            const int gray = qGray(zoomShot.pixel(x, y));
+            if (qAbs(gray - expected) <= 8) {
+                if (expected == 0) ++pureDark;
+                else ++pureLight;
+            } else {
+                ++mismatched;
+            }
+        }
+    }
+    qInfo("HALCON_WINDOW_BENCH zoom_pixels dark=%d light=%d mismatched=%d",
+          pureDark, pureLight, mismatched);
+    QVERIFY2(pureDark > 30000 && pureLight > 30000 && mismatched < 2000,
+             qPrintable(QStringLiteral("100%% 放大必须绘制原始像素（暗=%1 亮=%2 不符=%3）")
+                            .arg(pureDark).arg(pureLight).arg(mismatched)));
 }
 
 QTEST_MAIN(UiGuardsTest)

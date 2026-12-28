@@ -1,6 +1,7 @@
 #include "HalconWindow.h"
 #include "RoiGeometry.h"   // 切片 B 图元族首抽：ROI 手柄命中与拖拽判定（判据见头件）
 #include "OpencvUtil.h"
+#include "DisplayImageConverter.h"
 #include <QResizeEvent>
 #include <QDebug>
 #include <QPainter>
@@ -187,27 +188,26 @@ void HalconWindow::setImage(const ImageFrame &image)
 
 void HalconWindow::setImage(const ImageFrame &image, const QString &caption)
 {
-    VFP_DEBUG << "HalconWindow::setImage called";
-    VFP_DEBUG << "Image initialized:" << image.IsInitialized();
-    VFP_DEBUG << "Caption:" << caption;
-
     if (!image.IsInitialized()) {
         VFP_DEBUG << "Error: Image is not initialized";
         return;
     }
 
-    QImage newImage = convertImageToQImage(image);
-    if (newImage.isNull()) {
-        VFP_DEBUG << "Error: Failed to convert ImageFrame to QImage";
-        return;
-    }
-
-    bool sizeChanged = false;
+    // WS-22：界面线程只保存原始帧引用（cv::Mat 引用计数浅拷贝）并请求后台按显示尺寸转换；
+    // 不再在界面线程按原始尺寸转换整图（500 万像素彩色图旧实现 9–10 ms）。
+    const QSize newSize(image.width(), image.height());
+    const bool sizeChanged = (m_sourceSize != newSize);
+    m_sourceImage = image;
+    m_sourceSize = newSize;
+    ++m_imageGeneration;
+    m_fullRequested = false;
     if (m_qImage) {
-        sizeChanged = (m_qImage->size() != newImage.size());
         delete m_qImage;
+        m_qImage = nullptr;
     }
-    m_qImage = new QImage(newImage);
+    m_previewImage = QImage();
+    m_previewScale = 0.0;
+
     normalizeCrosshairPositions();   // 辅助线按像素定位：首帧居中，越界夹紧
 
     // 首次显示或图像尺寸变化时自动适应，否则保持用户的缩放/平移状态
@@ -223,12 +223,106 @@ void HalconWindow::setImage(const ImageFrame &image, const QString &caption)
 
     // 设置字幕
     setCaption(caption);
-    
+
     m_pixelInfoLabel->hide();
     updateZoomLabel();
+    schedulePreview();
     update();
     emit displayContentChanged();   // P2-5：通知双画面副视图同步
-    VFP_DEBUG << "Image displayed successfully using QImage";
+}
+
+QSize HalconWindow::imageSize() const
+{
+    if (!m_sourceSize.isEmpty())
+        return m_sourceSize;
+    if (m_qImage)
+        return m_qImage->size();
+    return QSize();
+}
+
+void HalconWindow::schedulePreview()
+{
+    if (!m_sourceImage.isInitialized() || m_sourceSize.isEmpty())
+        return;
+    const qreal dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
+    QSize target(qRound(width() * dpr), qRound(height() * dpr));
+    if (target.width() < 1 || target.height() < 1)
+        target = QSize(1, 1);
+    // 小图（≤ 1MP）同步转换：耗时在 1 ms 量级，对话框/测试拿图即可用；
+    // 大图（如 500 万像素彩色）交给后台线程按显示尺寸转换，界面线程不按原始尺寸转换。
+    constexpr qint64 kSyncPreviewPixels = 1000000;
+    if (qint64(m_sourceSize.width()) * qint64(m_sourceSize.height()) <= kSyncPreviewPixels) {
+        const QImage preview = OpencvUtil::imageToDisplayQImage(m_sourceImage, target);
+        if (!preview.isNull()) {
+            m_previewImage = preview;
+            m_previewImage.setDevicePixelRatio(dpr);
+            m_previewScale = double(preview.width()) / double(m_sourceSize.width());
+        }
+        return;
+    }
+    const quint64 generation = m_imageGeneration;
+    DisplayImageConverter::instance().requestPreview(
+        this, generation, m_sourceImage, target,
+        [this](quint64 gen, const QImage &preview) { applyDisplayPreview(gen, preview); });
+}
+
+void HalconWindow::requestFullResolution()
+{
+    if (m_qImage || m_fullRequested || !m_sourceImage.isInitialized())
+        return;
+    if (!m_previewImage.isNull() && m_previewImage.size() == m_sourceSize)
+        return;   // 预览已是原始像素（小图/原尺寸），无需再转换
+    m_fullRequested = true;
+    const quint64 generation = m_imageGeneration;
+    DisplayImageConverter::instance().requestFull(
+        this, generation, m_sourceImage,
+        [this](quint64 gen, const QImage &full) { applyFullImage(gen, full); });
+}
+
+QImage *HalconWindow::ensureFullImage() const
+{
+    if (m_qImage)
+        return m_qImage;
+    if (m_sourceImage.isInitialized()) {
+        const QImage full = OpencvUtil::imageToQImage(m_sourceImage);
+        if (!full.isNull())
+            m_qImage = new QImage(full);
+    }
+    return m_qImage;
+}
+
+void HalconWindow::applyDisplayPreview(quint64 generation, const QImage &preview)
+{
+    if (generation != m_imageGeneration || preview.isNull())
+        return;
+    m_previewImage = preview;
+    m_previewImage.setDevicePixelRatio(devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0);
+    m_previewScale = m_sourceSize.width() > 0
+                         ? double(preview.width()) / double(m_sourceSize.width())
+                         : 0.0;
+    update();
+    emit displayContentChanged();
+}
+
+void HalconWindow::applyFullImage(quint64 generation, const QImage &full)
+{
+    if (generation != m_imageGeneration || full.isNull())
+        return;
+    if (m_qImage)
+        delete m_qImage;
+    m_qImage = new QImage(full);
+    update();
+    emit displayContentChanged();
+}
+
+QImage HalconWindow::currentQImage() const
+{
+    if (m_qImage)
+        return *m_qImage;
+    if (!m_previewImage.isNull() && m_previewImage.size() == m_sourceSize)
+        return m_previewImage;   // 预览就是原尺寸（小图）：直接返回原始像素
+    QImage *full = ensureFullImage();
+    return full ? *full : QImage();
 }
 
 void HalconWindow::setOverlay(const QVector<OverlayShape> &shapes)
@@ -296,6 +390,12 @@ void HalconWindow::clear()
         delete m_qImage;
         m_qImage = nullptr;
     }
+    m_sourceImage.clear();
+    m_sourceSize = QSize();
+    m_previewImage = QImage();
+    m_previewScale = 0.0;
+    ++m_imageGeneration;
+    m_fullRequested = false;
     m_overlay.clear();
     m_imageOverlays.clear();
     m_scaleFactor = 1.0;
@@ -313,9 +413,12 @@ void HalconWindow::resizeEvent(QResizeEvent *event)
     QWidget::resizeEvent(event);
 
     VFP_DEBUG << "HalconWindow::resizeEvent called, new size:" << event->size();
-    
-    if (m_fitToWindow && m_qImage) {
+
+    if (m_fitToWindow && hasImage()) {
         fitToWindowSize();
+        // WS-22：控件变大后预览分辨率可能不够，按新尺寸重新请求（后台转换，旧预览先用着）
+        if (m_previewScale + 1e-6 < m_scaleFactor && m_sourceImage.isInitialized())
+            schedulePreview();
     }
 }
 
@@ -325,7 +428,7 @@ void HalconWindow::paintEvent(QPaintEvent *event)
 
     // 空态：VM 4.4 图像区同款透明棋盘格（实测 10px 格、#2d2d2d / #3c3c3c）。
     // 有图时保持原有绘制路径不变；空态棋盘格只提示“当前无图像”，不影响缩放/叠加。
-    if (!m_qImage) {
+    if (!hasImage()) {
         QPainter painter(this);
         constexpr int kCell = 10;
         const QColor baseColor(0x2d, 0x2d, 0x2d);
@@ -348,8 +451,9 @@ void HalconWindow::paintEvent(QPaintEvent *event)
         QPainter painter(this);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
 
-        int imageWidth = m_qImage->width() * m_scaleFactor;
-        int imageHeight = m_qImage->height() * m_scaleFactor;
+        const QSize imgSize = imageSize();
+        int imageWidth = imgSize.width() * m_scaleFactor;
+        int imageHeight = imgSize.height() * m_scaleFactor;
 
         // 在自适应模式下强制居中
         if (m_fitToWindow) {
@@ -357,7 +461,37 @@ void HalconWindow::paintEvent(QPaintEvent *event)
             m_imageOffsetY = (std::max)(0, (height() - imageHeight) / 2);
         }
 
-        painter.drawImage(QRect(m_imageOffsetX, m_imageOffsetY, imageWidth, imageHeight), *m_qImage);
+        // WS-22：预览分辨率够用就画后台按显示尺寸转换好的预览（界面线程只贴图）；
+        // 放大超过预览分辨率时画全分辨率原图（后台转换，未就绪先用预览顶上并触发转换）。
+        // 判据用逻辑尺寸比较（预览按控件设备像素生成，取整误差 1px 内视为够用）。
+        const QSize previewLogical = m_previewImage.deviceIndependentSize().toSize();
+        const bool previewSufficient = !m_previewImage.isNull()
+                                       && (m_previewImage.size() == imgSize
+                                           || (previewLogical.width() + 1 >= imageWidth
+                                               && previewLogical.height() + 1 >= imageHeight));
+        const QImage *drawImage = nullptr;
+        if (previewSufficient) {
+            drawImage = &m_previewImage;
+        } else if (m_qImage && !m_qImage->isNull()) {
+            drawImage = m_qImage;
+        } else if (!m_previewImage.isNull()) {
+            drawImage = &m_previewImage;
+            if (m_fitToWindow)
+                schedulePreview();   // 控件变大导致预览不够：按新尺寸重转预览，不为此转全分辨率
+            else
+                requestFullResolution();   // 放大查看：后台转换全分辨率原图
+        } else if (!m_fitToWindow) {
+            requestFullResolution();
+        }
+        // 预览尚未就绪（后台转换中）：先不画图，等预览到达后 update()；不为此提前转换全分辨率。
+        if (drawImage) {
+            const QSize logical = drawImage->deviceIndependentSize().toSize();
+            if (logical == QSize(imageWidth, imageHeight))
+                painter.drawImage(QPoint(m_imageOffsetX, m_imageOffsetY), *drawImage);
+            else
+                painter.drawImage(QRect(m_imageOffsetX, m_imageOffsetY, imageWidth, imageHeight),
+                                  *drawImage);
+        }
 
         // 多选图像叠加（实装 4.4）：按配置透明度叠画在 base 图上
         if (!m_imageOverlays.isEmpty()) {
@@ -385,8 +519,8 @@ void HalconWindow::paintEvent(QPaintEvent *event)
 
         // 结果叠加层（测量线/圆/点/标注，图像坐标系 → 视图坐标系）
         if (!m_overlay.isEmpty()) {
-            const double sx = imageWidth / static_cast<double>(m_qImage->width());
-            const double sy = imageHeight / static_cast<double>(m_qImage->height());
+            const double sx = imageWidth / static_cast<double>(imgSize.width());
+            const double sy = imageHeight / static_cast<double>(imgSize.height());
             auto toView = [&](const QPointF &p) {
                 return QPointF(m_imageOffsetX + p.x() * sx, m_imageOffsetY + p.y() * sy);
             };
@@ -485,7 +619,7 @@ void HalconWindow::paintEvent(QPaintEvent *event)
 
 void HalconWindow::wheelEvent(QWheelEvent *event)
 {
-    if (!m_qImage) {
+    if (!hasImage()) {
         return;
     }
 
@@ -612,7 +746,7 @@ void HalconWindow::mousePressEvent(QMouseEvent *event)
         m_contextMenu->exec(event->globalPos());
     } else if (event->button() == Qt::LeftButton) {
         // 开始拖拽平移（仅在非自适应模式下）
-        if (!m_fitToWindow && m_qImage) {
+        if (!m_fitToWindow && hasImage()) {
             m_isPanning = true;
             m_panStartPos = event->pos();
             m_panStartOffsetX = m_imageOffsetX;
@@ -632,10 +766,10 @@ void HalconWindow::mouseMoveEvent(QMouseEvent *event)
     // 拖辅助线：交叉点跟随光标（像素坐标，越界夹紧）
     if (m_dragCrosshair >= 0) {
         QPointF imgPos;
-        if (m_qImage && imagePosFromWidget(event->pos(), imgPos)) {
+        if (hasImage() && imagePosFromWidget(event->pos(), imgPos)) {
             CrosshairConfig &cfg = m_crosshairConfigs[m_dragCrosshair];
-            cfg.x = qBound(0.0, imgPos.x(), double(m_qImage->width() - 1));
-            cfg.y = qBound(0.0, imgPos.y(), double(m_qImage->height() - 1));
+            cfg.x = qBound(0.0, imgPos.x(), double(imageSize().width() - 1));
+            cfg.y = qBound(0.0, imgPos.y(), double(imageSize().height() - 1));
             update();
             emit crosshairConfigsChanged();
         }
@@ -703,7 +837,7 @@ void HalconWindow::mouseMoveEvent(QMouseEvent *event)
         return;
     }
 
-    if (m_qImage) {
+    if (hasImage()) {
         updatePixelInfo(event->pos());
     }
     QWidget::mouseMoveEvent(event);
@@ -757,7 +891,7 @@ void HalconWindow::mouseDoubleClickEvent(QMouseEvent *event)
         finalizeRoi();
         return;
     }
-    if (event->button() == Qt::LeftButton && m_qImage) {
+    if (event->button() == Qt::LeftButton && hasImage()) {
         // 双击恢复自适应窗口
         m_fitToWindow = true;
         fitToWindowSize();
@@ -771,7 +905,7 @@ void HalconWindow::mouseDoubleClickEvent(QMouseEvent *event)
 
 void HalconWindow::onFitToWindow()
 {
-    if (!m_qImage) {
+    if (!hasImage()) {
         return;
     }
 
@@ -792,19 +926,20 @@ void HalconWindow::onFitToWindow()
 
 void HalconWindow::onZoomIn()
 {
-    if (!m_qImage) return;
+    if (!hasImage()) return;
     updateScaleFactor(1.5);
 }
 
 void HalconWindow::onZoomOut()
 {
-    if (!m_qImage) return;
+    if (!hasImage()) return;
     updateScaleFactor(1.0 / 1.5);
 }
 
 void HalconWindow::onSaveImage()
 {
-    if (!m_qImage) {
+    const QImage image = currentQImage();
+    if (image.isNull()) {
         VFP_DEBUG << "No image to save";
         return;
     }
@@ -817,7 +952,7 @@ void HalconWindow::onSaveImage()
     );
 
     if (!fileName.isEmpty()) {
-        if (m_qImage->save(fileName)) {
+        if (image.save(fileName)) {
             VFP_DEBUG << "Image saved to:" << fileName;
         } else {
             VFP_DEBUG << "Failed to save image:" << fileName;
@@ -829,7 +964,7 @@ void HalconWindow::onSaveImage()
 
 void HalconWindow::fitToWindow()
 {
-    if (!m_qImage) return;
+    if (!hasImage()) return;
     m_fitToWindow = true;
     fitToWindowSize();
     m_imageOffsetX = 0;
@@ -841,24 +976,25 @@ void HalconWindow::fitToWindow()
 
 void HalconWindow::zoomIn()
 {
-    if (!m_qImage) return;
+    if (!hasImage()) return;
     updateScaleFactor(1.5);
 }
 
 void HalconWindow::zoomOut()
 {
-    if (!m_qImage) return;
+    if (!hasImage()) return;
     updateScaleFactor(1.0 / 1.5);
 }
 
 void HalconWindow::setActualSize()
 {
-    if (!m_qImage) return;
+    if (!hasImage()) return;
     m_scaleFactor = 1.0;
     m_fitToWindow = false;
     m_fitToWindowAction->setChecked(false);
-    m_imageOffsetX = (width() - m_qImage->width()) / 2;
-    m_imageOffsetY = (height() - m_qImage->height()) / 2;
+    const QSize imgSize = imageSize();
+    m_imageOffsetX = (width() - imgSize.width()) / 2;
+    m_imageOffsetY = (height() - imgSize.height()) / 2;
     updateZoomLabel();
     update();
 }
@@ -898,10 +1034,11 @@ void HalconWindow::setCrosshairConfigs(const QVector<CrosshairConfig> &configs)
 
 void HalconWindow::normalizeCrosshairPositions()
 {
-    if (!m_qImage)
+    if (!hasImage())
         return;
-    const double maxX = qMax(0, m_qImage->width() - 1);
-    const double maxY = qMax(0, m_qImage->height() - 1);
+    const QSize imgSize = imageSize();
+    const double maxX = qMax(0, imgSize.width() - 1);
+    const double maxY = qMax(0, imgSize.height() - 1);
     for (CrosshairConfig &cfg : m_crosshairConfigs) {
         if (cfg.x < 0.0 || cfg.y < 0.0) {
             cfg.x = maxX / 2.0;
@@ -914,10 +1051,11 @@ void HalconWindow::normalizeCrosshairPositions()
 
 QPointF HalconWindow::crosshairViewPos(const CrosshairConfig &config) const
 {
-    if (!m_qImage)
+    if (!hasImage())
         return QPointF(-1, -1);
-    const double imgW = m_qImage->width();
-    const double imgH = m_qImage->height();
+    const QSize imgSize = imageSize();
+    const double imgW = imgSize.width();
+    const double imgH = imgSize.height();
     const double viewW = imgW * m_scaleFactor;
     const double viewH = imgH * m_scaleFactor;
     int offX = m_imageOffsetX;
@@ -933,7 +1071,7 @@ QPointF HalconWindow::crosshairViewPos(const CrosshairConfig &config) const
 
 int HalconWindow::hitTestCrosshair(const QPoint &widgetPos) const
 {
-    if (!m_qImage)
+    if (!hasImage())
         return -1;
     for (int i = 0; i < m_crosshairConfigs.size(); ++i) {
         const CrosshairConfig &cfg = m_crosshairConfigs.at(i);
@@ -957,11 +1095,25 @@ void HalconWindow::setQImage(const QImage &image, const QString &caption)
     }
     // 首帧或尺寸变化才复位为自适应；尺寸不变时保留用户缩放/平移，
     // 否则双画面副视图每收到一帧都会被拉回适应窗口，"独立缩放"失效。
-    const bool sizeChanged = (!m_qImage) || (m_qImage->size() != image.size());
-    if (!m_qImage)
-        m_qImage = new QImage(image);
-    else
-        *m_qImage = image;
+    const bool sizeChanged = (m_sourceSize != image.size()) || !m_qImage;
+    m_sourceImage.clear();
+    m_sourceSize = image.size();
+    ++m_imageGeneration;
+    m_fullRequested = false;
+    if (m_qImage)
+        delete m_qImage;
+    m_qImage = new QImage(image);
+    // 预览按当前控件尺寸缩放（全屏查看一次性打开，同步缩放可接受）
+    const qreal dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
+    QSize target(qRound(width() * dpr), qRound(height() * dpr));
+    if (target.width() < 1 || target.height() < 1)
+        target = image.size();
+    QImage preview = image;
+    if (image.width() > target.width() || image.height() > target.height())
+        preview = image.scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    preview.setDevicePixelRatio(dpr);
+    m_previewImage = preview;
+    m_previewScale = image.width() > 0 ? double(preview.width()) / double(image.width()) : 0.0;
     normalizeCrosshairPositions();   // 辅助线按像素定位：首帧居中，越界夹紧
     if (sizeChanged || m_fitToWindow) {
         m_fitToWindow = true;
@@ -975,7 +1127,7 @@ void HalconWindow::setQImage(const QImage &image, const QString &caption)
 
 void HalconWindow::updateScaleFactor(double delta, QPoint zoomCenter)
 {
-    if (!m_qImage) {
+    if (!hasImage()) {
         return;
     }
 
@@ -1007,12 +1159,13 @@ void HalconWindow::updateScaleFactor(double delta, QPoint zoomCenter)
 
 void HalconWindow::fitToWindowSize()
 {
-    if (!m_qImage) {
+    if (!hasImage()) {
         return;
     }
 
-    double scaleX = (double)width() / m_qImage->width();
-    double scaleY = (double)height() / m_qImage->height();
+    const QSize imgSize = imageSize();
+    double scaleX = (double)width() / imgSize.width();
+    double scaleY = (double)height() / imgSize.height();
     m_scaleFactor = (std::min)(scaleX, scaleY);
 
     updateZoomLabel();
@@ -1020,15 +1173,16 @@ void HalconWindow::fitToWindowSize()
 
 bool HalconWindow::getImagePixelPos(const QPoint &widgetPos, int &imgX, int &imgY)
 {
-    if (!m_qImage) {
+    if (!hasImage()) {
         return false;
     }
     // 控件 → 图像映射已收进 ROI 交互判定面（与正向 widgetPosFromImage 成对，可脱离 GUI 测）：
     // 越界判定、向零截断与右下夹持语义原样；非正/非有限缩放现在显式拒绝而不是除零。
+    const QSize imgSize = imageSize();
     QPointF imgPos;
     if (!RoiGeometry::imagePosFromWidget(widgetPos, m_scaleFactor, m_imageOffsetX,
-                                         m_imageOffsetY, m_qImage->width(),
-                                         m_qImage->height(), imgPos)) {
+                                         m_imageOffsetY, imgSize.width(),
+                                         imgSize.height(), imgPos)) {
         return false;
     }
     imgX = static_cast<int>(imgPos.x());
@@ -1045,22 +1199,68 @@ void HalconWindow::updatePixelInfo(const QPoint &pos)
         return;
     }
 
-    QColor pixelColor = m_qImage->pixelColor(imgX, imgY);
-    
+    // WS-22：像素读数直接取原始帧（cv::Mat 单像素 O(1)），不再为悬停读数在界面线程
+    // 同步转换整幅全分辨率图（500 万像素彩色图约 10 ms 卡顿）。
     QString info;
-    if (m_qImage->format() == QImage::Format_Grayscale8) {
-        int gray = qGray(m_qImage->pixel(imgX, imgY));
-        info = QString("坐标: (%1, %2)\n灰度: %3")
-            .arg(imgX)
-            .arg(imgY)
-            .arg(gray);
+    if (m_sourceImage.isInitialized()) {
+        const cv::Mat &src = m_sourceImage.mat();
+        if (imgX < 0 || imgY < 0 || imgX >= src.cols || imgY >= src.rows) {
+            m_pixelInfoLabel->hide();
+            return;
+        }
+        if (src.depth() == CV_8U && src.channels() == 1) {
+            info = QString("坐标: (%1, %2)\n灰度: %3")
+                       .arg(imgX)
+                       .arg(imgY)
+                       .arg(int(src.at<uchar>(imgY, imgX)));
+        } else if (src.depth() == CV_8U && src.channels() == 3) {
+            const cv::Vec3b p = src.at<cv::Vec3b>(imgY, imgX);
+            info = QString("坐标: (%1, %2)\nR: %3  G: %4  B: %5")
+                       .arg(imgX)
+                       .arg(imgY)
+                       .arg(int(p[2]))
+                       .arg(int(p[1]))
+                       .arg(int(p[0]));
+        } else if (src.depth() == CV_8U && src.channels() == 4) {
+            const cv::Vec4b p = src.at<cv::Vec4b>(imgY, imgX);
+            info = QString("坐标: (%1, %2)\nR: %3  G: %4  B: %5")
+                       .arg(imgX)
+                       .arg(imgY)
+                       .arg(int(p[2]))
+                       .arg(int(p[1]))
+                       .arg(int(p[0]));
+        } else if (src.depth() == CV_16U && src.channels() == 1) {
+            const int bits = m_sourceImage.validBits();
+            const double scale = (bits >= 1 && bits <= 16)
+                                     ? 255.0 / double((1u << bits) - 1u)
+                                     : 1.0 / 256.0;
+            const int gray = qBound(0, qRound(double(src.at<ushort>(imgY, imgX)) * scale), 255);
+            info = QString("坐标: (%1, %2)\n灰度: %3").arg(imgX).arg(imgY).arg(gray);
+        } else {
+            m_pixelInfoLabel->hide();
+            return;
+        }
     } else {
-        info = QString("坐标: (%1, %2)\nR: %3  G: %4  B: %5")
-            .arg(imgX)
-            .arg(imgY)
-            .arg(pixelColor.red())
-            .arg(pixelColor.green())
-            .arg(pixelColor.blue());
+        QImage *full = m_qImage;
+        if (!full || full->isNull() || imgX < 0 || imgY < 0
+            || imgX >= full->width() || imgY >= full->height()) {
+            m_pixelInfoLabel->hide();
+            return;
+        }
+        const QColor pixelColor = full->pixelColor(imgX, imgY);
+        if (full->format() == QImage::Format_Grayscale8) {
+            info = QString("坐标: (%1, %2)\n灰度: %3")
+                       .arg(imgX)
+                       .arg(imgY)
+                       .arg(qGray(full->pixel(imgX, imgY)));
+        } else {
+            info = QString("坐标: (%1, %2)\nR: %3  G: %4  B: %5")
+                       .arg(imgX)
+                       .arg(imgY)
+                       .arg(pixelColor.red())
+                       .arg(pixelColor.green())
+                       .arg(pixelColor.blue());
+        }
     }
 
     m_pixelInfoLabel->setText(info);
@@ -1070,7 +1270,7 @@ void HalconWindow::updatePixelInfo(const QPoint &pos)
 void HalconWindow::updateZoomLabel()
 {
     if (!m_zoomLabel) return;
-    if (!m_qImage) {
+    if (!hasImage()) {
         m_zoomLabel->hide();
         return;
     }
@@ -1178,12 +1378,11 @@ void HalconWindow::setMaskBrushRadius(int radius)
 
 void HalconWindow::ensureMaskForCurrentImage()
 {
-    if (!m_qImage)
+    const QSize imgSize = imageSize();
+    if (imgSize.isEmpty())
         return;
-    if (m_maskImage.isNull()
-        || m_maskImage.width() != m_qImage->width()
-        || m_maskImage.height() != m_qImage->height()) {
-        m_maskImage = QImage(m_qImage->size(), QImage::Format_Grayscale8);
+    if (m_maskImage.isNull() || m_maskImage.size() != imgSize) {
+        m_maskImage = QImage(imgSize, QImage::Format_Grayscale8);
         m_maskImage.fill(255);
     }
 }
@@ -1206,11 +1405,12 @@ void HalconWindow::paintMaskAt(const QPoint &widgetPos, bool keep)
 
 void HalconWindow::drawMaskOverlay(QPainter &painter)
 {
-    if (m_maskImage.isNull() || !m_qImage)
+    if (m_maskImage.isNull() || !hasImage())
         return;
-    if (m_maskImage.size() != m_qImage->size())
+    const QSize imgSize = imageSize();
+    if (m_maskImage.size() != imgSize)
         return;
-    QImage overlay(m_qImage->size(), QImage::Format_ARGB32_Premultiplied);
+    QImage overlay(imgSize, QImage::Format_ARGB32_Premultiplied);
     overlay.fill(Qt::transparent);
     for (int y = 0; y < m_maskImage.height(); ++y) {
         const uchar *src = m_maskImage.constScanLine(y);
@@ -1220,8 +1420,8 @@ void HalconWindow::drawMaskOverlay(QPainter &painter)
                 dst[x] = qRgba(200, 40, 140, 90);
         }
     }
-    const int imageWidth = int(m_qImage->width() * m_scaleFactor);
-    const int imageHeight = int(m_qImage->height() * m_scaleFactor);
+    const int imageWidth = int(imgSize.width() * m_scaleFactor);
+    const int imageHeight = int(imgSize.height() * m_scaleFactor);
     painter.drawImage(QRect(m_imageOffsetX, m_imageOffsetY, imageWidth, imageHeight), overlay);
 }
 
@@ -1233,7 +1433,7 @@ QPoint HalconWindow::widgetPosFromImage(const QPointF &imgPos) const
 
 bool HalconWindow::imagePosFromWidget(const QPoint &widgetPos, QPointF &imgPos)
 {
-    if (!m_qImage) return false;
+    if (!hasImage()) return false;
     int imgX, imgY;
     if (!getImagePixelPos(widgetPos, imgX, imgY))
         return false;
@@ -1450,7 +1650,7 @@ RoiHandle HalconWindow::hitTestRoiHandle(const QPoint &widgetPos) const
 {
     // 手柄命中判定已收进 ROI 交互判定面（切片 B 图元族首抽）：纯几何，与原体同帧同序。
     return RoiGeometry::hitTest(m_roiShape, widgetPos, m_scaleFactor, m_imageOffsetX,
-                                 m_imageOffsetY, m_qImage != nullptr);
+                                 m_imageOffsetY, hasImage());
 }
 
 void HalconWindow::applyHandleDrag(const QPointF &imgPos)

@@ -105,3 +105,8 @@ cv::Mat ImageFileIO::read(const QString &path, int flags, QString *why)
         return {};
     }
 }
+
+QString ImageFileIO::nameSequenceExhaustedReason()
+{
+    return QStringLiteral("%n 序号已用尽（1~99999 均被占用）");
+}

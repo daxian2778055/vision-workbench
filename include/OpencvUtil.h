@@ -54,6 +54,11 @@ bool isImageValid(const ImageFrame &img);
 /// ImageFrame → QImage（像素独立拷贝，UI 线程可安全持有；不支持的格式返回空 QImage）。
 QImage imageToQImage(const ImageFrame &img);
 
+/// WS-22：ImageFrame → 显示用 QImage（按 targetSize 等比缩小、不放大；彩色输出 Format_RGB32、
+/// 灰度输出 Format_Grayscale8，便于界面线程直接贴图）。16 位灰度按帧信息里的有效位深换算。
+/// 供后台转换线程调用；不支持的格式返回空 QImage。
+QImage imageToDisplayQImage(const ImageFrame &img, const QSize &targetSize);
+
 /// 非 8 位输入的显式策略：只放行 8 位单/三通道，其余返回 false 并在 why 给出建议。
 bool requireGray8(const cv::Mat &mat, QString *why);
 

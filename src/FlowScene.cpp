@@ -294,22 +294,44 @@ void FlowScene::drawBackground(QPainter *painter, const QRectF &rect)
     const QColor gridLine(0x42, 0x42, 0x45);
     painter->fillRect(rect, bg);
 
-    // OP-060C：4px 细网格在视野内可达数百条线；关闭抗锯齿并批量 drawLines，
-    // 避免每帧上千次独立抗锯齿描边拖慢大流程拖拽帧率。
+    // OP-060C/WS-22：4px 细网格在视野内可达数百条线。原实现用 QPainter::drawLines 逐条描边
+    // （120 节点视口实测 15–27 ms/帧，占整帧七成以上，是 FlowCanvasTest 帧耗时门偶发超时的
+    // 根因）；改为把网格线换算到设备坐标后按 1px 矩形填充（无抗锯齿），像素位置与原实现一致。
     const bool aaWasOn = painter->testRenderHint(QPainter::Antialiasing);
     painter->setRenderHint(QPainter::Antialiasing, false);
-    painter->setPen(QPen(gridLine, 0));
+    const QTransform toDevice = painter->worldTransform();
     constexpr qreal grid = 4.0;
-    QVector<QLineF> lines;
-    lines.reserve(int((rect.width() + rect.height()) / grid) + 8);
-    qreal x = std::floor(rect.left() / grid) * grid;
-    for (; x <= rect.right(); x += grid)
-        lines.append(QLineF(x, rect.top(), x, rect.bottom()));
-    qreal y = std::floor(rect.top() / grid) * grid;
-    for (; y <= rect.bottom(); y += grid)
-        lines.append(QLineF(rect.left(), y, rect.right(), y));
-    if (!lines.isEmpty())
-        painter->drawLines(lines.constData(), lines.size());
+    if (toDevice.type() <= QTransform::TxScale) {
+        const qreal sx = toDevice.m11();
+        const qreal sy = toDevice.m22();
+        const qreal dx = toDevice.dx();
+        const qreal dy = toDevice.dy();
+        const int top = static_cast<int>(std::floor(sy * rect.top() + dy));
+        const int bottom = static_cast<int>(std::floor(sy * rect.bottom() + dy));
+        const int left = static_cast<int>(std::floor(sx * rect.left() + dx));
+        const int right = static_cast<int>(std::floor(sx * rect.right() + dx));
+        painter->save();
+        painter->setWorldTransform(QTransform());
+        for (qreal x = std::floor(rect.left() / grid) * grid; x <= rect.right(); x += grid) {
+            const int devX = static_cast<int>(std::floor(sx * x + dx));
+            painter->fillRect(QRect(devX, top, 1, bottom - top + 1), gridLine);
+        }
+        for (qreal y = std::floor(rect.top() / grid) * grid; y <= rect.bottom(); y += grid) {
+            const int devY = static_cast<int>(std::floor(sy * y + dy));
+            painter->fillRect(QRect(left, devY, right - left + 1, 1), gridLine);
+        }
+        painter->restore();
+    } else {
+        painter->setPen(QPen(gridLine, 0));
+        QVector<QLineF> lines;
+        lines.reserve(int((rect.width() + rect.height()) / grid) + 8);
+        for (qreal x = std::floor(rect.left() / grid) * grid; x <= rect.right(); x += grid)
+            lines.append(QLineF(x, rect.top(), x, rect.bottom()));
+        for (qreal y = std::floor(rect.top() / grid) * grid; y <= rect.bottom(); y += grid)
+            lines.append(QLineF(rect.left(), y, rect.right(), y));
+        if (!lines.isEmpty())
+            painter->drawLines(lines.constData(), lines.size());
+    }
     painter->setRenderHint(QPainter::Antialiasing, aaWasOn);
 }
 

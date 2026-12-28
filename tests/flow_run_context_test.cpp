@@ -69,14 +69,23 @@ void FlowRunContextTest::testRoundIdentityDefaultsAndRoundTrip()
 {
     FlowRunContext ctx;
     QVERIFY(!ctx.roundIdentity().valid());          // 默认无轮次上下文，不伪造
+    QCOMPARE(ctx.roundIdentity().triggerId, quint64(0));
     ctx.setRoundIdentity(QStringLiteral("run-1"), 3);
     const auto identity = ctx.roundIdentity();
     QVERIFY(identity.valid());
     QCOMPARE(identity.runId, QStringLiteral("run-1"));
     QCOMPARE(identity.roundId, quint64(3));
-    // 轮末清除：空 runId 或 0 都不算有效身份
+    QCOMPARE(identity.triggerId, quint64(0));       // 无外部触发：触发号 0，不伪造
+    // WS-22：外部触发号随轮次身份发布（相机/本地图源写进图像帧信息）
+    ctx.setRoundIdentity(QStringLiteral("run-1"), 4, 42);
+    const auto triggered = ctx.roundIdentity();
+    QVERIFY(triggered.valid());
+    QCOMPARE(triggered.roundId, quint64(4));
+    QCOMPARE(triggered.triggerId, quint64(42));
+    // 轮末清除：空 runId 或 0 都不算有效身份，触发号一并清零
     ctx.setRoundIdentity(QString(), 0);
     QVERIFY(!ctx.roundIdentity().valid());
+    QCOMPARE(ctx.roundIdentity().triggerId, quint64(0));
     ctx.setRoundIdentity(QStringLiteral("run-1"), 0);
     QVERIFY(!ctx.roundIdentity().valid());
 }

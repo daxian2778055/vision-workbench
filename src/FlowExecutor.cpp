@@ -1197,10 +1197,10 @@ void FlowExecutor::run()
         // 由下一轮的清理再次回收，避免按轮哈希随运行轮数无限增长。
         CommunicationNodeBase::resetRoundSendWriteFailures(m_runContext.get());
         // 同一身份发布进运行上下文块：发送路径只持块，即可把失败归属到本轮（OP-042）。
-        m_runContext->setRoundIdentity(roundRunId, roundSequence);
+        m_runContext->setRoundIdentity(roundRunId, roundSequence, roundTriggerId);
         m_runContext->setFlowName(roundFlowName);
         const auto clearCurrentRoundIdentity = qScopeGuard([this] {
-            m_runContext->setRoundIdentity(QString(), 0);
+            m_runContext->setRoundIdentity(QString(), 0, 0);
             m_runContext->setFlowName(QString());
             QMutexLocker identityLock(&m_currentRoundIdentityMutex);
             m_currentRoundRunId.clear();

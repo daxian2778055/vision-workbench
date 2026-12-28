@@ -51,6 +51,8 @@
 #include "ChannelSplitNode.h"
 #include "ChannelMergeNode.h"
 #include "ImageDisplayController.h"   // 判 NG 时叠加层改红的腿
+#include "FlowExecutor.h"
+#include "FlowExecutorToken.h"
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCompleter>
@@ -5192,6 +5194,31 @@ void NodeCoreTest::testImageFrameCarriesFrameInfo()
     QCOMPARE(morphImage.cameraId(), QStringLiteral("file"));
     QCOMPARE(morphImage.validBits(), 8);
     QCOMPARE(morphImage.timestampMs(), sourceImage.timestampMs());
+
+    // WS-22：触发号从执行器轮次身份传到帧信息——外部触发轮（triggerId>0）写进帧信息；
+    // 无外部触发（triggerId=0）保持 0，不拿采集端口的轮级关联令牌冒充触发号。
+    {
+        auto execToken = FlowExecutorToken::create(new FlowExecutor());
+        FlowExecutor *exec = execToken->executor();
+        QVERIFY(exec);
+        exec->setFlowScene(nullptr);
+        auto ctx = FlowExecutor::currentContext();
+        QVERIFY(ctx);
+        ctx->setRoundIdentity(QStringLiteral("run-trigger"), 5, 42);
+        MvsImageSourceNode triggered;
+        triggered.init();
+        triggered.setParam(QStringLiteral("filePath"), imgPath);
+        QVERIFY2(triggered.execute(),
+                 qPrintable(triggered.getParam(QStringLiteral("lastError")).toString()));
+        const ConstDataObjectPtr triggeredOut = triggered.getOutputData(0);
+        QVERIFY(triggeredOut);
+        QCOMPARE(triggeredOut->getImage().triggerId(), quint64(42));
+        ctx->setRoundIdentity(QStringLiteral("run-trigger"), 6, 0);
+        QVERIFY2(triggered.execute(),
+                 qPrintable(triggered.getParam(QStringLiteral("lastError")).toString()));
+        QCOMPARE(triggered.getOutputData(0)->getImage().triggerId(), quint64(0));
+        ctx->setRoundIdentity(QString(), 0, 0);
+    }
 
     // 存图命名 %f 展开帧号（从图像帧信息取）。
     OutputImageNode saver;

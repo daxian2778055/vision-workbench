@@ -487,4 +487,64 @@ QImage imageToQImage(const ImageFrame &img)
     }
 }
 
+QImage imageToDisplayQImage(const ImageFrame &img, const QSize &targetSize)
+{
+    if (!img.isInitialized())
+        return QImage();
+    const cv::Mat &src = img.mat();
+    try {
+        // 等比缩小到不超过 targetSize（不放大：小图保持原尺寸，由绘制端放大显示）。
+        double scale = 1.0;
+        if (targetSize.width() > 0 && targetSize.height() > 0) {
+            scale = (std::min)(double(targetSize.width()) / double(src.cols),
+                               double(targetSize.height()) / double(src.rows));
+            if (scale > 1.0)
+                scale = 1.0;
+        }
+        cv::Mat resized;
+        const cv::Mat *work = &src;
+        if (scale < 0.999) {
+            const int w = (std::max)(1, int(std::lround(double(src.cols) * scale)));
+            const int h = (std::max)(1, int(std::lround(double(src.rows) * scale)));
+            cv::resize(src, resized, cv::Size(w, h), 0.0, 0.0, cv::INTER_AREA);
+            work = &resized;
+        }
+        if (work->depth() == CV_8U && work->channels() == 1) {
+            const QImage view(work->data, work->cols, work->rows, static_cast<int>(work->step),
+                              QImage::Format_Grayscale8);
+            return view.copy();
+        }
+        if (work->depth() == CV_8U && work->channels() == 3) {
+            cv::Mat bgra;
+            cv::cvtColor(*work, bgra, cv::COLOR_BGR2BGRA);
+            const QImage view(bgra.data, bgra.cols, bgra.rows, static_cast<int>(bgra.step),
+                              QImage::Format_RGB32);
+            return view.copy();
+        }
+        if (work->depth() == CV_8U && work->channels() == 4) {
+            cv::Mat bgr;
+            cv::cvtColor(*work, bgr, cv::COLOR_BGRA2BGR);
+            cv::Mat bgra;
+            cv::cvtColor(bgr, bgra, cv::COLOR_BGR2BGRA);
+            const QImage view(bgra.data, bgra.cols, bgra.rows, static_cast<int>(bgra.step),
+                              QImage::Format_RGB32);
+            return view.copy();
+        }
+        if (work->depth() == CV_16U && work->channels() == 1) {
+            const int bits = img.validBits();
+            const double scale8 = (bits >= 1 && bits <= 16)
+                                      ? 255.0 / double((1u << bits) - 1u)
+                                      : 1.0 / 256.0;
+            cv::Mat gray8;
+            work->convertTo(gray8, CV_8U, scale8);
+            const QImage view(gray8.data, gray8.cols, gray8.rows, static_cast<int>(gray8.step),
+                              QImage::Format_Grayscale8);
+            return view.copy();
+        }
+        return QImage();
+    } catch (const std::exception &) {
+        return QImage();
+    }
+}
+
 } // namespace OpencvUtil

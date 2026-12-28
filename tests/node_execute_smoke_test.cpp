@@ -1401,6 +1401,7 @@ private slots:
     void directRunReasonResetForOpencvFamily();
     void directRunReasonResetForMatchFamily();
     void writeFileDirectRunCleanup();
+    void writeFileNamingRuleExpandsPlaceholders();
     void cameraIoDirectRunFailureClearsStaleOutputs();
     void conditionalScriptOutputDirectRunCleanup();
     void remainingAlgorithmDirectRunClearsStaleImagePort();
@@ -5459,6 +5460,87 @@ void NodeExecuteSmokeTest::writeFileDirectRunCleanup()
               .arg(missingReason));
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QStringLiteral("\n"))));
+}
+
+// WS-22：「写入文件」命名规则——filePath 文件名与 namePattern 都支持 %f/%n/%yyyyMMdd%/%HHmmss%，
+// 帧号取自输入图像帧信息（未知为 0），%n 从 001 起跳过已占用序号，目录里的字面量不展开。
+void NodeExecuteSmokeTest::writeFileNamingRuleExpandsPlaceholders()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString schemePath = dir.filePath(QStringLiteral("demo.vfp"));
+    const QString previousAnchor = ProjectPaths::currentSchemeFilePath();
+    ProjectPaths::setCurrentSchemeFilePath(schemePath);
+    struct AnchorRestore
+    {
+        QString prev;
+        ~AnchorRestore() { ProjectPaths::setCurrentSchemeFilePath(prev); }
+    } anchorRestore{previousAnchor};
+
+    auto makeFrame = [](quint64 frameNumber) {
+        FrameInfo info;
+        info.frameNumber = frameNumber;
+        info.cameraId = QStringLiteral("file");
+        info.validBits = 8;
+        ImageFrame img(cv::Mat(8, 8, CV_8UC1, cv::Scalar(80)));
+        img.setFrameInfo(info);
+        auto obj = QSharedPointer<DataObject>::create();
+        obj->setImage(img);
+        return obj;
+    };
+
+    RawParamAccessNode<WriteFileNode> node;
+    node.init();
+    // ① filePath 文件名里的 %f/%n：帧号 7 → part_7_001.png，再跑一轮 → part_7_002.png
+    node.setParam(QStringLiteral("filePath"), dir.filePath(QStringLiteral("part_%f_%n.png")));
+    node.setRawInputImage(makeFrame(7));
+    node.run(false);
+    const QString first = node.getParam(QStringLiteral("lastSavedPath")).toString();
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QCOMPARE(QFileInfo(first).fileName(), QStringLiteral("part_7_001.png"));
+    QVERIFY(QFileInfo::exists(first));
+    node.run(false);
+    const QString second = node.getParam(QStringLiteral("lastSavedPath")).toString();
+    QCOMPARE(QFileInfo(second).fileName(), QStringLiteral("part_7_002.png"));
+    QVERIFY(QFileInfo::exists(second));
+
+    // ② namePattern 作为文件名规则：filePath 退为目录，扩展名缺省沿用 filePath 的
+    node.setParam(QStringLiteral("filePath"), dir.filePath(QStringLiteral("out.png")));
+    node.setParam(QStringLiteral("namePattern"), QStringLiteral("shot_%f_%n"));
+    node.setRawInputImage(makeFrame(42));
+    node.run(false);
+    const QString third = node.getParam(QStringLiteral("lastSavedPath")).toString();
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QCOMPARE(QFileInfo(third).fileName(), QStringLiteral("shot_42_001.png"));
+    QCOMPARE(QFileInfo(third).absolutePath(), QFileInfo(dir.filePath(QStringLiteral("out.png"))).absolutePath());
+    QVERIFY(QFileInfo::exists(third));
+
+    // ③ 日期/时间占位展开后不留字面量 %；帧号未知（0）时 %f 写 0
+    node.setParam(QStringLiteral("namePattern"),
+                  QStringLiteral("dt_%yyyyMMdd%_%HHmmss%_%f.png"));
+    node.setRawInputImage(makeFrame(0));
+    node.run(false);
+    const QString fourth = node.getParam(QStringLiteral("lastSavedPath")).toString();
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    const QString fourthName = QFileInfo(fourth).fileName();
+    QVERIFY2(!fourthName.contains(QLatin1Char('%')), qPrintable(fourthName));
+    QVERIFY2(fourthName.startsWith(QStringLiteral("dt_")) && fourthName.endsWith(QStringLiteral("_0.png")),
+             qPrintable(fourthName));
+    QVERIFY(QFileInfo::exists(fourth));
+
+    // ④ 规则里的路径分隔符被清掉，不会越出输出目录
+    node.setParam(QStringLiteral("namePattern"), QStringLiteral("../escape_%f.png"));
+    node.setRawInputImage(makeFrame(3));
+    node.run(false);
+    const QString fifth = node.getParam(QStringLiteral("lastSavedPath")).toString();
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QCOMPARE(QFileInfo(fifth).absolutePath(),
+             QFileInfo(dir.filePath(QStringLiteral("out.png"))).absolutePath());
+    QVERIFY(QFileInfo::exists(fifth));
 }
 
 // OP-054 通用图像运算节点直接 run()：缺图失败清状态/输出，失败→成功恢复 true 与原因清空。

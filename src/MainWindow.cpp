@@ -110,6 +110,8 @@
 #include "GlobalCameraManager.h"
 #include "GlobalCameraDialog.h"
 #include "HalconWindow.h"
+#include "DisplayFrameMailbox.h"
+#include "DisplayImageConverter.h"
 #include "PerformancePanel.h"
 #include "StatisticsReportDialog.h"
 #include "OutputDataViewer.h"
@@ -784,6 +786,13 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
             dockLayout->addWidget(m_imageAreaTabs, 1);
             embedImageParamTabs();
         }
+
+        // WS-22：界面收图“最新一帧”信箱——执行线程直连投递，GUI 线程合并唤醒后取走最新帧。
+        // 后台显示转换器在启动时预热（工作线程创建不计入首帧界面线程耗时）。
+        DisplayImageConverter::instance();
+        m_displayMailbox = new DisplayFrameMailbox(this);
+        connect(m_displayMailbox, &DisplayFrameMailbox::framesPending, this,
+                &MainWindow::drainDisplayFrames, Qt::QueuedConnection);
 
         // 初始化图像视图
         VFP_DEBUG << "Creating HalconWindow";
@@ -2249,18 +2258,22 @@ bool MainWindow::acceptOrderedExecutionGeneration(FlowExecutor *executor,
     if (generation == 0) {
         // 兼容旧测试/手工构造信号，但只在水位为空时成立：一旦接受过真实代次，
         // 0 无法证明比已显示轮更新（默认值就是 0），必须拒绝，避免漏填代次的生产者回盖新轮。
-        if (gate.acceptedGeneration == 0)
+        if (gate.acceptedGeneration.load(std::memory_order_acquire) == 0)
             return true;
         if (dropCounter)
             ++*dropCounter;
         return false;
     }
-    if (generation < gate.acceptedGeneration) {
+    if (generation < gate.acceptedGeneration.load(std::memory_order_acquire)) {
         if (dropCounter)
             ++*dropCounter;
         return false;
     }
-    gate.acceptedGeneration = qMax(gate.acceptedGeneration, generation);
+    quint64 prev = gate.acceptedGeneration.load(std::memory_order_acquire);
+    while (prev < generation
+           && !gate.acceptedGeneration.compare_exchange_weak(prev, generation,
+                                                             std::memory_order_acq_rel)) {
+    }
     return true;
 }
 
@@ -2268,22 +2281,58 @@ bool MainWindow::acceptImageGeneration(FlowExecutor *executor, ExecutionGenerati
                                        quint64 generation)
 {
     // 图像仍需要 worker 当前代次检查：采集/预览只显示最新帧，允许在 UI 积压时直接丢旧帧。
+    // WS-22：本函数在图像信号直连投递时（执行线程）调用，水位与计数用原子量。
     if (!executor)
         return false;
     if (generation == 0) {
         // 同轮末闸：水位非零后，0 代次图像不得覆盖最新帧。
-        if (gate.acceptedGeneration == 0)
+        if (gate.acceptedGeneration.load(std::memory_order_acquire) == 0)
             return true;
-        ++m_staleImageDropCount;
+        m_staleImageDropCount.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if (generation < gate.acceptedGeneration
+    if (generation < gate.acceptedGeneration.load(std::memory_order_acquire)
         || generation < executor->executionGeneration()) {
-        ++m_staleImageDropCount;
+        m_staleImageDropCount.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    gate.acceptedGeneration = qMax(gate.acceptedGeneration, generation);
+    quint64 prev = gate.acceptedGeneration.load(std::memory_order_acquire);
+    while (prev < generation
+           && !gate.acceptedGeneration.compare_exchange_weak(prev, generation,
+                                                             std::memory_order_acq_rel)) {
+    }
     return true;
+}
+
+void MainWindow::drainDisplayFrames()
+{
+    if (!m_displayMailbox)
+        return;
+    const QVector<DisplayFrameMailbox::Frame> frames = m_displayMailbox->takeAll();
+    for (const DisplayFrameMailbox::Frame &frame : frames) {
+        FlowExecutor *ex = frame.executor.data();
+        if (!ex)
+            continue;
+        UiEventScope uiEventScope(ex, frame.ready ? UiEventKinds::ImageReady
+                                                  : UiEventKinds::ImageAvailable);
+        NodeBase *node = frame.node.data();
+        if (ex != m_executor || !isNodeLive(node, ex->flowScene()))
+            continue;
+        // 运行界面图像控件转发（不受用户显示选择影响）
+        if (m_runtimeView)
+            RuntimeInterfaceView::broadcastImage(node->fullName(), frame.image);
+        if (!frame.ready)
+            continue;
+        // 如果用户已通过下拉框或画布选择了一个算子，imageReady 不覆盖
+        NodeBase *target = resolveDisplayNode();
+        if (target != node && target != nullptr) {
+            VFP_DEBUG << "用户已选择显示:" << target->fullName() << "，imageReady不覆盖";
+            continue;
+        }
+        // 兜底：自动显示最后一个节点的图像（信号负载的图像 + 该节点的叠加图元）
+        if (m_imageDisplay)
+            m_imageDisplay->showImage(frame.image, node->fullName(), node);
+    }
 }
 
 void MainWindow::connectExecutorSignals(FlowExecutor *ex)
@@ -2585,42 +2634,28 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
     });
 
     // ── 全局 UI：末端图像 → 运行界面 + 图像显示 ──
+    // WS-22：直连投递到“最新一帧”信箱（不把 ImageFrame 排进 GUI 事件队列）；同一节点只保留
+    // 最新一帧，GUI 线程由合并唤醒 drainDisplayFrames() 取走并分发。代次闸门在投递时判定。
     connect(ex, &FlowExecutor::imageReady, this,
             [this, exGuard, imageGate](NodeBase *node, const ImageFrame &image,
                                        quint64 generation) {
         if (!exGuard) return;
-        UiEventScope uiEventScope(exGuard.data(), UiEventKinds::ImageReady);
-        if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
-            return;
         if (!acceptImageGeneration(exGuard.data(), *imageGate, generation))
             return;
-        // 运行界面图像控件转发（不受用户显示选择影响）
-        if (m_runtimeView)
-            RuntimeInterfaceView::broadcastImage(node->fullName(), image);
-        // 如果用户已通过下拉框或画布选择了一个算子，imageReady 不覆盖
-        NodeBase *target = resolveDisplayNode();
-        if (target != node && target != nullptr) {
-            VFP_DEBUG << "用户已选择显示:" << target->fullName() << "，imageReady不覆盖";
-            return;
-        }
-        // 兜底：自动显示最后一个节点的图像（信号负载的图像 + 该节点的叠加图元）
-        if (m_imageDisplay)
-            m_imageDisplay->showImage(image, node->fullName(), node);
-    });
+        if (m_displayMailbox)
+            m_displayMailbox->post(exGuard, QPointer<NodeBase>(node), image, generation, true);
+    }, Qt::DirectConnection);
 
     // ── 全局 UI：任意节点图像 → 运行界面按节点名推送（绑定中间节点控件可实时显示） ──
     connect(ex, &FlowExecutor::imageAvailable, this,
             [this, exGuard, imageGate](NodeBase *node, const ImageFrame &image,
                                        quint64 generation) {
         if (!exGuard) return;
-        UiEventScope uiEventScope(exGuard.data(), UiEventKinds::ImageAvailable);
-        if (exGuard.data() != m_executor || !isNodeLive(node, exGuard->flowScene()))
-            return;
         if (!acceptImageGeneration(exGuard.data(), *imageGate, generation))
             return;
-        if (m_runtimeView)
-            RuntimeInterfaceView::broadcastImage(node->fullName(), image);
-    });
+        if (m_displayMailbox)
+            m_displayMailbox->post(exGuard, QPointer<NodeBase>(node), image, generation, false);
+    }, Qt::DirectConnection);
 
     // ── 逐节点反馈 ──
     connect(ex, &FlowExecutor::nodeExecuted, this,

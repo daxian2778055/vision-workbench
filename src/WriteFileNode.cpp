@@ -12,7 +12,81 @@
 #include <QHBoxLayout>
 #include <QFormLayout>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QDateTime>
+#include <QDir>
 #include <QSignalBlocker>
+
+namespace {
+
+/// 命名占位展开（与「输出图像」同口径）：%yyyyMMdd% 日期、%HHmmss% 时间、%f 帧号、%n 自动序号。
+/// 只展开文件名部分（目录里的字面量不动）；帧号取自输入图像的帧信息（未知为 0）。
+QString expandFileName(const QString &fileName, const ImageFrame &input)
+{
+    const QDateTime now = QDateTime::currentDateTime();
+    QString name = fileName;
+    name.replace(QStringLiteral("%yyyyMMdd%"), now.toString(QStringLiteral("yyyyMMdd")));
+    name.replace(QStringLiteral("%HHmmss%"), now.toString(QStringLiteral("HHmmss")));
+    name.replace(QStringLiteral("%f"), QString::number(input.frameNumber()));
+    return name;
+}
+
+/// 解析本轮落盘路径：filePath 为输出路径（可含占位）；namePattern 非空时作为文件名规则，
+/// filePath 退为目录（或取其目录部分），扩展名沿用规则里的，缺省补 filePath 的扩展名或 .png。
+/// %n 从 001 起找第一个未占用的序号；没有 %n 时按原路径覆盖写（保持旧行为）。
+QString resolveOutputPath(const QString &rawPath, const QString &namePattern,
+                          const ImageFrame &input, QString *error)
+{
+    const QString resolved = ProjectPaths::resolveExecutionPath(rawPath);
+    if (resolved.isEmpty()) {
+        if (error) *error = QStringLiteral("输出路径为空");
+        return QString();
+    }
+    const QFileInfo info(resolved);
+    const QString dir = info.path();
+    QString fileName = info.fileName();
+    const QString pattern = namePattern.trimmed();
+    if (!pattern.isEmpty()) {
+        QString name = pattern;
+        const QString lower = name.toLower();
+        const bool hasImageExt = lower.endsWith(QStringLiteral(".png"))
+                                 || lower.endsWith(QStringLiteral(".bmp"))
+                                 || lower.endsWith(QStringLiteral(".jpg"))
+                                 || lower.endsWith(QStringLiteral(".jpeg"))
+                                 || lower.endsWith(QStringLiteral(".tif"))
+                                 || lower.endsWith(QStringLiteral(".tiff"));
+        if (!hasImageExt) {
+            const QString ext = info.suffix();
+            name += QLatin1Char('.') + (ext.isEmpty() ? QStringLiteral("png") : ext);
+        }
+        fileName = name;
+    }
+    fileName = expandFileName(fileName, input);
+    // 清掉路径分隔符，避免命名规则越出输出目录
+    fileName.remove(QLatin1Char('/'));
+    fileName.remove(QLatin1Char('\\'));
+    if (fileName.isEmpty()) {
+        if (error) *error = QStringLiteral("输出文件名为空");
+        return QString();
+    }
+    const QDir targetDir(dir);
+    if (!fileName.contains(QStringLiteral("%n")))
+        return targetDir.filePath(fileName);
+    constexpr int kMaxSeq = 99999;
+    const auto padded = [](int seq) {
+        return QString::number(seq).rightJustified(3, QLatin1Char('0'));
+    };
+    for (int seq = 1; seq <= kMaxSeq; ++seq) {
+        const QString candidate =
+            targetDir.filePath(QString(fileName).replace(QStringLiteral("%n"), padded(seq)));
+        if (!QFileInfo::exists(candidate))
+            return candidate;
+    }
+    if (error) *error = ImageFileIO::nameSequenceExhaustedReason();
+    return QString();
+}
+
+} // namespace
 
 WriteFileNode::WriteFileNode(QObject *parent) : HalconNode(parent)
 {
@@ -24,9 +98,15 @@ void WriteFileNode::init()
 {
     HalconNode::init();
     m_params[QStringLiteral("filePath")] = QStringLiteral("output.png");
+    m_params[QStringLiteral("namePattern")] = QString();
     // 保留手写“路径 + 浏览”面板；声明用于配置版本、加载校验和控件契约扫描。
     registerParams({makeFilePathParam(QStringLiteral("filePath"), QStringLiteral("output.png"),
-                                       QStringLiteral("输出文件路径"))});
+                                       QStringLiteral("输出文件路径")),
+                    makeStringParam(QStringLiteral("namePattern"), QString(),
+                                    QStringLiteral("命名规则"))});
+    setParamTooltip(QStringLiteral("namePattern"),
+                    QStringLiteral("可用占位：%yyyyMMdd%、%HHmmss%、%f（帧号）、%n（自动序号）；"
+                                   "留空则直接用输出路径（路径里的文件名同样支持占位）"));
 }
 
 void WriteFileNode::run(bool /*autoSwitch*/)
@@ -53,9 +133,6 @@ void WriteFileNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        const QString path = ProjectPaths::resolveExecutionPath(
-            m_params.value(QStringLiteral("filePath")).toString());
-
         // 采集策略·大文件存图（VM 4.4 手册 11.5）：开启后忽略本模块路径，统一攒批写 .dat
         if (LargeFileImageStore *store = LargeFileImageStore::instance(); store->enabled()) {
             QString batchFile;
@@ -71,6 +148,19 @@ void WriteFileNode::run(bool /*autoSwitch*/)
             m_params[QStringLiteral("lastSavedPath")] =
                 batchFile.isEmpty() ? QStringLiteral("（待写入批次）") : batchFile;
             m_params[QStringLiteral("moduleStatus")] = true;
+            return;
+        }
+
+        QString pathError;
+        const QString path = resolveOutputPath(
+            m_params.value(QStringLiteral("filePath")).toString(),
+            m_params.value(QStringLiteral("namePattern")).toString(), input, &pathError);
+        if (path.isEmpty()) {
+            m_params[QStringLiteral("lastError")] =
+                QStringLiteral("写入文件：%1").arg(pathError.isEmpty() ? QStringLiteral("输出路径无效")
+                                                                      : pathError);
+            m_params[QStringLiteral("moduleStatus")] = false;
+            m_outputImage.Clear();
             return;
         }
 
@@ -127,10 +217,19 @@ QWidget *WriteFileNode::createParamPanel()
     hb->addWidget(le, 1);
     hb->addWidget(browse);
     form->addRow(QStringLiteral("输出路径:"), pathEditor);
+    auto *patternEdit = new QLineEdit(formHost);
+    patternEdit->setObjectName(QStringLiteral("namePattern"));
+    patternEdit->setPlaceholderText(QStringLiteral("留空=用输出路径的文件名"));
+    patternEdit->setToolTip(QStringLiteral("可用占位：%yyyyMMdd%、%HHmmss%、%f（帧号）、%n（自动序号）"));
+    patternEdit->setText(m_params.value(QStringLiteral("namePattern")).toString());
+    form->addRow(QStringLiteral("命名规则:"), patternEdit);
     layout->addWidget(formHost);
 
     connect(le, &QLineEdit::editingFinished, this, [this, le]() {
         setParam(QStringLiteral("filePath"), le->text());
+    });
+    connect(patternEdit, &QLineEdit::editingFinished, this, [this, patternEdit]() {
+        setParam(QStringLiteral("namePattern"), patternEdit->text());
     });
     connect(browse, &QPushButton::clicked, this, [this, le]() {
         QString p = QFileDialog::getSaveFileName(nullptr,
@@ -156,5 +255,9 @@ void WriteFileNode::updateParamPanel(QWidget *panel)
     if (auto *le = panel->findChild<QLineEdit *>(QStringLiteral("filePath"))) {
         QSignalBlocker b(le);
         le->setText(m_params.value(QStringLiteral("filePath"), QStringLiteral("output.png")).toString());
+    }
+    if (auto *pe = panel->findChild<QLineEdit *>(QStringLiteral("namePattern"))) {
+        QSignalBlocker b(pe);
+        pe->setText(m_params.value(QStringLiteral("namePattern")).toString());
     }
 }

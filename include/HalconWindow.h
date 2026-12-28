@@ -98,15 +98,26 @@ public:
     /// 工具栏开关：同时显示/隐藏全部辅助线
     void setCrosshairVisible(bool on);
     bool crosshairVisible() const;
-    /// P2-5：当前显示图像 / 叠加图元的只读快照（全屏查看用）
-    QImage currentQImage() const { return m_qImage ? *m_qImage : QImage(); }
+    /// P2-5：当前显示图像 / 叠加图元的只读快照（全屏查看/存图/取像素用；返回原始分辨率）
+    QImage currentQImage() const;
     QVector<OverlayShape> overlayShapes() const { return m_overlay; }
     /// 用已转换的 QImage 直接设置画面（不经过 HALCON 转换；全屏查看/截图复用）
     void setQImage(const QImage &image, const QString &caption = QString());
     /// 当前缩放比例（像素显示倍率）
     double scaleFactor() const { return m_scaleFactor; }
     /// 是否有图像
-    bool hasImage() const { return m_qImage != nullptr; }
+    bool hasImage() const { return m_sourceImage.isInitialized() || (m_qImage && !m_qImage->isNull()); }
+    /// 原始图像尺寸（与预览/显示尺寸无关）
+    QSize imageSize() const;
+    /// WS-22：后台按显示尺寸转换的预览是否已就绪（诊断/测试用）
+    bool hasPreview() const { return !m_previewImage.isNull(); }
+    /// WS-22：原始分辨率图像是否已转换（放大查看/取像素/存图用；诊断/测试用）
+    bool hasFullResolution() const { return m_qImage && !m_qImage->isNull(); }
+    /// WS-22：预览像素/原始像素（诊断/测试用）
+    double previewScale() const { return m_previewScale; }
+    /// WS-22：后台转换结果回填（GUI 线程；generation 不匹配的过期结果丢弃）
+    void applyDisplayPreview(quint64 generation, const QImage &preview);
+    void applyFullImage(quint64 generation, const QImage &full);
 
     // ---- ROI 交互框架 ----
     /// 进入/退出 ROI 绘制模式（type 指定要绘制的形状）
@@ -174,6 +185,12 @@ private:
     QImage convertImageToQImage(const ImageFrame &image);
     /// S6：兑现待显示帧（合并推送的落地动作，由 requestImage 排入事件队列）
     void flushPendingImage();
+    /// WS-22：按当前控件尺寸请求显示预览（小图同步、大图后台转换）
+    void schedulePreview();
+    /// WS-22：放大超过预览分辨率时请求全分辨率转换（后台）
+    void requestFullResolution();
+    /// 按需转换并缓存全分辨率 QImage（全屏/存图/取像素；不在每帧显示路径上）
+    QImage *ensureFullImage() const;
     void updateScaleFactor(double delta, QPoint zoomCenter = QPoint(-1, -1));
     void fitToWindowSize();
     bool getImagePixelPos(const QPoint &widgetPos, int &imgX, int &imgY);
@@ -198,7 +215,16 @@ private:
     void normalizeCrosshairPositions();
 
     // 成员变量
-    QImage *m_qImage;
+    /// 全分辨率 QImage 缓存（WS-22 起按需/后台转换；nullptr = 尚未转换）
+    mutable QImage *m_qImage;
+    /// WS-22：原始图像帧（引用计数浅拷贝，不复制像素）与原始尺寸
+    ImageFrame m_sourceImage;
+    QSize m_sourceSize;
+    /// WS-22：后台按显示尺寸转换的预览（设备像素）与预览倍率（预览宽/原图宽）
+    QImage m_previewImage;
+    double m_previewScale = 0.0;
+    quint64 m_imageGeneration = 0;
+    bool m_fullRequested = false;
     double m_scaleFactor;
     bool m_fitToWindow;
     QMenu *m_contextMenu;

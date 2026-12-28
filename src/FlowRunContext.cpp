@@ -43,17 +43,18 @@ void FlowRunContext::markEstablished()
     m_established.store(true, std::memory_order_release);
 }
 
-void FlowRunContext::setRoundIdentity(const QString &runId, quint64 roundId)
+void FlowRunContext::setRoundIdentity(const QString &runId, quint64 roundId, quint64 triggerId)
 {
     QMutexLocker locker(&m_mutex);
     m_roundRunId = runId;
     m_roundId = roundId;
+    m_roundTriggerId = triggerId;
 }
 
 FlowRunContext::RoundIdentity FlowRunContext::roundIdentity() const
 {
     QMutexLocker locker(&m_mutex);
-    return RoundIdentity{m_roundRunId, m_roundId};
+    return RoundIdentity{m_roundRunId, m_roundId, m_roundTriggerId};
 }
 
 void FlowRunContext::setFlowName(const QString &flowName)

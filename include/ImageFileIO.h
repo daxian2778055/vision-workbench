@@ -23,4 +23,8 @@ bool write(const QString &path, const cv::Mat &image, QString *why = nullptr,
 /// 读取并解码；失败返回空 Mat，why 给出可读原因。flags 同 cv::ImreadModes。
 cv::Mat read(const QString &path, int flags = cv::IMREAD_COLOR, QString *why = nullptr);
 
+/// 命名规则 %n 自动序号用尽（1~99999 均被占用）时的统一判红原因。
+/// 「输出图像」与「写入文件」共用同一文案，避免两处漂移。
+QString nameSequenceExhaustedReason();
+
 } // namespace ImageFileIO

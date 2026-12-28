@@ -14,6 +14,7 @@
 #include <QShowEvent>
 #include <QPointer>
 #include <QJsonObject>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -29,6 +30,7 @@ class QSpinBox;
 class QComboBox;
 class QSystemTrayIcon;
 class QTabWidget;
+class DisplayFrameMailbox;
 
 #include "HalconWindow.h"
 #include "ImageFrame.h"
@@ -134,7 +136,8 @@ private:
     quint64 lastTypedRoundIdForDiagnostics() const { return m_lastTypedRound.roundId; }
     void injectQueuedRoundForUiSmoke(const FlowRoundSnapshot &snapshot);
     void injectQueuedImageForUiSmoke(quint64 generation, int imageWidth, bool readySignal);
-    quint64 staleImageDroppedForDiagnostics() const { return m_staleImageDropCount; }
+    quint64 staleImageDroppedForDiagnostics() const
+    { return m_staleImageDropCount.load(std::memory_order_relaxed); }
     quint64 staleRoundEventDroppedForDiagnostics() const { return m_staleRoundEventDropCount; }
     quint64 staleNodeEventDroppedForDiagnostics() const { return m_staleNodeEventDropCount; }
     /// 已销毁执行器的排队节点反馈被丢弃的次数（仅测试/诊断，不参与业务判定）。
@@ -590,10 +593,16 @@ protected:
     QHash<FlowScene *, vfp::domain::RoundResult> m_typedRoundsByScene;
     /// OP-033：同一执行器两条图像连接共享的接受水位。状态由连接函子持有，
     /// 不使用执行器裸指针作键，避免销毁/地址复用与排队事件清理之间的竞态。
+    /// WS-22：图像信号改为直连投递到 DisplayFrameMailbox（执行线程做代次闸门），
+    /// 水位与丢弃计数改为原子量，供执行线程与 GUI 线程并发读写。
     struct ExecutionGenerationGate {
-        quint64 acceptedGeneration = 0;
+        std::atomic<quint64> acceptedGeneration{0};
     };
-    quint64 m_staleImageDropCount = 0;
+    std::atomic<quint64> m_staleImageDropCount{0};
+    /// WS-22：界面收图“最新一帧”信箱（每个画面/节点只保留最新一帧，合并唤醒 GUI 线程）。
+    DisplayFrameMailbox *m_displayMailbox = nullptr;
+    /// WS-22：GUI 线程取走信箱里的最新帧并分发（运行界面广播 / 主画布显示）。
+    void drainDisplayFrames();
     /// 跨轮迟到的轮末/节点反馈丢弃数；仅 GUI 线程递增，供专项测试与诊断。
     quint64 m_staleRoundEventDropCount = 0;
     quint64 m_staleNodeEventDropCount = 0;

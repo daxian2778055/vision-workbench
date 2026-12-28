@@ -42,13 +42,16 @@ public:
 
     /// 本轮轮次身份：随上下文块传给发送路径，用于把晚到失败归属到发起轮。
     /// 空 runId 或 roundId=0 表示没有轮次上下文（局部/手工执行），不得伪造。
+    /// triggerId = 本轮外部触发号（GlobalTriggerManager 单调序号；0 = 非外部触发/未关联），
+    /// 由执行器轮首发布，相机/本地图源写进图像帧信息（WS-22）。
     struct RoundIdentity {
         QString runId;
         quint64 roundId = 0;
+        quint64 triggerId = 0;
         bool valid() const { return !runId.isEmpty() && roundId > 0; }
     };
     /// 执行器侧轮首发布、轮末清除；块锁为叶子锁，读取方不得在其内再取别的锁。
-    void setRoundIdentity(const QString &runId, quint64 roundId);
+    void setRoundIdentity(const QString &runId, quint64 roundId, quint64 triggerId = 0);
     RoundIdentity roundIdentity() const;
 
     /// 当前流程名（执行器侧轮首发布、轮末清除）：后台存图失败记录用，
@@ -71,5 +74,6 @@ private:
     QWaitCondition m_waitCondition;
     QString m_roundRunId;        // 受 m_mutex 保护（轮次身份）
     quint64 m_roundId = 0;
+    quint64 m_roundTriggerId = 0;   // 受 m_mutex 保护（本轮外部触发号，0 = 未关联）
     QString m_flowName;          // 受 m_mutex 保护（当前流程名）
 };

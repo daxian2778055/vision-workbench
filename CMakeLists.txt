@@ -265,6 +265,8 @@ src/ModelCache.cpp
     src/FlowCachePurgeLedger.cpp
     src/ExecutionControlPolicy.cpp
     src/HalconWindow.cpp
+    src/DisplayImageConverter.cpp
+    src/DisplayFrameMailbox.cpp
     src/Connection.cpp
     src/ConnectionGraphicsItem.cpp
        src/NodeGraphicsItem.cpp
@@ -379,6 +381,8 @@ src/DeepOcrClient.cpp     # ADR-20261223：按需加载 DeepOCR 插件（纯 JSO
 
 set(HEADERS
     include/AppLog.h
+    include/DisplayImageConverter.h
+    include/DisplayFrameMailbox.h
     include/NodeResultFields.h   # U-18：判红原因字段的唯一口径（发布侧/作废侧共用谓词）
     include/VmSharedText.h        # VM 对标批次共享 UI 文案（G-4 重复中文句闸）
     include/ProjectLoadNotes.h   # U-34：载入留痕接可见面的唯一接线
@@ -997,6 +1001,15 @@ if(MSVC)
     add_executable(latest_frame_queue_test tests/latest_frame_queue_test.cpp)
     target_link_libraries(latest_frame_queue_test PRIVATE vfp_core Qt6::Test)
     vfp_add_qtest(NAME LatestFrameQueueTest TARGET latest_frame_queue_test)
+
+    # WS-22：界面收图“最新一帧”信箱契约（每节点只留最新一帧、旧帧立即释放、合并唤醒、界面卡住内存不增长）
+    add_executable(display_frame_mailbox_test tests/display_frame_mailbox_test.cpp)
+    target_link_libraries(display_frame_mailbox_test PRIVATE vfp_core Qt6::Test)
+    vfp_add_qtest(NAME DisplayFrameMailboxTest TARGET display_frame_mailbox_test)
+    # 链接 vfp_core 会拉进 MVS 相机源节点，启动就需要 MvCameraControl.dll；
+    # 与 GUI 用例同一套注入（dist/VisionFlowPlatform 进 PATH），否则干净环境直接 0xc0000135。
+    set_tests_properties(DisplayFrameMailboxTest PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/dist/VisionFlowPlatform")
 
     # OP-041：生产触发 FIFO 与预览 latest-only 分开；满队列拒绝而非覆盖。
     add_executable(production_frame_queue_test tests/production_frame_queue_test.cpp)

@@ -36,6 +36,9 @@ inline constexpr char NodeExecutionStarted[] = "nodeExecutionStarted";
 /// emit 投递顺序与 noteEmit 顺序一致（同一发射线程/单一队列）。若后续增加第二个消费槽，
 /// 或同一 kind 同时存在 UI 线程直连 emit 与 worker 排队事件，FIFO 时间戳会错配，需改成
 /// 按事件身份配对。
+/// WS-22：imageReady / imageAvailable 经 DisplayFrameMailbox 合并投递——界面卡住时同一节点
+/// 只保留最新一帧，被合并掉的中间帧不会产生独立消费样本（其发出时间戳留在待配对队列里，
+/// 由后续消费按 FIFO 配对或计入 droppedPending）；单帧/逐帧消费时配对语义不变。
 class UiEventProfiler
 {
 public:

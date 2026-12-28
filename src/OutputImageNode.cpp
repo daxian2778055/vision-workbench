@@ -255,7 +255,7 @@ QString OutputImageNode::resolveSavePath(QString *error, const QString &verdict)
             return target.filePath(QString(name).replace(QStringLiteral("%n"), padded(seq)) + ext);
         });
         if (path.isEmpty() && error)
-            *error = QStringLiteral("%n 序号已用尽（1~99999 均被占用）");
+            *error = ImageFileIO::nameSequenceExhaustedReason();
         return path;
     }
     if (m_params.value(QStringLiteral("overwrite"), false).toBool())

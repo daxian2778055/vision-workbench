@@ -20,7 +20,7 @@ struct FrameInfo
     quint64 frameNumber = 0;   ///< 帧号（相机帧号；本地图源为文件序号，1 起）
     qint64 timestampMs = 0;    ///< 相机/采集时间戳（主机毫秒）
     QString cameraId;          ///< 相机号（全局相机名/相机名/消费者 ID；本地图源为 "file"）
-    quint64 triggerId = 0;     ///< 触发号（0 = 未关联外部触发）
+    quint64 triggerId = 0;     ///< 本轮外部触发号（执行器轮次身份；0 = 无外部触发/未关联）
     int validBits = 0;         ///< 有效位深（0 = 未知/按容器深度；10/12 位相机图填 10/12）
 
     bool isEmpty() const
