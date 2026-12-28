@@ -36,6 +36,154 @@
 #include "FlowExecutorToken.h"
 #include "OpencvUtil.h"
 #include <opencv2/imgproc.hpp>
+#include <cstring>
+#include <memory>
+
+/// WS-20：相机帧缓冲池。回调线程取空闲缓冲复用（无空闲则新建），帧的最后一个引用
+/// 释放时由自定义 deleter 归还；池由 shared_ptr 保活（帧可晚于节点析构）。
+class FrameBufferPool : public std::enable_shared_from_this<FrameBufferPool>
+{
+public:
+    static constexpr int kMaxPooled = 4;
+
+    std::shared_ptr<QByteArray> acquire(int size)
+    {
+        QByteArray buffer;
+        {
+            QMutexLocker locker(&m_mutex);
+            for (int i = 0; i < m_free.size(); ++i) {
+                if (m_free.at(i).capacity() >= size) {
+                    buffer = m_free.takeAt(i);
+                    break;
+                }
+            }
+        }
+        if (buffer.isNull())
+            buffer = QByteArray(size, Qt::Uninitialized);
+        else
+            buffer.resize(size);   // 容量足够时不重新分配
+        std::shared_ptr<FrameBufferPool> self = shared_from_this();
+        return std::shared_ptr<QByteArray>(new QByteArray(std::move(buffer)),
+                                           [self](QByteArray *p) {
+                                               self->giveBack(std::move(*p));
+                                               delete p;
+                                           });
+    }
+
+    void giveBack(QByteArray &&buffer)
+    {
+        QMutexLocker locker(&m_mutex);
+        if (!buffer.isNull() && m_free.size() < kMaxPooled)
+            m_free.append(std::move(buffer));
+    }
+
+    int freeCount() const
+    {
+        QMutexLocker locker(&m_mutex);
+        return static_cast<int>(m_free.size());
+    }
+
+private:
+    mutable QMutex m_mutex;
+    QList<QByteArray> m_free;
+};
+
+namespace {
+
+/// WS-20：零拷贝帧缓冲 Mat 的分配器：只负责在最后一个 Mat 引用释放时归还缓冲所有者。
+class FrameBufferMatAllocator final : public cv::MatAllocator
+{
+public:
+    cv::UMatData *allocate(int, const int *, int, void *, size_t *, cv::AccessFlag,
+                           cv::UMatUsageFlags) const override
+    {
+        return nullptr;
+    }
+    bool allocate(cv::UMatData *, cv::AccessFlag, cv::UMatUsageFlags) const override { return false; }
+    void deallocate(cv::UMatData *u) const override
+    {
+        delete static_cast<std::shared_ptr<void> *>(u->userdata);
+        delete u;
+    }
+};
+
+/// 把自有字节零拷贝包装成 cv::Mat：Mat 的 UMatData 持有 owner，最后一个引用释放时归还。
+cv::Mat wrapFrameBytes(const QByteArray &bytes, int rows, int cols, int type,
+                       const std::shared_ptr<void> &owner)
+{
+    static FrameBufferMatAllocator allocator;
+    cv::Mat m(rows, cols, type, const_cast<char *>(bytes.constData()));
+    m.u = new cv::UMatData(&allocator);
+    m.u->data = m.data;
+    m.u->origdata = m.data;
+    m.u->size = static_cast<size_t>(bytes.size());
+    m.u->refcount = 1;
+    m.u->urefcount = 0;
+    m.u->flags = cv::UMatData::USER_ALLOCATED;
+    m.u->userdata = new std::shared_ptr<void>(owner);
+    m.allocator = &allocator;
+    return m;
+}
+
+/// 像素格式 → 每帧字节数（未知格式/尺寸无效返回 false 并给原因）。
+bool productionFrameBytesNeeded(unsigned int pixelType, int width, int height,
+                                quint64 *requiredLen, QString *why)
+{
+    if (width <= 0 || height <= 0) {
+        if (why)
+            *why = QStringLiteral("相机帧缓冲为空或尺寸无效（%1×%2）").arg(width).arg(height);
+        return false;
+    }
+    int bytesPerPixel = 0;
+    switch (pixelType) {
+    case PixelType_Gvsp_Mono8:
+        bytesPerPixel = 1;
+        break;
+    case PixelType_Gvsp_Mono10:
+    case PixelType_Gvsp_Mono12:
+    case PixelType_Gvsp_Mono16:
+        bytesPerPixel = 2;
+        break;
+    case PixelType_Gvsp_RGB8_Packed:
+    case PixelType_Gvsp_BGR8_Packed:
+        bytesPerPixel = 3;
+        break;
+    default:
+        if (why) {
+            *why = QStringLiteral(
+                       "相机像素格式 0x%1 不受支持（仅支持 Mono8/Mono10/Mono12/Mono16/RGB8_Packed/"
+                       "BGR8_Packed），不能进入生产帧队列")
+                       .arg(QString::number(static_cast<int>(pixelType), 16));
+        }
+        return false;
+    }
+    const quint64 len = quint64(width) * quint64(height) * quint64(bytesPerPixel);
+    if (len > static_cast<quint64>(std::numeric_limits<int>::max())) {
+        if (why)
+            *why = QStringLiteral("相机帧尺寸 %1×%2 超出生产帧缓冲上限").arg(width).arg(height);
+        return false;
+    }
+    if (requiredLen)
+        *requiredLen = len;
+    return true;
+}
+
+/// 把 SDK 缓冲一次拷进目标字节缓冲（RGB8_Packed 在这一次拷贝里完成 RGB→BGR）。
+void fillProductionFrameBytes(unsigned int pixelType, int width, int height,
+                              const unsigned char *data, quint64 requiredLen,
+                              QByteArray *bytes)
+{
+    bytes->resize(static_cast<int>(requiredLen));
+    if (pixelType == PixelType_Gvsp_RGB8_Packed) {
+        const cv::Mat rgb(height, width, CV_8UC3, const_cast<unsigned char *>(data));
+        cv::Mat bgr(height, width, CV_8UC3, reinterpret_cast<unsigned char *>(bytes->data()));
+        cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+    } else if (requiredLen > 0) {
+        std::memcpy(bytes->data(), data, static_cast<size_t>(requiredLen));
+    }
+}
+
+} // namespace
 
 // 后台线程类，用于执行相机操作
 class CameraOperationTask : public QRunnable
@@ -122,6 +270,7 @@ MvsImageSourceNode::MvsImageSourceNode(QObject *parent) : HalconNode(parent)
     , m_cameraConsumerId(QStringLiteral("mvs_%1").arg(
           reinterpret_cast<quintptr>(this), QT_POINTER_SIZE * 2, 16, QLatin1Char('0')))
 {
+    m_framePool = std::make_shared<FrameBufferPool>();
     setName(QStringLiteral("MVS\u56FE\u50CF\u6E90"));
     m_type = IMAGE_ACQUISITION;
     addOutputPort(QStringLiteral("\u8F93\u51FA\u56FE\u50CF"));
@@ -693,40 +842,14 @@ bool MvsImageSourceNode::buildProductionFrame(unsigned int pixelType, int width,
     if (!out)
         return false;
     *out = ProductionFrame();
-    if (!data || width <= 0 || height <= 0) {
+    if (!data) {
         if (why)
             *why = QStringLiteral("相机帧缓冲为空或尺寸无效（%1×%2）").arg(width).arg(height);
         return false;
     }
-    int bytesPerPixel = 0;
-    switch (pixelType) {
-    case PixelType_Gvsp_Mono8:
-        bytesPerPixel = 1;
-        break;
-    case PixelType_Gvsp_Mono10:
-    case PixelType_Gvsp_Mono12:
-    case PixelType_Gvsp_Mono16:
-        bytesPerPixel = 2;
-        break;
-    case PixelType_Gvsp_RGB8_Packed:
-    case PixelType_Gvsp_BGR8_Packed:
-        bytesPerPixel = 3;
-        break;
-    default:
-        if (why) {
-            *why = QStringLiteral(
-                       "相机像素格式 0x%1 不受支持（仅支持 Mono8/Mono10/Mono12/Mono16/RGB8_Packed/"
-                       "BGR8_Packed），不能进入生产帧队列")
-                       .arg(QString::number(static_cast<int>(pixelType), 16));
-        }
+    quint64 requiredLen = 0;
+    if (!productionFrameBytesNeeded(pixelType, width, height, &requiredLen, why))
         return false;
-    }
-    const quint64 requiredLen = quint64(width) * quint64(height) * quint64(bytesPerPixel);
-    if (requiredLen > static_cast<quint64>(std::numeric_limits<int>::max())) {
-        if (why)
-            *why = QStringLiteral("相机帧尺寸 %1×%2 超出生产帧缓冲上限").arg(width).arg(height);
-        return false;
-    }
     if (frameLen > 0 && frameLen < requiredLen) {
         if (why) {
             *why = QStringLiteral("相机帧长度 %1 小于 %2×%3 像素格式所需 %4 字节")
@@ -737,13 +860,106 @@ bool MvsImageSourceNode::buildProductionFrame(unsigned int pixelType, int width,
         }
         return false;
     }
+    QByteArray bytes;
+    fillProductionFrameBytes(pixelType, width, height, data, requiredLen, &bytes);
     out->sequence = frameNumber;
     out->width = width;
     out->height = height;
     out->pixelType = static_cast<int>(pixelType);
     out->timestampMs = hostTimestampMs;
-    out->bytes = QByteArray(reinterpret_cast<const char *>(data),
-                            static_cast<int>(requiredLen));
+    out->bytes = bytes;
+    return true;
+}
+
+bool MvsImageSourceNode::buildProductionFramePooled(unsigned int pixelType, int width, int height,
+                                                    const unsigned char *data, quint64 frameNumber,
+                                                    qint64 hostTimestampMs, quint64 frameLen,
+                                                    ProductionFrame *out, QString *why)
+{
+    if (!out)
+        return false;
+    *out = ProductionFrame();
+    if (!data) {
+        if (why)
+            *why = QStringLiteral("相机帧缓冲为空或尺寸无效（%1×%2）").arg(width).arg(height);
+        return false;
+    }
+    quint64 requiredLen = 0;
+    if (!productionFrameBytesNeeded(pixelType, width, height, &requiredLen, why))
+        return false;
+    if (frameLen > 0 && frameLen < requiredLen) {
+        if (why) {
+            *why = QStringLiteral("相机帧长度 %1 小于 %2×%3 像素格式所需 %4 字节")
+                       .arg(frameLen)
+                       .arg(width)
+                       .arg(height)
+                       .arg(requiredLen);
+        }
+        return false;
+    }
+    std::shared_ptr<QByteArray> holder = m_framePool->acquire(static_cast<int>(requiredLen));
+    fillProductionFrameBytes(pixelType, width, height, data, requiredLen, holder.get());
+    out->sequence = frameNumber;
+    out->width = width;
+    out->height = height;
+    out->pixelType = static_cast<int>(pixelType);
+    out->timestampMs = hostTimestampMs;
+    out->bytes = *holder;          // QByteArray 隐式共享：只复制句柄，不复制像素
+    out->bufferOwner = holder;     // 缓冲随帧/Mat 生命周期存活，最后一个引用释放时归还池
+    return true;
+}
+
+bool MvsImageSourceNode::wrapProductionFrame(const ProductionFrame &frame, cv::Mat *out,
+                                             QString *why)
+{
+    if (!out)
+        return false;
+    out->release();
+    if (frame.bytes.isEmpty() || frame.width <= 0 || frame.height <= 0) {
+        if (why)
+            *why = QStringLiteral("相机帧缓冲为空或尺寸无效（%1×%2）").arg(frame.width).arg(frame.height);
+        return false;
+    }
+    int type = 0;
+    switch (frame.pixelType) {
+    case PixelType_Gvsp_Mono8:
+        type = CV_8UC1;
+        break;
+    case PixelType_Gvsp_Mono10:
+    case PixelType_Gvsp_Mono12:
+    case PixelType_Gvsp_Mono16:
+        type = CV_16UC1;
+        break;
+    case PixelType_Gvsp_RGB8_Packed:
+    case PixelType_Gvsp_BGR8_Packed:
+        type = CV_8UC3;
+        break;
+    default:
+        if (why) {
+            *why = QStringLiteral(
+                       "相机像素格式 0x%1 不受支持（仅支持 Mono8/Mono10/Mono12/Mono16/RGB8_Packed/"
+                       "BGR8_Packed），请在相机参数里改像素格式或先做格式转换")
+                       .arg(QString::number(static_cast<int>(frame.pixelType), 16));
+        }
+        return false;
+    }
+    const qsizetype required = qsizetype(frame.width) * qsizetype(frame.height)
+        * qsizetype(CV_ELEM_SIZE(type));
+    if (frame.bytes.size() < required) {
+        if (why) {
+            *why = QStringLiteral("相机帧长度 %1 小于 %2×%3 像素格式所需 %4 字节")
+                       .arg(frame.bytes.size())
+                       .arg(frame.width)
+                       .arg(frame.height)
+                       .arg(required);
+        }
+        return false;
+    }
+    // 池化帧带 bufferOwner；离线/测试帧没有所有者时用 QByteArray 隐式共享保活（不复制像素）。
+    std::shared_ptr<void> owner = frame.bufferOwner;
+    if (!owner)
+        owner = std::make_shared<QByteArray>(frame.bytes);
+    *out = wrapFrameBytes(frame.bytes, frame.height, frame.width, type, owner);
     return true;
 }
 
@@ -1048,11 +1264,7 @@ bool MvsImageSourceNode::grabImage()
                                           .arg(productionCamera);
                     return false;
                 }
-                if (!buildFrameMatFromPixelType(static_cast<unsigned int>(taken.pixelType),
-                                                taken.width, taken.height,
-                                                reinterpret_cast<const unsigned char *>(
-                                                    taken.bytes.constData()),
-                                                &frameMat, &pixelWhy)) {
+                if (!wrapProductionFrame(taken, &frameMat, &pixelWhy)) {
                     VFP_DEBUG << "取图失败:" << pixelWhy;
                     QMutexLocker locker(&m_mutex);
                     m_lastGrabError = pixelWhy;
@@ -1200,9 +1412,9 @@ bool MvsImageSourceNode::grabImage()
                 const qint64 hostTimestamp = frameInfo.nHostTimeStamp > 0
                     ? static_cast<qint64>(frameInfo.nHostTimeStamp)
                     : QDateTime::currentMSecsSinceEpoch();
-                if (!buildProductionFrame(frameInfo.enPixelType, width, height, imgPtr,
-                                          frameInfo.nFrameNum, hostTimestamp, frameInfo.nFrameLen,
-                                          &frame, &frameWhy)) {
+                if (!buildProductionFramePooled(frameInfo.enPixelType, width, height, imgPtr,
+                                                frameInfo.nFrameNum, hostTimestamp,
+                                                frameInfo.nFrameLen, &frame, &frameWhy)) {
                     VFP_DEBUG << "取图失败:" << frameWhy;
                     QMutexLocker locker(&m_mutex);
                     m_lastGrabError = frameWhy;
@@ -1225,11 +1437,7 @@ bool MvsImageSourceNode::grabImage()
                                           .arg(productionCamera);
                     return false;
                 }
-                if (!buildFrameMatFromPixelType(static_cast<unsigned int>(taken.pixelType),
-                                                taken.width, taken.height,
-                                                reinterpret_cast<const unsigned char *>(
-                                                    taken.bytes.constData()),
-                                                &frameMat, &pixelWhy)) {
+                if (!wrapProductionFrame(taken, &frameMat, &pixelWhy)) {
                     VFP_DEBUG << "取图失败:" << pixelWhy;
                     QMutexLocker locker(&m_mutex);
                     m_lastGrabError = pixelWhy;
@@ -1729,9 +1937,9 @@ void MvsImageSourceNode::ingestFrameData(const unsigned char *pData, unsigned in
     // 回调线程只做"映射成自有字节副本 + 入队"：不碰 GUI、执行器或 m_mutex。
     ProductionFrame frame;
     QString why;
-    if (!buildProductionFrame(pixelType, width, height, pData,
-                              frameNumber, hostTimestampMs, frameLen,
-                              &frame, &why)) {
+    if (!buildProductionFramePooled(pixelType, width, height, pData,
+                                    frameNumber, hostTimestampMs, frameLen,
+                                    &frame, &why)) {
         m_ingressInvalidFrames.fetch_add(1, std::memory_order_relaxed);
         VFP_DEBUG << "SDK 回调帧无效:" << why;
     } else {

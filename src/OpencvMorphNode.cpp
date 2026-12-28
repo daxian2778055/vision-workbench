@@ -81,7 +81,7 @@ void OpencvMorphNode::run(bool /*autoSwitch*/)
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::imageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMatView(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("形态学：输入图像无法转换为 OpenCV 矩阵");

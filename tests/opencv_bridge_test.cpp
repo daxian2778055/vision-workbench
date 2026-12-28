@@ -37,6 +37,7 @@ private slots:
     void maskAndRoiHelpersTruth();
     void warpAffineVmTruth();
     void requireGray8ChannelsContract();
+    void imageToMatViewIsZeroCopyAndReadOnly();
 };
 
 void OpencvBridgeTest::imageFrameConversionIsolationAndLifetime()
@@ -106,6 +107,51 @@ void OpencvBridgeTest::imageFrameConversionIsolationAndLifetime()
         QCOMPARE(img.mat().type(), badType);
         QVERIFY(OpencvUtil::imageToMat(img).empty());
     }
+}
+
+void OpencvBridgeTest::imageToMatViewIsZeroCopyAndReadOnly()
+{
+    // WS-20：只读视图零拷贝（与输入帧共享像素），深拷贝仍独立；通道口径与 imageToMat 一致。
+    cv::Mat gray = cv::Mat::zeros(3, 4, CV_8UC1);
+    gray.at<uchar>(1, 2) = 77;
+    const ImageFrame grayFrame(gray);
+    const cv::Mat &grayView = OpencvUtil::imageToMatView(grayFrame);
+    QCOMPARE(grayView.data, gray.data);
+    QCOMPARE(grayView.type(), CV_8UC1);
+    QCOMPARE(int(grayView.at<uchar>(1, 2)), 77);
+    QVERIFY(OpencvUtil::imageToMat(grayFrame).data != gray.data);   // 深拷贝仍是独立缓冲
+
+    cv::Mat color = cv::Mat::zeros(2, 3, CV_8UC3);
+    color.at<cv::Vec3b>(0, 1) = cv::Vec3b(1, 2, 3);
+    const ImageFrame colorFrame(color);
+    const cv::Mat &colorView = OpencvUtil::imageToMatView(colorFrame);
+    QCOMPARE(colorView.data, color.data);
+    QCOMPARE(colorView.type(), CV_8UC3);
+    QCOMPARE(int(colorView.at<cv::Vec3b>(0, 1)[2]), 3);
+
+    // 空帧与 2/4 通道：与 imageToMat 同口径返回空矩阵（调用方判红写原因）。
+    QVERIFY(OpencvUtil::imageToMatView(ImageFrame()).empty());
+    for (int badType : {CV_8UC2, CV_8UC4, CV_16UC4}) {
+        cv::Mat bad(2, 2, badType, cv::Scalar::all(7));
+        QVERIFY(OpencvUtil::imageToMatView(ImageFrame(bad)).empty());
+    }
+
+    // 画像：视图只累计调用次数（allocations/bytes 恒 0），深拷贝才计分配。
+    OpencvUtil::setConversionProfilingEnabled(true);
+    OpencvUtil::resetConversionPhaseProfile();
+    for (int i = 0; i < 3; ++i)
+        QVERIFY(!OpencvUtil::imageToMatView(colorFrame).empty());
+    const auto viewAcc = OpencvUtil::conversionCopyAccounting().value(QStringLiteral("image_to_mat_view"));
+    QCOMPARE(viewAcc.calls, quint64(3));
+    QCOMPARE(viewAcc.allocations, quint64(0));
+    QCOMPARE(viewAcc.copiedBytes, quint64(0));
+    QVERIFY(OpencvUtil::conversionCopyAccounting().value(QStringLiteral("image_to_mat_copy")).calls == 0);
+    QVERIFY(!OpencvUtil::imageToMat(colorFrame).empty());
+    const auto copyAcc = OpencvUtil::conversionCopyAccounting().value(QStringLiteral("image_to_mat_copy"));
+    QCOMPARE(copyAcc.calls, quint64(1));
+    QCOMPARE(copyAcc.allocations, quint64(1));
+    OpencvUtil::setConversionProfilingEnabled(false);
+    OpencvUtil::resetConversionPhaseProfile();
 }
 
 void OpencvBridgeTest::convertImage16uIsNotSaturated()

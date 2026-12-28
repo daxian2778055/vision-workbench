@@ -21,7 +21,7 @@ PhaseProfile conversionPhaseProfile();
 /// 按方向分别取画像副本（键为 ASCII：image_to_mat / mat_to_image）。
 QHash<QString, PhaseProfile> conversionDirectionProfiles();
 /// 分配/复制细项画像（仅开启期间有样本）。
-/// 阶段键（ASCII）：image_to_mat_copy（imageToMat 的 clone）。
+/// 阶段键（ASCII）：image_to_mat_copy（imageToMat 的 clone）、image_to_mat_view（只读视图调用）。
 QHash<QString, PhaseProfile> conversionCopyProfiles();
 
 /// 与 conversionCopyProfiles() 同键的分配/拷贝字节核算（逻辑缓冲口径）。
@@ -29,6 +29,7 @@ struct ConversionCopyAccounting {
     quint64 allocations = 0;
     quint64 allocatedBytes = 0;
     quint64 copiedBytes = 0;
+    quint64 calls = 0;   ///< 调用次数（视图阶段用：allocations 恒 0，只累计调用）
 };
 QHash<QString, ConversionCopyAccounting> conversionCopyAccounting();
 
@@ -36,8 +37,12 @@ QHash<QString, ConversionCopyAccounting> conversionCopyAccounting();
 void resetConversionPhaseProfile();
 
 /// ImageFrame → cv::Mat：返回**深拷贝**，保证下游就地修改不会污染已发布输入帧。
-/// 仅用于需要独立工作副本的节点；只读路径请直接使用 frame.mat() 零拷贝访问。
+/// 仅用于需要独立工作副本的节点（就地改像素、画框、写掩膜）；只读算子用 imageToMatView。
 cv::Mat imageToMat(const ImageFrame &img);
+
+/// ImageFrame → 只读视图（不复制像素）：与 imageToMat 同口径，单/三通道以外返回空矩阵。
+/// 返回的引用指向 img 内部矩阵；调用方不得借它修改已发布帧（需要改像素请显式 clone）。
+const cv::Mat &imageToMatView(const ImageFrame &img);
 
 /// cv::Mat → ImageFrame：引用计数浅包装（不复制像素）。
 /// 调用方发布后不得再就地修改原 Mat。

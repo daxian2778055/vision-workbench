@@ -473,7 +473,7 @@ void OpencvCaliperNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::imageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMatView(input);
         if (gray.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("卡尺：输入图像无法转换为 OpenCV 矩阵");

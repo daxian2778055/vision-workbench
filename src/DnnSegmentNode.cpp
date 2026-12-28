@@ -472,7 +472,7 @@ void DnnSegmentNode::run(bool /*autoSwitch*/)
             return;
         }
 
-        cv::Mat img = OpencvUtil::imageToMat(input);
+        cv::Mat img = OpencvUtil::imageToMatView(input);
         if (img.empty()) {
             fail(QStringLiteral("输入图像读取失败"));
             return;

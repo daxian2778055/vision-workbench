@@ -34,7 +34,7 @@ void ImageSubNode::run(bool)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat a = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
+        cv::Mat a = OpencvUtil::imageToMatView(ImageFrame(m_inputImage));
         if (a.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像减法：输入图像无法转换为 OpenCV 矩阵");
@@ -44,22 +44,25 @@ void ImageSubNode::run(bool)
         }
         cv::Mat dst;
         if (m_inputData.contains(1) && m_inputData[1] && m_inputData[1]->getImage().IsInitialized()) {
-            cv::Mat b = OpencvUtil::imageToMat(m_inputData[1]->getImage());
-            if (b.empty()) {
+            const cv::Mat bView = OpencvUtil::imageToMatView(m_inputData[1]->getImage());
+            if (bView.empty()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("图像减法：图像2 无法转换为 OpenCV 矩阵");
                 m_params[QStringLiteral("moduleStatus")] = false;
                 m_outputImage.Clear();
                 return;
             }
-            if (b.size() != a.size()) {
+            if (bView.size() != a.size()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("图像减法：图像2 尺寸(%1×%2)与输入图像(%3×%4)不一致")
-                        .arg(b.cols).arg(b.rows).arg(a.cols).arg(a.rows);
+                        .arg(bView.cols).arg(bView.rows).arg(a.cols).arg(a.rows);
                 m_params[QStringLiteral("moduleStatus")] = false;
                 m_outputImage.Clear();
                 return;
             }
+            // WS-20：类型转换可能就地写回，先复制到本节点复用缓冲（尺寸/类型一致时不重新分配）。
+            bView.copyTo(m_workCopy);
+            cv::Mat &b = m_workCopy;
             if (b.type() != a.type())
                 b.convertTo(b, a.type());
             cv::subtract(a, b, dst);

@@ -733,8 +733,11 @@ void SoakTest::testPipelineBench()
         const QHash<QString, PhaseProfile> copyProfiles = OpencvUtil::conversionCopyProfiles();
         const QHash<QString, OpencvUtil::ConversionCopyAccounting> copyAccounting =
             OpencvUtil::conversionCopyAccounting();
+        // WS-20：只读算子走零拷贝视图（image_to_mat_view），基准链不应再有整图深拷贝
+        // （image_to_mat_copy 恒 0）；视图调用次数证明画像已开启且节点确实走视图。
         const QStringList copyKeys = {
             QStringLiteral("image_to_mat_copy"),
+            QStringLiteral("image_to_mat_view"),
         };
         QJsonObject copyAccountingJson;
         for (const QString &key : copyKeys) {
@@ -747,6 +750,7 @@ void SoakTest::testPipelineBench()
             accountingJson.insert(QStringLiteral("allocations"), qint64(accounting.allocations));
             accountingJson.insert(QStringLiteral("allocated_bytes"), qint64(accounting.allocatedBytes));
             accountingJson.insert(QStringLiteral("copied_bytes"), qint64(accounting.copiedBytes));
+            accountingJson.insert(QStringLiteral("calls"), qint64(accounting.calls));
             copyAccountingJson.insert(key, accountingJson);
         }
         QJsonObject root;
@@ -794,8 +798,15 @@ void SoakTest::testPipelineBench()
         }
         const OpencvUtil::ConversionCopyAccounting matCopy =
             copyAccounting.value(QStringLiteral("image_to_mat_copy"));
-        QVERIFY2(matCopy.allocations > 0 && matCopy.copiedBytes > 0,
-                 "灰度基准链未记录到 image_to_mat_copy 的分配/拷贝：转换画像未开启或阶段键漂移");
+        const OpencvUtil::ConversionCopyAccounting matView =
+            copyAccounting.value(QStringLiteral("image_to_mat_view"));
+        QVERIFY2(matCopy.allocations == 0 && matCopy.copiedBytes == 0,
+                 qPrintable(QStringLiteral("WS-20：只读基准链不应有整图深拷贝（allocations=%1 copied=%2）")
+                                .arg(matCopy.allocations).arg(matCopy.copiedBytes)));
+        QVERIFY2(matView.calls >= quint64(rounds),
+                 qPrintable(QStringLiteral("WS-20：只读视图调用次数不足（view=%1 rounds=%2）："
+                                           "转换画像未开启或节点未走 imageToMatView")
+                                .arg(matView.calls).arg(rounds)));
         QVERIFY2(root.value(QStringLiteral("fixture")).toString() == fixtureName,
                  "phase JSON fixture 与本次基准夹具不一致");
         QVERIFY2(root.value(QStringLiteral("scenario")).toString() == scenario,
@@ -803,13 +814,14 @@ void SoakTest::testPipelineBench()
         QVERIFY2(root.value(QStringLiteral("flows")).toInt() == flows,
                  "phase JSON flows 与本次并发流程数不一致");
         if (fiveMp) {
-            // 5MP 链里灰度段的深拷贝每次都应是整幅图：平均每次拷贝低于一幅灰度图的字节数，
-            // 说明夹具退化成了小图。颜色转换只读输入、不再深拷贝，因此不按三通道字节数核对。
-            const quint64 pixels = quint64(2448) * quint64(2048);
-            const quint64 meanCopyBytes = matCopy.copiedBytes / matCopy.allocations;
-            QVERIFY2(meanCopyBytes >= pixels,
-                     qPrintable(QStringLiteral("5MP 链路平均每次拷贝字节过少：%1 < %2")
-                                    .arg(meanCopyBytes).arg(pixels)));
+            // WS-20：5MP 链同样全只读（颜色转换→形态学→Blob→输出图像都走视图），
+            // 不再有整图深拷贝；视图调用次数至少覆盖每轮一次。
+            QVERIFY2(matCopy.allocations == 0,
+                     qPrintable(QStringLiteral("5MP 只读链出现整图深拷贝：allocations=%1")
+                                    .arg(matCopy.allocations)));
+            QVERIFY2(matView.calls >= quint64(rounds),
+                     qPrintable(QStringLiteral("5MP 只读视图调用次数不足：view=%1 rounds=%2")
+                                    .arg(matView.calls).arg(rounds)));
         }
         const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
         if (!phaseJsonPath.isEmpty()) {

@@ -220,4 +220,5 @@ public:
 private:
     /// 复位上一轮匹配读数（run()/runSingle() 每轮入口共用：早退轮不得残留旧命中）。
     void resetMatchFields();
+    cv::Mat m_maskWork;   ///< WS-20：ROI 掩膜图复用缓冲（不发布）
 };

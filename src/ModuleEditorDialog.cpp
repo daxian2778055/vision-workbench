@@ -3001,7 +3001,7 @@ void ModuleEditorDialog::onSaveTemplate()
     ImageFrame input(hn->getInputImage());
     if (!input.IsInitialized())
         return;
-    cv::Mat gray = OpencvUtil::imageToMat(input);
+    cv::Mat gray = OpencvUtil::imageToMatView(input);
     if (gray.empty())
         return;
     if (gray.channels() == 3)
@@ -3442,7 +3442,7 @@ void ModuleEditorDialog::refreshTemplatePreview()
     } else if (HalconNode *hn = halconNode()) {
         ImageFrame input(hn->getInputImage());
         if (input.IsInitialized()) {
-            cv::Mat gray = OpencvUtil::imageToMat(input);
+            cv::Mat gray = OpencvUtil::imageToMatView(input);
             if (!gray.empty()) {
                 if (gray.channels() == 3)
                     cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);

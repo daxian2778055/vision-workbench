@@ -229,7 +229,7 @@ void OpencvFeatureMatchNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::imageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMatView(input);
         if (gray.empty()) {
             fail(QStringLiteral("图像桥接失败（imageToMat 返回空）"));
             return;

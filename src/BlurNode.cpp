@@ -39,7 +39,7 @@ void BlurNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat mat = OpencvUtil::imageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMatView(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("模糊：输入图像无法转换为 OpenCV 矩阵");

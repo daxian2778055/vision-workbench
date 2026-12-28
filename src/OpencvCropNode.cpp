@@ -47,7 +47,7 @@ void OpencvCropNode::run(bool /*autoSwitch*/)
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::imageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMatView(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "ROI裁剪：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

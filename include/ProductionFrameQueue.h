@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 struct ProductionFrame {
     quint64 sequence = 0;      ///< SDK/采集层帧号；0 是否合法由适配层约定，本类只比较顺序
@@ -25,6 +26,9 @@ struct ProductionFrame {
     quint64 roundId = 0;       ///< 可选轮次关联；0 表示尚未关联，由采集适配层按触发上下文填写
     QString runId;             ///< 可选运行会话身份；与 roundId 一起防止跨 run 晚回调串轮
     QByteArray bytes;          ///< 自有帧缓冲，入队时随值移动/复制，不共享 SDK 缓冲所有权
+    /// WS-20：可选缓冲所有者（池化帧缓冲）。与 bytes 一起复制；帧/图像最后一个引用释放时
+    /// 由所有者归还缓冲池。为空表示 bytes 自己持有数据（离线构造/测试帧）。
+    std::shared_ptr<void> bufferOwner;
     int width = 0;
     int height = 0;
     int pixelType = 0;

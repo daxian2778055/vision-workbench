@@ -119,7 +119,7 @@ void AnnotationDialog::onRoiEdited(const RoiShape &shape)
     ImageFrame input(hn->getInputImage());
     if (!input.IsInitialized())
         input = hn->getOutputImage();
-    cv::Mat mat = OpencvUtil::imageToMat(input);
+    cv::Mat mat = OpencvUtil::imageToMatView(input);
     if (mat.empty())
         return;
     const QRectF r = roiAxisAlignedBounds(shape);

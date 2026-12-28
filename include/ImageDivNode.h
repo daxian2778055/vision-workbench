@@ -10,4 +10,6 @@ public:
     explicit ImageDivNode(QObject *parent = nullptr);
     void init() override;
     void run(bool autoSwitch = true) override;
+private:
+    cv::Mat m_workCopy;   ///< WS-20：第二输入图就地改像素前的复用缓冲（不发布）
 };

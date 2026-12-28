@@ -38,7 +38,7 @@ void MirrorNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::imageToMat(input);
+        cv::Mat src = OpencvUtil::imageToMatView(input);
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像镜像：输入图像无法转换为 OpenCV 矩阵");

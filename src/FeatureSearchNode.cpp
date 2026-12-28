@@ -95,7 +95,7 @@ void FeatureSearchNode::run(bool /*autoSwitch*/)
             QStringLiteral("特征检索：缺少输入图像");
         return;
     }
-    const cv::Mat mat = OpencvUtil::imageToMat(input);
+    const cv::Mat mat = OpencvUtil::imageToMatView(input);
     if (mat.empty()) {
         m_params[QStringLiteral("lastError")] = QStringLiteral(
             "特征检索：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

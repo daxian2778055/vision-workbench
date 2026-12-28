@@ -56,42 +56,44 @@ NODE_RE = re.compile(
     r"BENCH-NODE\s+name=(\S+)\s+runs=(\d+)\s+mean_ms=(-?\d+(?:\.\d+)?)\s+max_ms=(-?\d+)\s*$",
     re.MULTILINE)
 
-# Re-frozen 2026-12-27 WS-19：存图与写库移到后台队列后重冻（灰度两臂 + 5MP 三场景两臂，
-# 同机同口径：预热 1s、窗口 8s、无画像，每臂两轮实测均值）。灰度 db0 不受 WS-19 影响，
-# 但本机当天比 2026-11-27 首次冻结时更空闲，一并按当天读数重冻；旧值见
-# docs/performance_baseline.md 第 3 节历史表。重冻必须人工审阅并保持日期/原因注释。
+# Re-frozen 2026-12-28 WS-20：只读视图/相机帧单次复制/缓冲池落地后重冻（灰度两臂 + 5MP
+# 三场景两臂，同机同口径：预热 1s、窗口 8s、无画像，每臂两轮实测均值，主机空闲窗口）。
+# 当天早段主机有外部负载波动（CPU 负载 20-72%，同场景最高读到 173.8 ms/轮），那批读数
+# 未用于冻结；空闲窗口两轮读数一致（灰度 5.326/5.030 与 4.874/4.950，5MP 三场景两轮
+# 相差 1-2%）。旧值见 docs/performance_baseline.md 第 3 节历史表。重冻必须人工审阅并
+# 保持日期/原因注释。
 BASELINE = {
-    "date": "2026-12-27",
-    "reason": "WS-19 重冻：存图/记录/报警移到后台队列（save 场景与 db1 臂变快），灰度与 5MP 三场景两轮 8 秒实测均值，只拦相对回归",
+    "date": "2026-12-28",
+    "reason": "WS-20 重冻：只读视图/相机帧单次复制/缓冲池（灰度与 5MP 三场景两轮 8 秒实测均值，主机空闲窗口），只拦相对回归",
     "arms": {
-        "0": {"rounds_per_s": 174.49, "ms_per_round": 5.190,
-              "cpu_ms_per_round": 13.054},
-        "1": {"rounds_per_s": 179.16, "ms_per_round": 5.022,
-              "cpu_ms_per_round": 13.030},
+        "0": {"rounds_per_s": 174.74, "ms_per_round": 5.178,
+              "cpu_ms_per_round": 13.232},
+        "1": {"rounds_per_s": 183.02, "ms_per_round": 4.912,
+              "cpu_ms_per_round": 12.334},
     },
     # WS-25：500 万像素全链路三场景（无存图/存图/多流程），同机同口径冻结。
     # 每场景两臂各取两轮 8 秒实测（无画像）均值；重冻必须人工审阅并保持日期/原因注释。
     "scenarios": {
         "color_5mp": {
-            "date": "2026-12-27",
-            "reason": "WS-19 重冻：500 万像素全链路三场景（无存图/存图/多流程），两轮 8 秒实测均值，只拦相对回归",
+            "date": "2026-12-28",
+            "reason": "WS-20 重冻：500 万像素全链路三场景（无存图/存图/多流程），两轮 8 秒实测均值（主机空闲窗口），只拦相对回归",
             "no_save": {
-                "0": {"rounds_per_s": 8.16, "ms_per_round": 121.008,
-                      "cpu_ms_per_round": 214.015},
-                "1": {"rounds_per_s": 8.46, "ms_per_round": 117.688,
-                      "cpu_ms_per_round": 204.211},
+                "0": {"rounds_per_s": 8.37, "ms_per_round": 118.152,
+                      "cpu_ms_per_round": 207.193},
+                "1": {"rounds_per_s": 8.38, "ms_per_round": 118.757,
+                      "cpu_ms_per_round": 205.760},
             },
             "save": {
-                "0": {"rounds_per_s": 8.12, "ms_per_round": 122.442,
-                      "cpu_ms_per_round": 223.007},
-                "1": {"rounds_per_s": 8.35, "ms_per_round": 119.959,
-                      "cpu_ms_per_round": 224.555},
+                "0": {"rounds_per_s": 8.265, "ms_per_round": 119.665,
+                      "cpu_ms_per_round": 225.554},
+                "1": {"rounds_per_s": 8.25, "ms_per_round": 120.262,
+                      "cpu_ms_per_round": 224.538},
             },
             "multi_flow": {
-                "0": {"rounds_per_s": 14.66, "ms_per_round": 135.579,
-                      "cpu_ms_per_round": 209.096},
-                "1": {"rounds_per_s": 14.98, "ms_per_round": 133.068,
-                      "cpu_ms_per_round": 209.172},
+                "0": {"rounds_per_s": 15.29, "ms_per_round": 130.311,
+                      "cpu_ms_per_round": 204.466},
+                "1": {"rounds_per_s": 15.415, "ms_per_round": 129.717,
+                      "cpu_ms_per_round": 200.680},
             },
         },
     },
@@ -318,8 +320,9 @@ def check(row, baseline, scenario=DEFAULT_SCENARIO, flows=1):
     return findings
 
 
-COPY_STAGES = ("image_to_mat_copy",)
-COPY_FIELDS = ("allocations", "allocated_bytes", "copied_bytes")
+# WS-20：image_to_mat_copy 是整图深拷贝（只读链应为 0），image_to_mat_view 是零拷贝只读视图（calls 记调用次数）。
+COPY_STAGES = ("image_to_mat_copy", "image_to_mat_view")
+COPY_FIELDS = ("allocations", "allocated_bytes", "copied_bytes", "calls")
 UI_PROFILE_SCHEMA = "vfp-ui-profile-v1"
 UI_PROFILE_KINDS = (
     "nodeExecuted",
@@ -583,13 +586,13 @@ def selfcheck():
         say("[SELFCHECK] case=multi_flow_runs ok")
     good_copy = {"phases": [], "fixture": DEFAULT_FIXTURE,
                  "conversion_copy": {stage: {"allocations": 2, "allocated_bytes": 100,
-                                             "copied_bytes": 100}
+                                             "copied_bytes": 100, "calls": 2}
                                      for stage in COPY_STAGES}}
     copy_cases = [
         ("copy_complete", good_copy, False),
         ("copy_missing_object", {"phases": []}, True),
         ("copy_missing_stage", {"phases": [], "conversion_copy": {
-            stage: {"allocations": 1, "allocated_bytes": 1, "copied_bytes": 1}
+            stage: {"allocations": 1, "allocated_bytes": 1, "copied_bytes": 1, "calls": 1}
             for stage in COPY_STAGES[1:]}}, True),
         ("copy_missing_field", {"phases": [], "conversion_copy": dict(
             good_copy["conversion_copy"],
@@ -857,9 +860,10 @@ def main():
                     acc = copy_accounting[name]
                     if not _valid_copy_stage(acc):
                         continue
-                    say("[COPY]  db=%s %-22s allocations=%d allocated_bytes=%d copied_bytes=%d"
+                    say("[COPY]  db=%s %-22s allocations=%d allocated_bytes=%d copied_bytes=%d calls=%d"
                         % (arm, name, int(acc["allocations"]),
-                           int(acc["allocated_bytes"]), int(acc["copied_bytes"])))
+                           int(acc["allocated_bytes"]), int(acc["copied_bytes"]),
+                           int(acc["calls"])))
         baseline = arms_baseline.get(arm) if use_baseline else None
         findings = check(row, baseline, scenario=args.scenario, flows=flows)
         for f in findings:

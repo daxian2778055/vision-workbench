@@ -62,7 +62,7 @@ void OpencvRotateNode::run(bool /*autoSwitch*/)
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat src = OpencvUtil::imageToMat(input);
+        cv::Mat src = OpencvUtil::imageToMatView(input);
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("图像旋转：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

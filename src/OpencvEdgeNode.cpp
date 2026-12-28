@@ -47,7 +47,7 @@ void OpencvEdgeNode::run(bool /*autoSwitch*/)
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat mat = OpencvUtil::imageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMatView(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("边缘检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -73,10 +73,16 @@ void OpencvEdgeNode::run(bool /*autoSwitch*/)
         const int high = m_params.value(QStringLiteral("highThreshold"), 150).toInt();
         const int gk = m_params.value(QStringLiteral("gaussKernel"), 3).toInt();
 
-        cv::Mat smoothed = mat;
+        // WS-20：mat 是输入帧的只读视图，平滑结果必须写进本节点复用缓冲；若直接
+        // smoothed = mat 再 GaussianBlur(mat, smoothed, ...)，尺寸/类型一致时 OpenCV
+        // 不重新分配，会就地改写上游已发布帧。
+        cv::Mat smoothed;
         if (gk > 1) {
             const int k = gk | 1;
-            cv::GaussianBlur(mat, smoothed, cv::Size(k, k), 0);
+            cv::GaussianBlur(mat, m_smoothed, cv::Size(k, k), 0);
+            smoothed = m_smoothed;
+        } else {
+            smoothed = mat;
         }
         cv::Mat edges;
         cv::Canny(smoothed, edges, low, high);

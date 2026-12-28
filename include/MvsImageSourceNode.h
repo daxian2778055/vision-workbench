@@ -21,6 +21,8 @@ class QComboBox;
 // MVS SDK 真实头文件（CMake 已添加 D:/MVS/Development/Includes 为包含路径）
 #include "MvCameraControl.h"
 
+class FrameBufferPool;
+
 class MvsImageSourceNode : public HalconNode, public IGlobalCameraFrameSink
 {
     Q_OBJECT
@@ -92,6 +94,14 @@ public:
                                      const unsigned char *data, quint64 frameNumber,
                                      qint64 hostTimestampMs, quint64 frameLen,
                                      ProductionFrame *out, QString *why);
+    /// WS-20：把生产帧的自有字节零拷贝包装成 cv::Mat（不复制像素；缓冲随 Mat 生命周期存活，
+    /// 池化缓冲在最后一个引用释放时归还）。RGB8_Packed 已在入队时转成 BGR。
+    static bool wrapProductionFrame(const ProductionFrame &frame, cv::Mat *out, QString *why);
+    /// WS-20：从帧缓冲池取复用缓冲并写入一帧（只复制一次；缓冲随帧/Mat 生命周期归还池）。
+    bool buildProductionFramePooled(unsigned int pixelType, int width, int height,
+                                    const unsigned char *data, quint64 frameNumber,
+                                    qint64 hostTimestampMs, quint64 frameLen,
+                                    ProductionFrame *out, QString *why);
     /// 硬触发同步取图的等待结果（WS-18）。
     enum class HardwareWaitOutcome {
         Frame,       ///< 取到一帧（SDK 返回 MV_OK）
@@ -238,6 +248,8 @@ private:
     void ingestFrameData(const unsigned char *pData, unsigned int pixelType,
                          int width, int height, quint64 frameNumber,
                          qint64 hostTimestampMs, unsigned int frameLen);
+    /// WS-20：帧缓冲池（回调线程取缓冲、帧最后一个引用释放时归还；上限 4 块）。
+    std::shared_ptr<FrameBufferPool> m_framePool;
 
     // 图像信息
     int m_imageWidth; // 图像宽度（输入参数）

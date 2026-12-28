@@ -111,7 +111,7 @@ void OpencvCalibNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::imageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMatView(input);
         if (gray.empty()) {
             // X3：与其余失败路径同口径——判红必须留下可读原因，不能只写一个 false
             m_params[QStringLiteral("calibNote")] =

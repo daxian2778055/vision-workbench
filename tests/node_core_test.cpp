@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <memory>
 
 // 节点头文件
 #include "ProjectPaths.h"
@@ -178,6 +179,7 @@ private slots:
     void testMvsPixelFormatMapping();
     void testHardwareWaitHoldsUntilFrameOrStop();
     void testMvsProductionFrameMapping();
+    void testMvsProductionFrameZeroCopyWrap();
     void testMvsFlowModeTriggerSync();
     void testMvsFollowFlowModeCompatibility();
     void testMvsCallbackIngressQueue();
@@ -185,6 +187,7 @@ private slots:
     void testFailedRoundClearsStaleModuleStatus();
     void testOutputImageSavesByRule();
     void testOutputImagePercentNExpands();    // P10：%n 必须展开为序号，不得留下字面量
+    void testNodesDoNotModifyInputImage();    // WS-20：逐个算子确认没有改写输入图
     void testImageFilesSupportChinesePath();  // 中文目录/文件名：真实落点正确且读得回来
     void testFitRoiBoundary_data();
     void testFitRoiBoundary();
@@ -2358,6 +2361,97 @@ void NodeCoreTest::testMvsProductionFrameMapping()
     QVERIFY(!MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_Mono8, 0, 2, mono8,
                                                       1, 0, 4, &noSize, &sizeWhy));
     QVERIFY(!sizeWhy.isEmpty());
+}
+
+void NodeCoreTest::testMvsProductionFrameZeroCopyWrap()
+{
+    // WS-20：生产帧零拷贝包装成 Mat（不复制像素），池化缓冲随 Mat 生命周期存活并归还复用。
+    MvsImageSourceNode node;
+    node.init();
+    const unsigned char mono8[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    ProductionFrame frame;
+    QString why;
+    QVERIFY2(node.buildProductionFramePooled(PixelType_Gvsp_Mono8, 4, 3, mono8, 5, 0, 12,
+                                             &frame, &why), qPrintable(why));
+    QVERIFY(frame.bufferOwner != nullptr);
+    cv::Mat mat;
+    QVERIFY2(MvsImageSourceNode::wrapProductionFrame(frame, &mat, &why), qPrintable(why));
+    QCOMPARE(mat.type(), CV_8UC1);
+    QCOMPARE(mat.cols, 4);
+    QCOMPARE(mat.rows, 3);
+    QCOMPARE(mat.data, reinterpret_cast<const uchar *>(frame.bytes.constData()));   // 零拷贝
+    QCOMPARE(int(mat.at<uchar>(2, 3)), 12);
+    const char *bufferAddress = frame.bytes.constData();
+    // 帧对象销毁后 Mat 仍持有缓冲（池化所有者随 Mat 存活）。
+    frame = ProductionFrame();
+    QCOMPARE(int(mat.at<uchar>(1, 1)), 6);
+    // Mat 释放后缓冲归还池：下一帧复用同一块内存。
+    mat.release();
+    ProductionFrame reused;
+    QVERIFY2(node.buildProductionFramePooled(PixelType_Gvsp_Mono8, 4, 3, mono8, 6, 0, 12,
+                                             &reused, &why), qPrintable(why));
+    QCOMPARE(reused.bytes.constData(), bufferAddress);
+
+    // 连续 200 帧：每帧包装后释放，缓冲始终复用同一块（池不随帧数增长）。
+    const char *firstAddress = nullptr;
+    for (int i = 0; i < 200; ++i) {
+        ProductionFrame loopFrame;
+        QVERIFY2(node.buildProductionFramePooled(PixelType_Gvsp_Mono8, 4, 3, mono8, 100 + i, 0, 12,
+                                                 &loopFrame, &why), qPrintable(why));
+        cv::Mat loopMat;
+        QVERIFY2(MvsImageSourceNode::wrapProductionFrame(loopFrame, &loopMat, &why), qPrintable(why));
+        if (i == 0)
+            firstAddress = loopFrame.bytes.constData();
+        else
+            QCOMPARE(loopFrame.bytes.constData(), firstAddress);
+        loopMat.release();
+        loopFrame = ProductionFrame();
+    }
+
+    // RGB8_Packed：入队时一次拷贝完成 RGB→BGR，包装后像素为 BGR 且零拷贝。
+    const unsigned char rgb[3] = {200, 100, 50};
+    ProductionFrame rgbFrame;
+    QVERIFY2(node.buildProductionFramePooled(PixelType_Gvsp_RGB8_Packed, 1, 1, rgb, 7, 0, 3,
+                                             &rgbFrame, &why), qPrintable(why));
+    cv::Mat bgr;
+    QVERIFY2(MvsImageSourceNode::wrapProductionFrame(rgbFrame, &bgr, &why), qPrintable(why));
+    QCOMPARE(bgr.type(), CV_8UC3);
+    const cv::Vec3b px = bgr.at<cv::Vec3b>(0, 0);
+    QCOMPARE(int(px[0]), 50);
+    QCOMPARE(int(px[1]), 100);
+    QCOMPARE(int(px[2]), 200);
+    QCOMPARE(bgr.data, reinterpret_cast<const uchar *>(rgbFrame.bytes.constData()));
+
+    // 离线帧（无池化所有者）：包装仍零拷贝，帧销毁后 Mat 靠 QByteArray 隐式共享保活。
+    const unsigned char mono16[8] = {0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00};
+    ProductionFrame offline;
+    QVERIFY2(MvsImageSourceNode::buildProductionFrame(PixelType_Gvsp_Mono16, 2, 2, mono16,
+                                                      8, 0, 8, &offline, &why), qPrintable(why));
+    QVERIFY(offline.bufferOwner == nullptr);
+    cv::Mat wide;
+    QVERIFY2(MvsImageSourceNode::wrapProductionFrame(offline, &wide, &why), qPrintable(why));
+    QCOMPARE(wide.type(), CV_16UC1);
+    QCOMPARE(wide.data, reinterpret_cast<const uchar *>(offline.bytes.constData()));
+    offline = ProductionFrame();
+    QCOMPARE(int(wide.at<ushort>(1, 1)), 4);
+
+    // 未知格式/长度不足：显式失败并给原因。
+    ProductionFrame bad;
+    bad.bytes = QByteArray(4, '\0');
+    bad.width = 2;
+    bad.height = 2;
+    bad.pixelType = PixelType_Gvsp_BayerRG8;
+    cv::Mat badMat;
+    QString badWhy;
+    QVERIFY(!MvsImageSourceNode::wrapProductionFrame(bad, &badMat, &badWhy));
+    QVERIFY2(badWhy.contains(QStringLiteral("0x")), qPrintable(badWhy));
+    ProductionFrame shortFrame;
+    shortFrame.bytes = QByteArray(2, '\0');
+    shortFrame.width = 2;
+    shortFrame.height = 2;
+    shortFrame.pixelType = PixelType_Gvsp_Mono8;
+    QVERIFY(!MvsImageSourceNode::wrapProductionFrame(shortFrame, &badMat, &badWhy));
+    QVERIFY2(badWhy.contains(QStringLiteral("帧长度")), qPrintable(badWhy));
 }
 
 void NodeCoreTest::testMvsFlowModeTriggerSync()
@@ -5121,6 +5215,70 @@ void NodeCoreTest::algorithmContractFixture()
                  qPrintable(row.value(QStringLiteral("id")).toString()
                             + QStringLiteral(" lastError=") + lastError));
     }
+}
+
+void NodeCoreTest::testNodesDoNotModifyInputImage()
+{
+    // WS-20：逐个算子确认没有改写输入图。只读算子走零拷贝视图后，任何就地写都会污染
+    // 上游已发布帧；这里对注册表里全部图像处理/形状分析/测量算子喂已知输入图（三通道与
+    // 灰度各一遍，逻辑槽里的第二张图也喂），执行后逐字节核对每张输入图都未变（节点因
+    // 缺参数/缺模型判红不影响本断言）。
+    registerAllNodes();
+    auto makePattern = [](int rows, int cols, int type, int seed) {
+        cv::Mat m(rows, cols, type);
+        for (int y = 0; y < rows; ++y) {
+            for (int x = 0; x < cols; ++x) {
+                if (type == CV_8UC1)
+                    m.at<uchar>(y, x) = uchar((x * 7 + y * 3 + seed) & 0xff);
+                else
+                    m.at<cv::Vec3b>(y, x) = cv::Vec3b(uchar((x * 7 + y * 3 + seed) & 0xff),
+                                                      uchar((x * 5 + y * 11 + seed) & 0xff),
+                                                      uchar((x * 13 + y + seed) & 0xff));
+            }
+        }
+        return m;
+    };
+    auto bytesOf = [](const cv::Mat &m) {
+        return QByteArray(reinterpret_cast<const char *>(m.data),
+                          int(m.total() * m.elemSize()));
+    };
+    int executed = 0;
+    for (const NodeRegistration &reg : NodeRegistry::instance().all()) {
+        if (reg.category != NodeBase::IMAGE_PROCESSING && reg.category != NodeBase::SHAPE_ANALYSIS
+            && reg.category != NodeBase::MEASUREMENT) {
+            continue;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            const int type = pass == 0 ? CV_8UC3 : CV_8UC1;
+            const QString passName = pass == 0 ? QStringLiteral("三通道") : QStringLiteral("灰度");
+            cv::Mat first = makePattern(24, 32, type, 1);
+            cv::Mat second = makePattern(24, 32, type, 97);
+            const QByteArray firstBefore = bytesOf(first);
+            const QByteArray secondBefore = bytesOf(second);
+            std::unique_ptr<NodeBase> node(NodeRegistry::instance().createById(reg.id, nullptr));
+            if (!node)
+                break;
+            node->init();
+            const int inCount = node->logicalInputPortCount();
+            for (int i = 0; i < inCount; ++i) {
+                const PortDataType t = (i < node->inputPorts().size())
+                                           ? node->inputPorts()[i]->dataType()
+                                           : node->inputSlotType(i);
+                if (i >= node->inputPorts().size() && t != PortDataType::Image)
+                    continue;
+                auto obj = QSharedPointer<DataObject>::create();
+                obj->setImage(OpencvUtil::matToImage(i == 0 ? first : second));
+                node->setInputData(i, obj);
+            }
+            node->execute();
+            ++executed;
+            QVERIFY2(bytesOf(first) == firstBefore,
+                     qPrintable(QStringLiteral("算子改写了输入图：%1（%2）").arg(reg.id).arg(passName)));
+            QVERIFY2(bytesOf(second) == secondBefore,
+                     qPrintable(QStringLiteral("算子改写了第二输入图：%1（%2）").arg(reg.id).arg(passName)));
+        }
+    }
+    QVERIFY2(executed >= 40, qPrintable(QStringLiteral("执行的算子过少：%1").arg(executed)));
 }
 
 QTEST_MAIN(NodeCoreTest)

@@ -15,4 +15,7 @@ public:
     void updateParamPanel(QWidget *panel) override;
     /// VM「模块结果」展示口径：边缘像素数
     QVector<NodeResultField> resultDisplayFields() const override;
+
+private:
+    cv::Mat m_smoothed;   ///< WS-20：高斯平滑复用缓冲（不发布，避免就地写回输入视图）
 };

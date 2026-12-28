@@ -38,7 +38,7 @@ void ContrastStretchNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat mat = OpencvUtil::imageToMat(input);
+        cv::Mat mat = OpencvUtil::imageToMatView(input);
         if (mat.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("对比度拉伸：输入图像无法转换为 OpenCV 矩阵");

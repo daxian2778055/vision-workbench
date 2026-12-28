@@ -13,6 +13,7 @@ namespace OpencvUtil {
 namespace {
 void recordConversion(const QString &direction, qint64 us);
 void recordCopyStage(const QString &stage, qint64 us, quint64 allocations, quint64 bytes);
+void recordViewCall();
 
 cv::Mat imageToMatImpl(const ImageFrame &img, bool profile)
 {
@@ -341,6 +342,19 @@ void recordCopyStage(const QString &stage, qint64 us, quint64 allocations, quint
     accounting.allocations += allocations;
     accounting.allocatedBytes += bytes;
     accounting.copiedBytes += bytes;
+    accounting.calls += 1;
+}
+
+void recordViewCall()
+{
+    // 只读视图：不分配、不复制像素，只累计调用次数（allocations/bytes 恒 0）。
+    QMutexLocker<QMutex> locker(&s_conversionMutex);
+    const QString stage = QStringLiteral("image_to_mat_view");
+    PhaseProfile &profile = s_conversionCopyProfiles[stage];
+    if (profile.phase.isEmpty())
+        profile.phase = stage;
+    ++profile.calls;
+    s_conversionCopyAccounting[stage].calls += 1;
 }
 
 }   // namespace
@@ -397,6 +411,20 @@ cv::Mat imageToMat(const ImageFrame &img)
     cv::Mat out = imageToMatImpl(img, true);
     recordConversion(QStringLiteral("image_to_mat"), timer.nsecsElapsed() / 1000);
     return out;
+}
+
+const cv::Mat &imageToMatView(const ImageFrame &img)
+{
+    static const cv::Mat kEmpty;
+    if (!img.isInitialized())
+        return kEmpty;
+    const cv::Mat &src = img.mat();
+    // 与 imageToMat 同口径：2 通道/4 通道以上返回空矩阵，由调用方判红写原因。
+    if (src.channels() != 1 && src.channels() != 3)
+        return kEmpty;
+    if (conversionProfilingEnabled())
+        recordViewCall();
+    return src;
 }
 
 ImageFrame matToImage(const cv::Mat &mat)

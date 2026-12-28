@@ -519,7 +519,7 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
             m_hint->setText(QStringLiteral("当前算子还没有输入图像——先执行一次算子再建模板。"));
             return;
         }
-        m_trainGray = OpencvUtil::imageToMat(input);
+        m_trainGray = OpencvUtil::imageToMatView(input);
         if (m_trainGray.channels() == 3)
             cv::cvtColor(m_trainGray, m_trainGray, cv::COLOR_BGR2GRAY);
         m_view->setImage(input, QStringLiteral("当前输入图像"));
@@ -761,7 +761,7 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     if (m_node) {
         const ImageFrame input = m_node->getInputImage();
         if (input.IsInitialized()) {
-            m_trainGray = OpencvUtil::imageToMat(input);
+            m_trainGray = OpencvUtil::imageToMatView(input);
             if (m_trainGray.channels() == 3)
                 cv::cvtColor(m_trainGray, m_trainGray, cv::COLOR_BGR2GRAY);
             m_view->setImage(input, QStringLiteral("当前输入图像"));

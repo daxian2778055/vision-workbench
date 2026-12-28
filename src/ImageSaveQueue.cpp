@@ -177,7 +177,7 @@ bool ImageSaveQueue::writeJob(const Job &job, QString *error)
         std::lock_guard<std::mutex> lock(m_mutex);
         writer = m_writer;
     }
-    cv::Mat mat = OpencvUtil::imageToMat(job.image);
+    cv::Mat mat = OpencvUtil::imageToMatView(job.image);
     if (mat.empty()) {
         if (error)
             *error = QStringLiteral("输入图像为空或通道数不支持");

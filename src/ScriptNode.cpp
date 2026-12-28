@@ -138,7 +138,7 @@ void ScriptNode::run(bool /*autoSwitch*/)
     QTemporaryDir imageIoDir;
     QString imageInPath, imageOutPath;
     if (m_inputImage.IsInitialized() && imageIoDir.isValid()) {
-        const cv::Mat inMat = OpencvUtil::imageToMat(m_inputImage);
+        const cv::Mat inMat = OpencvUtil::imageToMatView(m_inputImage);
         if (!inMat.empty()) {
             imageInPath = imageIoDir.path() + QStringLiteral("/vfp_input.png");
             imageOutPath = imageIoDir.path() + QStringLiteral("/vfp_output.png");

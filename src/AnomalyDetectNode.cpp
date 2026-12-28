@@ -131,7 +131,7 @@ void AnomalyDetectNode::run(bool)
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat gray = OpencvUtil::imageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMatView(input);
         if (gray.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "异常检测：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");

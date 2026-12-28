@@ -138,7 +138,7 @@ cv::Mat maskRegionFromData(const QSharedPointer<DataObject> &data, const cv::Siz
         // imageToMat 保留 16U/32F 深度；下游与 CV_8U 掩膜按位与时类型不一致会断言，
         // 故统一归一化为 CV_8UC1。
         cv::Mat m = OpencvTemplateMatchNode::normalizeMaskTo8U(
-            OpencvUtil::imageToMat(data->getImage()));
+            OpencvUtil::imageToMatView(data->getImage()));
         if (!m.empty()) {
             if (m.size() != size)
                 cv::resize(m, m, size, 0, 0, cv::INTER_NEAREST);
@@ -1681,7 +1681,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat gray = OpencvUtil::imageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMatView(input);
         if (gray.empty()) {
             // 2/4 通道等桥接不支持的输入：必须写原因并清场（原来要等裁剪后才报"搜索区域为空"）。
             m_params[QStringLiteral("lastError")] =
@@ -2232,9 +2232,13 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
                 return;
             }
             if (maskData && maskData->getImage().IsInitialized()) {
-                cv::Mat m = OpencvUtil::imageToMat(maskData->getImage());
-                if (m.channels() == 3)
-                    cv::cvtColor(m, m, cv::COLOR_BGR2GRAY);
+                // WS-20：掩膜图只读视图 + 本节点复用缓冲（灰度化/缩放可能就地写回，不发布）。
+                const cv::Mat mView = OpencvUtil::imageToMatView(maskData->getImage());
+                if (mView.channels() == 3)
+                    cv::cvtColor(mView, m_maskWork, cv::COLOR_BGR2GRAY);
+                else
+                    mView.copyTo(m_maskWork);
+                cv::Mat &m = m_maskWork;
                 if (!m.empty()) {
                     if (m.size() != grayFull.size())
                         cv::resize(m, m, grayFull.size(), 0, 0, cv::INTER_NEAREST);
@@ -3732,7 +3736,7 @@ QVector<QPointF> OpencvTemplateMatchNode::editorFeaturePoints() const
     if (tmpl.empty()) {
         const ImageFrame input = getInputImage();
         if (input.IsInitialized()) {
-            cv::Mat gray = OpencvUtil::imageToMat(input);
+            cv::Mat gray = OpencvUtil::imageToMatView(input);
             if (gray.channels() == 3)
                 cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
             tmpl = extractTemplatePatch(gray, geometryRoi());
@@ -3809,7 +3813,7 @@ bool OpencvTemplateMatchNode::applySuggestedParams()
         const ImageFrame input = getInputImage();
         if (!input.IsInitialized())
             return false;
-        cv::Mat gray = OpencvUtil::imageToMat(input);
+        cv::Mat gray = OpencvUtil::imageToMatView(input);
         if (gray.channels() == 3)
             cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
         tmpl = extractTemplatePatch(gray, geometryRoi());

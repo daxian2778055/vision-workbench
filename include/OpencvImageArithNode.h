@@ -13,4 +13,7 @@ public:
     void run(bool autoSwitch = true) override;
     QWidget *createParamPanel() override;
     void updateParamPanel(QWidget *panel) override;
+
+private:
+    cv::Mat m_workCopy;   ///< WS-20：第二输入图就地改像素前的复用缓冲（不发布）
 };

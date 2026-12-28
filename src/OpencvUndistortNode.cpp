@@ -158,7 +158,7 @@ void OpencvUndistortNode::run(bool)
             return;
         }
 
-        const cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
+        const cv::Mat src = OpencvUtil::imageToMatView(m_inputImage);
         if (src.empty()) {
             fail(QStringLiteral("输入图像为空矩阵"));
             return;

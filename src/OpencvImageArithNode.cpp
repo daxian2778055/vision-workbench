@@ -46,7 +46,7 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
             m_params["moduleStatus"] = false;
             return;
         }
-        cv::Mat a = OpencvUtil::imageToMat(input);
+        cv::Mat a = OpencvUtil::imageToMatView(input);
         if (a.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral(
                 "图像运算：输入图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
@@ -75,22 +75,26 @@ void OpencvImageArithNode::run(bool /*autoSwitch*/)
                 m_params["moduleStatus"] = false;
                 return;
             }
-            b = OpencvUtil::imageToMat(m_inputData[1]->getImage());
-            if (b.empty()) {
+            const cv::Mat bView = OpencvUtil::imageToMatView(m_inputData[1]->getImage());
+            if (bView.empty()) {
                 m_params[QStringLiteral("lastError")] = QStringLiteral(
                     "图像运算：第二图像无法转换为 OpenCV 矩阵（仅支持单通道或三通道图像）");
                 m_params["moduleStatus"] = false;
                 return;
             }
-            if (b.channels() == 3)
-                cv::cvtColor(b, b, cv::COLOR_BGR2GRAY);
-            if (b.size() != a.size()) {
+            if (bView.size() != a.size()) {
                 m_params[QStringLiteral("lastError")] =
                     QStringLiteral("图像运算：两幅图像尺寸不一致（%1×%2 vs %3×%4）")
-                        .arg(a.cols).arg(a.rows).arg(b.cols).arg(b.rows);
+                        .arg(a.cols).arg(a.rows).arg(bView.cols).arg(bView.rows);
                 m_params["moduleStatus"] = false;
                 return;
             }
+            // WS-20：灰度化/类型转换可能就地写回，先复制到本节点复用缓冲（不重新分配）。
+            if (bView.channels() == 3)
+                cv::cvtColor(bView, m_workCopy, cv::COLOR_BGR2GRAY);
+            else
+                bView.copyTo(m_workCopy);
+            b = m_workCopy;
             if (b.type() != a.type())
                 b.convertTo(b, a.type());
         }

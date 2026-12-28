@@ -316,7 +316,7 @@ void OutputImageNode::run(bool /*autoSwitch*/)
 
         // 大文件存图策略：开启后忽略本节点路径，攒批写 .dat（与 WriteFileNode 同口径）
         if (LargeFileImageStore *store = LargeFileImageStore::instance(); store->enabled()) {
-            cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
+            cv::Mat src = OpencvUtil::imageToMatView(m_inputImage);
             if (src.empty()) {
                 m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
                 m_outputImage.Clear();
@@ -397,7 +397,7 @@ void OutputImageNode::run(bool /*autoSwitch*/)
             return;
         }
 
-        cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
+        cv::Mat src = OpencvUtil::imageToMatView(m_inputImage);
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
             m_outputImage.Clear();

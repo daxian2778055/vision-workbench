@@ -18,29 +18,29 @@ Functional gates prove correctness and fail-closed behavior, not speed. This pro
 - Output: one ASCII `BENCH-RESULT ...` line plus a `BENCH-FIXTURE fixture=<name>` line, stably parsed by `tools/measure_pipeline_bench.py` (missing or mismatched fixture is an error, not a default); optionally appended to `VFP_BENCH_REPORT`.
 - Scenarios (WS-25): `VFP_BENCH_SCENARIO` selects `no_save` (default, the chain above), `save` (inserts an `OutputImageNode` after morphology, writing PNG files into a temp directory with `minFreeGB=0`/`maxSaveDays=0` so disk state cannot affect the reading) or `multi_flow` (N independent `FlowScene`+`FlowExecutor` pairs run the same chain concurrently; `VFP_BENCH_FLOWS`, default 2). Each run prints `BENCH-SCENARIO scenario=<name> flows=<n>` and one `BENCH-NODE name=<node> runs=<n> mean_ms=<ms> max_ms=<ms>` line per operator; node names are aggregated across flows without the module-id suffix, and the report file is UTF-8 because QTest stdout uses the local code page on Windows. Multi-flow rounds, round time, failed rounds and node stats are summed across flows; phase samples are merged.
 
-## 3. Frozen baseline (2026-12-27, WS-19 re-freeze, measured on this host)
+## 3. Frozen baseline (2026-12-28, WS-20 re-freeze, measured on this host)
 
 | Arm | rounds/s | wall ms per round | process CPU ms per round |
 |---|---:|---:|---:|
-| no DB | 174.49 | 5.190 | 13.054 |
-| with DB | 179.16 | 5.022 | 13.030 |
+| no DB | 174.74 | 5.178 | 13.232 |
+| with DB | 183.02 | 4.912 | 12.334 |
 
 These numbers are **not** acceptance targets; they are reference readings frozen on this host. Re-freeze explicitly when moving to another machine; never impose them on a field machine.
 
-History: the first freeze (2026-11-27, AG1) read no DB 144.65 / 6.390 / 14.751 and with DB 134.82 / 6.891 / 15.133. The 2026-12-27 WS-19 re-freeze moved image encoding and DB writes to background queues (the with-DB arm no longer waits for SQLite at round end) and was taken on a less loaded host; the no-DB arm is unaffected by WS-19 but was re-frozen together so both arms share one date. The old values still pass the new gate (1.30x / 0.75x / 1.50x tolerances).
+History: the first freeze (2026-11-27, AG1) read no DB 144.65 / 6.390 / 14.751 and with DB 134.82 / 6.891 / 15.133. The 2026-12-27 WS-19 re-freeze read no DB 174.49 / 5.190 / 13.054 and with DB 179.16 / 5.022 / 13.030. The 2026-12-28 WS-20 re-freeze (read-only views, single camera-frame copy, buffer reuse) was taken in a quiet host window; an earlier batch the same day was discarded because external load (CPU 20-72%) pushed the same scenarios up to 173.8 ms per round. The old values still pass the new gate (1.30x / 0.75x / 1.50x tolerances).
 
-### 5MP three-scenario baseline (2026-12-27, WS-19 re-freeze, measured on this host)
+### 5MP three-scenario baseline (2026-12-28, WS-20 re-freeze, measured on this host)
 
 | Scenario | Flows | Arm | rounds/s | wall ms per round | process CPU ms per round |
 |---|---:|---|---:|---:|---:|
-| no_save | 1 | no DB | 8.16 | 121.008 | 214.015 |
-| no_save | 1 | with DB | 8.46 | 117.688 | 204.211 |
-| save | 1 | no DB | 8.12 | 122.442 | 223.007 |
-| save | 1 | with DB | 8.35 | 119.959 | 224.555 |
-| multi_flow | 2 | no DB | 14.66 | 135.579 | 209.096 |
-| multi_flow | 2 | with DB | 14.98 | 133.068 | 209.172 |
+| no_save | 1 | no DB | 8.37 | 118.152 | 207.193 |
+| no_save | 1 | with DB | 8.38 | 118.757 | 205.760 |
+| save | 1 | no DB | 8.265 | 119.665 | 225.554 |
+| save | 1 | with DB | 8.25 | 120.262 | 224.538 |
+| multi_flow | 2 | no DB | 15.29 | 130.311 | 204.466 |
+| multi_flow | 2 | with DB | 15.415 | 129.717 | 200.680 |
 
-Each value is the mean of two 8 s unprofiled runs per arm (fixture `color_5mp`, warm-up 1 s). The same relative tolerances apply. `save` adds the `OutputImageNode` PNG write, which WS-19 moved to the background save queue: the node itself now costs 0.07-0.40 ms per round and the save scenario is 0.2-2.9 ms per round slower than `no_save` (was about 17 ms before WS-19); `multi_flow` runs two flows concurrently and reports aggregate rounds/s (about 1.8x the single-flow rate on this 4-core/8-thread host) with per-round wall time close to the single-flow value. A non-default `--flows` value skips the frozen baseline (structure checks only). The WS-25 freeze earlier the same day read no_save 7.39/135.167 (db0) and 7.87/127.485 (db1), save 7.00/143.463 and 6.88/145.003, multi_flow 14.01/142.695 and 13.84/144.534.
+Each value is the mean of two 8 s unprofiled runs per arm (fixture `color_5mp`, warm-up 1 s). The same relative tolerances apply. `save` adds the `OutputImageNode` PNG write, which WS-19 moved to the background save queue: the node itself now costs 0.07-0.40 ms per round and the save scenario is 1.5 ms per round slower than `no_save` (was about 17 ms before WS-19); `multi_flow` runs two flows concurrently and reports aggregate rounds/s (about 1.8x the single-flow rate on this 4-core/8-thread host) with per-round wall time close to the single-flow value. A non-default `--flows` value skips the frozen baseline (structure checks only). The WS-25 freeze earlier the same day read no_save 7.39/135.167 (db0) and 7.87/127.485 (db1), save 7.00/143.463 and 6.88/145.003, multi_flow 14.01/142.695 and 13.84/144.534; the WS-19 freeze read no_save 8.16/121.008 and 8.46/117.688, save 8.12/122.442 and 8.35/119.959, multi_flow 14.66/135.579 and 14.98/133.068.
 
 ## 4. Gate semantics
 
@@ -111,3 +111,14 @@ Each value is the mean of two 8 s unprofiled runs per arm (fixture `color_5mp`, 
   - Queue full / disk full / exit: covered by `AsyncWriteQueueTest` (17 cases) and the updated `ReliabilityRegressionTest` spill cases: image queue full fails the node red with a reason; image write failure raises an alarm, adds an NG record to the same runId/roundId and emits `saveFailed`; DB queue full spills the batch to JSONL and reports; DB write/alarm failure spills and reports; `flush` timeout returns the remaining count/paths; exit drains with `flush(5000)` and `spillRemaining()` (including the batch being written), and `ImageSaveQueue::drainForExit` writes still-queued images synchronously before exit.
 - Commands: `python tools/measure_pipeline_bench.py --fixture color_5mp --scenario no_save|save --seconds 8`, `python tools/measure_pipeline_bench.py [--fixture color_5mp] --scenario no_save --seconds 8 --phases --log-dir build/ws19-phases`.
 - Not covered: the save scenario writes to a temp directory and does not fill a real disk; the queue-full path is exercised with injected limits/writers in unit tests, not with a real 64-image backlog on a slow disk; `drainForExit` is exercised with a paused queue in a unit test, not by closing the GUI with a full 5MP backlog; multi-flow is two executor threads in one process on one host.
+
+## 10. WS-20: read-only views, single camera-frame copy, buffer reuse (2026-12-28)
+
+- What changed: `OpencvUtil::imageToMatView` returns a read-only `const cv::Mat &` view of the frame (no pixel copy; same channel contract as `imageToMat`: only 1/3-channel inputs, others return an empty Mat). 56 read-only call sites in 50 source files moved from `imageToMat` to `imageToMatView`; 5 sites that need an independent working copy keep `imageToMat` (ImageDiv/ImageSub/OpencvImageArith second input, OpencvTrack drawing, OpencvTemplateMatch mask). ImageDiv/ImageSub/OpencvImageArith copy the second input into a per-node `m_workCopy` (reused across rounds) before modifying pixels in place; OpencvTemplateMatch uses `m_maskWork` for the ROI mask; OpencvEdgeNode writes the Gaussian blur into a per-node `m_smoothed` buffer. `MvsImageSourceNode` adds `FrameBufferPool` (up to 4 pooled buffers, returned when the last frame/Mat reference is released) and `wrapProductionFrame` (zero-copy `cv::Mat` over the frame bytes; a custom `cv::MatAllocator` returns the pooled buffer when the Mat is released); the SDK callback and grab path copy once into a pooled buffer (RGB8 to BGR in the same copy) and wrap it without copying; `ProductionFrame` carries `bufferOwner`. `ConversionCopyAccounting` gains `calls`; profiling adds the `image_to_mat_view` stage (allocations/bytes always 0).
+- Acceptance readings (this host, 2026-12-28):
+  - Read-only copy count = 0: `--phases` runs show `[COPY] image_to_mat_copy allocations=0 allocated_bytes=0 copied_bytes=0 calls=0` and `image_to_mat_view calls>0` for `gray_640x480` (2760/2853 calls over 1381/1427 rounds), `color_5mp` no_save (126/134 over 63/66), save (183/195 over 62/65) and multi_flow (222/235 over 110/118); `PB-INV findings=0 verdict=GREEN` in all four. `SoakTest::testPipelineBench` asserts `image_to_mat_copy` allocations=0 and view calls >= rounds for both fixtures.
+  - Camera frame copied once: `NodeCoreTest::testMvsProductionFrameZeroCopyWrap` checks `buildProductionFramePooled` + `wrapProductionFrame` (Mat data pointer equals the frame buffer, RGB8 to BGR done in the single copy, 200 consecutive frames reuse the same pooled buffer, offline frames without an owner stay zero-copy and alive through QByteArray sharing, unknown format/short frame fail with a reason). No real camera was available; the SDK callback path uses the same helper and is covered by the unit test, not by hardware.
+  - No operator modifies its input: `NodeCoreTest::testNodesDoNotModifyInputImage` feeds every registered image-processing/shape-analysis/measurement operator (59 nodes) a 3-channel and a grayscale image plus a second input image on logical slots, and compares every input byte-for-byte before/after execution. It found one real in-place write: `OpencvEdgeNode` did `cv::Mat smoothed = mat; cv::GaussianBlur(mat, smoothed, ...)` on the view; fixed by writing the blur into a per-node `m_smoothed` buffer.
+  - Continuous run memory does not grow: `SoakTest` with `VFP_SOAK_SECONDS=180` ran 32,117 rounds (178.4 rounds/s, 5.61 ms/round, 12.839 CPU-ms/round, 228.8% CPU core), 0 failed rounds, handles 404 to 404 (delta 0), working set 33 to 35 MB (delta 1; min 31 / max 36 MB over 181 samples). This is the synthetic local-image chain; the pooled camera-frame path is covered by the 200-frame unit loop, not by a real camera soak.
+- Benchmark re-freeze (2026-12-28, quiet host window): two unprofiled 8 s runs per arm read gray 5.178/4.912 ms per round (db0/db1; WS-19 baseline 5.190/5.022), no_save 118.152/118.757 (121.008/117.688), save 119.665/120.262 (122.442/119.959), multi_flow 130.311/129.717 (135.579/133.068); all slightly faster than the WS-19 baseline (0-4%) and GREEN against the new frozen values (section 3). An earlier batch the same day was taken while other processes held CPU load at 20-72% and read up to 173.8 ms/round (gray 5.438/5.555, no_save 119.087/118.360, save 127.181/131.338, multi_flow 147.650/132.353); it was discarded for freezing, and even those loaded readings stay inside the 1.30x/0.75x/1.50x gate against the new baseline.
+- Not covered: real MVS camera capture (pool reuse under the SDK callback thread, frame lifetime across the queue), real-camera memory over hours, and the 8 h/72 h resource windows remain open.

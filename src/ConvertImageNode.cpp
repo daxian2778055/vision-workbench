@@ -34,7 +34,7 @@ void ConvertImageNode::run(bool)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::imageToMat(ImageFrame(m_inputImage));
+        cv::Mat src = OpencvUtil::imageToMatView(ImageFrame(m_inputImage));
         if (src.empty()) {
             m_params[QStringLiteral("lastError")] =
                 QStringLiteral("类型转换：输入图像无法转换为 OpenCV 矩阵");
