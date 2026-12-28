@@ -5,7 +5,7 @@
 #include <QString>
 #include <QVector>
 
-class DataObject;
+#include "DataObject.h"
 
 /// 拟合点集来源（VM「图形生成 → 直线 / 圆」的输入点集订阅）。
 ///
@@ -27,9 +27,9 @@ struct SubscriptionInputs
     bool pointBound = false;
     bool xBound = false;
     bool yBound = false;
-    QSharedPointer<DataObject> point;
-    QSharedPointer<DataObject> x;
-    QSharedPointer<DataObject> y;
+    ConstDataObjectPtr point;
+    ConstDataObjectPtr x;
+    ConstDataObjectPtr y;
 };
 
 /// 按「输入方式」把订阅槽解析成候选点组（VM「输入方式 = 按点 / 按坐标」）。
@@ -41,7 +41,7 @@ bool collectSubscribedGroups(const SubscriptionInputs &inputs, int inputMode,
 
 /// 一组数值（Number / Array / 逗号分号分隔的字符串）→ QVector<double>。
 /// 用于「按坐标」订阅；解析失败时 reason 给出可读原因。
-bool collectNumberSeries(const QSharedPointer<DataObject> &data, QVector<double> *values,
+bool collectNumberSeries(const ConstDataObjectPtr &data, QVector<double> *values,
                          QString *reason);
 
 /// 从订阅数据中取候选点组（QPointF.x = 列 col，QPointF.y = 行 row，均为整图坐标）。
@@ -56,7 +56,7 @@ bool collectNumberSeries(const QSharedPointer<DataObject> &data, QVector<double>
 /// XLD / Region / Point / 卡尺点集子结果（只下探一层，避免递归进无关的聚合对象）。
 ///
 /// 返回 false 时 reason 必被写入（可传 nullptr）；返回 true 时 groups 非空。
-bool collectGroups(const QSharedPointer<DataObject> &data,
+bool collectGroups(const ConstDataObjectPtr &data,
                    QVector<QVector<QPointF>> *groups, QString *reason);
 
 /// 多组按点数从多到少排序后只保留前 maxGroups 组（<= 0 表示不截取）。

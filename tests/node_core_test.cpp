@@ -187,6 +187,7 @@ private slots:
     void testFailedRoundClearsStaleModuleStatus();
     void testOutputImageSavesByRule();
     void testOutputImagePercentNExpands();    // P10：%n 必须展开为序号，不得留下字面量
+    void testImageFrameCarriesFrameInfo();    // WS-21：帧信息跟着图像走 + 存图 %f 展开帧号
     void testNodesDoNotModifyInputImage();    // WS-20：逐个算子确认没有改写输入图
     void testImageFilesSupportChinesePath();  // 中文目录/文件名：真实落点正确且读得回来
     void testFitRoiBoundary_data();
@@ -5128,6 +5129,82 @@ void NodeCoreTest::testOutputImagePercentNExpands()
     const QString second = node.getParam(QStringLiteral("lastSavedPath")).toString();
     QVERIFY2(second != first && !second.contains(QLatin1Char('%')), qPrintable(second));
     QVERIFY2(QFileInfo::exists(first) && QFileInfo::exists(second), "两次都应留下独立文件");
+}
+
+void NodeCoreTest::testImageFrameCarriesFrameInfo()
+{
+    // WS-21：帧信息跟着图像走——ImageFrame 值拷贝带帧信息、清空复位；本地图源写入帧号/时间戳/
+    // 相机号/有效位深；算子输出继承输入帧信息；存图命名 %f 展开帧号。
+    FrameInfo info;
+    QVERIFY(info.isEmpty());
+    info.frameNumber = 42;
+    info.timestampMs = 1700000000000LL;
+    info.cameraId = QStringLiteral("Camera1");
+    info.triggerId = 7;
+    info.validBits = 12;
+    QVERIFY(!info.isEmpty());
+
+    cv::Mat mat(4, 4, CV_16UC1, cv::Scalar(4095));
+    ImageFrame frame(mat);
+    QVERIFY(!frame.hasFrameInfo());
+    frame.setFrameInfo(info);
+    ImageFrame copy = frame;   // 值拷贝（浅共享像素）帧信息一起走
+    QCOMPARE(copy.frameNumber(), quint64(42));
+    QCOMPARE(copy.timestampMs(), qint64(1700000000000LL));
+    QCOMPARE(copy.cameraId(), QStringLiteral("Camera1"));
+    QCOMPARE(copy.triggerId(), quint64(7));
+    QCOMPARE(copy.validBits(), 12);
+    copy.clear();
+    QVERIFY(!copy.hasFrameInfo());
+    QVERIFY(frame.hasFrameInfo());   // 拷贝清空不影响原帧
+
+    // 本地图源：帧号=文件序号（1 起），相机号=file，有效位深=8，时间戳=文件修改时间。
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString imgPath = tmp.path() + QStringLiteral("/frame.png");
+    {
+        cv::Mat img(8, 6, CV_8UC1, cv::Scalar(90));
+        QVERIFY(OpencvUtil::imageToQImage(ImageFrame(img)).save(imgPath));
+    }
+    MvsImageSourceNode source;
+    source.init();
+    source.setParam(QStringLiteral("filePath"), imgPath);
+    QVERIFY2(source.execute(), qPrintable(source.getParam(QStringLiteral("lastError")).toString()));
+    const ConstDataObjectPtr sourceOut = source.getOutputData(0);
+    QVERIFY(sourceOut);
+    const ImageFrame sourceImage = sourceOut->getImage();
+    QVERIFY2(sourceImage.hasFrameInfo(), "本地图源输出必须带帧信息");
+    QCOMPARE(sourceImage.frameNumber(), quint64(1));
+    QCOMPARE(sourceImage.cameraId(), QStringLiteral("file"));
+    QCOMPARE(sourceImage.validBits(), 8);
+    QVERIFY(sourceImage.timestampMs() > 0);
+
+    // 算子输出继承输入帧信息（形态学输出图自己没带帧信息）。
+    OpencvMorphNode morph;
+    morph.init();
+    morph.setInputData(0, sourceOut);
+    QVERIFY2(morph.execute(), qPrintable(morph.getParam(QStringLiteral("lastError")).toString()));
+    const ConstDataObjectPtr morphOut = morph.getOutputData(0);
+    QVERIFY(morphOut);
+    const ImageFrame morphImage = morphOut->getImage();
+    QVERIFY2(morphImage.hasFrameInfo(), "算子输出必须继承输入帧信息");
+    QCOMPARE(morphImage.frameNumber(), quint64(1));
+    QCOMPARE(morphImage.cameraId(), QStringLiteral("file"));
+    QCOMPARE(morphImage.validBits(), 8);
+    QCOMPARE(morphImage.timestampMs(), sourceImage.timestampMs());
+
+    // 存图命名 %f 展开帧号（从图像帧信息取）。
+    OutputImageNode saver;
+    saver.init();
+    saver.setParam(QStringLiteral("saveDir"), tmp.path());
+    saver.setParam(QStringLiteral("namePattern"), QStringLiteral("part_%f_%n"));
+    saver.setParam(QStringLiteral("format"), 0);
+    saver.setInputData(0, morphOut);
+    QVERIFY2(saver.execute(), qPrintable(saver.getParam(QStringLiteral("lastError")).toString()));
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
+    const QString saved = saver.getParam(QStringLiteral("lastSavedPath")).toString();
+    QVERIFY2(saved.contains(QStringLiteral("part_1_")), qPrintable(saved));
+    QVERIFY2(!saved.contains(QLatin1Char('%')), qPrintable(saved));
 }
 
 // S2 复核：process() 早退只写 lastError 不写 moduleStatus 的算子，上一轮成功留下的

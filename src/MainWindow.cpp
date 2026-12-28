@@ -2672,7 +2672,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
         // 图像显示：核心规则 = 下拉框选择 > 画布选中 > 当前执行节点
         NodeBase *targetDisplayNode = resolveDisplayNode(node);
         if (targetDisplayNode && m_imageView) {
-            QSharedPointer<DataObject> outputData = targetDisplayNode->getOutputData(0);
+            ConstDataObjectPtr outputData = targetDisplayNode->getOutputData(0);
             if (outputData) {
                 const ImageFrame image = outputData->getImage();
                 if (image.IsInitialized()) {
@@ -2694,7 +2694,7 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             // 按名取值而不是按端口号，IO 状态灯等按名绑定的控件才不受聚合影响。
             const auto named = node->namedOutputs();
             for (int pi = 0; pi < named.size(); ++pi) {
-                QSharedPointer<DataObject> out = named.at(pi).second;
+                ConstDataObjectPtr out = named.at(pi).second;
                 if (!out) continue;
                 QVariant v;
                 switch (out->getType()) {
@@ -7369,7 +7369,7 @@ void MainWindow::onNodeExecuted(NodeBase *executedNode, bool success)
         ui->statusBar->showMessage(tr("节点 %1 执行成功").arg(executedNode->name()));
 
         // Get output data from the node (use port index 0)
-        QSharedPointer<DataObject> outputData = executedNode->getOutputData(0);
+        ConstDataObjectPtr outputData = executedNode->getOutputData(0);
         // B1：统一输出端口的主类型可能是 Measure/Number，图像在同一个对象里
         if (outputData && outputData->getImage().IsInitialized()) {
             const ImageFrame image = outputData->getImage();

@@ -2620,14 +2620,14 @@ void FeatureMatchTest::templateOutputsSearchMask()
     node.setInputImage(OpencvUtil::matToImage(canvas));
     node.run(false);
 
-    auto attached = [](const QSharedPointer<DataObject> &obj, const QString &name) {
+    auto attached = [](const ConstDataObjectPtr &obj, const QString &name) {
         if (!obj)
-            return QSharedPointer<DataObject>();
+            return ConstDataObjectPtr();
         for (const auto &p : obj->attachedResults()) {
             if (p.first == name)
                 return p.second;
         }
-        return QSharedPointer<DataObject>();
+        return ConstDataObjectPtr();
     };
 
     // 直接调用 run() 时结果挂在端口 1；聚合端口(0)由 process() 生成，这里验数据面
@@ -2706,14 +2706,14 @@ void FeatureMatchTest::templateMaskPolygonAndOutputMaskResults()
     node.setInputImage(OpencvUtil::matToImage(canvas));
     node.run(false);
 
-    auto attached = [](const QSharedPointer<DataObject> &obj, const QString &name) {
+    auto attached = [](const ConstDataObjectPtr &obj, const QString &name) {
         if (!obj)
-            return QSharedPointer<DataObject>();
+            return ConstDataObjectPtr();
         for (const auto &p : obj->attachedResults()) {
             if (p.first == name)
                 return p.second;
         }
-        return QSharedPointer<DataObject>();
+        return ConstDataObjectPtr();
     };
 
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(), "带屏蔽区的匹配应命中");
@@ -2804,7 +2804,7 @@ void FeatureMatchTest::templateContourTogglesFollowVm()
     node.setParam(QStringLiteral("templatePath"), tpl);
     node.setInputImage(OpencvUtil::matToImage(canvas));
 
-    auto contourResult = [](const QSharedPointer<DataObject> &obj) {
+    auto contourResult = [](const ConstDataObjectPtr &obj) {
         if (!obj)
             return MeasureResult();
         for (const MeasureResult &mr : obj->measureResults()) {
@@ -2825,7 +2825,7 @@ void FeatureMatchTest::templateContourTogglesFollowVm()
     ImageDisplayController ctrl(nullptr, nullptr, nullptr);
     // 直接调 run() 时结果在逻辑端口 1；生产路径由 process() 聚合成端口 0 的单对象。
     // 这里照生产口径把本轮的测量结果合并到端口 0，再让叠加层去画。
-    auto mergeToMainPort = [&node](const QSharedPointer<DataObject> &src) {
+    auto mergeToMainPort = [&node](const ConstDataObjectPtr &src) {
         auto merged = QSharedPointer<DataObject>::create();
         if (src) {
             for (const MeasureResult &mr : src->measureResults())

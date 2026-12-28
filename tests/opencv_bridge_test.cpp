@@ -38,6 +38,7 @@ private slots:
     void warpAffineVmTruth();
     void requireGray8ChannelsContract();
     void imageToMatViewIsZeroCopyAndReadOnly();
+    void imageToQImageUsesValidBits();
 };
 
 void OpencvBridgeTest::imageFrameConversionIsolationAndLifetime()
@@ -270,6 +271,39 @@ void OpencvBridgeTest::imageFrameToQImageContract()
     // 不支持的深度返回空图而不崩溃
     const cv::Mat f32(2, 2, CV_32FC1, cv::Scalar(1.0f));
     QVERIFY(OpencvUtil::imageToQImage(ImageFrame(f32)).isNull());
+}
+
+void OpencvBridgeTest::imageToQImageUsesValidBits()
+{
+    // WS-21：10/12 位相机图装在 16 位容器里（值域 0..1023 / 0..4095），按有效位深换算到 0..255；
+    // 未标有效位深时保持 16 位全量程 1/256 口径，不假装成 10 位。
+    cv::Mat tenBit(2, 2, CV_16UC1, cv::Scalar(1023));
+    ImageFrame tenFrame(tenBit);
+    tenFrame.setValidBits(10);
+    const QImage tenQ = OpencvUtil::imageToQImage(tenFrame);
+    QCOMPARE(tenQ.format(), QImage::Format_Grayscale8);
+    QCOMPARE(qGray(tenQ.pixel(1, 1)), 255);
+
+    cv::Mat half(2, 2, CV_16UC1, cv::Scalar(512));
+    ImageFrame halfFrame(half);
+    halfFrame.setValidBits(10);
+    const int halfGray = qGray(OpencvUtil::imageToQImage(halfFrame).pixel(0, 0));
+    QVERIFY2(halfGray >= 126 && halfGray <= 130, qPrintable(QString::number(halfGray)));
+
+    cv::Mat twelveBit(2, 2, CV_16UC1, cv::Scalar(4095));
+    ImageFrame twelveFrame(twelveBit);
+    twelveFrame.setValidBits(12);
+    QCOMPARE(qGray(OpencvUtil::imageToQImage(twelveFrame).pixel(0, 0)), 255);
+
+    cv::Mat twelveMid(2, 2, CV_16UC1, cv::Scalar(2048));
+    ImageFrame twelveMidFrame(twelveMid);
+    twelveMidFrame.setValidBits(12);
+    const int twelveMidGray = qGray(OpencvUtil::imageToQImage(twelveMidFrame).pixel(0, 0));
+    QVERIFY2(twelveMidGray >= 126 && twelveMidGray <= 130, qPrintable(QString::number(twelveMidGray)));
+
+    // 未标有效位深：1023 / 256 ≈ 4（旧口径四舍五入），不按 10 位放大成 255。
+    ImageFrame plain(tenBit);
+    QCOMPARE(qGray(OpencvUtil::imageToQImage(plain).pixel(0, 0)), 4);
 }
 
 void OpencvBridgeTest::modelCacheCachesByMtime()

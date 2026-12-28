@@ -166,15 +166,15 @@ bool HalconNode::requiresDataOutput() const
     return false;
 }
 
-QVector<QPair<QString, QSharedPointer<DataObject>>> HalconNode::namedOutputs() const
+QVector<QPair<QString, ConstDataObjectPtr>> HalconNode::namedOutputs() const
 {
     // S2 复核：非聚合节点（如 ConditionalNode 的 TRUE/FALSE 分支端口）有多个真实端口，
     // 原实现只取端口 0，运行界面与输出查看器都看不到其余分支。非聚合时回退到基类
     // 按全部真实端口枚举；聚合节点才走"主端口 + attachedResults"折叠口径。
     if (!aggregatesOutputPorts())
         return NodeBase::namedOutputs();
-    QVector<QPair<QString, QSharedPointer<DataObject>>> out;
-    const QSharedPointer<DataObject> main = getOutputData(0);
+    QVector<QPair<QString, ConstDataObjectPtr>> out;
+    const ConstDataObjectPtr main = getOutputData(0);
     if (!main)
         return out;
     // 主结果沿用它在原端口清单里的名字（"值"/"匹配结果"/"输出"…），
@@ -191,7 +191,7 @@ QVector<QPair<QString, QSharedPointer<DataObject>>> HalconNode::namedOutputs() c
 
 bool HalconNode::inputDataPresent(int portIndex) const
 {
-    const QSharedPointer<DataObject> data = getInputData(portIndex);
+    const ConstDataObjectPtr data = getInputData(portIndex);
     if (!data)
         return false;
     // 只认"带值"的对象：setImage() 不写 m_data（见 DataObject.cpp 的注释），
@@ -450,7 +450,7 @@ void HalconNode::executePreview()
         bool hasInput = false;
         const int inputSlotCount = qMax(m_inputPorts.size(), logicalInputPortCount());
         for (int slot = 0; slot < inputSlotCount; ++slot) {
-            const QSharedPointer<DataObject> input = getInputData(slot);
+            const ConstDataObjectPtr input = getInputData(slot);
             // r19 P2：判据取反了（原写 !IsInitialized()，会把"没有图"当成有输入）
             if (input && input->getImage().IsInitialized()) {
                 hasInput = true;
@@ -669,7 +669,7 @@ ImageFrame HalconNode::getInputImage() const
         const auto unlock = qScopeGuard([this] { m_executionMutex.unlock(); });
         return m_inputImage;
     }
-    if (const QSharedPointer<DataObject> input = getInputData(0))
+    if (const ConstDataObjectPtr input = getInputData(0))
         return input->getImage();
     return ImageFrame();
 }
@@ -687,7 +687,7 @@ ImageFrame HalconNode::getOutputImage() const
         const auto unlock = qScopeGuard([this] { m_executionMutex.unlock(); });
         return m_outputImage;
     }
-    if (const QSharedPointer<DataObject> output = getOutputData(0))
+    if (const ConstDataObjectPtr output = getOutputData(0))
         return output->getImage();
     return ImageFrame();
 }
@@ -806,10 +806,15 @@ bool HalconNode::process()
             return false;
         }
 
+        // WS-21：帧信息跟着图像走——输出图自己没带帧信息时继承输入图的（发布前写好，之后不再改）。
+        if (m_outputImage.IsInitialized() && !m_outputImage.hasFrameInfo()
+            && m_inputImage.hasFrameInfo()) {
+            m_outputImage.setFrameInfo(m_inputImage.frameInfo());
+        }
         ImageFrame output(m_outputImage);
         // B1：聚合节点还要看逻辑输出里的图（二值图/带框图/旋转图…），后写的（处理更深的）优先
         if (aggregatesOutputPorts()) {
-            QMap<int, QSharedPointer<DataObject>> outputs;
+            QMap<int, ConstDataObjectPtr> outputs;
             {
                 QMutexLocker locker(&m_dataMutex);
                 outputs = m_outputData;
@@ -890,19 +895,19 @@ void HalconNode::clearAllOutputData()
 
 void HalconNode::publishAggregatedOutputs()
 {
-    QMap<int, QSharedPointer<DataObject>> outputs;
+    QMap<int, ConstDataObjectPtr> outputs;
     {
         QMutexLocker locker(&m_dataMutex);
         outputs = m_outputData;
     }
 
     ImageFrame image(m_outputImage);
-    QSharedPointer<DataObject> primary;
+    ConstDataObjectPtr primary;
     int primaryKey = -1;
-    QVector<QPair<int, QSharedPointer<DataObject>>> extras;
+    QVector<QPair<int, ConstDataObjectPtr>> extras;
 
     for (auto it = outputs.constBegin(); it != outputs.constEnd(); ++it) {
-        const QSharedPointer<DataObject> &obj = it.value();
+        const ConstDataObjectPtr &obj = it.value();
         if (!obj)
             continue;
         const ImageFrame img = obj->getImage();
@@ -951,7 +956,7 @@ void HalconNode::publishAggregatedOutputs()
 
     // 其它逻辑输出：测量结果并进结果表（叠加层要全部画出来），其余按端口名存为子结果
     for (const auto &e : extras) {
-        const QSharedPointer<DataObject> &obj = e.second;
+        const ConstDataObjectPtr &obj = e.second;
         if (!obj)
             continue;
         if (obj->hasMeasureResult()) {
@@ -1177,7 +1182,7 @@ QWidget *HalconNode::createParamPanel()
                             // 枚举节点的所有输出端口
                             for (int i = 0; i < node->outputPorts().size(); ++i) {
                                 Port *outputPort = node->outputPorts()[i];
-                                QSharedPointer<DataObject> outputData = node->getOutputData(i);
+                                ConstDataObjectPtr outputData = node->getOutputData(i);
                                 
                                 VFP_DEBUG << "  Port:" << outputPort->name() << "outputData:" << (outputData ? "valid" : "null");
                                 
@@ -1259,7 +1264,7 @@ void HalconNode::updateParamPanel(QWidget *panel)
 void HalconNode::displayImage()
 {
     // Default implementation - do nothing
-    QSharedPointer<DataObject> outputData = getOutputData(0);
+    ConstDataObjectPtr outputData = getOutputData(0);
     if (outputData) {
         ImageFrame image = outputData->getImage();
         if (image.IsInitialized()) {

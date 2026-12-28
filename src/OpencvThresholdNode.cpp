@@ -139,9 +139,9 @@ void OpencvThresholdNode::run(bool /*autoSwitch*/)
     QElapsedTimer runTimer;   // 官方模块结果「耗时（ms）」
     runTimer.start();
     m_outputImage.Clear();
-    setOutputData(0, {});
-    setOutputData(1, {});
-    setOutputData(2, {});
+    setOutputData(0, QSharedPointer<DataObject>());
+    setOutputData(1, QSharedPointer<DataObject>());
+    setOutputData(2, QSharedPointer<DataObject>());
     m_params[QStringLiteral("foregroundPixels")] = 0;
     m_params[QStringLiteral("elapsedMs")] = 0.0;
     m_params[QStringLiteral("roiCenterX")] = 0.0;

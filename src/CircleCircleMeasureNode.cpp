@@ -14,7 +14,7 @@ struct Circle2D
     double radius = 0.0;
 };
 
-bool circleFromMeasure(const QSharedPointer<DataObject> &data, const QString &label,
+bool circleFromMeasure(const ConstDataObjectPtr &data, const QString &label,
                        Circle2D *circle, QString *reason)
 {
     if (!data) {

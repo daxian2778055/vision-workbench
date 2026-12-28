@@ -105,7 +105,7 @@ bool ChannelSplitNode::process()
             const int planeIndex = reverseRgb ? (2 - i) : i;
             auto obj = QSharedPointer<DataObject>::create();
             obj->setImage(ImageFrame(planes.at(static_cast<size_t>(planeIndex)).clone()));
-            m_outputData[i] = obj;
+            setOutputData(i, obj);
         }
         for (int i = ch; i < kMaxChannels; ++i)
             m_outputData.remove(i);

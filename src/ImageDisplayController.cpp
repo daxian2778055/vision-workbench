@@ -246,7 +246,7 @@ QVector<OverlayShape> ImageDisplayController::collectOverlayFromNode(NodeBase *n
     // B1 统一输出：结果不再挂在端口 1..N，而是与图像同一个对象（附加结果表）。
     // 仍然兼容尚未聚合的节点（例如条件判断的分支端口 / 老插件）：端口 1..N 也扫一遍。
     QVector<MeasureResult> results;
-    QSharedPointer<DataObject> mainData = node->getOutputData(0);
+    ConstDataObjectPtr mainData = node->getOutputData(0);
     if (mainData)
         results = mainData->measureResults();
     // 聚合端口已把子输出里的结果全部并入主对象 ⇒ 再扫端口 1..N 只会把同一批结果画两遍。

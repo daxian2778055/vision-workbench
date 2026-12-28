@@ -20,7 +20,7 @@ struct Circle2D
     double radius = 0.0;
 };
 
-bool lineFromMeasure(const QSharedPointer<DataObject> &data, Line2D *line, QString *reason)
+bool lineFromMeasure(const ConstDataObjectPtr &data, Line2D *line, QString *reason)
 {
     if (!data) {
         *reason = QStringLiteral("直线的订阅输入为空（上游本轮没有输出）");
@@ -50,7 +50,7 @@ bool lineFromMeasure(const QSharedPointer<DataObject> &data, Line2D *line, QStri
     return true;
 }
 
-bool circleFromMeasure(const QSharedPointer<DataObject> &data, Circle2D *circle, QString *reason)
+bool circleFromMeasure(const ConstDataObjectPtr &data, Circle2D *circle, QString *reason)
 {
     if (!data) {
         *reason = QStringLiteral("圆的订阅输入为空（上游本轮没有输出）");
@@ -81,7 +81,7 @@ bool circleFromMeasure(const QSharedPointer<DataObject> &data, Circle2D *circle,
 }
 
 /// 「按点」订阅：取一个 Point（只接受 Point 类型）
-bool pointFromData(const QSharedPointer<DataObject> &data, const QString &label, QPointF *point,
+bool pointFromData(const ConstDataObjectPtr &data, const QString &label, QPointF *point,
                    QString *reason)
 {
     if (!data) {

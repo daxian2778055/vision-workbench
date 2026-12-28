@@ -168,6 +168,26 @@ bool productionFrameBytesNeeded(unsigned int pixelType, int width, int height,
     return true;
 }
 
+/// WS-21：像素格式 → 有效位深（10/12 位相机图在 16 位容器里，显示/存图按有效位深换算）。
+int validBitsForPixelType(unsigned int pixelType)
+{
+    switch (pixelType) {
+    case PixelType_Gvsp_Mono8:
+        return 8;
+    case PixelType_Gvsp_Mono10:
+        return 10;
+    case PixelType_Gvsp_Mono12:
+        return 12;
+    case PixelType_Gvsp_Mono16:
+        return 16;
+    case PixelType_Gvsp_RGB8_Packed:
+    case PixelType_Gvsp_BGR8_Packed:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
 /// 把 SDK 缓冲一次拷进目标字节缓冲（RGB8_Packed 在这一次拷贝里完成 RGB→BGR）。
 void fillProductionFrameBytes(unsigned int pixelType, int width, int height,
                               const unsigned char *data, quint64 requiredLen,
@@ -1124,6 +1144,10 @@ bool MvsImageSourceNode::grabImage()
         unsigned int pixelType = 0;
         cv::Mat frameMat;
         QString pixelWhy;
+        // WS-21：帧信息（帧号/时间戳/触发号）随图像走；0 = 未知，不伪造。
+        quint64 frameNumber = 0;
+        qint64 frameTimestampMs = 0;
+        quint64 frameTriggerId = 0;
 
         if (callbackMode) {
             // 回调线程已把帧复制进 m_ingressQueue；轮内按触发模式取帧。
@@ -1242,6 +1266,9 @@ bool MvsImageSourceNode::grabImage()
             width = ingressFrame.width;
             height = ingressFrame.height;
             pixelType = static_cast<unsigned int>(ingressFrame.pixelType);
+            frameNumber = ingressFrame.sequence;
+            frameTimestampMs = ingressFrame.timestampMs;
+            frameTriggerId = ingressFrame.triggerId;
             VFP_DEBUG << "回调取图成功: " << width << "x" << height
                       << " pixelType=0x" << QString::number(static_cast<int>(pixelType), 16);
             if (productionSink) {
@@ -1264,6 +1291,9 @@ bool MvsImageSourceNode::grabImage()
                                           .arg(productionCamera);
                     return false;
                 }
+                frameNumber = taken.sequence;
+                frameTimestampMs = taken.timestampMs;
+                frameTriggerId = taken.triggerId;
                 if (!wrapProductionFrame(taken, &frameMat, &pixelWhy)) {
                     VFP_DEBUG << "取图失败:" << pixelWhy;
                     QMutexLocker locker(&m_mutex);
@@ -1396,6 +1426,10 @@ bool MvsImageSourceNode::grabImage()
             height = static_cast<int>(frameInfo.nHeight);
             pixelType = frameInfo.enPixelType;
             unsigned char* imgPtr = imgBuf;
+            frameNumber = frameInfo.nFrameNum;
+            frameTimestampMs = frameInfo.nHostTimeStamp > 0
+                ? static_cast<qint64>(frameInfo.nHostTimeStamp)
+                : QDateTime::currentMSecsSinceEpoch();
 
             VFP_DEBUG << "取图成功: " << width << "x" << height
                       << " pixelType=0x" << QString::number(static_cast<int>(pixelType), 16);
@@ -1437,6 +1471,9 @@ bool MvsImageSourceNode::grabImage()
                                           .arg(productionCamera);
                     return false;
                 }
+                frameNumber = taken.sequence;
+                frameTimestampMs = taken.timestampMs;
+                frameTriggerId = taken.triggerId;
                 if (!wrapProductionFrame(taken, &frameMat, &pixelWhy)) {
                     VFP_DEBUG << "取图失败:" << pixelWhy;
                     QMutexLocker locker(&m_mutex);
@@ -1455,7 +1492,17 @@ bool MvsImageSourceNode::grabImage()
             VFP_DEBUG << "取图失败：像素缓冲构造为空";
             return false;
         }
-        const ImageFrame image(frameMat);
+        ImageFrame image(frameMat);
+        {
+            // WS-21：帧信息跟着图像走（帧号/相机时间戳/相机号/触发号/有效位深），发布前写好。
+            FrameInfo info;
+            info.frameNumber = frameNumber;
+            info.timestampMs = frameTimestampMs;
+            info.cameraId = productionCameraId();
+            info.triggerId = frameTriggerId;
+            info.validBits = validBitsForPixelType(pixelType);
+            image.setFrameInfo(info);
+        }
 
         // 更新成员 & 输出端口
         {
@@ -1509,6 +1556,15 @@ bool MvsImageSourceNode::loadImageFromFile()
         if (!loaded.ok)
             return fail(loaded.error);
         m_outputImage = loaded.image;
+        {
+            // WS-21：本地图源帧信息——帧号=文件序号（1 起），时间戳=文件修改时间，相机号=file。
+            FrameInfo info;
+            info.frameNumber = quint64(m_currentImageIndex + 1);
+            info.timestampMs = QFileInfo(filePath).lastModified().toMSecsSinceEpoch();
+            info.cameraId = QStringLiteral("file");
+            info.validBits = loaded.image.depth() == CV_16U ? 16 : 8;
+            m_outputImage.setFrameInfo(info);
+        }
         m_outputImageWidth = m_outputImage.Width();
         m_outputImageHeight = m_outputImage.Height();
         const int channels = m_outputImage.CountChannels();

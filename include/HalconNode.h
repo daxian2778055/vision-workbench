@@ -38,7 +38,7 @@ public:
     int logicalOutputPortCount() const override {
         return aggregatesOutputPorts() ? 1 + m_logicalOutputs.size() : outputPorts().size();
     }
-    virtual QVector<QPair<QString, QSharedPointer<DataObject>>> namedOutputs() const override;
+    virtual QVector<QPair<QString, ConstDataObjectPtr>> namedOutputs() const override;
     /// 逻辑子输出名（不含主端口），顺序 = 原端口 1..N 的顺序
     QVector<QPair<QString, PortDataType>> logicalOutputs() const { return m_logicalOutputs; }
     virtual void setParam(const QString &name, const QVariant &value) override;
@@ -161,6 +161,8 @@ protected:
     /// 端口本轮是否有可用数据：DataObject 存在且 getData() 是有效值。
     /// **不吃图像**——把图像连线接到 Number/String 端口上不算有效输入。
     bool inputDataPresent(int portIndex) const;
+    /// WS-21：帧信息跟着图像走——输出图没带帧信息时继承输入图的（发布前由 setOutputData 写入）。
+    FrameInfo inheritedFrameInfo() const override { return m_inputImage.frameInfo(); }
 
     ImageFrame m_inputImage;
     ImageFrame m_outputImage;

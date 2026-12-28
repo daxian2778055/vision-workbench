@@ -111,7 +111,7 @@ bool DataObject::hasMeasureResult() const
     return !m_measureResults.isEmpty() || m_data.canConvert<MeasureResult>();
 }
 
-void DataObject::attachResult(const QString &name, const QSharedPointer<DataObject> &object)
+void DataObject::attachResult(const QString &name, const QSharedPointer<const DataObject> &object)
 {
     if (!object)
         return;
@@ -119,13 +119,13 @@ void DataObject::attachResult(const QString &name, const QSharedPointer<DataObje
     m_attachedResults.append(qMakePair(name, object));
 }
 
-QVector<QPair<QString, QSharedPointer<DataObject>>> DataObject::attachedResults() const
+QVector<QPair<QString, QSharedPointer<const DataObject>>> DataObject::attachedResults() const
 {
     QMutexLocker locker(&m_mutex);
     return m_attachedResults;
 }
 
-QSharedPointer<DataObject> DataObject::attachedResult(const QString &name) const
+QSharedPointer<const DataObject> DataObject::attachedResult(const QString &name) const
 {
     QMutexLocker locker(&m_mutex);
     for (const auto &item : m_attachedResults) {

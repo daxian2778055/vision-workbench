@@ -9,9 +9,9 @@
 #include <QSharedPointer>
 
 #include "PortDataType.h"
+#include "DataObject.h"
 
 class NodeBase;
-class DataObject;
 class HalconWidget;
 
 /// 输出数据可视化查看器
@@ -44,10 +44,10 @@ signals:
 
 private:
     void setupUi();
-    void updatePortData(int portIndex, QSharedPointer<DataObject> data);
-    void displayImageData(int portIndex, QSharedPointer<DataObject> data);
-    void displayNumberData(int portIndex, QSharedPointer<DataObject> data);
-    void displayStringData(int portIndex, QSharedPointer<DataObject> data);
+    void updatePortData(int portIndex, ConstDataObjectPtr data);
+    void displayImageData(int portIndex, ConstDataObjectPtr data);
+    void displayNumberData(int portIndex, ConstDataObjectPtr data);
+    void displayStringData(int portIndex, ConstDataObjectPtr data);
 
     QTabWidget *m_tabWidget = nullptr;
     QLabel *m_nodeNameLabel = nullptr;

@@ -99,7 +99,7 @@ bool ChannelMergeNode::process()
         const ImageFrame outFrame(merged);
         auto outObj = QSharedPointer<DataObject>::create();
         outObj->setImage(outFrame);
-        m_outputData[0] = outObj;
+        setOutputData(0, outObj);
         m_outputImage = outFrame;
 
         m_params[QStringLiteral("moduleStatus")] = true;

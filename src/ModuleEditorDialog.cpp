@@ -3114,7 +3114,7 @@ void ModuleEditorDialog::refreshResultTable()
         // 无结果规范：回退到具名输出列表（数据/通讯类节点）
         m_resultTable->setHorizontalHeaderLabels({QStringLiteral("输出项"), QStringLiteral("值"),
                                                    QStringLiteral("类型"), QStringLiteral("状态")});
-        const auto named = m_node ? m_node->namedOutputs() : QVector<QPair<QString, QSharedPointer<DataObject>>>();
+        const auto named = m_node ? m_node->namedOutputs() : QVector<QPair<QString, ConstDataObjectPtr>>();
         int row = 0;
         for (const auto &entry : named) {
             const QString name = entry.first.isEmpty()

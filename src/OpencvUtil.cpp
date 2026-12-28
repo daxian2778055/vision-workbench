@@ -469,8 +469,14 @@ QImage imageToQImage(const ImageFrame &img)
             return view.copy();
         }
         if (src.depth() == CV_16U && src.channels() == 1) {
+            // WS-21：10/12 位相机图装在 16 位容器里（值域 0..1023 / 0..4095），按 1/256 缩放
+            // 只剩 0..3 级、显示几乎全黑；按帧信息里的有效位深换算到 0..255。
+            const int bits = img.validBits();
+            const double scale = (bits >= 1 && bits <= 16)
+                                     ? 255.0 / double((1u << bits) - 1u)
+                                     : 1.0 / 256.0;
             cv::Mat gray8;
-            src.convertTo(gray8, CV_8U, 1.0 / 256.0);
+            src.convertTo(gray8, CV_8U, scale);
             const QImage view(gray8.data, gray8.cols, gray8.rows, static_cast<int>(gray8.step),
                               QImage::Format_Grayscale8);
             return view.copy();

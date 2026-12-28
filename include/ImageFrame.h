@@ -10,7 +10,25 @@
 
 #include <opencv2/core.hpp>
 #include <QMetaType>
+#include <QString>
 #include <utility>
+
+/// WS-21：帧信息跟着图像走（帧号、相机时间戳、相机号、触发号、有效位深）。
+/// 0 / 空串表示未知（离线图、测试图、未关联触发）；不伪造。
+struct FrameInfo
+{
+    quint64 frameNumber = 0;   ///< 帧号（相机帧号；本地图源为文件序号，1 起）
+    qint64 timestampMs = 0;    ///< 相机/采集时间戳（主机毫秒）
+    QString cameraId;          ///< 相机号（全局相机名/相机名/消费者 ID；本地图源为 "file"）
+    quint64 triggerId = 0;     ///< 触发号（0 = 未关联外部触发）
+    int validBits = 0;         ///< 有效位深（0 = 未知/按容器深度；10/12 位相机图填 10/12）
+
+    bool isEmpty() const
+    {
+        return frameNumber == 0 && timestampMs == 0 && cameraId.isEmpty() && triggerId == 0
+               && validBits == 0;
+    }
+};
 
 class ImageFrame
 {
@@ -42,7 +60,11 @@ public:
     bool IsInitialized() const { return isInitialized(); }
     bool empty() const { return !isInitialized(); }
 
-    void clear() { m_mat.release(); }
+    void clear()
+    {
+        m_mat.release();
+        m_info = FrameInfo();
+    }
     /// 兼容旧 HImage 方法名。
     void Clear() { clear(); }
 
@@ -62,8 +84,20 @@ public:
     /// 深拷贝像素，得到独立矩阵。
     cv::Mat cloneMat() const { return m_mat.clone(); }
 
+    // ---- WS-21：帧信息（随 ImageFrame 值拷贝一起走；发布前写好，发布后只读）----
+    const FrameInfo &frameInfo() const { return m_info; }
+    void setFrameInfo(const FrameInfo &info) { m_info = info; }
+    bool hasFrameInfo() const { return !m_info.isEmpty(); }
+    quint64 frameNumber() const { return m_info.frameNumber; }
+    qint64 timestampMs() const { return m_info.timestampMs; }
+    QString cameraId() const { return m_info.cameraId; }
+    quint64 triggerId() const { return m_info.triggerId; }
+    int validBits() const { return m_info.validBits; }
+    void setValidBits(int bits) { m_info.validBits = bits; }
+
 private:
     cv::Mat m_mat;
+    FrameInfo m_info;
 };
 
 Q_DECLARE_METATYPE(ImageFrame)

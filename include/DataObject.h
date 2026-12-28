@@ -94,9 +94,10 @@ public:
     /// 是否带测量结果（不看主类型）
     bool hasMeasureResult() const;
     /// 附加一路具名子结果（原多输出工具的第 2..N 个端口：二值图/XLD/区域/数值…）
-    void attachResult(const QString &name, const QSharedPointer<DataObject> &object);
-    QVector<QPair<QString, QSharedPointer<DataObject>>> attachedResults() const;
-    QSharedPointer<DataObject> attachedResult(const QString &name) const;
+    /// WS-21：子结果同样是已发布数据，只收只读句柄（发布后不可再改）。
+    void attachResult(const QString &name, const QSharedPointer<const DataObject> &object);
+    QVector<QPair<QString, QSharedPointer<const DataObject>>> attachedResults() const;
+    QSharedPointer<const DataObject> attachedResult(const QString &name) const;
     /// 主值：Number/String/Bool/Array/Point/Matrix 直接取 m_data；Measure 取 value
     QVariant primaryValue() const;
     /// 主数值（数据类算子取数统一入口；Measure 走 value，无效测量 ok=false）
@@ -129,7 +130,7 @@ private:
     /// 附加测量结果（统一输出：主类型仍是图像/数值时结果不丢）
     QVector<MeasureResult> m_measureResults;
     /// 附加子结果（原多输出工具的第 2..N 个端口，按端口名索引）
-    QVector<QPair<QString, QSharedPointer<DataObject>>> m_attachedResults;
+    QVector<QPair<QString, QSharedPointer<const DataObject>>> m_attachedResults;
     /// 主结果名（"值"/"匹配结果"/"输出"…）
     QString m_primaryName;
 
@@ -138,4 +139,8 @@ public:
     void setSourceInfo(const QString &sourceInfo);
 };
 
+/// 可写构造句柄：节点在发布前用它拼结果（setData/setImage/attachResult…）。
 using DataObjectPtr = QSharedPointer<DataObject>;
+/// WS-21：已发布数据的只读句柄。输出端口、执行器缓存、下游输入、界面读取面都只拿它，
+/// 编译期不能调用任何 setter（要改只能新建对象，发布前写好来源信息与帧信息）。
+using ConstDataObjectPtr = QSharedPointer<const DataObject>;

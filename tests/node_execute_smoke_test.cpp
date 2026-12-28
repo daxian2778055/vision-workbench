@@ -344,7 +344,7 @@ void feedDataInputs(NodeBase *node)
 // 成功之后 0 号端口是否真有图像：只判 execute()==true 抓不到"内部清空即返回"的静默绿灯
 bool imageOutputEmpty(NodeBase *node)
 {
-    const QSharedPointer<DataObject> out = node->getOutputData(0);
+    const ConstDataObjectPtr out = node->getOutputData(0);
     return !(out && out->getImage().IsInitialized());
 }
 
@@ -1699,7 +1699,7 @@ void NodeExecuteSmokeTest::preprocessFamilyFailuresAndChain()
     };
 
     // 4 通道图：imageToMat 只支持 1/3 通道，供各预处理节点验证非法输入的显式失败路径。
-    QSharedPointer<DataObject> fourChannel;
+    ConstDataObjectPtr fourChannel;
     {
         ChannelMergeNode merge;
         merge.init();
@@ -2174,7 +2174,7 @@ struct RawParamAccessNode : NodeT
     {
         this->m_params[name] = value;
     }
-    void setRawInputImage(const QSharedPointer<DataObject> &image)
+    void setRawInputImage(const ConstDataObjectPtr &image)
     {
         this->m_inputImage = image->getImage();
     }

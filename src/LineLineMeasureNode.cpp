@@ -33,7 +33,7 @@ double pointToLineDistance(const QPointF &point, const Line2D &line)
 
 /// 从订阅数据取一条直线：只接受 `Measure(type="line")`，端点必须相异。
 /// B1 聚合输出对象的类型可能是 Image/其它，但测量结果挂在对象上，故用 hasMeasureResult 判定。
-bool lineFromMeasure(const QSharedPointer<DataObject> &data, const QString &lineLabel,
+bool lineFromMeasure(const ConstDataObjectPtr &data, const QString &lineLabel,
                      Line2D *line, QString *reason)
 {
     if (!data) {
@@ -69,7 +69,7 @@ bool lineFromMeasure(const QSharedPointer<DataObject> &data, const QString &line
 }
 
 /// 「按点」订阅：从数据对象取一个点（只接受 Point 类型）
-bool pointFromData(const QSharedPointer<DataObject> &data, const QString &label, QPointF *point,
+bool pointFromData(const ConstDataObjectPtr &data, const QString &label, QPointF *point,
                    QString *reason)
 {
     if (!data) {

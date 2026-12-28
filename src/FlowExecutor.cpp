@@ -2532,16 +2532,17 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         // 为输出数据设置来源信息（仅成功节点写入缓存；失败或本轮无输出时清除缓存，避免下游误用上一轮结果，P2）
         // 顺带把端口 0 的输出指针留在 nodeOut0：后面的数据库记录、全局变量写入与预览推送都要用
         // 同一份，不必各自再 getOutputData(0) 一次（每次都加锁 + 拷贝 QSharedPointer）。
-        QSharedPointer<DataObject> nodeOut0;
+        ConstDataObjectPtr nodeOut0;
         if (resultUsable) {
-            // S1 Stage 1（修整）：**临界区内不调用外部代码**——getOutputData()/setSourceInfo()/
-            // fullName() 会触及节点 / 数据对象（可能还有场景）的其它锁。
+            // S1 Stage 1（修整）：**临界区内不调用外部代码**——getOutputData()/fullName()
+            // 会触及节点 / 数据对象（可能还有场景）的其它锁。
             // （原担心的"GUI 侧 onSceneNodeRemoved 取同一把锁 → 成环"已在 Stage 1b 第 2 步消除：
             //   该槽改为 GUI 只登记、不取图锁；本条纪律仍保留——环没了，纪律仍然是好习惯。）
+            // WS-21：来源信息已在发布点（NodeBase::setOutputData）写好，这里只收只读句柄入缓存，
+            // 不再对已发布对象调 setSourceInfo（发布后只读）。
             for (int i = 0; i < node->outputPorts().size(); i++) {
-                QSharedPointer<DataObject> outputData = node->getOutputData(i);
+                ConstDataObjectPtr outputData = node->getOutputData(i);
                 if (outputData) {
-                    outputData->setSourceInfo(QString("%1 的输出").arg(node->fullName()));
                     {
                         QMutexLocker cacheLock(&m_graphCacheMutex);
                         m_nodeData[node][i] = outputData;
@@ -2770,7 +2771,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                     if (key.startsWith(QStringLiteral("globalVarOutput_"))
                         && node->getParam(key).toBool()) {
                         const QString varName = key.mid(QStringLiteral("globalVarOutput_").size());
-                        const QSharedPointer<DataObject> &out = nodeOut0;
+                        const ConstDataObjectPtr &out = nodeOut0;
                         if (out) {
                             switch (out->getType()) {
                             case DataObject::DataType::Number:
@@ -3145,8 +3146,8 @@ void FlowExecutor::collectNodeOutputVars(NodeBase *node)
             vars[k] = v;
     }
     // 主值：统一输出端口（B1）——图像与结果同一个对象，类型看主结果
-    QSharedPointer<DataObject> out0 = node->getOutputData(0);
-    const QSharedPointer<DataObject> out = out0;
+    ConstDataObjectPtr out0 = node->getOutputData(0);
+    const ConstDataObjectPtr out = out0;
     if (out && (out->getType() == DataObject::DataType::Measure || out->hasMeasureResult())) {
         // 同上：无效测量导出 NaN，不冒充 0（2026-10-25 复核 P3）
         const auto mr = out->getMeasureResult();
@@ -3731,7 +3732,7 @@ bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
 
     // 入口喂数据：调用点的输入在 executeNode(caller) 的 propagateData 阶段已备好；
     // 入口成员无来自成员外部的入边（定义时校验），内联执行它的 propagateData 不会覆盖这里的写入。
-    const QSharedPointer<DataObject> in = caller->getInputData(0);
+    const ConstDataObjectPtr in = caller->getInputData(0);
     {
         QMutexLocker cacheLock(&m_graphCacheMutex);
         if (in)
@@ -3856,7 +3857,7 @@ bool FlowExecutor::executeSubFlow(SubFlowNode *caller)
 
     // 出口结果 → 调用点输出端口 0。executeNode(caller) 在 execute() 返回后统一
     // 读取输出端口写缓存/发信号，下游由此拿到数据（与普通算子同一出口，无特殊路径）。
-    QSharedPointer<DataObject> out;
+    ConstDataObjectPtr out;
     {
         QMutexLocker cacheLock(&m_graphCacheMutex);
         out = m_nodeData.value(outputNode).value(0);
@@ -3886,7 +3887,7 @@ void FlowExecutor::propagateData(NodeBase *node)
             const int sourcePort = conn->getSourcePort();
             const int destPort = conn->getDestinationPort();
 
-            DataObjectPtr data;
+            ConstDataObjectPtr data;
             {
                 // S1 Stage 1b：读上游缓存入锁（端口回退取值走端口自身的锁，放在图锁之外）
                 QMutexLocker cacheLock(&m_graphCacheMutex);
@@ -3897,10 +3898,7 @@ void FlowExecutor::propagateData(NodeBase *node)
             if (!data) {
                 data = sourceNode->getOutputData(sourcePort);
             }
-
-            if (data) {
-                data->setSourceInfo(QString("%1 的输出").arg(sourceNode->fullName()));
-            }
+            // WS-21：不再在传播时改写已发布对象的来源信息（发布点已写好，发布后只读）。
             // 显式传播（含空值）：每轮覆盖下游旧输入，避免上一轮数据进入本轮检测（E2）
             {
                 // S1 Stage 1b：写下游缓存入锁（setInputData 走端口自身的锁，放在图锁之外）
@@ -3931,7 +3929,7 @@ void FlowExecutor::propagateData(NodeBase *node)
         const int sourcePort = it.value().sourcePort;
         NodeBase *sourceNode = m_nodesByModuleId.value(sourceModuleId, nullptr);
 
-        DataObjectPtr data;
+        ConstDataObjectPtr data;
         if (sourceNode) {
             {
                 // 与连线路径同一读法：优先执行器缓存（本轮已执行源的最坏情况也覆盖），
@@ -3945,9 +3943,7 @@ void FlowExecutor::propagateData(NodeBase *node)
                 data = sourceNode->getOutputData(sourcePort);
             }
         }
-        if (data) {
-            data->setSourceInfo(QStringLiteral("%1 的输出（订阅）").arg(sourceNode->fullName()));
-        } else if (sourceNode) {
+        if (!data && sourceNode) {
             VFP_EXEC_DEBUG << "订阅输入为空，节点" << node->name() << "槽" << slot
                            << "源" << sourceNode->name() << "端口" << sourcePort;
         }

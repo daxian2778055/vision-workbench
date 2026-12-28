@@ -70,7 +70,7 @@ bool ColorConversionNode::process()
             if (sourceData.canConvert<QPair<NodeBase *, int>>()) {
                 const auto pair = sourceData.value<QPair<NodeBase *, int>>();
                 if (pair.first && pair.second >= 0) {
-                    if (const QSharedPointer<DataObject> data = pair.first->getOutputData(pair.second))
+                    if (const ConstDataObjectPtr data = pair.first->getOutputData(pair.second))
                         inputImage = data->getImage();
                 }
             }
@@ -140,7 +140,7 @@ bool ColorConversionNode::process()
         m_outputImage = outputImage;
         auto outputData = QSharedPointer<DataObject>::create();
         outputData->setImage(outputImage);
-        m_outputData[0] = outputData;
+        setOutputData(0, outputData);
         m_params[QStringLiteral("moduleStatus")] = true;
         emit imageConverted(outputImage);
         return true;
@@ -289,7 +289,7 @@ QWidget *ColorConversionNode::createParamPanel()
                             QList<Port*> outputPorts = node->outputPorts();
                             for (int j = 0; j < outputPorts.size(); ++j) {
                                 Port *outputPort = outputPorts[j];
-                                QSharedPointer<DataObject> outputData = node->getOutputData(j);
+                                ConstDataObjectPtr outputData = node->getOutputData(j);
                                 
                                 VFP_DEBUG << "  Port:" << outputPort->name() << "outputData:" << (outputData ? "valid" : "null");
                                 
@@ -364,7 +364,7 @@ void ColorConversionNode::displayImage()
 {
     try {
         // 显示输出图像
-        QSharedPointer<DataObject> outputData = getOutputData(0);
+        ConstDataObjectPtr outputData = getOutputData(0);
         if (outputData) {
             ImageFrame image = outputData->getImage();
             if (image.IsInitialized()) {

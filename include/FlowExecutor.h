@@ -42,6 +42,7 @@ class Connection;
 }
 
 using DataObjectPtr = QSharedPointer<DataObject>;
+using ConstDataObjectPtr = QSharedPointer<const DataObject>;
 
 /// 轮末值快照：跨线程投递后不再读取节点、UI 缓存或下一轮变量。
 struct FlowRoundSnapshot {
@@ -582,7 +583,7 @@ private:
     QWaitCondition m_waitCondition;
     bool m_workerParked = false;   /// worker 是否真停进等待点（m_mutex 保护；executionParked 的信号源）
 
-    QMap<NodeBase*, QMap<int, DataObjectPtr>> m_nodeData;
+    QMap<NodeBase*, QMap<int, ConstDataObjectPtr>> m_nodeData;
     /// 本轮待落库的检测结果（仅执行线程访问）：按轮缓冲，轮末用**单个事务**批量提交。
     /// 连续模式下"每节点一次自动提交"是主要固定开销（40 节点 = 40 次提交/轮）。
     ///  · m_pendingResults 由本锁保护：轮次追加在执行线程，而 executeUpTo/executeFrom

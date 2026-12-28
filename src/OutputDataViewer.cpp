@@ -15,11 +15,11 @@
 
 namespace {
 
-QVector<QPair<QString, QSharedPointer<DataObject>>> viewerDisplayOutputs(NodeBase *node)
+QVector<QPair<QString, ConstDataObjectPtr>> viewerDisplayOutputs(NodeBase *node)
 {
-    QVector<QPair<QString, QSharedPointer<DataObject>>> named =
+    QVector<QPair<QString, ConstDataObjectPtr>> named =
         node ? node->namedOutputs()
-             : QVector<QPair<QString, QSharedPointer<DataObject>>>();
+             : QVector<QPair<QString, ConstDataObjectPtr>>();
     if (!named.isEmpty() || !node)
         return named;
     // 聚合节点在尚未产出主结果时 namedOutputs 为空；查看器仍应按声明端口列出，
@@ -121,7 +121,7 @@ void OutputDataViewer::onNodeExecuted(NodeBase *node, bool success)
         // 否则附加页签还挂着上一轮数据。与 setNode 建页签的口径一致。
         const int portCount = viewerDisplayOutputs(m_currentNode).size();
         for (int i = 0; i < portCount; ++i)
-            updatePortData(i, QSharedPointer<DataObject>());
+            updatePortData(i, ConstDataObjectPtr());
         const QString why = m_currentNode->getParam(QStringLiteral("lastError")).toString();
         m_statusLabel->setText(why.isEmpty() ? QStringLiteral("执行失败")
                                              : QStringLiteral("执行失败：%1").arg(why));
@@ -169,7 +169,7 @@ void OutputDataViewer::setupUi()
     mainLayout->addLayout(btnLayout);
 }
 
-void OutputDataViewer::updatePortData(int portIndex, QSharedPointer<DataObject> data)
+void OutputDataViewer::updatePortData(int portIndex, ConstDataObjectPtr data)
 {
     if (!m_portWidgets.contains(portIndex)) return;
 
@@ -241,7 +241,7 @@ void OutputDataViewer::updatePortData(int portIndex, QSharedPointer<DataObject> 
     }
 }
 
-void OutputDataViewer::displayImageData(int portIndex, QSharedPointer<DataObject> data)
+void OutputDataViewer::displayImageData(int portIndex, ConstDataObjectPtr data)
 {
     if (!data || !m_portWidgets.contains(portIndex)) return;
 
@@ -293,7 +293,7 @@ void OutputDataViewer::displayImageData(int portIndex, QSharedPointer<DataObject
     }
 }
 
-void OutputDataViewer::displayNumberData(int portIndex, QSharedPointer<DataObject> data)
+void OutputDataViewer::displayNumberData(int portIndex, ConstDataObjectPtr data)
 {
     if (!data || !m_portWidgets.contains(portIndex)) return;
 
@@ -319,7 +319,7 @@ void OutputDataViewer::displayNumberData(int portIndex, QSharedPointer<DataObjec
     }
 }
 
-void OutputDataViewer::displayStringData(int portIndex, QSharedPointer<DataObject> data)
+void OutputDataViewer::displayStringData(int portIndex, ConstDataObjectPtr data)
 {
     if (!data || !m_portWidgets.contains(portIndex)) return;
 

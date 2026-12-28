@@ -34,7 +34,7 @@ void ConditionalNode::run(bool /*autoSwitch*/)
 
     // 条件判定：优先使用输入端口 1（Number/Bool 数据），否则使用参数
     bool cond = m_params.value(QStringLiteral("condition"), true).toBool();
-    QSharedPointer<DataObject> in = getInputData(1);
+    ConstDataObjectPtr in = getInputData(1);
     if (in) {
         const QVariant v = in->getData();
         if (v.typeId() == QMetaType::Bool) {

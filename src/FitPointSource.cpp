@@ -46,7 +46,7 @@ bool collectFromCaliper(const MeasureResult &result, QVector<QVector<QPointF>> *
 }
 
 /// 单个对象取点；主类型不是点集时下探一层具名子结果（B1 聚合端口：图像 + 边缘轮廓 + …）
-bool collectFromObject(const QSharedPointer<DataObject> &data,
+bool collectFromObject(const ConstDataObjectPtr &data,
                        QVector<QVector<QPointF>> *groups, QString *reason, bool allowAttached)
 {
     if (!data) {
@@ -117,7 +117,7 @@ QString FitPointSource::pointYSlotName()
     return QStringLiteral("点集Y");
 }
 
-bool FitPointSource::collectNumberSeries(const QSharedPointer<DataObject> &data,
+bool FitPointSource::collectNumberSeries(const ConstDataObjectPtr &data,
                                          QVector<double> *values, QString *reason)
 {
     if (!values)
@@ -258,7 +258,7 @@ bool FitPointSource::collectSubscribedGroups(const SubscriptionInputs &inputs, i
     return true;
 }
 
-bool FitPointSource::collectGroups(const QSharedPointer<DataObject> &data,
+bool FitPointSource::collectGroups(const ConstDataObjectPtr &data,
                                    QVector<QVector<QPointF>> *groups, QString *reason)
 {
     if (!groups)

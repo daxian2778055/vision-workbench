@@ -65,7 +65,8 @@ void OutputImageNode::init()
         makeBoolParam(QStringLiteral("saveEnable"), true, QStringLiteral("存图使能")),
         makeFilePathParam(QStringLiteral("saveDir"), QStringLiteral("captures"),
                           QStringLiteral("保存目录（空=方案目录）")),
-        makeStringParam(QStringLiteral("namePattern"), QStringLiteral("IMG_%yyyyMMdd%_%HHmmss%_%n"),
+        makeStringParam(QStringLiteral("namePattern"),
+                        QStringLiteral("IMG_%yyyyMMdd%_%HHmmss%_%f_%n"),
                         QStringLiteral("命名规则")),
         makeEnumParam(QStringLiteral("format"), 0,
                       { QStringLiteral("png"), QStringLiteral("bmp"), QStringLiteral("jpg"),
@@ -115,7 +116,7 @@ void OutputImageNode::init()
     setParamTooltip(QStringLiteral("maxSaveDays"),
                     QStringLiteral("超过天数的存图自动删除，0 表示不按天数删除"));
     setParamTooltip(QStringLiteral("namePattern"),
-                    QStringLiteral("可用占位：%yyyyMMdd%、%HHmmss%、%n"));
+                    QStringLiteral("可用占位：%yyyyMMdd%、%HHmmss%、%f（帧号）、%n"));
     setParamTooltip(QStringLiteral("syncSave"),
                     QStringLiteral("默认关闭：图像进入后台存图队列即算成功，编码与写盘在后台完成；"
                                    "写盘失败会报警并记到对应轮次。开启后在本轮内写完，写失败本轮判红"));
@@ -232,6 +233,8 @@ QString OutputImageNode::resolveSavePath(QString *error, const QString &verdict)
         dir = QDir(dir).filePath(now.toString(QStringLiteral("yyyyMM/yyyyMMdd")));
     name.replace(QStringLiteral("%yyyyMMdd%"), now.toString(QStringLiteral("yyyyMMdd")));
     name.replace(QStringLiteral("%HHmmss%"), now.toString(QStringLiteral("HHmmss")));
+    // WS-21：帧号从图像帧信息取（相机帧号/本地图源文件序号；未知为 0），存图文件名可回查帧号。
+    name.replace(QStringLiteral("%f"), QString::number(m_inputImage.frameNumber()));
     // 清掉路径分隔符与非法字符，避免命名规则越出保存目录
     name.remove(QLatin1Char('/'));
     name.remove(QLatin1Char('\\'));

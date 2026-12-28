@@ -67,7 +67,7 @@ namespace {
 struct ReplayChain {
     QObject owner;
     QHash<NodeUid, NodeBase *> nodes;
-    QHash<NodeUid, QSharedPointer<DataObject>> outputs;
+    QHash<NodeUid, ConstDataObjectPtr> outputs;
 
     explicit ReplayChain(const ExecutionPlan &plan)
     {

@@ -30,6 +30,7 @@
 #include "HalconNode.h"   // E1 探针节点 ThrowBeforeRestoreProbeNode 的基类
 #include "OpencvThresholdNode.h"
 #include "OpencvMorphNode.h"
+#include "MvsImageSourceNode.h"
 #include "OpencvBlobNode.h"
 #include "DisplaySinkNode.h"
 #include "LoopNode.h"
@@ -254,6 +255,7 @@ private slots:
     // 并发/锁纪律回归（把已修的锁用用例钉死）
     void testThreadSafeParamsConcurrentAccess();
     void testDataObjectConcurrentAccess();
+    void testPublishedDataIsReadOnly();
     void testStepModeExitRestoresNormalRun();
     void testBusyTriggerQueuedNotDropped();
     void testConcurrentExternalTriggersKeepAccountingConsistent();
@@ -2697,7 +2699,7 @@ void IntegrationTest::testNonStdExceptionInBroadcastIsContained()
     QObject::disconnect(h2);
     QObject::disconnect(h3);
     QCOMPARE(consumerResults.last(), true);
-    const QSharedPointer<DataObject> out = consumer->getOutputData(0);
+    const ConstDataObjectPtr out = consumer->getOutputData(0);
     QVERIFY2(out && qFuzzyCompare(out->getData().toDouble(), 8.0),
              "抛异常被兜住后下一轮没能正常算出 8（执行器状态已被污染）");
 }
@@ -3441,7 +3443,7 @@ void IntegrationTest::testEndToEndPipelineSmoke()
 
     // 从二值图输出独立复核白像素数（不依赖节点内部计数）
     int measuredWhite = -1;
-    QSharedPointer<DataObject> binObj = threshold->getOutputData(1);
+    ConstDataObjectPtr binObj = threshold->getOutputData(1);
     if (binObj && binObj->getImage().IsInitialized()) {
         // 独立复核：不依赖节点内部计数，用 OpenCV 对输出二值图重新数白像素。
         cv::Mat gray = OpencvUtil::imageToMat(binObj->getImage());
@@ -3933,10 +3935,69 @@ void IntegrationTest::testThreadSafeParamsConcurrentAccess()
     QCOMPARE(params.value(QStringLiteral("proxyCopy")).toInt(), 7999);
 }
 
+void IntegrationTest::testPublishedDataIsReadOnly()
+{
+    // WS-21：已发布数据只读——输出端口/输入/具名输出/附加结果都只给 QSharedPointer<const DataObject>，
+    // 编译期不能调 setter；来源信息在发布点写好，传播时不再改写（不再每连线每轮拼字符串）。
+    static_assert(std::is_same<decltype(std::declval<NodeBase *>()->getOutputData(0)),
+                               ConstDataObjectPtr>::value,
+                  "getOutputData 必须返回只读句柄");
+    static_assert(std::is_same<decltype(std::declval<NodeBase *>()->getInputData(0)),
+                               ConstDataObjectPtr>::value,
+                  "getInputData 必须返回只读句柄");
+    static_assert(std::is_const<std::remove_reference_t<decltype(
+                      *std::declval<NodeBase *>()->getOutputData(0))>>::value,
+                  "已发布数据必须 const（编译期不能修改）");
+    static_assert(std::is_same<decltype(std::declval<NodeBase *>()->namedOutputs()),
+                               QVector<QPair<QString, ConstDataObjectPtr>>>::value,
+                  "namedOutputs 必须返回只读句柄");
+    static_assert(std::is_same<decltype(std::declval<DataObject *>()->attachedResults()),
+                               QVector<QPair<QString, ConstDataObjectPtr>>>::value,
+                  "attachedResults 必须返回只读句柄");
+
+    FlowScene scene;
+    auto execToken = FlowExecutorToken::create(new FlowExecutor());
+    FlowExecutor &exec = *execToken->executor();
+    exec.setFlowMode(FlowMode::SoftwareTrigger);
+    exec.setStatsLogIntervalMs(0);
+    NodeBase *source = scene.createNode(NodeBase::IMAGE_ACQUISITION, QPointF(100, 200),
+                                        QStringLiteral("MVS图像源"));
+    NodeBase *morph = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(300, 200),
+                                       QStringLiteral("形态学"));
+    QVERIFY(source && morph);
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString imgPath = tmp.path() + QStringLiteral("/ro.png");
+    {
+        cv::Mat img(16, 16, CV_8UC1, cv::Scalar(80));
+        QVERIFY(OpencvUtil::imageToQImage(ImageFrame(img)).save(imgPath));
+    }
+    source->setParam(QStringLiteral("filePath"), imgPath);
+    QVERIFY(scene.createConnection(source->outputPorts().first(), morph->inputPorts().first(), true));
+    exec.setFlowScene(&scene);
+    exec.executeUpTo(morph);
+
+    const ConstDataObjectPtr srcOut = source->getOutputData(0);
+    const ConstDataObjectPtr morphIn = morph->getInputData(0);
+    QVERIFY(srcOut && morphIn);
+    QCOMPARE(morphIn.data(), srcOut.data());   // 传播共享同一对象，不复制
+    QCOMPARE(srcOut->sourceInfo(), QStringLiteral("%1 的输出").arg(source->fullName()));
+    QCOMPARE(morphIn->sourceInfo(), srcOut->sourceInfo());   // 传播不改写来源信息
+    // 下游输出同样在发布点写好来源信息（不是执行器事后补写）。
+    const ConstDataObjectPtr morphOut = morph->getOutputData(0);
+    QVERIFY(morphOut);
+    QCOMPARE(morphOut->sourceInfo(), QStringLiteral("%1 的输出").arg(morph->fullName()));
+    // 帧信息随图像走：下游输入/输出图都带同一帧号。
+    QCOMPARE(morphIn->getImage().frameNumber(), quint64(1));
+    QCOMPARE(morphOut->getImage().frameNumber(), quint64(1));
+    exec.setFlowScene(nullptr);
+}
+
 void IntegrationTest::testDataObjectConcurrentAccess()
 {
-    // DataObject 内部锁压测：发布后写（执行线程 propagateData 打来源戳等）
-    // 与读（界面线程结果面板/预览）并发——旧实现无锁即为数据竞争。
+    // DataObject 内部锁压测：构造期写（setMeasureResult/setData/setSourceInfo）与读并发——
+    // WS-21 后已发布数据只读（下游/执行器/界面只拿 const 句柄），锁仍保护发布前的构造与
+    // 跨线程读取（如界面读预览时构造线程尚未交棒）。
     DataObjectPtr obj = QSharedPointer<DataObject>::create();
     std::thread writer([&obj]() {
         for (int i = 0; i < 8000; ++i) {

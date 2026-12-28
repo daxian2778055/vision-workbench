@@ -129,7 +129,7 @@ QVector<RoiShape> maskPolygonsFromText(const QString &text)
 
 /// 把订阅到的屏蔽区对象转成全图掩膜（8U，255=屏蔽）。支持图像 / 具名子结果「掩膜」
 /// 两种形态（Region 已随旧 HALCON 链路退役）；取不到返回空（=没有屏蔽区）。
-cv::Mat maskRegionFromData(const QSharedPointer<DataObject> &data, const cv::Size &size,
+cv::Mat maskRegionFromData(const ConstDataObjectPtr &data, const cv::Size &size,
                            int depth = 0)
 {
     if (!data || size.width <= 0 || size.height <= 0 || depth > 1)
@@ -146,7 +146,7 @@ cv::Mat maskRegionFromData(const QSharedPointer<DataObject> &data, const cv::Siz
         }
     }
     if (depth < 1) {
-        const QSharedPointer<DataObject> sub = data->attachedResult(QStringLiteral("掩膜"));
+        const ConstDataObjectPtr sub = data->attachedResult(QStringLiteral("掩膜"));
         if (sub)
             return maskRegionFromData(sub, size, depth + 1);
     }
@@ -1588,9 +1588,9 @@ void OpencvTemplateMatchNode::run(bool autoSwitch)
             m_params[QStringLiteral("matchStatus")] = 1;
 
             // 主结果对象按合并后的第一目标重建；掩膜等具名子结果从重跑对象上原样搬过来。
-            const QSharedPointer<DataObject> baseObj = getOutputData(1);
+            const ConstDataObjectPtr baseObj = getOutputData(1);
             QVector<MeasureResult> baseResults;
-            QVector<QPair<QString, QSharedPointer<DataObject>>> baseAttached;
+            QVector<QPair<QString, ConstDataObjectPtr>> baseAttached;
             if (baseObj) {
                 baseResults = baseObj->measureResults();
                 baseAttached = baseObj->attachedResults();
@@ -1748,7 +1748,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
                     inheritH = qMax(1, int(y1 - y0) + 1);
                 }
             } else {
-                const QSharedPointer<DataObject> upstream = m_inputData.value(0);
+                const ConstDataObjectPtr upstream = m_inputData.value(0);
                 if (upstream) {
                     for (const MeasureResult &mr : upstream->measureResults()) {
                         if ((mr.type == QLatin1String("template")
@@ -2221,7 +2221,7 @@ void OpencvTemplateMatchNode::runSingle(bool /*autoSwitch*/)
         cv::Mat roiMask;
         cv::Mat roiMaskFull;   // 原图尺寸（输出掩膜用）
         if (m_params.value(QStringLiteral("roiType"), 0).toInt() == 1) {
-            const QSharedPointer<DataObject> maskData = m_inputData.value(1);
+            const ConstDataObjectPtr maskData = m_inputData.value(1);
             // B2：图像型 ROI 的掩膜来源是「输入订阅」，不是第二个输入点。
             // 没订阅时必须明确报错，不能静默退回图形 ROI（现场会以为 ROI 生效了）。
             if (!maskData || !maskData->getImage().IsInitialized()) {

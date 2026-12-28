@@ -472,19 +472,19 @@ bool NodeBase::execute()
     }
 }
 
-void NodeBase::setInputData(int portIndex, QSharedPointer<DataObject> data)
+void NodeBase::setInputData(int portIndex, ConstDataObjectPtr data)
 {
     QMutexLocker locker(&m_dataMutex);
     m_inputData[portIndex] = data;
 }
 
-QSharedPointer<DataObject> NodeBase::getInputData(int portIndex) const
+ConstDataObjectPtr NodeBase::getInputData(int portIndex) const
 {
     QMutexLocker locker(&m_dataMutex);
     return m_inputData.value(portIndex);
 }
 
-QSharedPointer<DataObject> NodeBase::getOutputData(int portIndex) const
+ConstDataObjectPtr NodeBase::getOutputData(int portIndex) const
 {
     QMutexLocker locker(&m_dataMutex);
     return m_outputData.value(portIndex);
@@ -492,13 +492,34 @@ QSharedPointer<DataObject> NodeBase::getOutputData(int portIndex) const
 
 void NodeBase::setOutputData(int portIndex, QSharedPointer<DataObject> data)
 {
+    if (data) {
+        // WS-21：来源信息与帧信息在发布前写好，发布后不再改（下游/执行器/界面只拿只读句柄）。
+        // 来源信息原来由 FlowExecutor 在发布后逐端口、逐连线每轮重写一遍；现在只在发布点写一次。
+        if (data->sourceInfo().isEmpty())
+            data->setSourceInfo(QStringLiteral("%1 的输出").arg(fullName()));
+        const ImageFrame image = data->getImage();
+        if (image.IsInitialized() && !image.hasFrameInfo()) {
+            const FrameInfo inherited = inheritedFrameInfo();
+            if (!inherited.isEmpty()) {
+                ImageFrame stamped = image;
+                stamped.setFrameInfo(inherited);
+                data->setImage(stamped);
+            }
+        }
+    }
     QMutexLocker locker(&m_dataMutex);
     m_outputData[portIndex] = data;
 }
 
-QVector<QPair<QString, QSharedPointer<DataObject>>> NodeBase::namedOutputs() const
+void NodeBase::setOutputData(int portIndex, ConstDataObjectPtr data)
 {
-    QVector<QPair<QString, QSharedPointer<DataObject>>> out;
+    QMutexLocker locker(&m_dataMutex);
+    m_outputData[portIndex] = data;
+}
+
+QVector<QPair<QString, ConstDataObjectPtr>> NodeBase::namedOutputs() const
+{
+    QVector<QPair<QString, ConstDataObjectPtr>> out;
     const QList<Port *> ports = outputPorts();
     for (int i = 0; i < ports.size(); ++i) {
         Port *p = ports.at(i);

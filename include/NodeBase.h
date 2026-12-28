@@ -25,13 +25,13 @@
 #include "FlowExecutorToken.h"   // 生命周期令牌（切片 C P3c 期：残余面改持它的弱引用）
 #include "NodeResultFields.h"   // 结果字段展示口径（VM「模块结果」）
 #include "NodeDescriptor.h"
+#include "DataObject.h"   // WS-21：已发布数据只读句柄 ConstDataObjectPtr / FrameInfo
 
 #include <QRecursiveMutex>
 
 #include <QSet>
 
 class Port;
-class DataObject;
 class FlowScene;
 class FlowExecutor;   // 前向声明：仅以指针持有，避免与 FlowExecutor.h 循环依赖
 
@@ -147,15 +147,19 @@ public:
     virtual int logicalOutputPortCount() const { return outputPorts().size(); }
     /// 具名输出表（端口名 → 数据）：默认按真实端口枚举；聚合节点覆写为"主输出 + 子结果"，
     /// 供运行界面按名取值（IO 状态灯的 值/成功/错误 等）。
-    virtual QVector<QPair<QString, QSharedPointer<DataObject>>> namedOutputs() const;
+    virtual QVector<QPair<QString, ConstDataObjectPtr>> namedOutputs() const;
 
     bool hasConnection() const;
 
     bool execute();
-    void setInputData(int portIndex, QSharedPointer<DataObject> data);
-    QSharedPointer<DataObject> getInputData(int portIndex) const;
-    QSharedPointer<DataObject> getOutputData(int portIndex) const;
+    /// WS-21：输入/输出/具名输出都是已发布数据，只给只读句柄（编译期不能调 setter）。
+    void setInputData(int portIndex, ConstDataObjectPtr data);
+    ConstDataObjectPtr getInputData(int portIndex) const;
+    ConstDataObjectPtr getOutputData(int portIndex) const;
+    /// 发布一个新建的输出对象：发布前写好来源信息（空则填「<节点> 的输出」）与继承的帧信息，
+    /// 之后只以只读句柄对外；透传已发布对象用下面的只读重载（不重复盖章）。
     void setOutputData(int portIndex, QSharedPointer<DataObject> data);
+    void setOutputData(int portIndex, ConstDataObjectPtr data);
 
     /// 算子是否启用（禁用后运行时跳过该算子）
     void setEnabled(bool on) { m_enabled = on; }
@@ -169,6 +173,10 @@ public:
 
 protected:
     virtual bool process() = 0;
+
+    /// WS-21：发布前给输出图补帧信息（帧信息跟着图像走）。默认无；HalconNode 返回输入图的
+    /// 帧信息，输出图自己没带帧信息时由 setOutputData 在发布前继承。
+    virtual FrameInfo inheritedFrameInfo() const { return FrameInfo(); }
 
     /// 轮首作废上一轮的原因字段（lastError / *Note）。NodeBase::execute() 每轮开始调用：
     /// 自定义 process() 覆写不经过 HalconNode::process()/processDataOutputs() 的清理，
@@ -190,8 +198,8 @@ protected:
     /// 逻辑槽 → 订阅源（按模块号）；运行线程读，界面线程写
     mutable QMutex m_bindingMutex;
     QMap<int, InputBinding> m_inputBindings;
-    QMap<int, QSharedPointer<DataObject>> m_inputData;
-    QMap<int, QSharedPointer<DataObject>> m_outputData;
+    QMap<int, ConstDataObjectPtr> m_inputData;
+    QMap<int, ConstDataObjectPtr> m_outputData;
     /// 数据访问互斥：run 线程写（setInputData/setOutputData）与 GUI 线程读（getOutputData）
     /// 并发，QMap 非线程安全，必须加锁防结构破坏
     mutable QMutex m_dataMutex;
