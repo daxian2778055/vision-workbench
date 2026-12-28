@@ -39,6 +39,7 @@ class DisplayFrameMailbox;
 #include "RecoveryStore.h"   // 自动保存/崩溃恢复（值成员，需要完整类型）
 #include "StartupSettings.h" // WS-04：启动关闭设置（配置/编排决策，值类型）
 #include "YieldMonitor.h"    // 良率目标监控（QHash 值类型，需要完整类型）
+#include "ConsecutiveNgMonitor.h"   // WS-10：连续 NG 报警（QHash 值类型，需要完整类型）
 #include "I18n.h"            // 国际化（G-P1-5）
 #include "AuxDialogMenuRouter.h"   // 菜单对话框路由面（值成员，需要完整类型）
 #include "ModuleEditorRegistry.h"   // 模块编辑器登记簿（值成员，需要完整类型）
@@ -110,6 +111,10 @@ public:
     bool startupAutoLoadedForDiagnostics() const { return m_startupAutoLoaded; }
     bool startupAutoRanForDiagnostics() const { return m_startupAutoRan; }
     bool runtimeViewVisibleForDiagnostics() const { return m_runtimeViewVisible; }
+    /// WS-07：当前方案路径 / 最近一次方案自动切换结果 / 是否正在切换（测试/排障用）
+    QString currentSchemePathForDiagnostics() const;
+    QString lastSchemeSwitchResultForDiagnostics() const { return m_lastSchemeSwitchResult; }
+    bool schemeSwitchInProgressForDiagnostics() const { return m_schemeSwitchInProgress; }
 
 private:
     /// 自动化 UI 冒烟专用：跳过登录/改密模态框并建立 Engineer 内存会话。
@@ -117,6 +122,8 @@ private:
     MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke);
     friend class MainWindowPlanUiTest;
     friend class StartupSettingsTest;
+    friend class SchemeSwitchTest;
+    friend class DatabaseSettingsTest;
     // 下列访问器仅供 MainWindowPlanUiTest 断言真实菜单/执行器/轮末结果，不转移所有权。
     QVector<FlowExecutor *> registeredExecutorsForDiagnostics() const;
     int flowSceneCountForDiagnostics() const;
@@ -175,6 +182,9 @@ private slots:
     void onNewProject();
     void onSaveProject();
     void onLoadProject();
+    /// WS-07：通信字符串命中方案自动切换表 → 事务式加载目标方案
+    void onSchemeSwitchRequested(const QString &commString, const QString &path,
+                                 const QString &passwordProtected);
     void onAddFlowTab();
     void onCloseFlowTab(int index);
     void onNodeSelected(NodeBase *node);
@@ -371,6 +381,8 @@ private:
     /// 数据源与统计报表**完全一致**（同一个库、同一批「整轮汇总」记录），避免"报表正常但报警乱响"。
     /// 内部按 5 秒节流：连续模式每秒可能几十轮，每轮都查库会把 UI 线程拖住。
     void checkYieldTarget(FlowExecutor *executor);
+    /// WS-10：逐轮判定连续 NG 报警（不查库，直接用轮末最终判定；默认关闭）
+    void checkConsecutiveNg(FlowExecutor *executor, bool roundPassed);
 
     // ---- 子图复用：复制/粘贴选中子图（含连线）+ 片段文件导入导出（FR15.10 的设计期复用半步）----
     /// 视图中心（场景坐标）：粘贴/导入时把片段放在用户正在看的位置；无视图时给一个稳妥兜底
@@ -396,11 +408,13 @@ private:
     /// WS-04：autoStartContinuous=false 时载入后不按连续模式自启动（启动关闭设置自行决定）；
     /// passphraseOverride 非空时直接用作加密方案口令（自动加载已存口令，不弹输入框）；
     /// startupAutoLoad=true 表示启动自动加载（绕过角色闸、不弹确认/提示框、保留未处理恢复文件）。
+    /// WS-07：autoSwitch=true 表示通信自动切换（绕过角色闸、不弹确认/提示框、目录外路径拒载、
+    /// 有未保存改动时拒绝切换并保留原方案；运行界面下保持运行界面）。
     bool loadProjectFile(const QString &fileName, bool recoveryRestore = false,
                          const QString &schemeAnchorPath = QString(),
                          bool autoStartContinuous = true,
                          const QString &passphraseOverride = QString(),
-                         bool startupAutoLoad = false);
+                         bool startupAutoLoad = false, bool autoSwitch = false);
     /// U-201 载入门禁：本次载入含方案目录外绝对路径时弹模态确认（逐条列路径）；
     /// 返回 true = 操作员放行；false = 拒载（当前方案保持不变）。
     bool confirmOutsideSchemePaths(const ProjectPaths::PathReview &review);
@@ -478,6 +492,8 @@ private:
     bool applyStartupRunState(StartupSettings::StartupState state);
     /// P2：设置菜单「方案设置」——当前方案信息、流程模式清单与保存/导出/打包入口
     void openSchemeSettings();
+    /// WS-07：构建「方案设置」对话框（含方案自动切换表）；openSchemeSettings 与测试共用
+    QDialog *createSchemeSettingsDialog();
     /// 工具菜单「标定配置引导」——静态/动态/映射三类选择与官方步骤引导
     void openCalibrationWizardDialog();
     /// queued 信号携带裸 NodeBase*：节点可能在事件派发前被删/关页签。
@@ -558,6 +574,9 @@ protected:
     QString m_startupNotice;
     bool m_startupAutoLoaded = false;
     bool m_startupAutoRan = false;
+    /// WS-07：方案自动切换（通信字符串触发）进行中标志与最近一次结果（测试/排障用）
+    bool m_schemeSwitchInProgress = false;
+    QString m_lastSchemeSwitchResult;
     /// 自动保存定时器（间隔/开关见 QSettings recovery/autoSaveIntervalSec）
     QTimer *m_autoSaveTimer = nullptr;
     /// 报表定时导出定时器（每分钟检查一次；是否导出见 reporting/autoExport*）
@@ -585,6 +604,7 @@ protected:
     QAction *m_actionRemoveSubFlow = nullptr;   ///< FR15.10：删除子流程定义
     /// 良率目标监控：**按流程**各一份（报警要指明是哪条流程），键为流程名
     QHash<QString, YieldMonitor> m_yieldMonitors;
+    QHash<QString, ConsecutiveNgMonitor> m_consecutiveNgMonitors;
     qint64 m_yieldLastEvalMs = 0;   ///< 上次评估时刻（节流用；0 = 尚未评估）
     QLabel *m_imageSourceLabel; // 图像来源标签
     

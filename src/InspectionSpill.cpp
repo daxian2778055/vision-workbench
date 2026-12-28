@@ -112,6 +112,8 @@ bool writeBatch(const QString &dbPath, const QList<InspectionRecord> &batch,
             obj.insert(QStringLiteral("roundId"), static_cast<qint64>(r.roundId));
         if (!r.recordId.isEmpty())
             obj.insert(QStringLiteral("recordId"), r.recordId);
+        if (!r.imagePath.isEmpty())
+            obj.insert(QStringLiteral("imagePath"), r.imagePath);
         ts << QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)) << "\n";
     }
     ts.flush();

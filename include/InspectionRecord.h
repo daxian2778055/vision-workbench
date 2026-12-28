@@ -49,6 +49,9 @@ struct InspectionRecord {
     /// 读取时不得推断或改写其格式。
     QString runId;
     quint64 roundId = 0;
+    /// WS-06：本轮该节点实际写入/入队的图片路径（仅输出图像等存图节点有值）。
+    /// 未存图、旧记录或大文件批次尚未落盘时为空串，不得用占位文字冒充路径。
+    QString imagePath;
 };
 
 /// 为没有 recordId 的旧 JSONL 行生成确定性身份。
@@ -103,6 +106,12 @@ inline bool parseInspectionReplayLine(const QByteArray &line, InspectionRecord *
         if (!recordId.isString() || recordId.toString().trimmed().isEmpty())
             return fail(QStringLiteral("recordId 必须是非空字符串"));
         r.recordId = recordId.toString();
+    }
+    const QJsonValue imagePath = obj.value(QStringLiteral("imagePath"));
+    if (obj.contains(QStringLiteral("imagePath"))) {
+        if (!imagePath.isString())
+            return fail(QStringLiteral("imagePath 必须是字符串"));
+        r.imagePath = imagePath.toString();
     }
     const QJsonValue stamp = obj.value(QStringLiteral("ts"));
     if (obj.contains(QStringLiteral("ts"))) {

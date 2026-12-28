@@ -8,6 +8,9 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QFile>
+#include <QFileInfo>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QTextStream>
 #include "ExportWriteCheck.h"
 #include "CsvEscape.h"   // AG4：统一 CSV 转义含公式注入防护
@@ -69,14 +72,16 @@ void InspectionResultDialog::setupUI()
 
     // Result table
     m_resultTable = new QTableWidget();
-    m_resultTable->setColumnCount(6);
+    m_resultTable->setObjectName(QStringLiteral("inspectionResultTable"));
+    m_resultTable->setColumnCount(7);
     m_resultTable->setHorizontalHeaderLabels({
         QStringLiteral("ID"),
         QStringLiteral("\u65F6\u95F4"),
         QStringLiteral("\u6D41\u7A0B"),
         QStringLiteral("\u7B97\u5B50"),
         QStringLiteral("\u7ED3\u679C"),
-        QStringLiteral("\u503C")
+        QStringLiteral("\u503C"),
+        QStringLiteral("\u56FE\u7247")
     });
     m_resultTable->setSelectionMode(QAbstractItemView::SingleSelection);
     m_resultTable->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -85,15 +90,29 @@ void InspectionResultDialog::setupUI()
     mainLayout->addWidget(m_resultTable);
 
     auto *buttonLayout = new QHBoxLayout();
+    m_openImageButton = new QPushButton(QStringLiteral("\u6253\u5F00\u56FE\u7247"));
+    m_openImageButton->setObjectName(QStringLiteral("inspectionOpenImageButton"));
+    m_openImageButton->setMinimumHeight(30);
+    m_openImageButton->setEnabled(false);
+    m_openImageButton->setToolTip(QStringLiteral("\u6253\u5F00\u9009\u4E2D\u8BB0\u5F55\u5173\u8054\u7684\u56FE\u7247"));
     m_closeButton = new QPushButton(QStringLiteral("\u5173\u95ED"));
     m_closeButton->setMinimumHeight(30);
     buttonLayout->addStretch();
+    buttonLayout->addWidget(m_openImageButton);
     buttonLayout->addWidget(m_closeButton);
     mainLayout->addLayout(buttonLayout);
 
     connect(m_queryButton, &QPushButton::clicked, this, &InspectionResultDialog::onQuery);
     connect(m_exportButton, &QPushButton::clicked, this, &InspectionResultDialog::onExport);
+    connect(m_openImageButton, &QPushButton::clicked, this, &InspectionResultDialog::onOpenImage);
     connect(m_closeButton, &QPushButton::clicked, this, &QDialog::accept);
+    connect(m_resultTable, &QTableWidget::cellDoubleClicked, this,
+            [this](int row, int) { openImageAt(row); });
+    connect(m_resultTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        const int row = m_resultTable->currentRow();
+        auto *item = row >= 0 ? m_resultTable->item(row, 6) : nullptr;
+        m_openImageButton->setEnabled(item && !item->text().trimmed().isEmpty());
+    });
 }
 
 void InspectionResultDialog::onQuery()
@@ -121,7 +140,7 @@ void InspectionResultDialog::onExport()
     out << QChar(0xFEFF);
 
     // Header
-    out << QStringLiteral("ID,\u65F6\u95F4,\u6D41\u7A0B,\u7B97\u5B50,\u7ED3\u679C,\u503C\n");
+    out << QStringLiteral("ID,\u65F6\u95F4,\u6D41\u7A0B,\u7B97\u5B50,\u7ED3\u679C,\u503C,\u56FE\u7247\n");
 
     for (int row = 0; row < m_resultTable->rowCount(); ++row) {
         for (int col = 0; col < m_resultTable->columnCount(); ++col) {
@@ -137,6 +156,33 @@ void InspectionResultDialog::onExport()
     if (!ExportWriteCheck::finishTextExport(this, file, out, filePath))
         return;
     QMessageBox::information(this, QStringLiteral("\u6210\u529F"), QStringLiteral("\u68C0\u6D4B\u7ED3\u679C\u5DF2\u5BFC\u51FA"));
+}
+
+void InspectionResultDialog::onOpenImage()
+{
+    openImageAt(m_resultTable->currentRow());
+}
+
+void InspectionResultDialog::openImageAt(int row)
+{
+    if (row < 0 || row >= m_resultTable->rowCount())
+        return;
+    auto *item = m_resultTable->item(row, 6);
+    const QString path = item ? item->text().trimmed() : QString();
+    if (path.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("\u6253\u5F00\u56FE\u7247"),
+                             QStringLiteral("\u8BE5\u8BB0\u5F55\u6CA1\u6709\u5173\u8054\u56FE\u7247\u3002"));
+        return;
+    }
+    if (!QFileInfo::exists(path)) {
+        QMessageBox::warning(this, QStringLiteral("\u6253\u5F00\u56FE\u7247"),
+                             QStringLiteral("\u56FE\u7247\u4E0D\u5B58\u5728\uFF08\u53EF\u80FD\u5C1A\u672A\u5199\u5165\u6216\u5DF2\u88AB\u6E05\u7406\uFF09\uFF1A\n%1").arg(path));
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        QMessageBox::warning(this, QStringLiteral("\u6253\u5F00\u56FE\u7247"),
+                             QStringLiteral("\u65E0\u6CD5\u6253\u5F00\u56FE\u7247\uFF1A\n%1").arg(path));
+    }
 }
 
 void InspectionResultDialog::refreshResults()
@@ -168,6 +214,7 @@ void InspectionResultDialog::refreshResults()
         m_resultTable->setItem(row, 4, resultItem);
 
         m_resultTable->setItem(row, 5, new QTableWidgetItem(r.value));
+        m_resultTable->setItem(row, 6, new QTableWidgetItem(r.imagePath));
     }
     m_resultTable->resizeColumnsToContents();
     setWindowTitle(truncated ? QStringLiteral("检查明细（仅显示最近 500 条，请缩小时间范围）")

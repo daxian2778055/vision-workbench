@@ -192,6 +192,30 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     autoRow->addWidget(autoNowBtn);
     root->addLayout(autoRow);
 
+    // ── WS-10：连续 NG 报警（默认关闭；达到 N 件触发一次，出现 OK 后复位） ──
+    auto *ngRow = new QHBoxLayout();
+    m_consecutiveNgCheck = new QCheckBox(QStringLiteral("连续 NG 报警"), this);
+    m_consecutiveNgCheck->setObjectName(QStringLiteral("consecutiveNgCheck"));
+    m_consecutiveNgCheck->setChecked(ReportAutoExport::consecutiveNgEnabled());
+    m_consecutiveNgCheck->setToolTip(QStringLiteral("连续 N 轮判定为 NG 时报警一次（写报警历史），出现 OK 后复位；默认关闭。"));
+    ngRow->addWidget(m_consecutiveNgCheck);
+    ngRow->addWidget(new QLabel(QStringLiteral("连续 NG 件数:"), this));
+    m_consecutiveNgSpin = new QSpinBox(this);
+    m_consecutiveNgSpin->setObjectName(QStringLiteral("consecutiveNgSpin"));
+    m_consecutiveNgSpin->setRange(1, 10000);
+    m_consecutiveNgSpin->setSuffix(QStringLiteral(" 件"));
+    m_consecutiveNgSpin->setValue(ReportAutoExport::consecutiveNgThreshold());
+    m_consecutiveNgSpin->setEnabled(ReportAutoExport::consecutiveNgEnabled());
+    ngRow->addWidget(m_consecutiveNgSpin);
+    m_consecutiveNgStopCheck = new QCheckBox(QStringLiteral("联动停止流程"), this);
+    m_consecutiveNgStopCheck->setObjectName(QStringLiteral("consecutiveNgStopCheck"));
+    m_consecutiveNgStopCheck->setChecked(ReportAutoExport::consecutiveNgStop());
+    m_consecutiveNgStopCheck->setToolTip(QStringLiteral("触发连续 NG 报警时同时停止该流程（仅在新触发那一次执行）。"));
+    m_consecutiveNgStopCheck->setEnabled(ReportAutoExport::consecutiveNgEnabled());
+    ngRow->addWidget(m_consecutiveNgStopCheck);
+    ngRow->addStretch(1);
+    root->addLayout(ngRow);
+
     // 粒度切换要重新取数（换粒度是重新分桶，不是重画）
     connect(m_granCombo, &QComboBox::currentTextChanged, this, &StatisticsReportDialog::reload);
     connect(m_autoExportCheck, &QCheckBox::toggled, this,
@@ -199,6 +223,12 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     connect(m_autoExportInterval, QOverload<int>::of(&QSpinBox::valueChanged), this,
             &StatisticsReportDialog::saveAutoExportSettings);
     connect(autoNowBtn, &QPushButton::clicked, this, &StatisticsReportDialog::exportScheduledNow);
+    connect(m_consecutiveNgCheck, &QCheckBox::toggled, this,
+            &StatisticsReportDialog::saveConsecutiveNgSettings);
+    connect(m_consecutiveNgSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            &StatisticsReportDialog::saveConsecutiveNgSettings);
+    connect(m_consecutiveNgStopCheck, &QCheckBox::toggled, this,
+            &StatisticsReportDialog::saveConsecutiveNgSettings);
 
     connect(refreshBtn, &QPushButton::clicked, this, &StatisticsReportDialog::reload);
     connect(m_rangeCombo, &QComboBox::currentTextChanged, this, &StatisticsReportDialog::reload);
@@ -220,6 +250,9 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
         m_targetSpin->setEnabled(false);
         m_autoExportCheck->setEnabled(false);
         m_autoExportInterval->setEnabled(false);
+        m_consecutiveNgCheck->setEnabled(false);
+        m_consecutiveNgSpin->setEnabled(false);
+        m_consecutiveNgStopCheck->setEnabled(false);
     }
 
     // 构造期同步 reload 会卡住约数秒，窗口尚未显示，用户看不到「正在统计」。
@@ -390,6 +423,42 @@ void StatisticsReportDialog::saveAutoExportSettings()
     if (m_autoExportDirLabel)
         m_autoExportDirLabel->setText(QStringLiteral("目录：%1").arg(cfg.effectiveDir()));
     // 运行期每分钟重新读配置（见 MainWindow::reportAutoExportTick），故这里改完**无需重启**
+}
+
+void StatisticsReportDialog::saveConsecutiveNgSettings()
+{
+    const auto revertToStored = [this]() {
+        const bool enabled = ReportAutoExport::consecutiveNgEnabled();
+        if (m_consecutiveNgCheck) {
+            const QSignalBlocker blocker(m_consecutiveNgCheck);
+            m_consecutiveNgCheck->setChecked(enabled);
+        }
+        if (m_consecutiveNgSpin) {
+            const QSignalBlocker blocker(m_consecutiveNgSpin);
+            m_consecutiveNgSpin->setValue(ReportAutoExport::consecutiveNgThreshold());
+            m_consecutiveNgSpin->setEnabled(enabled);
+        }
+        if (m_consecutiveNgStopCheck) {
+            const QSignalBlocker blocker(m_consecutiveNgStopCheck);
+            m_consecutiveNgStopCheck->setChecked(ReportAutoExport::consecutiveNgStop());
+            m_consecutiveNgStopCheck->setEnabled(enabled);
+        }
+    };
+    if (!ReportAutoExport::configWritable()) {
+        revertToStored();
+        return;
+    }
+    const bool enabled = m_consecutiveNgCheck && m_consecutiveNgCheck->isChecked();
+    const int threshold = m_consecutiveNgSpin ? m_consecutiveNgSpin->value() : 3;
+    const bool stop = m_consecutiveNgStopCheck && m_consecutiveNgStopCheck->isChecked();
+    if (!ReportAutoExport::saveConsecutiveNg(enabled, threshold, stop)) {
+        revertToStored();
+        return;
+    }
+    if (m_consecutiveNgSpin)
+        m_consecutiveNgSpin->setEnabled(enabled);
+    if (m_consecutiveNgStopCheck)
+        m_consecutiveNgStopCheck->setEnabled(enabled);
 }
 
 void StatisticsReportDialog::exportScheduledNow()

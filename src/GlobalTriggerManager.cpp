@@ -33,6 +33,7 @@ GlobalTriggerManager::GlobalTriggerManager(QObject *parent)
     // GTM 是单例、构造只发生一次，故此处连接天然恰好一次；UniqueConnection 防重。
     QObject::connect(CommunicationManager::instance(), &CommunicationManager::dataReceived,
                     this, &GlobalTriggerManager::onDataReceived, Qt::UniqueConnection);
+    reloadSchemeSwitchConfig();
 }
 
 GlobalTriggerManager::~GlobalTriggerManager()
@@ -244,6 +245,24 @@ void GlobalTriggerManager::onDataReceived(const QString &deviceName, const QByte
     std::shared_ptr<FlowExecutorToken> routeToken;
 
     if (uploadEnabled) {
+        // WS-07：方案自动切换优先于流程字符串触发（同一字符串命中切换表即切换方案，不再触发流程）
+        SchemeSwitchTable::Entry switchEntry;
+        bool switchMatched = false;
+        {
+            QMutexLocker locker(&m_mutex);
+            if (const SchemeSwitchTable::Entry *entry =
+                    SchemeSwitchTable::findByCommString(m_schemeSwitch, text)) {
+                switchEntry = *entry;
+                switchMatched = true;
+            }
+        }
+        if (switchMatched) {
+            VFP_DEBUG << "Scheme switch requested by comm string:" << switchEntry.commString
+                      << "->" << switchEntry.path;
+            emit schemeSwitchRequested(switchEntry.commString, switchEntry.path,
+                                       switchEntry.passwordProtected);
+            return;
+        }
         QMutexLocker locker(&m_mutex);
         for (auto it = m_stringTriggers.constBegin(); it != m_stringTriggers.constEnd(); ++it) {
             const TriggerEntry &entry = it.value();
@@ -398,6 +417,27 @@ void GlobalTriggerManager::onEventTriggered(const QString &eventId, const QList<
             emit triggerFired(flowName, matchedEventId);
         }
     }
+}
+
+// ---- 方案自动切换（WS-07）----
+
+void GlobalTriggerManager::setSchemeSwitchConfig(const SchemeSwitchTable::Config &cfg)
+{
+    QMutexLocker locker(&m_mutex);
+    m_schemeSwitch = cfg;
+}
+
+void GlobalTriggerManager::reloadSchemeSwitchConfig()
+{
+    const SchemeSwitchTable::Config cfg = SchemeSwitchTable::loadConfig();
+    QMutexLocker locker(&m_mutex);
+    m_schemeSwitch = cfg;
+}
+
+SchemeSwitchTable::Config GlobalTriggerManager::schemeSwitchConfig() const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_schemeSwitch;
 }
 
 // ---- Query ----

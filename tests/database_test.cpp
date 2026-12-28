@@ -1450,7 +1450,7 @@ void DatabaseTest::testWriteFailureIsVisibleAndNotMisleading()
                        " flow_name TEXT NOT NULL, node_name TEXT NOT NULL,"
                        " passed INTEGER NOT NULL, value TEXT,"
                        " timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
-                       " run_id TEXT, round_id INTEGER, record_id TEXT)")),
+                       " run_id TEXT, round_id INTEGER, record_id TEXT, image_path TEXT)")),
                  qPrintable(q.lastError().text()));
         probe.close();
     }
@@ -1592,7 +1592,7 @@ void DatabaseTest::concurrentReadDoesNotBlockWriter()
                        " flow_name TEXT NOT NULL, node_name TEXT NOT NULL,"
                        " passed INTEGER NOT NULL, value TEXT,"
                        " timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
-                       " run_id TEXT, round_id INTEGER, record_id TEXT)")),
+                       " run_id TEXT, round_id INTEGER, record_id TEXT, image_path TEXT)")),
                  qPrintable(q.lastError().text()));
         probe.close();
     }

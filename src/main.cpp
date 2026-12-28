@@ -26,6 +26,7 @@
 #include <QSettings>
 #include "HalconEnvCheck.h"
 #include "StartupSettings.h"
+#include "DatabaseSettings.h"
 #include <exception>
 #include <csignal>
 #include <cstring>
@@ -66,7 +67,7 @@ struct TryLocker {
 
 
 // ---- 数据库历史数据自动清理策略 ----
-constexpr int kDatabaseRetainDays = 30;                        ///< 报警/检测结果/操作日志保留天数
+// WS-12：保留天数改由软件设置（DatabaseSettings，默认 30 天）决定，不再写死。
 constexpr int kDatabasePurgeFirstDelayMs = 60 * 1000;          ///< 启动后首次清理的延迟
 constexpr int kDatabasePurgeIntervalMs = 24 * 60 * 60 * 1000;  ///< 之后每日清理一次
 
@@ -587,8 +588,12 @@ int main(int argc, char *argv[])
         auto purgeFuture = std::make_shared<QFuture<void>>();
         auto runPurge = [purgeFuture]() {
             *purgeFuture = QtConcurrent::run([]() {
+                // WS-12：保留天数来自软件设置（默认 30 天）；配置非法时显式留痕并按默认执行
+                const DatabaseSettings::LoadResult retain = DatabaseSettings::loadRetainDays();
+                if (!retain.error.isEmpty())
+                    qWarning() << "DatabaseSettings:" << retain.error;
                 bool complete = true;
-                AppDatabase::instance()->purgeOldRecords(kDatabaseRetainDays, &complete);
+                AppDatabase::instance()->purgeOldRecords(retain.retainDays, &complete);
                 if (!complete) {
                     VFP_DEBUG << "AppDatabase purgeOldRecords incomplete:"
                               << AppDatabase::instance()->lastDatabaseError();

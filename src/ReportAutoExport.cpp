@@ -15,6 +15,9 @@ namespace {
 const QString kKeyPrefix = QStringLiteral("reporting/autoExport");
 const QString kLastMsKey = QStringLiteral("reporting/autoExportLastMs");
 const QString kYieldTargetKey = QStringLiteral("reporting/yieldTargetPercent");
+const QString kConsecutiveNgEnabledKey = QStringLiteral("reporting/consecutiveNgEnabled");
+const QString kConsecutiveNgThresholdKey = QStringLiteral("reporting/consecutiveNgThreshold");
+const QString kConsecutiveNgStopKey = QStringLiteral("reporting/consecutiveNgStop");
 
 /// 生成的文件名前缀；清理时只认这个前缀，不动目录里的其它文件
 const QString kFilePrefix = QStringLiteral("report_");
@@ -110,6 +113,51 @@ bool ReportAutoExport::saveYieldTargetPercent(double percent, QSettings *setting
     s.sync();
     if (s.status() != QSettings::NoError) {
         VFP_DEBUG << "良率目标配置写入失败（QSettings 状态异常）";
+        return false;
+    }
+    return true;
+}
+
+bool ReportAutoExport::consecutiveNgEnabled(QSettings *settings)
+{
+    QSettings local;
+    QSettings &s = settings ? *settings : local;
+    return s.value(kConsecutiveNgEnabledKey, false).toBool();
+}
+
+int ReportAutoExport::consecutiveNgThreshold(QSettings *settings)
+{
+    QSettings local;
+    QSettings &s = settings ? *settings : local;
+    return qBound(1, s.value(kConsecutiveNgThresholdKey, 3).toInt(), 10000);
+}
+
+bool ReportAutoExport::consecutiveNgStop(QSettings *settings)
+{
+    QSettings local;
+    QSettings &s = settings ? *settings : local;
+    return s.value(kConsecutiveNgStopKey, false).toBool();
+}
+
+bool ReportAutoExport::saveConsecutiveNg(bool enabled, int threshold, bool stop,
+                                         QSettings *settings)
+{
+    if (!configWritable()) {
+        VFP_DEBUG << "连续 NG 报警配置写入被写操作闸或角色权限拒绝";
+        return false;
+    }
+    if (threshold < 1 || threshold > 10000) {
+        VFP_DEBUG << "连续 NG 报警阈值越界，拒绝保存:" << threshold;
+        return false;
+    }
+    QSettings local;
+    QSettings &s = settings ? *settings : local;
+    s.setValue(kConsecutiveNgEnabledKey, enabled);
+    s.setValue(kConsecutiveNgThresholdKey, threshold);
+    s.setValue(kConsecutiveNgStopKey, stop);
+    s.sync();
+    if (s.status() != QSettings::NoError) {
+        VFP_DEBUG << "连续 NG 报警配置写入失败（QSettings 状态异常）";
         return false;
     }
     return true;

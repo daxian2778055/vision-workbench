@@ -17,10 +17,12 @@ public:
 private slots:
     void onQuery();
     void onExport();
+    void onOpenImage();
 
 private:
     void setupUI();
     void refreshResults();
+    void openImageAt(int row);
 
     QTableWidget *m_resultTable;
     QDateTimeEdit *m_fromDateTime;
@@ -28,5 +30,6 @@ private:
     QLineEdit *m_flowFilter;
     QPushButton *m_queryButton;
     QPushButton *m_exportButton;
+    QPushButton *m_openImageButton;
     QPushButton *m_closeButton;
 };

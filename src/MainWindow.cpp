@@ -22,6 +22,7 @@
 #include "ProjectPaths.h"   // U-201 载入门禁：目录外路径的确认清单（U-215 含相对逃逸）
 #include "ImageFileFilter.h"
 #include "YieldMonitor.h"
+#include "ConsecutiveNgMonitor.h"
 #include "InspectionRecord.h"
 #include "ReportAutoExport.h"
 #include <QClipboard>
@@ -99,6 +100,8 @@
 #include <QActionGroup>   // 系统菜单「脚本安全：执行前确认」开关
 #include "FactoryPasswordGuard.h"
 #include "StartupSettings.h"
+#include "DatabaseSettings.h"
+#include "SchemeSwitchTable.h"
 #include "DprIcon.h"
 #include "OperationLogDialog.h"
 #include "ParameterSearchDialog.h"
@@ -749,6 +752,10 @@ MainWindow::MainWindow(QWidget *parent, bool previewOnly, bool uiSmoke) :
                     statusBar()->showMessage(
                         tr("警告：流程名 \"%1\" 已存在，触发路由可能被重定向").arg(name), 8000);
                 });
+        // WS-07：通信字符串命中方案自动切换表 → 走现有的事务式加载（先装载校验、再停旧流程、最后切换）
+        GlobalTriggerManager::instance()->reloadSchemeSwitchConfig();
+        connect(GlobalTriggerManager::instance(), &GlobalTriggerManager::schemeSwitchRequested,
+                this, &MainWindow::onSchemeSwitchRequested, Qt::QueuedConnection);
 
         VFP_DEBUG << "setupUi completed";
         
@@ -2598,6 +2605,8 @@ void MainWindow::connectExecutorSignals(FlowExecutor *ex)
             return;
         // 每个流程保存自己的最新轮，即使它在后台运行；切回该页时由 onCurrentTabChanged 恢复。
         m_typedRoundsByScene.insert(scene, round);
+        // WS-10：连续 NG 报警按流程逐轮判定（后台流程同样参与，不按当前激活流程过滤）。
+        checkConsecutiveNg(exGuard.data(), snapshot.passed);
         if (exGuard.data() != m_executor)
             return;   // 后台流程不能覆盖当前激活流程的显示副本。
         // 本地可观测出口：只保存最近一轮冻结值，供运行界面/诊断核对；不在这里写 DB 或再次发送，
@@ -5618,13 +5627,16 @@ void MainWindow::onLoadProject()
 
 bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
                                  const QString &schemeAnchorPath, bool autoStartContinuous,
-                                 const QString &passphraseOverride, bool startupAutoLoad)
+                                 const QString &passphraseOverride, bool startupAutoLoad,
+                                 bool autoSwitch)
 {
     // V1 复核：欢迎页/打开示例绕开菜单灰化直达这里的角色闸。
     // 启动期的崩溃恢复（recoveryRestore=true，尚未登录）不受限，否则恢复链会被打断。
     // WS-04：启动自动加载（startupAutoLoad=true）由管理员在启动关闭设置里配置，
     // 免登录操作员会话也要能载入（操作员仍无编辑权，改参数需登录）。
-    if (!recoveryRestore && !startupAutoLoad && SessionManager::instance()->isLoggedIn()
+    // WS-07：通信自动切换（autoSwitch=true）是管理员/工程师在方案设置里配置的自动化，同样绕过角色闸。
+    if (!recoveryRestore && !startupAutoLoad && !autoSwitch
+        && SessionManager::instance()->isLoggedIn()
         && !SessionManager::instance()->canEditScheme()) {
         logMessage(tr("当前角色无权打开或新建方案"));
         return false;
@@ -5634,8 +5646,11 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     if (!recoveryRestore) {
         // 打开方案会替换当前方案：有未保存改动时先确认（该检查覆盖"最近打开"等所有入口）
         // WS-04：启动自动加载不弹确认框（启动时当前是空方案，无人值守不能卡在模态框）
-        if (!startupAutoLoad && !confirmDiscardUnsavedChanges(tr("打开方案")))
+        // WS-07：通信自动切换无人值守，不弹确认框（与人工打开方案不同，不能卡在模态框）；
+        // 载入失败时 loadProject 不改动当前方案，事务式切换保证"失败保留原方案"。
+        if (!autoSwitch && !startupAutoLoad && !confirmDiscardUnsavedChanges(tr("打开方案"))) {
             return false;
+        }
         logMessage(tr("加载项目: %1").arg(fileName));
     }
 
@@ -5647,7 +5662,7 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     QString passphrase = passphraseOverride;
     if (ProjectManager::fileNeedsPassphrase(fileName)) {
         if (passphrase.isEmpty()) {
-            if (startupAutoLoad)
+            if (startupAutoLoad || autoSwitch)
                 return false;
             bool ok = false;
             passphrase = QInputDialog::getText(this, tr("打开加密方案"),
@@ -5662,7 +5677,7 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     // U-201 载入门禁：方案目录外路径须显式确认（模态，逐条列路径；U-215 含相对逃逸形态）；
     // 未确认即拒载——当前方案保持不变，窗口侧不接管任何半装载内容。
     // WS-04：启动自动加载无人值守，不能弹确认框：一律拒载并停在界面说明原因。
-    if (startupAutoLoad) {
+    if (startupAutoLoad || autoSwitch) {
         pm->setOutsidePathConfirmer([](const ProjectPaths::PathReview &) { return false; });
     } else {
         pm->setOutsidePathConfirmer([this](const ProjectPaths::PathReview &review) {
@@ -5947,8 +5962,8 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
         ui->flowTabs->setCurrentIndex(0);
         syncVariablePanelModules(m_flowScenes[0]);
     }
-    if (startupAutoLoad) {
-        // WS-04：启动自动加载不弹模态提示框（无人值守）；有 DeepOCR 节点时只写日志
+    if (startupAutoLoad || autoSwitch) {
+        // WS-04/WS-07：启动自动加载与通信自动切换不弹模态提示框（无人值守）；有 DeepOCR 节点时只写日志
         bool hasDeepOcr = false;
         for (FlowScene *scene : m_flowScenes) {
             if (!scene)
@@ -5970,7 +5985,10 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
 
     // 打开方案默认回到设计态：工具箱/图像显示/参数/日志四个面板必须可见。
     // 现场反馈：上次停在运行态时打开方案，画布铺满、左侧工具箱和右侧图像都不见了。
-    if (!recoveryRestore) {
+    // WS-07：运行界面下收到自动切换时保持运行界面（不切回设计态），刷新新方案的绑定与参数回填。
+    if (!recoveryRestore && autoSwitch && m_runtimeViewVisible) {
+        loadRuntimeInterfaceLayout();
+    } else if (!recoveryRestore) {
         switchToDesignMode();
         if (ui->imageDock && ui->imageDock->isFloating())
             onToggleImageFloat();       // 从运行态最大化浮窗还原为右侧停靠
@@ -7088,6 +7106,10 @@ QDialog *MainWindow::createSoftwareSettingsDialog()
 
     auto *form = new QFormLayout();
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    SessionManager *session = SessionManager::instance();
+    const bool canEditStartup = session->canEditScheme();   // Engineer/Admin 且写闸未开
+    const bool canEditIdentity =
+        canEditStartup && session->hasRoleLevel(QStringLiteral("Admin"));
 
     // 启动
     auto *welcomeCheck = new QCheckBox(tr("启动时显示欢迎页"), dialog);
@@ -7157,15 +7179,44 @@ QDialog *MainWindow::createSoftwareSettingsDialog()
     });
     form->addRow(tr("诊断"), diagCheck);
 
+    // 数据库保留天数（WS-12，OP-072）：默认 30 天；越界值拒绝保存
+    const DatabaseSettings::LoadResult retainLoaded = DatabaseSettings::loadRetainDays();
+    auto *retainSpin = new QSpinBox(dialog);
+    retainSpin->setObjectName(QStringLiteral("databaseRetainDaysSpin"));
+    retainSpin->setRange(DatabaseSettings::kMinRetainDays, DatabaseSettings::kMaxRetainDays);
+    retainSpin->setSuffix(tr(" 天"));
+    retainSpin->setValue(retainLoaded.retainDays);
+    retainSpin->setToolTip(tr("报警、检测结果、操作日志与特征样本的保留天数（%1–%2 天，默认 %3 天）")
+                               .arg(DatabaseSettings::kMinRetainDays)
+                               .arg(DatabaseSettings::kMaxRetainDays)
+                               .arg(DatabaseSettings::kDefaultRetainDays));
+    retainSpin->setEnabled(canEditStartup);
+    form->addRow(tr("数据库保留"), retainSpin);
+    auto *retainHint = new QLabel(dialog);
+    retainHint->setObjectName(QStringLiteral("databaseRetainHintLabel"));
+    retainHint->setWordWrap(true);
+    retainHint->setStyleSheet(QStringLiteral("color:#b0b0b0;"));
+    if (!canEditStartup)
+        retainHint->setText(tr("数据库保留天数需工程师及以上登录且已修改出厂默认口令后修改。"));
+    else if (!retainLoaded.error.isEmpty())
+        retainHint->setText(retainLoaded.error);
+    else
+        retainHint->setText(tr("默认 30 天；每日清理一次，删除超过保留天数的报警、检测结果、操作日志与特征样本。"));
+    form->addRow(retainHint);
+    connect(retainSpin, QOverload<int>::of(&QSpinBox::valueChanged), dialog, [=](int days) {
+        QString error;
+        if (!DatabaseSettings::saveRetainDays(days, &error)) {
+            QMessageBox::warning(dialog, tr("软件设置"), error);
+            const QSignalBlocker blocker(retainSpin);
+            retainSpin->setValue(DatabaseSettings::loadRetainDays().retainDays);
+        }
+    });
+
     root->addLayout(form);
 
     // ── 启动关闭设置（WS-04，对齐 VM 4.4「软件设置 › 启动关闭设置」，全部默认关闭）──
     const StartupSettings::LoadResult startupLoaded = StartupSettings::loadConfig();
     const StartupSettings::Config startupCfg = startupLoaded.config;
-    SessionManager *session = SessionManager::instance();
-    const bool canEditStartup = session->canEditScheme();   // Engineer/Admin 且写闸未开
-    const bool canEditIdentity =
-        canEditStartup && session->hasRoleLevel(QStringLiteral("Admin"));
 
     auto *startupGroup = new QGroupBox(tr("启动关闭设置"), dialog);
     startupGroup->setObjectName(QStringLiteral("startupSettingsGroup"));
@@ -7424,15 +7475,73 @@ void MainWindow::openSoftwareSettings()
     delete dialog;
 }
 
+QString MainWindow::currentSchemePathForDiagnostics() const
+{
+    return m_projectManager ? m_projectManager->lastFilePath() : QString();
+}
+
+void MainWindow::onSchemeSwitchRequested(const QString &commString, const QString &path,
+                                         const QString &passwordProtected)
+{
+    // 同一时刻只处理一个切换，其余拒绝并写日志（风险表：通信切换与人工打开方案冲突）
+    if (m_schemeSwitchInProgress) {
+        m_lastSchemeSwitchResult =
+            tr("拒绝：已有方案切换正在进行（通信字符串「%1」）").arg(commString);
+        logMessage(tr("方案自动切换被拒绝：已有切换正在进行（通信字符串「%1」）").arg(commString));
+        return;
+    }
+    m_schemeSwitchInProgress = true;
+    struct InProgressGuard {
+        bool &flag;
+        ~InProgressGuard() { flag = false; }
+    } guard{ m_schemeSwitchInProgress };
+
+    const QString target = QDir::toNativeSeparators(path);
+    logMessage(tr("收到方案自动切换请求：通信字符串「%1」→ %2").arg(commString, target));
+
+    QString passphrase;
+    if (!passwordProtected.isEmpty()
+        && !StartupSettings::unprotectPassword(passwordProtected, &passphrase)) {
+        m_lastSchemeSwitchResult = tr("失败：方案口令无法解密（当前方案保持不变）");
+        logMessage(tr("方案自动切换失败：方案口令无法解密（可能换了 Windows 用户），当前方案保持不变"));
+        return;
+    }
+
+    const QString currentPath = m_projectManager ? m_projectManager->lastFilePath() : QString();
+    if (!currentPath.isEmpty()
+        && QFileInfo(currentPath).absoluteFilePath() == QFileInfo(path).absoluteFilePath()) {
+        m_lastSchemeSwitchResult = tr("无需切换：目标方案已是当前方案");
+        logMessage(tr("方案自动切换：目标方案已是当前方案，无需切换（「%1」）").arg(commString));
+        return;
+    }
+
+    if (!loadProjectFile(path, /*recoveryRestore=*/false, QString(),
+                         /*autoStartContinuous=*/true, passphrase,
+                         /*startupAutoLoad=*/false, /*autoSwitch=*/true)) {
+        m_lastSchemeSwitchResult = tr("失败：当前方案保持不变");
+        logMessage(tr("方案自动切换失败：当前方案保持不变（通信字符串「%1」）").arg(commString));
+        return;
+    }
+    m_lastSchemeSwitchResult = tr("成功：已切换到 %1").arg(target);
+    logMessage(tr("方案自动切换成功：%1").arg(target));
+}
+
 void MainWindow::openSchemeSettings()
 {
-    QDialog dialog(this);
-    dialog.setObjectName(QStringLiteral("schemeSettingsDialog"));
-    dialog.setWindowTitle(tr("方案设置"));
-    dialog.setMinimumSize(540, 420);
-    auto *root = new QVBoxLayout(&dialog);
+    QDialog *dialog = createSchemeSettingsDialog();
+    dialog->exec();
+    delete dialog;
+}
 
-    auto *infoTitle = new QLabel(tr("当前方案"), &dialog);
+QDialog *MainWindow::createSchemeSettingsDialog()
+{
+    auto *dialog = new QDialog(this);
+    dialog->setObjectName(QStringLiteral("schemeSettingsDialog"));
+    dialog->setWindowTitle(tr("方案设置"));
+    dialog->setMinimumSize(540, 420);
+    auto *root = new QVBoxLayout(dialog);
+
+    auto *infoTitle = new QLabel(tr("当前方案"), dialog);
     infoTitle->setStyleSheet(QStringLiteral("font-weight:bold;"));
     root->addWidget(infoTitle);
 
@@ -7440,7 +7549,7 @@ void MainWindow::openSchemeSettings()
     const QString path = m_projectManager ? m_projectManager->lastFilePath() : QString();
     auto *pathLabel = new QLabel(
         path.isEmpty() ? VmSharedText::untitledProjectName() : QDir::toNativeSeparators(path),
-        &dialog);
+        dialog);
     pathLabel->setWordWrap(true);
     pathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     form->addRow(tr("文件"), pathLabel);
@@ -7450,25 +7559,25 @@ void MainWindow::openSchemeSettings()
         if (scene)
             nodeCount += scene->nodes().size();
     }
-    form->addRow(tr("流程"), new QLabel(tr("%1 个").arg(m_flowScenes.size()), &dialog));
-    form->addRow(tr("模块"), new QLabel(tr("%1 个").arg(nodeCount), &dialog));
+    form->addRow(tr("流程"), new QLabel(tr("%1 个").arg(m_flowScenes.size()), dialog));
+    form->addRow(tr("模块"), new QLabel(tr("%1 个").arg(nodeCount), dialog));
 
     const QFileInfo fileInfo(path);
     form->addRow(tr("文件大小"),
                  new QLabel(fileInfo.exists()
                                 ? tr("%1 KB").arg(QString::number(fileInfo.size() / 1024.0, 'f', 1))
                                 : tr("—"),
-                            &dialog));
+                            dialog));
     form->addRow(tr("最后保存"),
                  new QLabel(fileInfo.exists()
                                 ? fileInfo.lastModified().toString(
                                       QStringLiteral("yyyy-MM-dd HH:mm:ss"))
                                 : tr("—"),
-                            &dialog));
+                            dialog));
     root->addLayout(form);
 
-    root->addWidget(new QLabel(tr("流程与运行模式（切换请回流程栏）"), &dialog));
-    auto *table = new QTableWidget(static_cast<int>(m_flowScenes.size()), 2, &dialog);
+    root->addWidget(new QLabel(tr("流程与运行模式（切换请回流程栏）"), dialog));
+    auto *table = new QTableWidget(static_cast<int>(m_flowScenes.size()), 2, dialog);
     table->setHorizontalHeaderLabels({tr("流程"), tr("运行模式")});
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -7488,7 +7597,202 @@ void MainWindow::openSchemeSettings()
     }
     root->addWidget(table, 1);
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    // ── 方案自动切换（WS-07，对齐 VM 4.4「方案设置 › 方案自动切换」）──
+    // 配置保存在本机（不随方案走）；收到通信字符串后由 GlobalTriggerManager 发出切换请求，
+    // MainWindow 走现有的事务式加载（先装载校验、再停旧流程、最后切换）。
+    auto *switchGroup = new QGroupBox(tr("方案自动切换"), dialog);
+    switchGroup->setObjectName(QStringLiteral("schemeSwitchGroup"));
+    auto *switchLay = new QVBoxLayout(switchGroup);
+    auto *switchHint = new QLabel(
+        tr("收到通信字符串后自动切换到对应方案（配置保存在本机，不随方案走）。"
+           "字符串只允许数字、字母、汉字且不能重复；方案口令加密保存，不写日志。"),
+        switchGroup);
+    switchHint->setWordWrap(true);
+    switchHint->setStyleSheet(QStringLiteral("color:#b0b0b0;"));
+    switchLay->addWidget(switchHint);
+
+    const bool canEditSwitch = SessionManager::instance()->canEditScheme();
+    QString switchLoadError;
+    const auto switchLoaded = std::make_shared<SchemeSwitchTable::Config>(
+        SchemeSwitchTable::loadConfig(&switchLoadError));
+    auto *switchErrorLabel = new QLabel(switchGroup);
+    switchErrorLabel->setObjectName(QStringLiteral("schemeSwitchErrorLabel"));
+    switchErrorLabel->setWordWrap(true);
+    switchErrorLabel->setStyleSheet(QStringLiteral("color:#c62828;"));
+    if (!switchLoadError.isEmpty())
+        switchErrorLabel->setText(switchLoadError);
+    switchLay->addWidget(switchErrorLabel);
+
+    auto *switchTable = new QTableWidget(0, 4, switchGroup);
+    switchTable->setObjectName(QStringLiteral("schemeSwitchTable"));
+    switchTable->setHorizontalHeaderLabels(
+        {tr("方案路径"), tr("通信字符串"), tr("启用"), tr("方案密码")});
+    switchTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    switchTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    switchTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    switchTable->verticalHeader()->setVisible(false);
+    switchTable->horizontalHeader()->setStretchLastSection(true);
+    switchLay->addWidget(switchTable, 1);
+
+    auto *switchPathEdit = new QLineEdit(switchGroup);
+    switchPathEdit->setObjectName(QStringLiteral("schemeSwitchPathEdit"));
+    switchPathEdit->setPlaceholderText(tr("选择或输入 .vfp 方案文件路径"));
+    switchPathEdit->setEnabled(canEditSwitch);
+    auto *switchBrowseBtn = new QPushButton(tr("选择…"), switchGroup);
+    switchBrowseBtn->setObjectName(QStringLiteral("schemeSwitchBrowseButton"));
+    switchBrowseBtn->setEnabled(canEditSwitch);
+    auto *switchPathRow = new QWidget(switchGroup);
+    auto *switchPathLay = new QHBoxLayout(switchPathRow);
+    switchPathLay->setContentsMargins(0, 0, 0, 0);
+    switchPathLay->addWidget(switchPathEdit, 1);
+    switchPathLay->addWidget(switchBrowseBtn);
+
+    auto *switchPasswordEdit = new QLineEdit(switchGroup);
+    switchPasswordEdit->setObjectName(QStringLiteral("schemeSwitchPasswordEdit"));
+    switchPasswordEdit->setEchoMode(QLineEdit::Password);
+    switchPasswordEdit->setPlaceholderText(tr("方案未加密可留空；已存口令时留空表示不修改"));
+    switchPasswordEdit->setEnabled(canEditSwitch);
+    auto *switchStringEdit = new QLineEdit(switchGroup);
+    switchStringEdit->setObjectName(QStringLiteral("schemeSwitchStringEdit"));
+    switchStringEdit->setPlaceholderText(tr("通信字符串（只允许数字、字母、汉字）"));
+    switchStringEdit->setEnabled(canEditSwitch);
+    auto *switchEnabledCheck = new QCheckBox(tr("启用"), switchGroup);
+    switchEnabledCheck->setObjectName(QStringLiteral("schemeSwitchEnabledCheck"));
+    switchEnabledCheck->setChecked(true);
+    switchEnabledCheck->setEnabled(canEditSwitch);
+
+    auto *switchForm = new QFormLayout();
+    switchForm->addRow(tr("方案路径"), switchPathRow);
+    switchForm->addRow(tr("方案密码"), switchPasswordEdit);
+    switchForm->addRow(tr("通信字符串"), switchStringEdit);
+    switchForm->addRow(tr("通信切换"), switchEnabledCheck);
+    switchLay->addLayout(switchForm);
+
+    auto *switchBtnRow = new QHBoxLayout();
+    auto *switchNewBtn = new QPushButton(tr("新增"), switchGroup);
+    switchNewBtn->setObjectName(QStringLiteral("schemeSwitchNewButton"));
+    switchNewBtn->setEnabled(canEditSwitch);
+    auto *switchAddBtn = new QPushButton(tr("添加/更新"), switchGroup);
+    switchAddBtn->setObjectName(QStringLiteral("schemeSwitchAddButton"));
+    switchAddBtn->setEnabled(canEditSwitch);
+    auto *switchRemoveBtn = new QPushButton(tr("删除选中"), switchGroup);
+    switchRemoveBtn->setObjectName(QStringLiteral("schemeSwitchRemoveButton"));
+    switchRemoveBtn->setEnabled(canEditSwitch);
+    switchBtnRow->addWidget(switchNewBtn);
+    switchBtnRow->addWidget(switchAddBtn);
+    switchBtnRow->addWidget(switchRemoveBtn);
+    switchBtnRow->addStretch();
+    switchLay->addLayout(switchBtnRow);
+    if (!canEditSwitch) {
+        auto *roHint = new QLabel(tr("方案自动切换需工程师及以上登录且已修改出厂默认口令后修改。"),
+                                  switchGroup);
+        roHint->setStyleSheet(QStringLiteral("color:#b0b0b0;"));
+        switchLay->addWidget(roHint);
+    }
+    root->addWidget(switchGroup, 1);
+
+    const auto refreshSwitchTable = [=]() {
+        switchTable->setRowCount(0);
+        for (const auto &e : switchLoaded->entries) {
+            const int row = switchTable->rowCount();
+            switchTable->insertRow(row);
+            switchTable->setItem(row, 0, new QTableWidgetItem(QDir::toNativeSeparators(e.path)));
+            switchTable->setItem(row, 1, new QTableWidgetItem(e.commString));
+            switchTable->setItem(row, 2, new QTableWidgetItem(e.enabled ? tr("是") : tr("否")));
+            switchTable->setItem(
+                row, 3,
+                new QTableWidgetItem(e.passwordProtected.isEmpty() ? tr("未设置") : tr("已设置")));
+        }
+    };
+    refreshSwitchTable();
+    const auto persistSwitch = [=]() -> bool {
+        QString error;
+        if (!SchemeSwitchTable::saveConfig(*switchLoaded, &error)) {
+            switchErrorLabel->setText(error);
+            return false;
+        }
+        switchErrorLabel->clear();
+        GlobalTriggerManager::instance()->setSchemeSwitchConfig(*switchLoaded);
+        return true;
+    };
+    connect(switchNewBtn, &QPushButton::clicked, dialog, [=]() {
+        switchPathEdit->clear();
+        switchPasswordEdit->clear();
+        switchStringEdit->clear();
+        switchEnabledCheck->setChecked(true);
+        switchTable->clearSelection();
+        switchTable->setCurrentCell(-1, -1);
+    });
+    connect(switchTable, &QTableWidget::itemSelectionChanged, dialog, [=]() {
+        const int row = switchTable->currentRow();
+        if (row < 0 || row >= switchLoaded->entries.size())
+            return;
+        const auto &e = switchLoaded->entries.at(row);
+        switchPathEdit->setText(QDir::toNativeSeparators(e.path));
+        switchStringEdit->setText(e.commString);
+        switchEnabledCheck->setChecked(e.enabled);
+        switchPasswordEdit->clear();
+    });
+    connect(switchBrowseBtn, &QPushButton::clicked, dialog, [=]() {
+        const QString current = switchPathEdit->text().trimmed();
+        const QString startDir =
+            current.isEmpty() ? QDir::homePath() : QFileInfo(current).absolutePath();
+        const QString picked = QFileDialog::getOpenFileName(
+            dialog, tr("选择切换方案"), startDir, tr("方案文件 (*.vfp);;所有文件 (*)"));
+        if (!picked.isEmpty())
+            switchPathEdit->setText(QDir::toNativeSeparators(picked));
+    });
+    connect(switchAddBtn, &QPushButton::clicked, dialog, [=]() {
+        SchemeSwitchTable::Entry entry;
+        entry.path = switchPathEdit->text().trimmed();
+        entry.commString = switchStringEdit->text().trimmed();
+        entry.enabled = switchEnabledCheck->isChecked();
+        const int row = switchTable->currentRow();
+        const int updateRow = (row >= 0 && row < switchLoaded->entries.size()) ? row : -1;
+        if (updateRow >= 0)
+            entry.passwordProtected = switchLoaded->entries.at(updateRow).passwordProtected;
+        const QString plain = switchPasswordEdit->text();
+        if (!plain.isEmpty()) {
+            QString protectedText;
+            if (!StartupSettings::protectPassword(plain, &protectedText)) {
+                switchErrorLabel->setText(tr("方案口令保护失败，未保存本次修改。"));
+                return;
+            }
+            entry.passwordProtected = protectedText;
+        }
+        SchemeSwitchTable::Config next = *switchLoaded;
+        if (updateRow >= 0)
+            next.entries[updateRow] = entry;
+        else
+            next.entries.append(entry);
+        QString error;
+        if (!SchemeSwitchTable::validate(next, &error)) {
+            switchErrorLabel->setText(error);
+            return;
+        }
+        *switchLoaded = next;
+        if (!persistSwitch()) {
+            *switchLoaded = SchemeSwitchTable::loadConfig();
+            return;
+        }
+        refreshSwitchTable();
+        switchPasswordEdit->clear();
+    });
+    connect(switchRemoveBtn, &QPushButton::clicked, dialog, [=]() {
+        const int row = switchTable->currentRow();
+        if (row < 0 || row >= switchLoaded->entries.size())
+            return;
+        SchemeSwitchTable::Config next = *switchLoaded;
+        next.entries.removeAt(row);
+        *switchLoaded = next;
+        if (!persistSwitch()) {
+            *switchLoaded = SchemeSwitchTable::loadConfig();
+            return;
+        }
+        refreshSwitchTable();
+    });
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
     buttons->button(QDialogButtonBox::Close)->setText(tr("关闭"));
     auto addSchemeAction = [&](const QString &text, QAction *action) {
         QPushButton *button = buttons->addButton(text, QDialogButtonBox::ActionRole);
@@ -7503,9 +7807,9 @@ void MainWindow::openSchemeSettings()
     addSchemeAction(tr("方案另存为"), m_actionSaveAs);
     addSchemeAction(tr("导出加密/只读"), m_actionExportEncrypted);
     addSchemeAction(tr("打包模型与依赖"), m_packModelsAct);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     root->addWidget(buttons);
-    dialog.exec();
+    return dialog;
 }
 
 void MainWindow::openCalibrationWizardDialog()
@@ -8036,6 +8340,45 @@ void MainWindow::checkYieldTarget(FlowExecutor *executor)
         ui->statusBar->showMessage(QStringLiteral("⚠ %1：%2").arg(flowName, msg), 15000);
         // 报警联动：写报警历史（可在「系统 → 报警历史」查看/追溯）
         db->addAlarm(flowName, QStringLiteral("Warning"), msg);
+    } else if (result.alarmCleared) {
+        const QString msg = result.text();
+        logMessage(QStringLiteral("%1：%2").arg(flowName, msg));
+        ui->statusBar->showMessage(QStringLiteral("%1：%2").arg(flowName, msg), 8000);
+        db->addAlarm(flowName, QStringLiteral("Info"), msg);
+    }
+}
+
+void MainWindow::checkConsecutiveNg(FlowExecutor *executor, bool roundPassed)
+{
+    if (!executor)
+        return;
+
+    ConsecutiveNgMonitor::Config config;
+    config.enabled = ReportAutoExport::consecutiveNgEnabled();
+    config.threshold = ReportAutoExport::consecutiveNgThreshold();
+    config.stopOnAlarm = ReportAutoExport::consecutiveNgStop();
+    if (!config.isValid() || !config.enabled)
+        return;
+
+    const QString flowName = executor->flowName().isEmpty()
+        ? QStringLiteral("(未命名流程)") : executor->flowName();
+    ConsecutiveNgMonitor &monitor = m_consecutiveNgMonitors[flowName];
+    monitor.setConfig(config);   // 配置改了立即生效（并重置计数与闭锁）
+
+    const ConsecutiveNgMonitor::Result result = monitor.evaluate(roundPassed);
+    if (!result.evaluated)
+        return;
+
+    AppDatabase *db = AppDatabase::instance();
+    if (result.alarmRaised) {
+        const QString msg = result.text();
+        logMessage(QStringLiteral("⚠ %1：%2").arg(flowName, msg));
+        ui->statusBar->showMessage(QStringLiteral("⚠ %1：%2").arg(flowName, msg), 15000);
+        db->addAlarm(flowName, QStringLiteral("Warning"), msg);
+        if (result.requestStop) {
+            logMessage(QStringLiteral("连续 NG 报警联动停止流程：%1").arg(flowName));
+            executor->stopExecution();
+        }
     } else if (result.alarmCleared) {
         const QString msg = result.text();
         logMessage(QStringLiteral("%1：%2").arg(flowName, msg));

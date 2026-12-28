@@ -42,6 +42,7 @@ private slots:
     void exportChartPng();
     void exportScheduledNow();     ///< 「立即导出」：走定时导出同一套落盘与保留策略
     void saveAutoExportSettings(); ///< 定时导出设置变更后写入配置
+    void saveConsecutiveNgSettings(); ///< WS-10：连续 NG 报警设置变更后写入配置
 
 private:
     void updateCharts();
@@ -67,6 +68,9 @@ private:
     QLabel *m_yieldTitle = nullptr;
     QCheckBox *m_autoExportCheck = nullptr; ///< 定时导出开关
     QSpinBox *m_autoExportInterval = nullptr;
+    QCheckBox *m_consecutiveNgCheck = nullptr; ///< WS-10：连续 NG 报警开关（默认关闭）
+    QSpinBox *m_consecutiveNgSpin = nullptr;   ///< WS-10：连续 NG 阈值（件）
+    QCheckBox *m_consecutiveNgStopCheck = nullptr; ///< WS-10：报警时联动停止流程
     QLabel *m_autoExportDirLabel = nullptr;
     QChartView *m_trendView = nullptr;
     QChartView *m_yieldView = nullptr;      ///< 良率(%) + 目标线

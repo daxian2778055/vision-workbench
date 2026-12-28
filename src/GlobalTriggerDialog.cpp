@@ -1,5 +1,6 @@
 #include "GlobalTriggerDialog.h"
 #include "GlobalTriggerManager.h"
+#include "SchemeSwitchTable.h"
 #include "CommunicationManager.h"
 #include "AppLog.h"
 #include <QVBoxLayout>
@@ -8,6 +9,7 @@
 #include <QMessageBox>
 #include <QInputDialog>
 #include <QLabel>
+#include <QFileInfo>
 
 /// S5：默认目标流程名用"当前第一个真实流程名"，避免 L2 后按页签序号猜名（"流程 1" 可能不存在）。
 static QString defaultTargetFlowName()
@@ -107,6 +109,22 @@ void GlobalTriggerDialog::refreshTriggerTable()
         countItem->setForeground(t.triggerCount > 0 ? QColor(0, 128, 0) : Qt::gray);
         m_triggerTable->setItem(row, 4, countItem);
     }
+
+    // WS-07：方案自动切换表（全局触发 › 切换方案）——只读展示，配置入口在「设置 › 方案设置」
+    const SchemeSwitchTable::Config switchCfg = SchemeSwitchTable::loadConfig();
+    for (const auto &e : switchCfg.entries) {
+        if (!e.enabled)
+            continue;
+        const int row = m_triggerTable->rowCount();
+        m_triggerTable->insertRow(row);
+        m_triggerTable->setItem(row, 0, new QTableWidgetItem(QStringLiteral("scheme_switch")));
+        m_triggerTable->setItem(row, 1, new QTableWidgetItem(QStringLiteral("切换方案")));
+        m_triggerTable->setItem(row, 2, new QTableWidgetItem(e.commString));
+        m_triggerTable->setItem(row, 3, new QTableWidgetItem(QFileInfo(e.path).fileName()));
+        auto *countItem = new QTableWidgetItem(QStringLiteral("—"));
+        countItem->setForeground(Qt::gray);
+        m_triggerTable->setItem(row, 4, countItem);
+    }
     m_triggerTable->resizeColumnsToContents();
 }
 
@@ -183,6 +201,11 @@ void GlobalTriggerDialog::onRemoveTrigger()
     }
 
     QString triggerId = m_triggerTable->item(row, 0)->text();
+    if (m_triggerTable->item(row, 1)->text() == QStringLiteral("切换方案")) {
+        QMessageBox::information(this, QStringLiteral("提示"),
+            QStringLiteral("方案自动切换请在「设置 › 方案设置」中修改"));
+        return;
+    }
     int typeCol = m_triggerTable->item(row, 1)->text() == QStringLiteral("\u5B57\u7B26\u4E32\u89E6\u53D1") ? 0 : 1;
     QString triggerSource = m_triggerTable->item(row, 2)->text();
 

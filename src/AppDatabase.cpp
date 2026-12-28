@@ -465,7 +465,8 @@ bool AppDatabase::createTables()
         "  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,"
         "  run_id TEXT,"
         "  round_id INTEGER,"
-        "  record_id TEXT"
+        "  record_id TEXT,"
+        "  image_path TEXT"
         ")"
     );
     if (!q.exec(createResults)) {
@@ -480,6 +481,7 @@ bool AppDatabase::createTables()
         {"run_id", "TEXT"},
         {"round_id", "INTEGER"},
         {"record_id", "TEXT"},
+        {"image_path", "TEXT"},
     };
     for (const auto &column : resultColumns) {
         QSqlQuery info(db);
@@ -772,8 +774,8 @@ bool AppDatabase::writeInspectionBatch(const QList<InspectionRecord> &records,
     // 连续模式下每轮的全部检测结果就这样丢掉而查不到根。
     QString sql = QStringLiteral(
         "INSERT INTO inspection_results "
-        "(flow_name, node_name, passed, value, run_id, round_id, timestamp, record_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?)");
+        "(flow_name, node_name, passed, value, run_id, round_id, timestamp, record_id, image_path) "
+        "VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?)");
     if (idempotentReplay) {
         // 只忽略 record_id 冲突；不用 INSERT OR IGNORE，避免 NOT NULL/类型/其它约束错误
         // 也被静默跳过。changes() 在冲突跳过时为 0，可据此精确统计实际导入行数。
@@ -803,6 +805,7 @@ bool AppDatabase::writeInspectionBatch(const QList<InspectionRecord> &records,
         q.addBindValue(r.timestamp.isValid() ? QVariant(utcBindText(r.timestamp))
                                              : QVariant());
         q.addBindValue(r.recordId.isEmpty() ? QVariant() : QVariant(r.recordId));
+        q.addBindValue(r.imagePath.isEmpty() ? QVariant() : QVariant(r.imagePath));
         if (!q.exec()) {
             noteFailure(op, db, q.lastError().text(),
                         QStringLiteral("exec record %1/%2 node=%3").arg(i + 1).arg(records.size()).arg(r.nodeName));
@@ -866,7 +869,7 @@ QList<InspectionRecord> AppDatabase::queryResults(const QDateTime &from, const Q
     const QSqlDatabase db = threadDatabase();
     QSqlQuery q(db);
     if (!prepareRead(q, db, QStringLiteral(
-                           "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id, record_id "
+                           "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id, record_id, image_path "
                            "FROM inspection_results "
                            "WHERE timestamp BETWEEN ? AND ? AND (? = '' OR flow_name LIKE ?) "
                            "ORDER BY timestamp DESC, id DESC LIMIT ?"),
@@ -893,6 +896,7 @@ QList<InspectionRecord> AppDatabase::queryResults(const QDateTime &from, const Q
         r.runId = q.value(6).toString();
         r.roundId = q.value(7).toULongLong();
         r.recordId = q.value(8).toString();
+        r.imagePath = q.value(9).toString();
         records.append(r);
     }
     return records;
@@ -908,7 +912,7 @@ QList<InspectionRecord> AppDatabase::queryRoundResults(const QString &runId, qui
     const QSqlDatabase db = threadDatabase();
     QSqlQuery q(db);
     QString sql = QStringLiteral(
-        "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id, record_id "
+        "SELECT id, flow_name, node_name, passed, value, timestamp, run_id, round_id, record_id, image_path "
         "FROM inspection_results WHERE run_id = ? AND round_id = ? "
         "ORDER BY id ASC");
     if (limit > 0)
@@ -933,6 +937,7 @@ QList<InspectionRecord> AppDatabase::queryRoundResults(const QString &runId, qui
         record.runId = q.value(6).toString();
         record.roundId = q.value(7).toULongLong();
         record.recordId = q.value(8).toString();
+        record.imagePath = q.value(9).toString();
         records.append(record);
     }
     return records;
@@ -966,7 +971,7 @@ bool AppDatabase::queryRoundResultsPage(const QString &runId, quint64 roundId, i
     QSqlQuery q(db);
     if (!prepareRead(q, db,
                      QStringLiteral("SELECT id, flow_name, node_name, passed, value, timestamp, "
-                                    "run_id, round_id, record_id FROM inspection_results "
+                                    "run_id, round_id, record_id, image_path FROM inspection_results "
                                     "WHERE run_id = ? AND round_id = ? ORDER BY id ASC LIMIT ?"),
                      QStringLiteral("queryRoundResultsPage/rows")))
         return false;
@@ -986,6 +991,7 @@ bool AppDatabase::queryRoundResultsPage(const QString &runId, quint64 roundId, i
         record.runId = q.value(6).toString();
         record.roundId = q.value(7).toULongLong();
         record.recordId = q.value(8).toString();
+        record.imagePath = q.value(9).toString();
         rows->append(record);
     }
     return true;

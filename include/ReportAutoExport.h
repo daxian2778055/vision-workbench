@@ -50,6 +50,14 @@ public:
     /// 读取按 [0,100] 钳位；写入同样受 configWritable() 闸门约束。
     static double yieldTargetPercent(QSettings *settings = nullptr);
     static bool saveYieldTargetPercent(double percent, QSettings *settings = nullptr);
+
+    /// WS-10：连续 NG 报警配置（`reporting/consecutiveNgEnabled` / `...Threshold` / `...Stop`）。
+    /// 默认关闭；阈值读取按 [1, 10000] 钳位。写入同样受 configWritable() 闸门约束。
+    static bool consecutiveNgEnabled(QSettings *settings = nullptr);
+    static int consecutiveNgThreshold(QSettings *settings = nullptr);
+    static bool consecutiveNgStop(QSettings *settings = nullptr);
+    static bool saveConsecutiveNg(bool enabled, int threshold, bool stop,
+                                  QSettings *settings = nullptr);
     /// 最近一次导出时刻（毫秒时间戳；0 = 从未导出）。持久化，避免重启后立刻又导一份。
     static qint64 lastExportMs(QSettings *settings = nullptr);
     static void setLastExportMs(qint64 ms, QSettings *settings = nullptr);

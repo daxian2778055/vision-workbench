@@ -26,6 +26,9 @@ public:
     /// verdict 为本轮判定（"OK"/"NG"/空）：非空时写进文件名，并分到同名子目录。
     QString resolveSavePath(QString *error = nullptr, const QString &verdict = QString()) const;
 
+    /// WS-06：本轮实际写入/入队的图片路径；未存图或大文件批次尚未落盘时返回空串。
+    QString lastSavedImagePath() const;
+
 private:
     /// 按「触发保存」设置决定本轮是否存图。返回 false 表示配置或触发变量无效（error 有原因）。
     bool evaluateSaveTrigger(bool *shouldSave, QString *verdict, QString *error) const;

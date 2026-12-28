@@ -268,6 +268,14 @@ QString OutputImageNode::resolveSavePath(QString *error, const QString &verdict)
         *error = QStringLiteral("自动序号已用尽（1~99999 均被占用），未覆盖已有文件");
     return path;
 }
+QString OutputImageNode::lastSavedImagePath() const
+{
+    const QString path = m_params.value(QStringLiteral("lastSavedPath")).toString();
+    if (path.isEmpty() || path == QStringLiteral("（待写入批次）"))
+        return QString();
+    return path;
+}
+
 void OutputImageNode::run(bool /*autoSwitch*/)
 {
     m_params[QStringLiteral("moduleStatus")] = false;

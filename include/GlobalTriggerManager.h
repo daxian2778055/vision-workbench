@@ -11,6 +11,8 @@
 #include <QStringList>
 #include <memory>
 
+#include "SchemeSwitchTable.h"
+
 class FlowScene;
 class FlowExecutor;
 class FlowExecutorToken;
@@ -91,6 +93,13 @@ public:
     /// 取令牌（触发路由用：出锁后持它调用，见 onDataReceived/onEventTriggered）。
     std::shared_ptr<FlowExecutorToken> tokenForFlow(const QString &name) const;
 
+    // ---- 方案自动切换（WS-07）----
+    /// 更新方案自动切换表（界面保存后调用；线程安全）。
+    void setSchemeSwitchConfig(const SchemeSwitchTable::Config &cfg);
+    /// 从本机配置重新读取方案自动切换表（构造与测试用）。
+    void reloadSchemeSwitchConfig();
+    SchemeSwitchTable::Config schemeSwitchConfig() const;
+
     // ---- 序列化 ----
     QJsonObject toJson() const;
     /// 加载面与配置面同一枚前缀歧义闸（U-154）：空串源（万用前缀）与互为前缀的字符串条目
@@ -115,6 +124,9 @@ signals:
     void triggerRemoved(const QString &id);
     /// 流程名同名覆盖时告警（S2）：说明触发路由可能被重定向到新流程。
     void flowNameCollision(const QString &name);
+    /// WS-07：收到命中方案自动切换表的通信字符串（由界面线程执行事务式加载）。
+    void schemeSwitchRequested(const QString &commString, const QString &path,
+                               const QString &passwordProtected);
 
 private:
     GlobalTriggerManager(QObject *parent = nullptr);
@@ -132,6 +144,7 @@ private:
     QMap<QString, TriggerEntry> m_stringTriggers;
     QMap<QString, TriggerEntry> m_eventTriggers;
     QMap<QString, TriggerEntry> m_allTriggers;
+    SchemeSwitchTable::Config m_schemeSwitch;   ///< WS-07：方案自动切换表（m_mutex 保护）
 
     // 流程名 → {场景, 身份键, 令牌}
     struct FlowBinding {

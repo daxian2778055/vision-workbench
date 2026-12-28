@@ -39,6 +39,7 @@
 #include "CommunicationManager.h"
 #include "RoundVariableFeed.h"
 #include "RecordNode.h"
+#include "OutputImageNode.h"
 #include "RoundSummaryRecord.h"
 #include "NodeFailureRecord.h"
 #include "FlowScene.h"
@@ -2788,9 +2789,14 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                     }
                 }
             } else {
+                // WS-06：输出图像节点本轮实际写入/入队的图片路径随记录落库，便于从不良记录直接找图。
+                QString imagePath;
+                if (OutputImageNode *outputNode = qobject_cast<OutputImageNode *>(node))
+                    imagePath = outputNode->lastSavedImagePath();
                 appendPendingResult(InspectionRecord{ 0, flowName, node->fullName(), success,
                                                       resultVal, QDateTime(),
-                                                      QUuid::createUuid().toString(QUuid::WithoutBraces) });
+                                                      QUuid::createUuid().toString(QUuid::WithoutBraces),
+                                                      QString(), 0, imagePath });
                 m_nodeRecordWritten = true;   // 已落库：异常出口据此不重复落库（P3-2）
                 if (!success) {
                     enqueueAlarm(node->fullName(), QStringLiteral("Error"),

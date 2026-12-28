@@ -142,6 +142,7 @@ set(SOURCES
     src/UiEventProfiler.cpp
     src/StatisticsReport.cpp
     src/StatisticsReportDialog.cpp
+    src/ConsecutiveNgMonitor.cpp
     src/AppDatabase.cpp
     src/HalconEnvCheck.cpp
     src/HelpDialog.cpp
@@ -266,6 +267,8 @@ src/ModelCache.cpp
     src/ExecutionControlPolicy.cpp
     src/OpenCvThreadPolicy.cpp
     src/StartupSettings.cpp
+    src/DatabaseSettings.cpp
+    src/SchemeSwitchTable.cpp
     src/HalconWindow.cpp
     src/DisplayImageConverter.cpp
     src/DisplayFrameMailbox.cpp
@@ -393,6 +396,8 @@ set(HEADERS
     include/FlowCanvasStyle.h
     include/OpenCvThreadPolicy.h
     include/StartupSettings.h
+    include/DatabaseSettings.h
+    include/SchemeSwitchTable.h
     include/StatisticsReport.h
     include/StatisticsReportDialog.h
     include/AppDatabase.h
@@ -557,6 +562,7 @@ set(HEADERS
     include/NodeGroupItem.h
     include/FlowSnippet.h
     include/YieldMonitor.h
+    include/ConsecutiveNgMonitor.h
     include/GlobalVariableManager.h
     include/GlobalVariableDialog.h
     include/GlobalCameraManager.h
@@ -1077,6 +1083,40 @@ if(MSVC)
     target_compile_definitions(startup_settings_test PRIVATE SRC_DIR="${VFP_STARTUP_SRC_DIR}")
     vfp_add_qtest(NAME StartupSettingsTest TARGET startup_settings_test)
     vfp_configure_gui_test(StartupSettingsTest)
+endif()
+
+# WS-12：数据库保留天数放进软件设置（默认 30 天、越界拒绝保存、非法配置显式报因 + 设置对话框接线）
+if(MSVC)
+    add_executable(database_settings_test tests/database_settings_test.cpp)
+    target_link_libraries(database_settings_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME DatabaseSettingsTest TARGET database_settings_test)
+    vfp_configure_gui_test(DatabaseSettingsTest)
+endif()
+
+# WS-06：图片路径写入轮次记录（DB 往返 / 旧库升级 / JSONL 兜底 / 真实流程轮末记录）
+if(MSVC)
+    add_executable(inspection_image_path_test tests/inspection_image_path_test.cpp)
+    target_link_libraries(inspection_image_path_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME InspectionImagePathTest TARGET inspection_image_path_test)
+    vfp_configure_gui_test(InspectionImagePathTest)
+endif()
+
+# WS-10：连续 NG 报警（纯逻辑闭锁/复位 + 配置读写与写闸 + 统计报表对话框控件）
+if(MSVC)
+    add_executable(consecutive_ng_test tests/consecutive_ng_test.cpp)
+    target_link_libraries(consecutive_ng_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME ConsecutiveNgTest TARGET consecutive_ng_test)
+    vfp_configure_gui_test(ConsecutiveNgTest)
+endif()
+
+# WS-07：方案自动切换表与全局触发“切换方案”（字符串校验/去重/DPAPI 口令/配置读写 + 真实 MainWindow 事务式切换）
+if(MSVC)
+    add_executable(scheme_switch_test tests/scheme_switch_test.cpp)
+    target_link_libraries(scheme_switch_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" VFP_SCHEME_SWITCH_SRC_DIR)
+    target_compile_definitions(scheme_switch_test PRIVATE SRC_DIR="${VFP_SCHEME_SWITCH_SRC_DIR}")
+    vfp_add_qtest(NAME SchemeSwitchTest TARGET scheme_switch_test)
+    vfp_configure_gui_test(SchemeSwitchTest)
 endif()
 
 # 模块编辑窗「自动重算」挂钩：参数控件变更 → 去抖 → 请求重算下游
