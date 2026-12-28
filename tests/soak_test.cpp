@@ -36,6 +36,8 @@
 #include <QSet>
 #include <QDir>
 #include <QStringConverter>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -567,6 +569,7 @@ void SoakTest::testPipelineBench()
         // 热态：画像在预热后开启，使 phase 样本与 s1-s0 的基准窗口严格同窗。
         // 冷态：从启动第一轮起开启画像，首轮懒初始化/读图也计入样本与窗口。
         bf.exec->setPhaseProfilingEnabled(withPhases && coldWindow);
+        bf.exec->setRoundProfilingEnabled(coldWindow);
         benchFlows.push_back(std::move(bf));
     }
 
@@ -586,8 +589,10 @@ void SoakTest::testPipelineBench()
         QTRY_VERIFY_WITH_TIMEOUT(bf.exec->getState() == ExecutionState::Running, 5000);
     if (!coldWindow) {
         QTest::qWait(warmupMs);   // 预热：首轮读图/懒初始化不进基线
-        for (BenchFlow &bf : benchFlows)
+        for (BenchFlow &bf : benchFlows) {
             bf.exec->setPhaseProfilingEnabled(withPhases);
+            bf.exec->setRoundProfilingEnabled(true);
+        }
         // OP-070：同一窗口采集 ImageFrame↔Mat 转换画像（默认关闭，关闭时零业务影响）。
         OpencvUtil::resetConversionPhaseProfile();
         OpencvUtil::setConversionProfilingEnabled(withPhases);
@@ -685,6 +690,53 @@ void SoakTest::testPipelineBench()
         nodeLines.append(nodeLine);
         qInfo().noquote() << nodeLine;
     }
+    // WS-23：节拍波动——窗口内每轮耗时样本（跨流程合并）的 p50/p95/p99/max 与均值/标准差，
+    // 以及各流程轮次（多流程是否均衡）。样本只在显式开启时记录（setRoundProfilingEnabled）。
+    QVector<qint64> roundSamples;
+    QStringList flowRoundTexts;
+    for (int fi = 0; fi < benchFlows.size(); ++fi) {
+        const FlowRuntimeStats &a = s0List.at(fi);
+        const FlowRuntimeStats &b = s1List.at(fi);
+        const int beforeCount = a.roundMsSamples.size();
+        if (b.roundMsSamples.size() > beforeCount)
+            roundSamples += b.roundMsSamples.mid(beforeCount);
+        flowRoundTexts << QString::number(b.rounds - a.rounds);
+    }
+    qint64 cadenceP50 = 0, cadenceP95 = 0, cadenceP99 = 0, cadenceMax = 0;
+    double cadenceMean = 0.0, cadenceStd = 0.0;
+    if (!roundSamples.isEmpty()) {
+        QVector<qint64> sorted = roundSamples;
+        std::sort(sorted.begin(), sorted.end());
+        const int count = sorted.size();
+        const auto nearestRank = [count, &sorted](double ratio) -> qint64 {
+            int rank = static_cast<int>(std::ceil(ratio * count));
+            rank = qBound(1, rank, count);
+            return sorted.at(rank - 1);
+        };
+        cadenceP50 = nearestRank(0.50);
+        cadenceP95 = nearestRank(0.95);
+        cadenceP99 = nearestRank(0.99);
+        cadenceMax = sorted.last();
+        double sum = 0.0;
+        for (qint64 v : roundSamples)
+            sum += double(v);
+        cadenceMean = sum / double(count);
+        double sq = 0.0;
+        for (qint64 v : roundSamples) {
+            const double d = double(v) - cadenceMean;
+            sq += d * d;
+        }
+        cadenceStd = std::sqrt(sq / double(count));
+    }
+    const QString cadenceLine =
+        QStringLiteral("BENCH-CADENCE samples=%1 p50_ms=%2 p95_ms=%3 p99_ms=%4 max_ms=%5 "
+                       "mean_ms=%6 std_ms=%7 flows_rounds=%8")
+            .arg(roundSamples.size())
+            .arg(cadenceP50).arg(cadenceP95).arg(cadenceP99).arg(cadenceMax)
+            .arg(cadenceMean, 0, 'f', 3).arg(cadenceStd, 0, 'f', 3)
+            .arg(flowRoundTexts.join(QLatin1Char('/')));
+    qInfo().noquote() << cadenceLine;
+
     // OP-070：夹具标识独立成行，脚本据此确认二进制确实跑了请求的夹具，
     // 缺行或值不符都判红，不能把旧二进制/退化夹具的读数记到新夹具上。
     const QString fixtureLine = QStringLiteral("BENCH-FIXTURE fixture=%1").arg(fixtureName);
@@ -700,7 +752,8 @@ void SoakTest::testPipelineBench()
             // 脚本优先从报告文件解析 BENCH-NODE。
             QTextStream out(&f);
             out.setEncoding(QStringConverter::Utf8);
-            out << line << '\n' << fixtureLine << '\n' << scenarioLine << '\n';
+            out << line << '\n' << fixtureLine << '\n' << scenarioLine << '\n'
+                << cadenceLine << '\n';
             for (const QString &nodeLine : nodeLines)
                 out << nodeLine << '\n';
         }

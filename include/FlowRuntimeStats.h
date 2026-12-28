@@ -69,6 +69,9 @@ public:
     // ---- OP-070 分段画像（仅显式开启时非空）----
     QHash<QString, PhaseProfile> phases;
 
+    // ---- WS-23 节拍样本（仅显式开启时记录）----
+    QVector<qint64> roundMsSamples;   ///< 每轮耗时样本（ms），最多 200000 条
+
     void reset();
 
     /// 采样当前进程资源（Windows 生效；其它平台置 0）
@@ -86,6 +89,8 @@ public:
     void onRoundFinished(qint64 roundMs, bool hadFailure);
     /// OP-070：记录一个阶段样本（微秒）；phase 使用固定 ASCII 键，便于脚本跨版本解析。
     void onPhaseSample(const QString &phase, qint64 elapsedUs);
+    /// WS-23：记录一轮耗时样本（ms），供多流程节拍波动统计；20 万条封顶。
+    void onRoundSample(qint64 roundMs);
 
 private:
     static QString formatBytes(quint64 bytes);

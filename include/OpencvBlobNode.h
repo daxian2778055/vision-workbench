@@ -51,4 +51,10 @@ public:
 private:
     /// 按「阈值方式」显示/隐藏对应的阈值参数（VM 各方式只显示自己的参数）
     void applyParamVisibility(QWidget *panel);
+    // WS-23：Blob 内部工作缓冲（run() 由节点执行锁串行化，可跨轮复用，避免每轮重新申请 5MP 内存）
+    cv::Mat m_grayWork;
+    cv::Mat m_binWork;
+    cv::Mat m_labelsWork;
+    cv::Mat m_statsWork;
+    cv::Mat m_centroidsWork;
 };

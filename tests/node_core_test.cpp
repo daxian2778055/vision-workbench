@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <cmath>
 #include <memory>
 
 // 节点头文件
@@ -140,6 +141,7 @@ private slots:
     void testBlobShapeFilters();
     void testBlobSortAndJudgment();
     void testBlobShapeMetricsVm();
+    void testBlobFastMomentsMatchesOpenCv();
     void testVmRegressionGuards();
     void testBlobVmOutputAndBoundary();
     void testBlobResultDisplaySpec();
@@ -2689,6 +2691,78 @@ void NodeCoreTest::testBlobShapeMetricsVm()
     QVERIFY2(qAbs(ml.axisAngle - ml.boxAngle) > 1.0,
              qPrintable(QStringLiteral("二阶中心矩主轴角度与 box 角度不应恒等：%1 vs %2")
                             .arg(ml.axisAngle).arg(ml.boxAngle)));
+}
+
+// WS-23：Blob 提速后二阶矩主轴角度必须与改动前（cv::moments(mask, true)）逐位一致。
+// 旧实现直接调 cv::moments；新实现按行整数累计再按 OpenCV 同式合成中心矩。
+// 这里对多种形状（矩形/旋转长条/L 形/圆/随机斑点/大块）逐项比对 measureShape 的 axisAngle
+// 与用 cv::moments 独立算出的参考值，要求完全相等（不是近似）。
+void NodeCoreTest::testBlobFastMomentsMatchesOpenCv()
+{
+    auto referenceAxis = [](const cv::Mat &labels, int label, const int *stat) -> double {
+        const int x = stat[cv::CC_STAT_LEFT];
+        const int y = stat[cv::CC_STAT_TOP];
+        const int w = stat[cv::CC_STAT_WIDTH];
+        const int h = stat[cv::CC_STAT_HEIGHT];
+        cv::Mat mask;
+        cv::compare(labels(cv::Rect(x, y, w, h)), cv::Scalar(label), mask, cv::CMP_EQ);
+        const cv::Moments mu = cv::moments(mask, true);
+        if (mu.m00 <= 0.0)
+            return 0.0;
+        double axis = 0.5 * std::atan2(2.0 * mu.mu11, mu.mu20 - mu.mu02) * 180.0 / CV_PI;
+        while (axis <= -90.0) axis += 180.0;
+        while (axis > 90.0) axis -= 180.0;
+        return axis;
+    };
+    auto checkImage = [&](const cv::Mat &img, const char *what) {
+        cv::Mat labels, stats, centroids;
+        const int n = cv::connectedComponentsWithStats(img, labels, stats, centroids, 8);
+        QVERIFY2(n >= 2, what);
+        for (int i = 1; i < n; ++i) {
+            const BlobShapeMetrics m = OpencvBlobNode::measureShape(
+                labels, i, stats.ptr<int>(i), centroids.at<double>(i, 0),
+                centroids.at<double>(i, 1));
+            const double ref = referenceAxis(labels, i, stats.ptr<int>(i));
+            QVERIFY2(m.axisAngle == ref,
+                     qPrintable(QStringLiteral("%1 标签 %2 主轴角度不一致：新 %3 vs 旧 %4")
+                                    .arg(QString::fromLatin1(what)).arg(i)
+                                    .arg(m.axisAngle, 0, 'g', 17).arg(ref, 0, 'g', 17)));
+        }
+    };
+    cv::Mat rect(200, 300, CV_8UC1, cv::Scalar(0));
+    cv::rectangle(rect, cv::Rect(30, 40, 120, 60), cv::Scalar(255), cv::FILLED);
+    checkImage(rect, "rect");
+
+    cv::Mat bar(200, 200, CV_8UC1, cv::Scalar(0));
+    cv::rectangle(bar, cv::Rect(50, 92, 100, 16), cv::Scalar(255), cv::FILLED);
+    cv::Mat rotated;
+    cv::warpAffine(bar, rotated,
+                   cv::getRotationMatrix2D(cv::Point2f(100, 100), -30.0, 1.0), bar.size());
+    checkImage(rotated, "rotated");
+
+    cv::Mat lshape(200, 200, CV_8UC1, cv::Scalar(0));
+    cv::rectangle(lshape, cv::Rect(40, 40, 100, 20), cv::Scalar(255), cv::FILLED);
+    cv::rectangle(lshape, cv::Rect(40, 40, 20, 90), cv::Scalar(255), cv::FILLED);
+    checkImage(lshape, "lshape");
+
+    cv::Mat circle(240, 240, CV_8UC1, cv::Scalar(0));
+    cv::circle(circle, cv::Point(120, 120), 70, cv::Scalar(255), cv::FILLED);
+    checkImage(circle, "circle");
+
+    cv::Mat blobs(300, 400, CV_8UC1, cv::Scalar(0));
+    cv::RNG rng(20261228);
+    for (int k = 0; k < 12; ++k) {
+        const cv::Point c(rng.uniform(20, 380), rng.uniform(20, 280));
+        cv::ellipse(blobs, c, cv::Size(rng.uniform(8, 40), rng.uniform(6, 30)),
+                    rng.uniform(0.0, 180.0), 0, 360, cv::Scalar(255), cv::FILLED);
+    }
+    checkImage(blobs, "random-blobs");
+
+    // 大块（接近基准夹具的整幅前景量级）：验证大 Blob 上仍逐位一致。
+    cv::Mat big(1024, 1280, CV_8UC1, cv::Scalar(0));
+    cv::rectangle(big, cv::Rect(100, 80, 1000, 800), cv::Scalar(255), cv::FILLED);
+    cv::circle(big, cv::Point(600, 500), 200, cv::Scalar(255), cv::FILLED);
+    checkImage(big, "big");
 }
 
 // VM 回归护栏：软阈值（相对）不整图前景、判红原因进结果表、位深不一致不破坏 ROI。

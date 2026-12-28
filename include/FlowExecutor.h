@@ -291,6 +291,10 @@ public:
     void setPhaseProfilingEnabled(bool enabled) { m_phaseProfiling.store(enabled); }
     bool phaseProfilingEnabled() const { return m_phaseProfiling.load(); }
 
+    /// WS-23：每轮耗时样本开关（基准统计多流程节拍波动用）；默认 false，避免生产热路径追加样本。
+    void setRoundProfilingEnabled(bool enabled) { m_roundProfiling.store(enabled); }
+    bool roundProfilingEnabled() const { return m_roundProfiling.load(); }
+
     /// 执行从源节点到 endNode（含）的上游链路（空闲时同步执行，供右键调试）
     void executeUpTo(NodeBase *endNode);
     /// 执行从 startNode（含）到末端的下游链路
@@ -529,6 +533,7 @@ private:
     std::atomic<bool> m_planDriven { false };     /// OP-024 首片：计划驱动顺序执行（默认旧链）
     std::atomic<quint64> m_planDrivenRounds { 0 };
     std::atomic<bool> m_phaseProfiling { false }; /// OP-070：分段计时开关（默认关闭）
+    std::atomic<bool> m_roundProfiling { false }; /// WS-23：每轮耗时样本开关（默认关闭）
     qint64 m_queueUiNs = 0;   /// OP-070：本轮对外广播（队列/UI 事件投递）累计纳秒，worker 线程独写
     mutable QMutex m_planDiagnosticMutex;
     QString m_lastPlanDiagnostic;

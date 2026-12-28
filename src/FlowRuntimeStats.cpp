@@ -64,6 +64,7 @@ void FlowRuntimeStats::reset()
     processWorkingSetBytes = 0;
     nodes.clear();
     phases.clear();
+    roundMsSamples.clear();
 }
 
 void FlowRuntimeStats::sampleProcessResources()
@@ -116,6 +117,14 @@ void FlowRuntimeStats::onRoundFinished(qint64 roundMs, bool hadFailure)
     if (roundMs > maxRoundMs) {
         maxRoundMs = roundMs;
     }
+}
+
+void FlowRuntimeStats::onRoundSample(qint64 roundMs)
+{
+    // WS-23：20 万条封顶（与分段画像同口径），长跑画像不能自身变成无界内存增长。
+    constexpr int kMaxRoundSamples = 200000;
+    if (roundMsSamples.size() < kMaxRoundSamples)
+        roundMsSamples.append(roundMs);
 }
 
 void FlowRuntimeStats::onPhaseSample(const QString &phase, qint64 elapsedUs)

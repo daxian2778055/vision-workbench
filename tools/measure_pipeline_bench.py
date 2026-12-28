@@ -55,45 +55,49 @@ SCENARIO_RE = re.compile(r"BENCH-SCENARIO\s+scenario=(\S+)\s+flows=(\d+)\s*$", r
 NODE_RE = re.compile(
     r"BENCH-NODE\s+name=(\S+)\s+runs=(\d+)\s+mean_ms=(-?\d+(?:\.\d+)?)\s+max_ms=(-?\d+)\s*$",
     re.MULTILINE)
+# WS-23：节拍波动行（每轮耗时样本 p50/p95/p99/max/mean/std + 各流程轮次）。
+CADENCE_RE = re.compile(r"BENCH-CADENCE\s+(.*\S)\s*$", re.MULTILINE)
+CADENCE_FIELDS = ("samples", "p50_ms", "p95_ms", "p99_ms", "max_ms", "mean_ms", "std_ms")
+MAX_ROUND_SAMPLES = 200000
 
-# Re-frozen 2026-12-28 WS-20：只读视图/相机帧单次复制/缓冲池落地后重冻（灰度两臂 + 5MP
-# 三场景两臂，同机同口径：预热 1s、窗口 8s、无画像，每臂两轮实测均值，主机空闲窗口）。
-# 当天早段主机有外部负载波动（CPU 负载 20-72%，同场景最高读到 173.8 ms/轮），那批读数
-# 未用于冻结；空闲窗口两轮读数一致（灰度 5.326/5.030 与 4.874/4.950，5MP 三场景两轮
-# 相差 1-2%）。旧值见 docs/performance_baseline.md 第 3 节历史表。重冻必须人工审阅并
-# 保持日期/原因注释。
+# Re-frozen 2026-12-28 WS-23：Blob 提速（二阶矩按行整数累计/工作缓冲复用/按需掩膜/标记图
+# 直接写）与按活动流程数分配 OpenCV 线程数落地后重冻（灰度两臂 + 5MP 三场景两臂，同机同
+# 口径：预热 1s、窗口 8s、无画像，每臂两轮实测均值）。两轮期间主机负载 24-48%（非完全空闲），
+# 5MP 三场景两轮相差 1-10%（multi_flow arm1 118.9/106.6）；WS-20 旧值（灰度 5.178/4.912、
+# no_save 118.152/118.757、save 119.665/120.262、multi_flow 130.311/129.717）见
+# docs/performance_baseline.md 第 3 节历史表。重冻必须人工审阅并保持日期/原因注释。
 BASELINE = {
     "date": "2026-12-28",
-    "reason": "WS-20 重冻：只读视图/相机帧单次复制/缓冲池（灰度与 5MP 三场景两轮 8 秒实测均值，主机空闲窗口），只拦相对回归",
+    "reason": "WS-23 重冻：Blob 提速 + 按活动流程数分配 OpenCV 线程数（灰度与 5MP 三场景两轮 8 秒实测均值，主机负载 24-48% 窗口），只拦相对回归",
     "arms": {
-        "0": {"rounds_per_s": 174.74, "ms_per_round": 5.178,
-              "cpu_ms_per_round": 13.232},
-        "1": {"rounds_per_s": 183.02, "ms_per_round": 4.912,
-              "cpu_ms_per_round": 12.334},
+        "0": {"rounds_per_s": 174.595, "ms_per_round": 5.192,
+              "cpu_ms_per_round": 10.690},
+        "1": {"rounds_per_s": 178.25, "ms_per_round": 5.062,
+              "cpu_ms_per_round": 11.439},
     },
     # WS-25：500 万像素全链路三场景（无存图/存图/多流程），同机同口径冻结。
     # 每场景两臂各取两轮 8 秒实测（无画像）均值；重冻必须人工审阅并保持日期/原因注释。
     "scenarios": {
         "color_5mp": {
             "date": "2026-12-28",
-            "reason": "WS-20 重冻：500 万像素全链路三场景（无存图/存图/多流程），两轮 8 秒实测均值（主机空闲窗口），只拦相对回归",
+            "reason": "WS-23 重冻：500 万像素全链路三场景（无存图/存图/多流程），两轮 8 秒实测均值（主机负载 24-48% 窗口），只拦相对回归",
             "no_save": {
-                "0": {"rounds_per_s": 8.37, "ms_per_round": 118.152,
-                      "cpu_ms_per_round": 207.193},
-                "1": {"rounds_per_s": 8.38, "ms_per_round": 118.757,
-                      "cpu_ms_per_round": 205.760},
+                "0": {"rounds_per_s": 9.625, "ms_per_round": 102.929,
+                      "cpu_ms_per_round": 180.267},
+                "1": {"rounds_per_s": 9.78, "ms_per_round": 101.480,
+                      "cpu_ms_per_round": 174.344},
             },
             "save": {
-                "0": {"rounds_per_s": 8.265, "ms_per_round": 119.665,
-                      "cpu_ms_per_round": 225.554},
-                "1": {"rounds_per_s": 8.25, "ms_per_round": 120.262,
-                      "cpu_ms_per_round": 224.538},
+                "0": {"rounds_per_s": 9.315, "ms_per_round": 106.237,
+                      "cpu_ms_per_round": 201.502},
+                "1": {"rounds_per_s": 9.4, "ms_per_round": 105.720,
+                      "cpu_ms_per_round": 193.921},
             },
             "multi_flow": {
-                "0": {"rounds_per_s": 15.29, "ms_per_round": 130.311,
-                      "cpu_ms_per_round": 204.466},
-                "1": {"rounds_per_s": 15.415, "ms_per_round": 129.717,
-                      "cpu_ms_per_round": 200.680},
+                "0": {"rounds_per_s": 16.655, "ms_per_round": 119.790,
+                      "cpu_ms_per_round": 176.034},
+                "1": {"rounds_per_s": 17.685, "ms_per_round": 112.749,
+                      "cpu_ms_per_round": 176.952},
             },
         },
     },
@@ -151,6 +155,48 @@ def scenario_line_problem(text, expected_scenario, expected_flows):
         return "scenario mismatch: requested %s, got %s" % (expected_scenario, scenario)
     if flows != expected_flows:
         return "flows mismatch: requested %d, got %d" % (expected_flows, flows)
+    return ""
+
+
+def parse_cadence(text):
+    """解析 BENCH-CADENCE 行；缺字段/格式不对返回 None（不拿默认值补）。"""
+    hits = CADENCE_RE.findall(text)
+    if not hits:
+        return None
+    line = hits[-1]
+    m = re.search(r"flows_rounds=(\d+(?:/\d+)*)\s*$", line)
+    if not m:
+        return None
+    body = line[:m.start()]
+    kv = {k: (float(v) if "." in v else int(v)) for k, v in KV_RE.findall(body)}
+    if not all(f in kv for f in CADENCE_FIELDS):
+        return None
+    kv["flows_rounds"] = [int(x) for x in m.group(1).split("/")]
+    return kv
+
+
+def cadence_line_problem(text, expected_rounds, expected_flows):
+    """WS-23：节拍行必须存在、样本数与轮数一致、分位有序、各流程轮次之和等于总轮数。"""
+    cadence = parse_cadence(text)
+    if cadence is None:
+        return "BENCH-CADENCE missing/incomplete"
+    samples = cadence["samples"]
+    if not _is_nonnegative_int(samples):
+        return "BENCH-CADENCE samples invalid"
+    if samples != expected_rounds and samples < MAX_ROUND_SAMPLES:
+        return "BENCH-CADENCE samples %d != rounds %d" % (samples, expected_rounds)
+    if not (0 <= cadence["p50_ms"] <= cadence["p95_ms"] <= cadence["p99_ms"]
+            <= cadence["max_ms"]):
+        return "BENCH-CADENCE percentile order broken"
+    if cadence["mean_ms"] < 0 or cadence["std_ms"] < 0:
+        return "BENCH-CADENCE mean/std negative"
+    flows_rounds = cadence["flows_rounds"]
+    if len(flows_rounds) != expected_flows:
+        return "BENCH-CADENCE flows_rounds count %d != flows %d" % (
+            len(flows_rounds), expected_flows)
+    if sum(flows_rounds) != expected_rounds:
+        return "BENCH-CADENCE flows_rounds sum %d != rounds %d" % (
+            sum(flows_rounds), expected_rounds)
     return ""
 
 
@@ -273,6 +319,10 @@ def run_arm(exe, seconds, with_db, log_dir, phases=False, warmup_ms=1000, plan_d
     scenario_problem = scenario_line_problem(text, scenario, flows)
     if scenario_problem:
         return None, "%s (db=%d)" % (scenario_problem, with_db)
+    cadence_problem = cadence_line_problem(text, row["rounds"], flows)
+    if cadence_problem:
+        return None, "%s (db=%d)" % (cadence_problem, with_db)
+    row["cadence"] = parse_cadence(text)
     row["fixture"] = parse_fixture(text)
     row["scenario"] = scenario
     row["flows"] = flows
@@ -659,6 +709,29 @@ def selfcheck():
             say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
         else:
             say("[SELFCHECK] case=%s ok" % name)
+    cadence_good = ("BENCH-CADENCE samples=100 p50_ms=120 p95_ms=150 p99_ms=180 max_ms=210 "
+                    "mean_ms=125.500 std_ms=12.300 flows_rounds=50/50\n")
+    cadence_cases = [
+        ("cadence_missing", "BENCH-RESULT rounds=100\n", 100, 2, True),
+        ("cadence_incomplete",
+         "BENCH-CADENCE samples=100 p50_ms=120 p95_ms=150 p99_ms=180 max_ms=210\n",
+         100, 2, True),
+        ("cadence_samples_mismatch",
+         cadence_good.replace("samples=100", "samples=99"), 100, 2, True),
+        ("cadence_order_broken",
+         cadence_good.replace("p95_ms=150", "p95_ms=190"), 100, 2, True),
+        ("cadence_flows_count",
+         cadence_good.replace("flows_rounds=50/50", "flows_rounds=100"), 100, 2, True),
+        ("cadence_flows_sum",
+         cadence_good.replace("flows_rounds=50/50", "flows_rounds=50/49"), 100, 2, True),
+        ("cadence_good", cadence_good, 100, 2, False),
+    ]
+    for name, text, rounds, flows, want_problem in cadence_cases:
+        if bool(cadence_line_problem(text, rounds, flows)) != want_problem:
+            problems.append(name + "_dead")
+            say("[SELFCHECK] case=%s FAIL (unexpected verdict)" % name)
+        else:
+            say("[SELFCHECK] case=%s ok" % name)
     node_text = ("BENCH-NODE name=Blob分析 runs=12 mean_ms=74.50 max_ms=84\n"
                  "BENCH-NODE name=延时 runs=12 mean_ms=0.00 max_ms=0\n")
     if parse_nodes(node_text) != {
@@ -837,6 +910,14 @@ def main():
                 node = row["nodes"][name]
                 say("[NODE] db=%s %-12s runs=%d mean_ms=%.2f max_ms=%d"
                     % (arm, name, node["runs"], node["mean_ms"], node["max_ms"]))
+            cadence = row.get("cadence")
+            if cadence:
+                say("[CADENCE] db=%s samples=%d p50_ms=%d p95_ms=%d p99_ms=%d max_ms=%d "
+                    "mean_ms=%.3f std_ms=%.3f flows_rounds=%s"
+                    % (arm, cadence["samples"], cadence["p50_ms"], cadence["p95_ms"],
+                       cadence["p99_ms"], cadence["max_ms"], cadence["mean_ms"],
+                       cadence["std_ms"],
+                       "/".join(str(x) for x in cadence["flows_rounds"])))
             if args.phases and "phase_profile" in row:
                 profile = row["phase_profile"]
                 for problem in phase_profile_problems(profile, args.fixture):

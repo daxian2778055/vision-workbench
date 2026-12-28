@@ -11,6 +11,7 @@
 #include <QDir>
 #include "FlowScene.h"
 #include "UiEventProfiler.h"   // OP-070：消费者侧事件画像
+#include "OpenCvThreadPolicy.h"   // WS-23：按活动流程数分配 OpenCV 线程预算
 #include "SessionManager.h"   // 173 行：闸开不发新跑的外部触发 idle 位判定
 #include "NodeBase.h"
 #include "HalconNode.h"
@@ -942,6 +943,7 @@ quint64 FlowExecutor::controlSignalSession() const
 
 void FlowExecutor::run()
 {
+    OpenCvThreadPolicy::ScopeGuard cvThreadBudget;
     m_workerFinalizing.store(false, std::memory_order_release);
     quint64 workerSession = m_sessionGeneration.load(std::memory_order_acquire);
     emit executionStarted(workerSession);
@@ -4079,6 +4081,8 @@ void FlowExecutor::recordRoundFinished(qint64 roundMs)
     {
         QMutexLocker locker(&m_statsMutex);
         m_stats.onRoundFinished(roundMs, hadFailure);
+        if (m_roundProfiling.load(std::memory_order_relaxed))
+            m_stats.onRoundSample(roundMs);
         // 首个轮次立即输出一条（便于确认埋点生效），之后按间隔节流
         if (m_statsLogIntervalMs > 0
             && (!m_statsLogTimer.isValid() || m_statsLogTimer.elapsed() >= m_statsLogIntervalMs)) {

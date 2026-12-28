@@ -264,6 +264,7 @@ src/ModelCache.cpp
     src/CommunicationRoundOutputPort.cpp
     src/FlowCachePurgeLedger.cpp
     src/ExecutionControlPolicy.cpp
+    src/OpenCvThreadPolicy.cpp
     src/HalconWindow.cpp
     src/DisplayImageConverter.cpp
     src/DisplayFrameMailbox.cpp
@@ -389,6 +390,7 @@ set(HEADERS
     include/FlowRuntimeStats.h
     include/UiEventProfiler.h
     include/FlowCanvasStyle.h
+    include/OpenCvThreadPolicy.h
     include/StatisticsReport.h
     include/StatisticsReportDialog.h
     include/AppDatabase.h
@@ -1054,6 +1056,14 @@ function(vfp_configure_gui_test _vfp_test_name)
     endif()
     set_tests_properties(${_vfp_test_name} PROPERTIES ENVIRONMENT_MODIFICATION "${_vfp_mods}")
 endfunction()
+
+# WS-23：按活动流程数分配 OpenCV 线程预算（公式 + 登记/注销 + 真执行器接线）
+if(MSVC)
+    add_executable(opencv_thread_policy_test tests/opencv_thread_policy_test.cpp)
+    target_link_libraries(opencv_thread_policy_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME OpenCvThreadPolicyTest TARGET opencv_thread_policy_test)
+    vfp_configure_gui_test(OpenCvThreadPolicyTest)
+endif()
 
 # 模块编辑窗「自动重算」挂钩：参数控件变更 → 去抖 → 请求重算下游
 # 需要 Qt6::Widgets（QTEST_MAIN 据此创建 QApplication），且不 show() 窗口，可在 CI 稳定运行
