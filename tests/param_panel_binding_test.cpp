@@ -2704,8 +2704,9 @@ void ParamPanelBindingTest::testUnnamedFindChildSitesAreSingleCandidate()
     // → 587（2026-12-16）：WriteFileNode 的 filePath 改为标准表单字段容器（净 +1）
     // → 596（2026-12-27）：OutputImageNode 对齐 VM 4.4：saveEnable/jpegQuality/dateDir/triggerSave/
     //   triggerVar/saveCondition/storageMode/minFreeGB/maxSaveDays（净 +9）
-    QVERIFY2(fieldSlots == 596,
-             qPrintable(QStringLiteral("字段槽位分母从 596 变成 %1 ⇒ 本闸口径已漂移，"
+    // → 598（2026-12-27）：WS-19 后台存图：syncSave/queueWaitMs（净 +2）
+    QVERIFY2(fieldSlots == 598,
+             qPrintable(QStringLiteral("字段槽位分母从 598 变成 %1 ⇒ 本闸口径已漂移，"
                                        "先核对面板改动再把基准一起改").arg(fieldSlots)));
     QVERIFY2(badSlots.isEmpty(),
              qPrintable(QStringLiteral("U5-MULTI: %1 个字段槽位里同类型候选不止一个 ⇒ 站点 1 的无名 "

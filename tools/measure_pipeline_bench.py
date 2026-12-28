@@ -56,40 +56,42 @@ NODE_RE = re.compile(
     r"BENCH-NODE\s+name=(\S+)\s+runs=(\d+)\s+mean_ms=(-?\d+(?:\.\d+)?)\s+max_ms=(-?\d+)\s*$",
     re.MULTILINE)
 
-# Re-frozen 2026-11-27 AG1：同机同口径（640x480 合成图、6 节点链、满速、预热 1s、
-# 窗口 8s），DB 两臂分别取一次实测。重冻必须人工审阅并保持日期/原因注释。
+# Re-frozen 2026-12-27 WS-19：存图与写库移到后台队列后重冻（灰度两臂 + 5MP 三场景两臂，
+# 同机同口径：预热 1s、窗口 8s、无画像，每臂两轮实测均值）。灰度 db0 不受 WS-19 影响，
+# 但本机当天比 2026-11-27 首次冻结时更空闲，一并按当天读数重冻；旧值见
+# docs/performance_baseline.md 第 3 节历史表。重冻必须人工审阅并保持日期/原因注释。
 BASELINE = {
-    "date": "2026-11-27",
-    "reason": "AG1 首次冻结：端到端流水线基准（无相机/含 DB 两臂），只拦相对回归",
+    "date": "2026-12-27",
+    "reason": "WS-19 重冻：存图/记录/报警移到后台队列（save 场景与 db1 臂变快），灰度与 5MP 三场景两轮 8 秒实测均值，只拦相对回归",
     "arms": {
-        "0": {"rounds_per_s": 144.65, "ms_per_round": 6.390,
-              "cpu_ms_per_round": 14.751},
-        "1": {"rounds_per_s": 134.82, "ms_per_round": 6.891,
-              "cpu_ms_per_round": 15.133},
+        "0": {"rounds_per_s": 174.49, "ms_per_round": 5.190,
+              "cpu_ms_per_round": 13.054},
+        "1": {"rounds_per_s": 179.16, "ms_per_round": 5.022,
+              "cpu_ms_per_round": 13.030},
     },
     # WS-25：500 万像素全链路三场景（无存图/存图/多流程），同机同口径冻结。
     # 每场景两臂各取两轮 8 秒实测（无画像）均值；重冻必须人工审阅并保持日期/原因注释。
     "scenarios": {
         "color_5mp": {
             "date": "2026-12-27",
-            "reason": "WS-25 冻结：500 万像素全链路三场景（无存图/存图/多流程），两轮 8 秒实测均值，只拦相对回归",
+            "reason": "WS-19 重冻：500 万像素全链路三场景（无存图/存图/多流程），两轮 8 秒实测均值，只拦相对回归",
             "no_save": {
-                "0": {"rounds_per_s": 7.39, "ms_per_round": 135.167,
-                      "cpu_ms_per_round": 211.777},
-                "1": {"rounds_per_s": 7.87, "ms_per_round": 127.485,
-                      "cpu_ms_per_round": 207.938},
+                "0": {"rounds_per_s": 8.16, "ms_per_round": 121.008,
+                      "cpu_ms_per_round": 214.015},
+                "1": {"rounds_per_s": 8.46, "ms_per_round": 117.688,
+                      "cpu_ms_per_round": 204.211},
             },
             "save": {
-                "0": {"rounds_per_s": 7.00, "ms_per_round": 143.463,
-                      "cpu_ms_per_round": 227.237},
-                "1": {"rounds_per_s": 6.88, "ms_per_round": 145.003,
-                      "cpu_ms_per_round": 228.921},
+                "0": {"rounds_per_s": 8.12, "ms_per_round": 122.442,
+                      "cpu_ms_per_round": 223.007},
+                "1": {"rounds_per_s": 8.35, "ms_per_round": 119.959,
+                      "cpu_ms_per_round": 224.555},
             },
             "multi_flow": {
-                "0": {"rounds_per_s": 14.01, "ms_per_round": 142.695,
-                      "cpu_ms_per_round": 217.850},
-                "1": {"rounds_per_s": 13.84, "ms_per_round": 144.534,
-                      "cpu_ms_per_round": 216.194},
+                "0": {"rounds_per_s": 14.66, "ms_per_round": 135.579,
+                      "cpu_ms_per_round": 209.096},
+                "1": {"rounds_per_s": 14.98, "ms_per_round": 133.068,
+                      "cpu_ms_per_round": 209.172},
             },
         },
     },

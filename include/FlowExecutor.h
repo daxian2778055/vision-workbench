@@ -437,6 +437,13 @@ private:
     void flushPendingResults();
     /// 经 IRoundInspectionSink 交付本轮批次；失败时保留既有 JSONL 兜底与 executionError。
     void deliverPendingResults(const vfp::domain::RoundResult &round);
+    /// WS-19：写库失败/队列满时落 JSONL 兜底并发 executionError（不静默丢）。
+    void reportRoundStorageFailure(const QList<InspectionRecord> &batch, const QString &dbPath,
+                                   const QString &detail);
+    /// WS-19：报警入后台写队列；队列满退回同步写，写失败报错。
+    void enqueueAlarm(const QString &module, const QString &level, const QString &message);
+    /// WS-19：停止/退出时等待后台存图与写库队列写完（有界等待，超时报错）。
+    void drainBackgroundWrites();
     /// 线程安全地追加一条待落库记录（执行线程与局部执行都可能调用）
     void appendPendingResult(const InspectionRecord &record);
     void resetState();

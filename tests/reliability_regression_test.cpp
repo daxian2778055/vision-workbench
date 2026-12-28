@@ -41,6 +41,7 @@
 #include "AppDatabase.h"
 #include "CommunicationManager.h"
 #include "DataObject.h"
+#include "DbWriteQueue.h"
 #include "FlowExecutor.h"
 #include "RoundResult.h"
 #include "ProductionCaptureAdapter.h"
@@ -1513,6 +1514,9 @@ void ReliabilityRegressionTest::sqliteWriteLockExhaustsRetriesSpillsAndReplays()
     // 默认适配器对 SQLITE_BUSY 有 3 次有界重试（每次 busy_timeout=5000ms），等待须覆盖重试窗口。
     QVERIFY2(ex->wait(40000), "写锁冲突下等待轮次结束超时");
     QTRY_COMPARE_WITH_TIMEOUT(rounds.count(), 1, 40000);
+    // WS-19：写库已移到后台队列；三次重试（每次 busy_timeout=5000ms）在后台线程里跑完，
+    // 等队列清空后再核对兜底文件与报错（不静默丢）。
+    QCOMPARE(DbWriteQueue::instance()->flush(40000), 0);
     QCoreApplication::processEvents();
 
     const QString dbError = db->lastDatabaseError();

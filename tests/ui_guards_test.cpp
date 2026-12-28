@@ -2207,10 +2207,12 @@ void UiGuardsTest::f1DataPanelFollowupGuards()
     // ㉝ 流程域 J1：缓存锁纪律、兜底时间戳、空算子文本兼容
     const QString nbSrc = readSrc("src/NodeBase.cpp");
     const int rib = feLocalSrc.indexOf(QStringLiteral("void FlowExecutor::releaseRoundOutputsOverBudget()"));
+    // WS-19：JSONL 兜底抽到 InspectionSpill.cpp，时间戳回退守卫跟着代码走。
+    const QString spillSrc = readSrc("src/InspectionSpill.cpp");
     QVERIFY2(rib >= 0
              && feLocalSrc.mid(rib, 400).contains(QStringLiteral("\n    QMutexLocker cacheLock(&m_graphCacheMutex);"))
-             && feLocalSrc.contains(QStringLiteral("r.timestamp.isValid()"))
-             && feLocalSrc.contains(QStringLiteral("QDateTime::currentDateTimeUtc()")),
+             && spillSrc.contains(QStringLiteral("r.timestamp.isValid()"))
+             && spillSrc.contains(QStringLiteral("QDateTime::currentDateTimeUtc()")),
              "releaseRoundOutputsOverBudget 必须入缓存锁，JSONL 无效时间戳须回退当前 UTC");
     QVERIFY2(nbSrc.contains(QStringLiteral("op.isEmpty() || op == QLatin1String(\"==\") || op == QLatin1String(\"!=\")")),
              "空运算符的文本分支必须与数值分支同口径按 == 处理");

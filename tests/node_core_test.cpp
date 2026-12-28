@@ -39,6 +39,7 @@
 #include "FeatureSearchNode.h"
 #include "DataObject.h"
 #include "OutputImageNode.h"
+#include "ImageSaveQueue.h"
 #include "SavedImageLedger.h"
 #include <QDirIterator>
 #include <QRegularExpression>
@@ -3826,6 +3827,12 @@ void NodeCoreTest::testResultNgRoundStartReset()
 }
 
 namespace {
+/// WS-19：默认异步存图——等待后台队列写完再核对落盘结果。
+bool waitImageSaves(int timeoutMs = 5000)
+{
+    return ImageSaveQueue::instance()->flush(timeoutMs) == 0;
+}
+
 // 自定义 process() 覆写的探针：不经过 HalconNode::process() 的轮首清理。
 // 第 1 轮写 lastError 与两条 *Note 并判失败；第 2 轮判成功，只重写其中一条 Note。
 class RoundReasonProbeNode : public HalconNode
@@ -4581,6 +4588,7 @@ void NodeCoreTest::testOutputImageSavesByRule()
     node.setInputData(0, imgObj);
     QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
     QVERIFY(node.getParam(QStringLiteral("moduleStatus")).toBool());
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     const QString first = node.getParam(QStringLiteral("lastSavedPath")).toString();
     QVERIFY2(QFileInfo::exists(first), qPrintable(first));
     QVERIFY2(first.endsWith(QStringLiteral("snap_001.png")), qPrintable(first));
@@ -4591,6 +4599,7 @@ void NodeCoreTest::testOutputImageSavesByRule()
 
     // 第二次运行同名不覆盖：自动加序号
     node.execute();
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     const QString second = node.getParam(QStringLiteral("lastSavedPath")).toString();
     QVERIFY2(second.endsWith(QStringLiteral("snap_002.png")), qPrintable(second));
     QVERIFY(first != second);
@@ -4598,9 +4607,11 @@ void NodeCoreTest::testOutputImageSavesByRule()
     // 覆盖模式：固定在基准名 snap.png 上反复写（不带自动序号）
     node.setParam(QStringLiteral("overwrite"), true);
     node.execute();
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     const QString overwritePath = node.getParam(QStringLiteral("lastSavedPath")).toString();
     QVERIFY2(overwritePath.endsWith(QStringLiteral("snap.png")), qPrintable(overwritePath));
     node.execute();
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     QCOMPARE(node.getParam(QStringLiteral("lastSavedPath")).toString(), overwritePath);
 
     // 无输入图必须判红，不能留下旧的成功状态
@@ -4631,6 +4642,7 @@ void NodeCoreTest::testImageFilesSupportChinesePath()
     for (int i = 1; i <= 2; ++i) {
         node.setInputData(0, imgObj);
         QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
         const QString expected = QDir(dir).filePath(QStringLiteral("划痕_%1.png").arg(i, 3, 10, QLatin1Char('0')));
         QVERIFY2(QFileInfo::exists(expected), qPrintable(expected));
         QCOMPARE(QFileInfo(node.getParam(QStringLiteral("lastSavedPath")).toString()).fileName(),
@@ -4731,6 +4743,7 @@ void NodeCoreTest::testOutputImageSaveConditions()
         const QString what = QStringLiteral("条件=%1 触发=%2").arg(c.condition)
                                  .arg(QString::fromLatin1(c.trigger));
         QVERIFY2(node.execute(), qPrintable(what + node.getParam(QStringLiteral("lastError")).toString()));
+        QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
         QVERIFY2(node.getOutputImage().IsInitialized(), "不存图时图像也必须照常传给下游");
         const QString verdict = QString::fromLatin1(c.savedAs);
         if (verdict.isEmpty()) {
@@ -4784,6 +4797,7 @@ void NodeCoreTest::testOutputImageSaveConditions()
         node.setParam(QStringLiteral("jpegQuality"), qualities[i]);
         node.setInputData(0, noisy);
         QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+        QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
         const QString saved = node.getParam(QStringLiteral("lastSavedPath")).toString();
         QVERIFY2(QRegularExpression(QStringLiteral("/\\d{6}/\\d{8}/snap_00\\d\\.jpg$")).match(saved).hasMatch(),
                  qPrintable(saved));
@@ -4828,15 +4842,18 @@ void NodeCoreTest::testOutputImageSequenceContinues()
         node.setInputData(0, smallImageObject());
         QVERIFY(node.execute());
     }
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     QVERIFY(QFile::remove(tmp.filePath(QStringLiteral("snap_001.png"))));
     node.setInputData(0, smallImageObject());
     QVERIFY(node.execute());
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     QVERIFY(QFileInfo::exists(tmp.filePath(QStringLiteral("snap_004.png"))));
 
     // 别的程序占了下一个序号：跳过，不覆盖
     writeSmallFile(tmp.filePath(QStringLiteral("snap_005.png")), QByteArrayLiteral("other"));
     node.setInputData(0, smallImageObject());
     QVERIFY(node.execute());
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     QVERIFY(QFileInfo::exists(tmp.filePath(QStringLiteral("snap_006.png"))));
     QCOMPARE(QFileInfo(tmp.filePath(QStringLiteral("snap_005.png"))).size(), qint64(5));
 
@@ -4844,6 +4861,7 @@ void NodeCoreTest::testOutputImageSequenceContinues()
     node.setParam(QStringLiteral("namePattern"), QStringLiteral("other"));
     node.setInputData(0, smallImageObject());
     QVERIFY(node.execute());
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     QVERIFY(QFileInfo::exists(tmp.filePath(QStringLiteral("other_001.png"))));
 }
 
@@ -4867,6 +4885,7 @@ void NodeCoreTest::testOutputImageDiskPolicy()
         node.setInputData(0, smallImageObject());
         QVERIFY(node.execute());
     }
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     const QString foreign = tmp.filePath(QStringLiteral("客户自己的图.png"));
     writeSmallFile(foreign);
 
@@ -5000,6 +5019,7 @@ void NodeCoreTest::testOutputImagePercentNExpands()
     imgObj->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, imgObj);
     QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     const QString first = node.getParam(QStringLiteral("lastSavedPath")).toString();
     QVERIFY2(!first.contains(QLatin1Char('%')), qPrintable(first));
     QVERIFY2(first.contains(QStringLiteral("_001.png")) || first.contains(QStringLiteral("_002.png")),
@@ -5010,6 +5030,7 @@ void NodeCoreTest::testOutputImagePercentNExpands()
     imgObj2->setImage(OpencvUtil::matToImage(img));
     node.setInputData(0, imgObj2);
     QVERIFY2(node.execute(), qPrintable(node.getParam(QStringLiteral("lastError")).toString()));
+    QVERIFY2(waitImageSaves(), "存图队列未在 5 秒内写完");
     const QString second = node.getParam(QStringLiteral("lastSavedPath")).toString();
     QVERIFY2(second != first && !second.contains(QLatin1Char('%')), qPrintable(second));
     QVERIFY2(QFileInfo::exists(first) && QFileInfo::exists(second), "两次都应留下独立文件");

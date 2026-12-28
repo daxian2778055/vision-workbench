@@ -64,6 +64,8 @@ public:
 
     // ---- \u62A5\u8B66\u8BB0\u5F55 ----
     int addAlarm(const QString &module, const QString &level, const QString &message);
+    /// WS-19：批量写报警（整批同一事务）；后台写队列合并多轮报警后调用。
+    bool addAlarms(const QList<AlarmRecord> &alarms);
     QList<AlarmRecord> queryAlarms(const QDateTime &from, const QDateTime &to,
                                    int limit = 500) const;
     /// 清空全部报警记录（P8：报警历史"清空"必须真删库，否则重开又全部回来）

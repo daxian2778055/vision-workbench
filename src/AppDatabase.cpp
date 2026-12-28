@@ -624,6 +624,58 @@ int AppDatabase::addAlarm(const QString &module, const QString &level, const QSt
     return q.lastInsertId().toInt();
 }
 
+bool AppDatabase::addAlarms(const QList<AlarmRecord> &alarms)
+{
+    if (alarms.isEmpty())
+        return true;
+    WriteLock locker(&s_writeMutex);
+    if (!m_initialized.load(std::memory_order_acquire)) {
+        noteFailure(QStringLiteral("addAlarms"), QSqlDatabase(),
+                    QStringLiteral("数据库初始化失败，拒绝落库"), QStringLiteral("not initialized"));
+        return false;
+    }
+    QSqlDatabase db = threadDatabase();
+    if (!db.isOpen()) {
+        QSqlQuery probe(db);
+        prepareWrite(probe, db, QStringLiteral("SELECT 1"), QStringLiteral("addAlarms"));
+        return false;
+    }
+    if (!db.transaction()) {
+        noteFailure(QStringLiteral("addAlarms"), db, db.lastError().text(),
+                    QStringLiteral("transaction"));
+        return false;
+    }
+    QSqlQuery q(db);
+    if (!prepareWrite(q, db,
+                      QStringLiteral("INSERT INTO alarms (module, level, message) VALUES (?, ?, ?)"),
+                      QStringLiteral("addAlarms"))) {
+        if (!db.rollback())
+            VFP_DEBUG << "Rollback after prepare failure failed:" << db.lastError().text();
+        return false;
+    }
+    for (int i = 0; i < alarms.size(); ++i) {
+        const AlarmRecord &a = alarms.at(i);
+        q.addBindValue(a.module);
+        q.addBindValue(a.level);
+        q.addBindValue(a.message);
+        if (!q.exec()) {
+            noteFailure(QStringLiteral("addAlarms"), db, q.lastError().text(),
+                        QStringLiteral("exec alarm %1/%2 module=%3")
+                            .arg(i + 1).arg(alarms.size()).arg(a.module));
+            if (!db.rollback())
+                VFP_DEBUG << "Rollback after batch failure failed:" << db.lastError().text();
+            return false;
+        }
+    }
+    if (!db.commit()) {
+        noteFailure(QStringLiteral("addAlarms"), db, db.lastError().text(), QStringLiteral("commit"));
+        if (!db.rollback())
+            VFP_DEBUG << "Rollback after commit failure failed:" << db.lastError().text();
+        return false;
+    }
+    return true;
+}
+
 QList<AlarmRecord> AppDatabase::queryAlarms(const QDateTime &from, const QDateTime &to, int limit) const
 {
     QList<AlarmRecord> records;

@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 #include "ComputeBackend.h"
 #include "AppDatabase.h"
+#include "ImageSaveQueue.h"
+#include "DbWriteQueue.h"
 #include "DataObject.h"
 #include "AppLog.h"
 #include "NodeSelfTest.h"
@@ -575,6 +577,17 @@ int main(int argc, char *argv[])
             purgeTimer->stop();
             if (purgeFuture->isRunning())
                 purgeFuture->waitForFinished();
+            // WS-19：退出前先写完后台存图与写库队列；超时剩余落 JSONL 兜底并记录。
+            QStringList remainingPaths;
+            const int pendingImages = ImageSaveQueue::instance()->drainForExit(5000, &remainingPaths);
+            if (pendingImages > 0)
+                qWarning() << "ImageSaveQueue flush timeout on quit:" << pendingImages << remainingPaths;
+            const int pendingDb = DbWriteQueue::instance()->flush(5000);
+            if (pendingDb > 0)
+                qWarning() << "DbWriteQueue flush timeout on quit:" << pendingDb;
+            const int spillFailed = DbWriteQueue::instance()->spillRemaining();
+            if (spillFailed > 0)
+                qWarning() << "DbWriteQueue spillRemaining failed:" << spillFailed;
         });
         QTimer::singleShot(kDatabasePurgeFirstDelayMs, &a, [purgeTimer, runPurge]() {
             runPurge();

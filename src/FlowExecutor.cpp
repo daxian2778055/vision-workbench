@@ -30,6 +30,9 @@
 #include <limits>
 #include <functional>
 #include "AppDatabase.h"
+#include "DbWriteQueue.h"
+#include "ImageSaveQueue.h"
+#include "InspectionSpill.h"
 #include "GlobalVariableManager.h"
 #include "GlobalTriggerManager.h"
 #include "CommunicationManager.h"
@@ -73,6 +76,14 @@ FlowExecutor::FlowExecutor()
     // AH2m：triggerFired 只是"已受理"的通知，不再在这里二次启动。
     // 字符串/事件两条触发路径都已通过 requestExternalRound() 完成"启动或排队"的原子决策；
     // 若这里在 Idle 再 startExecution，一次触发会在补跑队列之外多跑一轮（双跑）。
+
+    // WS-19：后台写库/兜底失败必须让操作员看见（队列连接回主线程再发 executionError）。
+    // 会话传 0：晚到的写库失败不属于某一轮控制会话，不能被会话过滤吞掉。
+    connect(DbWriteQueue::instance(), &DbWriteQueue::writeFailed, this,
+            [this](const QString &message) {
+                UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
+                emit executionError(message, 0);
+            });
 }
 
 /// 析构内两段有界等待（毫秒），常量本体在 FlowExecutor.h（腿座钉值可达）。
@@ -1187,8 +1198,10 @@ void FlowExecutor::run()
         CommunicationNodeBase::resetRoundSendWriteFailures(m_runContext.get());
         // 同一身份发布进运行上下文块：发送路径只持块，即可把失败归属到本轮（OP-042）。
         m_runContext->setRoundIdentity(roundRunId, roundSequence);
+        m_runContext->setFlowName(roundFlowName);
         const auto clearCurrentRoundIdentity = qScopeGuard([this] {
             m_runContext->setRoundIdentity(QString(), 0);
+            m_runContext->setFlowName(QString());
             QMutexLocker identityLock(&m_currentRoundIdentityMutex);
             m_currentRoundRunId.clear();
             m_currentRoundId = 0;
@@ -1673,6 +1686,7 @@ void FlowExecutor::run()
     if (m_abandoned.load(std::memory_order_acquire)) {
         // 不可恢复终局：worker 退出也不能把 Error 回落成 Idle/Stopped。
         locker.unlock();
+        drainBackgroundWrites();
         emit executionSessionEnded(workerSession);
         t_workerControlSession = 0;
         return;
@@ -1686,6 +1700,7 @@ void FlowExecutor::run()
     }
     setRunState(ExecutionState::Idle);
     locker.unlock();
+    drainBackgroundWrites();
     emit executionSessionEnded(workerSession);
     t_workerControlSession = 0;
     return;
@@ -2706,7 +2721,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                         appendPendingResult(record);
                     m_nodeRecordWritten = true;   // 已接管到 pending；异常出口不得再补通用 NG 行
                     if (!success) {
-                        AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
+                        enqueueAlarm(node->fullName(), QStringLiteral("Error"),
                             QStringLiteral("\u68C0\u6D4B\u8BB0\u5F55\u5199\u5165\u5931\u8D25: %1")
                                 .arg(node->name()));
                     }
@@ -2717,7 +2732,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                         QUuid::createUuid().toString(QUuid::WithoutBraces)});
                     m_nodeRecordWritten = true;
                     if (!success) {
-                        AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
+                        enqueueAlarm(node->fullName(), QStringLiteral("Error"),
                             vfp::domain::composeNodeFailureAlarm(node->name(), lastError, false));
                     }
                 }
@@ -2727,7 +2742,7 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
                                                       QUuid::createUuid().toString(QUuid::WithoutBraces) });
                 m_nodeRecordWritten = true;   // 已落库：异常出口据此不重复落库（P3-2）
                 if (!success) {
-                    AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
+                    enqueueAlarm(node->fullName(), QStringLiteral("Error"),
                         vfp::domain::composeNodeFailureAlarm(node->name(), lastError, false));
                 }
             }
@@ -2836,85 +2851,13 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
 
 QString FlowExecutor::spillFilePath(const QString &dbPath)
 {
-    return QFileInfo(dbPath).absolutePath() + QStringLiteral("/inspection-spill.jsonl");
+    return InspectionSpill::filePath(dbPath);
 }
 
 bool FlowExecutor::spillBatchToDisk(const QString &dbPath, const QList<InspectionRecord> &batch,
                                     QString *writtenPath, QString *error)
 {
-    if (error) error->clear();
-    if (batch.isEmpty())
-        return true;
-    auto fail = [error](const QString &reason) {
-        if (error) *error = reason;
-        return false;
-    };
-    const QString path = spillFilePath(dbPath);
-    // 兜底目录也要能建（库目录可能不存在——"库没建成"本身就是写库失败的一种）
-    QDir().mkpath(QFileInfo(path).absolutePath());
-
-    // 互斥 + 上限（r19 P2 复核）：多流程同时写库失败会交叉写同一个 JSONL；
-    // 兜底文件本身是恢复数据，不能让它先坏。超上限就轮转成 .1（只留一份旧的）。
-    // OP-072：旧备份被占用/无权限导致轮转失败时拒绝继续追加，否则上限形同虚设；
-    // 明确报出轮转失败原因，由调用方在 executionError 中展示，不静默丢批次。
-    static QMutex s_spillMutex;
-    QMutexLocker<QMutex> spillLock(&s_spillMutex);
-    constexpr qint64 kMaxSpillBytes = 64LL * 1024 * 1024;
-    {
-        const QFileInfo sfi(path);
-        if (sfi.exists() && sfi.size() > kMaxSpillBytes) {
-            const QString backup = path + QStringLiteral(".1");
-            if (QFileInfo::exists(backup) && !QFile::remove(backup)) {
-                return fail(QStringLiteral("兜底文件轮转失败：旧备份 %1 无法删除（文件被占用或权限不足）")
-                                .arg(backup));
-            }
-            if (!QFile::rename(path, backup)) {
-                return fail(QStringLiteral("兜底文件轮转失败：%1 无法改名为 %2（文件被占用或权限不足）")
-                                .arg(path, backup));
-            }
-        }
-    }
-    QFile f(path);
-    if (!f.open(QIODevice::Append | QIODevice::Text)) {
-        return fail(QStringLiteral("兜底文件无法打开追加：%1（%2）").arg(path, f.errorString()));
-    }
-    QTextStream ts(&f);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    ts.setEncoding(QStringConverter::Utf8);
-#else
-    ts.setCodec("UTF-8");
-#endif
-    for (const InspectionRecord &r : batch) {
-        // 走 QJsonDocument 做转义（换行/引号/反斜杠都交它，自己拼容易漏）
-        QJsonObject obj;
-        // J 复核：m_pendingResults 里的记录多为无效 QDateTime（正常写库由 DB 默认时间填），
-        // 直接 toString 会得到空串——兜底文件号称可重放，却丢了每条的原时刻顺序。
-        // 无效时退回当前 UTC，至少让 ts 非空、可按时间重放。
-        const QDateTime stamp = r.timestamp.isValid()
-            ? r.timestamp : QDateTime::currentDateTimeUtc();
-        obj.insert(QStringLiteral("ts"), stamp.toString(Qt::ISODateWithMs));
-        obj.insert(QStringLiteral("flow"), r.flowName);
-        obj.insert(QStringLiteral("node"), r.nodeName);
-        obj.insert(QStringLiteral("passed"), r.passed);
-        obj.insert(QStringLiteral("value"), r.value);
-        // 轮次身份只在真实轮次记录中出现；手工/局部记录缺省不写，重放时保持 NULL，
-        // 不能因为 JSON 缺字段而被误补成某个通用 runId 或第 0 轮。
-        if (!r.runId.isEmpty())
-            obj.insert(QStringLiteral("runId"), r.runId);
-        if (r.roundId > 0)
-            obj.insert(QStringLiteral("roundId"), static_cast<qint64>(r.roundId));
-        if (!r.recordId.isEmpty())
-            obj.insert(QStringLiteral("recordId"), r.recordId);
-        ts << QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)) << "\n";
-    }
-    ts.flush();
-    const bool ok = (f.flush() && f.error() == QFileDevice::NoError);
-    f.close();
-    if (!ok)
-        return fail(QStringLiteral("兜底文件写入/刷盘失败：%1（%2）").arg(path, f.errorString()));
-    if (writtenPath)
-        *writtenPath = path;
-    return true;
+    return InspectionSpill::writeBatch(dbPath, batch, writtenPath, error);
 }
 
 void FlowExecutor::releaseRoundOutputsOverBudget()
@@ -3049,29 +2992,43 @@ void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
     }
 
     const QString dbPath = AppDatabase::instance()->databasePath();
-    AppDatabaseInspectionSink defaultSink;
-    vfp::ports::IRoundInspectionSink *sink = m_inspectionSink ? m_inspectionSink : &defaultSink;
-    QString detail;
-    bool saved = false;
-    // 端口实现由应用层注入：异常绝不能越过 worker 轮末边界、更不能跳过 JSONL 兜底。
-    // 与 RoundResult::dispatchRound 同一口径（那里保护多端口，这里保护唯一生产交付点）。
-    try {
-        saved = sink->flushRoundRecords(round, dbPath, batch, &detail);
-    } catch (const std::exception &error) {
-        detail = QStringLiteral("轮末存储端口异常：%1").arg(QString::fromLocal8Bit(error.what()));
-    } catch (...) {
-        detail = QStringLiteral("轮末存储端口抛出未知异常");
-    }
-    if (saved)
+    if (m_inspectionSink) {
+        // 注入端口（测试/应用层替换）：保持同步调用与既有端口契约。
+        QString detail;
+        bool saved = false;
+        // 端口实现由应用层注入：异常绝不能越过 worker 轮末边界、更不能跳过 JSONL 兜底。
+        // 与 RoundResult::dispatchRound 同一口径（那里保护多端口，这里保护唯一生产交付点）。
+        try {
+            saved = m_inspectionSink->flushRoundRecords(round, dbPath, batch, &detail);
+        } catch (const std::exception &error) {
+            detail = QStringLiteral("轮末存储端口异常：%1").arg(QString::fromLocal8Bit(error.what()));
+        } catch (...) {
+            detail = QStringLiteral("轮末存储端口抛出未知异常");
+        }
+        if (saved)
+            return;
+        reportRoundStorageFailure(batch, dbPath, detail);
         return;
+    }
+    if (dbPath.isEmpty())
+        return;   // 未启用数据库：与既有口径一致，不做任何 IO
+    // WS-19：生产路径入队后台写库（空闲时合并多轮批次），检测线程不等待 SQLite。
+    if (DbWriteQueue::instance()->enqueueRecords(batch))
+        return;
+    // 队列满：立即落 JSONL 兜底并报错（不静默丢）。
+    reportRoundStorageFailure(batch, dbPath, QStringLiteral("后台写库队列已满"));
+}
 
-    // 三次仍失败：落 JSONL 兜底，**不静默丢**（r19 P1-1）。
+void FlowExecutor::reportRoundStorageFailure(const QList<InspectionRecord> &batch,
+                                             const QString &dbPath, const QString &detail)
+{
+    // 写库失败/队列满：落 JSONL 兜底，**不静默丢**（r19 P1-1）。
     // 自定义端口同样保留这一最后防线；dbPath 为空时没有同目录可落，明确报错。
     QString spilled;
     QString spillError;
     bool spilledOk = false;
     if (dbPath.isEmpty()) {
-        spillError = QStringLiteral("数据库路径为空，无法定位兜底目录");
+        spillError = InspectionSpill::missingDbPathReason();
     } else {
         spilledOk = spillBatchToDisk(dbPath, batch, &spilled, &spillError);
     }
@@ -3080,15 +3037,9 @@ void FlowExecutor::deliverPendingResults(const vfp::domain::RoundResult &round)
     UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
     emit executionError(
         spilledOk
-            ? QStringLiteral("本轮 %1 条检测结果未能写入数据库（报表/追溯会缺这一段）：%2。"
-                             "已落到 %3（JSONL，可重放入库；现场把该文件发回开发即可）")
-                  .arg(batch.size())
-                  .arg(detail)
-                  .arg(spilled)
-            : QStringLiteral("本轮 %1 条检测结果未能写入数据库，且落盘兜底也失败：%2。兜底原因：%3")
-                  .arg(batch.size())
-                  .arg(detail)
-                  .arg(spillError),
+            ? InspectionSpill::recordFailureMessage(static_cast<int>(batch.size()), detail, spilled)
+            : InspectionSpill::recordFailureSpillFailedMessage(static_cast<int>(batch.size()),
+                                                               detail, spillError),
         controlSignalSession());
 }
 
@@ -3096,7 +3047,46 @@ void FlowExecutor::flushPendingResults()
 {
     // 同步局部执行（executeUpTo/executeFrom）没有 RoundResult：仍走同一端口与重试/兜底，
     // 但不伪造轮次 ID 或整轮汇总。未启用数据库时只清缓冲，不做任何 IO。
+    // WS-19：生产路径入队后台后立即等待写完，保证局部执行返回时结果已落库/兜底。
     deliverPendingResults(vfp::domain::RoundResult{});
+    if (!m_inspectionSink)
+        DbWriteQueue::instance()->flush(5000);
+}
+
+void FlowExecutor::enqueueAlarm(const QString &module, const QString &level, const QString &message)
+{
+    // WS-19：报警不再在检测线程里同步写库；队列满时退回同步写（不静默丢），
+    // 同步写也失败则报错。
+    if (AppDatabase::instance()->databasePath().isEmpty())
+        return;
+    if (DbWriteQueue::instance()->enqueueAlarm(module, level, message))
+        return;
+    if (AppDatabase::instance()->addAlarm(module, level, message) < 0) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
+        emit executionError(QStringLiteral("报警写入数据库失败：%1").arg(message), 0);
+    }
+}
+
+void FlowExecutor::drainBackgroundWrites()
+{
+    // WS-19：停止/退出时先写完后台队列（有界等待）；超时由调用方报错，不静默丢。
+    constexpr int kExitFlushMs = 5000;
+    const int pendingDb = DbWriteQueue::instance()->flush(kExitFlushMs);
+    if (pendingDb > 0) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
+        emit executionError(QStringLiteral("停止/退出时仍有 %1 条检测记录或报警未在 5 秒内写入数据库（后台线程会继续尝试）")
+                                .arg(pendingDb),
+                            0);
+    }
+    QStringList remainingPaths;
+    const int pendingImages = ImageSaveQueue::instance()->flush(kExitFlushMs, &remainingPaths);
+    if (pendingImages > 0) {
+        UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
+        emit executionError(QStringLiteral("停止/退出时仍有 %1 张图片未在 5 秒内写完（后台线程会继续写完）：%2")
+                                .arg(pendingImages)
+                                .arg(remainingPaths.join(QStringLiteral("；"))),
+                            0);
+    }
 }
 
 // P2-5（2026-10-25 复核）：executeNode 的异常出口必须与"正常失败路径"同一套收口。
@@ -3139,7 +3129,7 @@ void FlowExecutor::clearNodeCachesOnException(NodeBase *node)
                                               vfp::domain::composeNodeInspectionValue(false, false, lastError),
                                               QDateTime(),
                                               QUuid::createUuid().toString(QUuid::WithoutBraces) });
-        AppDatabase::instance()->addAlarm(node->fullName(), QStringLiteral("Error"),
+        enqueueAlarm(node->fullName(), QStringLiteral("Error"),
                                           vfp::domain::composeNodeFailureAlarm(node->name(), lastError, true));
     }
 }

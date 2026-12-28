@@ -75,6 +75,8 @@
 #include "InspectionResultDialog.h"
 #include "LargeFileStoreDialog.h"
 #include "LargeFileImageStore.h"
+#include "ImageSaveQueue.h"
+#include "DbWriteQueue.h"
 #include "CommunicationManager.h"
 #include "CommunicationManagerDialog.h"
 #include "CommMonitorDialog.h"
@@ -2793,6 +2795,26 @@ void MainWindow::closeEvent(QCloseEvent *event)
                 == LargeFileImageStore::FlushResult::Failed) {
             logMessage(tr("大文件存图落盘失败：%1").arg(flushErr));
             qWarning() << "LargeFileImageStore flush failed on close:" << flushErr;
+        }
+    }
+    // WS-19：退出前先写完后台存图与写库队列；超时剩余落 JSONL 兜底并记录，不静默丢。
+    {
+        QStringList remainingPaths;
+        const int pendingImages = ImageSaveQueue::instance()->drainForExit(5000, &remainingPaths);
+        if (pendingImages > 0) {
+            logMessage(tr("退出时仍有 %1 张图片未写完：%2")
+                           .arg(pendingImages).arg(remainingPaths.join(QStringLiteral("；"))));
+            qWarning() << "ImageSaveQueue flush timeout on close:" << pendingImages << remainingPaths;
+        }
+        const int pendingDb = DbWriteQueue::instance()->flush(5000);
+        if (pendingDb > 0) {
+            logMessage(tr("退出时仍有 %1 条检测记录或报警未写入数据库").arg(pendingDb));
+            qWarning() << "DbWriteQueue flush timeout on close:" << pendingDb;
+        }
+        const int spillFailed = DbWriteQueue::instance()->spillRemaining();
+        if (spillFailed > 0) {
+            logMessage(tr("退出时兜底写盘失败 %1 项，详见日志").arg(spillFailed));
+            qWarning() << "DbWriteQueue spillRemaining failed:" << spillFailed;
         }
     }
     if (m_trayIcon)

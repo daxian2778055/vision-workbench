@@ -51,6 +51,11 @@ public:
     void setRoundIdentity(const QString &runId, quint64 roundId);
     RoundIdentity roundIdentity() const;
 
+    /// 当前流程名（执行器侧轮首发布、轮末清除）：后台存图失败记录用，
+    /// 避免节点在执行线程里跨线程读场景对象。
+    void setFlowName(const QString &flowName);
+    QString flowName() const;
+
     /// 请求取消（**算子侧唯一可写的动作**）：置停止并唤醒等待者。
     void requestStop();
 
@@ -66,4 +71,5 @@ private:
     QWaitCondition m_waitCondition;
     QString m_roundRunId;        // 受 m_mutex 保护（轮次身份）
     quint64 m_roundId = 0;
+    QString m_flowName;          // 受 m_mutex 保护（当前流程名）
 };

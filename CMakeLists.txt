@@ -148,6 +148,9 @@ set(SOURCES
     src/OpencvUtil.cpp
     src/ImageFileIO.cpp
     src/SavedImageLedger.cpp
+    src/InspectionSpill.cpp
+    src/DbWriteQueue.cpp
+    src/ImageSaveQueue.cpp
     src/PathSafety.cpp
     src/ComputeBackend.cpp
     src/FeatureSearchNode.cpp
@@ -391,6 +394,9 @@ set(HEADERS
     include/OpencvUtil.h
     include/ImageFileIO.h
     include/SavedImageLedger.h
+    include/InspectionSpill.h
+    include/DbWriteQueue.h
+    include/ImageSaveQueue.h
     include/OpencvThresholdNode.h
     include/OpencvAdaptiveThresholdNode.h
     include/OpencvAngleNode.h
@@ -972,6 +978,18 @@ if(MSVC)
     target_link_libraries(soak_test PRIVATE vfp_core Qt6::Test)
     vfp_add_qtest(NAME SoakTest TARGET soak_test)
     set_tests_properties(SoakTest PROPERTIES ENVIRONMENT "VFP_SOAK_SECONDS=20")
+endif()
+
+# WS-19：后台存图队列与后台写库队列（有界/队列满/写失败兜底/退出排空/空闲合并）
+if(MSVC)
+    add_executable(async_write_queue_test tests/async_write_queue_test.cpp)
+    target_link_libraries(async_write_queue_test PRIVATE vfp_core Qt6::Test)
+    vfp_add_qtest(NAME AsyncWriteQueueTest TARGET async_write_queue_test)
+    # 用例经 FlowExecutor/FlowScene 拉进 MVS 相机源节点，启动就需要 MvCameraControl.dll，
+    # 还要 Qt 的 QSQLITE 驱动（sqldrivers 在 dist/VisionFlowPlatform）；与 GUI 用例同一套注入，
+    # 否则干净环境直接 0xc0000135 或 Driver not loaded。
+    set_tests_properties(AsyncWriteQueueTest PROPERTIES ENVIRONMENT_MODIFICATION
+        "QT_PLUGIN_PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/dist/VisionFlowPlatform;PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/dist/VisionFlowPlatform")
 endif()
 
 # 最新帧队列纯数据契约（AG4a）：无需真机即可钉住有界/最新帧覆盖/帧号与丢帧计数

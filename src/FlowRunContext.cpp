@@ -56,6 +56,18 @@ FlowRunContext::RoundIdentity FlowRunContext::roundIdentity() const
     return RoundIdentity{m_roundRunId, m_roundId};
 }
 
+void FlowRunContext::setFlowName(const QString &flowName)
+{
+    QMutexLocker locker(&m_mutex);
+    m_flowName = flowName;
+}
+
+QString FlowRunContext::flowName() const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_flowName;
+}
+
 void FlowRunContext::requestStop()
 {
     setState(ExecutionState::Stopped);

@@ -14,6 +14,7 @@
 #include <QSignalBlocker>
 
 #include "ImageFileIO.h"
+#include "ImageSaveQueue.h"
 #include "SavedImageLedger.h"
 
 #include <QStorageInfo>
@@ -90,6 +91,10 @@ void OutputImageNode::init()
                 storageGroup),
         grouped(makeIntParam(QStringLiteral("maxSaveDays"), 0, 0, 500,
                              QStringLiteral("最大保存天数"), QStringLiteral("天")), storageGroup),
+        grouped(makeBoolParam(QStringLiteral("syncSave"), false,
+                              QStringLiteral("同步保存（本轮确认写完）")), storageGroup),
+        grouped(makeIntParam(QStringLiteral("queueWaitMs"), 500, 0, 60000,
+                             QStringLiteral("队列满等待"), QStringLiteral("ms")), storageGroup),
     });
     setParamTooltip(QStringLiteral("saveEnable"),
                     QStringLiteral("关闭后只把图像传给下游，不写盘"));
@@ -111,6 +116,11 @@ void OutputImageNode::init()
                     QStringLiteral("超过天数的存图自动删除，0 表示不按天数删除"));
     setParamTooltip(QStringLiteral("namePattern"),
                     QStringLiteral("可用占位：%yyyyMMdd%、%HHmmss%、%n"));
+    setParamTooltip(QStringLiteral("syncSave"),
+                    QStringLiteral("默认关闭：图像进入后台存图队列即算成功，编码与写盘在后台完成；"
+                                   "写盘失败会报警并记到对应轮次。开启后在本轮内写完，写失败本轮判红"));
+    setParamTooltip(QStringLiteral("queueWaitMs"),
+                    QStringLiteral("后台存图队列满时最多等待多久；仍满则本轮存图判红并写原因"));
 }
 
 bool OutputImageNode::evaluateSaveTrigger(bool *shouldSave, QString *verdict, QString *error) const
@@ -191,7 +201,8 @@ QString OutputImageNode::nextFreePath(const QString &key,
     for (int step = 0; step < kMaxSeq; ++step) {
         const int seq = (start - 1 + step) % kMaxSeq + 1;
         const QString candidate = nameForSeq(seq);
-        if (!QFileInfo::exists(candidate)) {
+        // WS-19：异步存图时文件尚未落盘，排队中的路径同样算已占用，避免两轮选到同名。
+        if (!QFileInfo::exists(candidate) && !ImageSaveQueue::instance()->isPending(candidate)) {
             m_seqHint = seq;
             return candidate;
         }
@@ -268,8 +279,9 @@ void OutputImageNode::run(bool /*autoSwitch*/)
             m_outputImage.Clear();
             return;
         }
-        cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
-        if (src.empty()) {
+        // 与 OpencvUtil::imageToMat 同口径的通道检查（不复制像素）：2 通道/4 通道以上判红。
+        const cv::Mat &inputMat = m_inputImage.mat();
+        if (inputMat.empty() || (inputMat.channels() != 1 && inputMat.channels() != 3)) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
             m_outputImage.Clear();
             return;
@@ -304,6 +316,12 @@ void OutputImageNode::run(bool /*autoSwitch*/)
 
         // 大文件存图策略：开启后忽略本节点路径，攒批写 .dat（与 WriteFileNode 同口径）
         if (LargeFileImageStore *store = LargeFileImageStore::instance(); store->enabled()) {
+            cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
+            if (src.empty()) {
+                m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
+                m_outputImage.Clear();
+                return;
+            }
             QString batch;
             const QString entryName = verdict.isEmpty()
                 ? fullName() : fullName() + QLatin1Char('_') + verdict;
@@ -347,6 +365,44 @@ void OutputImageNode::run(bool /*autoSwitch*/)
         if (path.endsWith(QStringLiteral(".jpg"), Qt::CaseInsensitive))
             encodeParams = { cv::IMWRITE_JPEG_QUALITY,
                              m_params.value(QStringLiteral("jpegQuality"), 95).toInt() };
+
+        // WS-19：默认异步存图——编码与写盘交给后台队列，检测线程只入队；
+        // 勾选「同步保存」时保持旧行为（本轮确认写完，写失败本轮判红）。
+        const bool syncSave = m_params.value(QStringLiteral("syncSave"), false).toBool();
+        if (!syncSave) {
+            ImageSaveQueue::Job job;
+            job.path = path;
+            job.root = root;
+            job.nodeName = fullName();
+            job.maxSaveDays = maxSaveDays;
+            job.encodeParams = encodeParams;
+            job.image = m_inputImage;
+            if (auto ctx = ownerContext()) {
+                const FlowRunContext::RoundIdentity identity = ctx->roundIdentity();
+                job.runId = identity.runId;
+                job.roundId = identity.roundId;
+                job.flowName = ctx->flowName();
+            }
+            const int waitMs = qBound(0, m_params.value(QStringLiteral("queueWaitMs"), 500).toInt(), 60000);
+            QString enqueueError;
+            if (!ImageSaveQueue::instance()->enqueue(std::move(job), waitMs, &enqueueError)) {
+                m_params[QStringLiteral("lastError")] = enqueueError;
+                m_outputImage.Clear();
+                return;
+            }
+            m_params[QStringLiteral("saveNote")] = QStringLiteral("已进入存图队列");
+            m_params[QStringLiteral("lastSavedPath")] = path;
+            m_params[QStringLiteral("moduleStatus")] = true;
+            m_outputImage = m_inputImage;
+            return;
+        }
+
+        cv::Mat src = OpencvUtil::imageToMat(m_inputImage);
+        if (src.empty()) {
+            m_params[QStringLiteral("lastError")] = QStringLiteral("输入图像为空");
+            m_outputImage.Clear();
+            return;
+        }
         if (!ImageFileIO::write(path, src, &why, encodeParams)) {
             m_params[QStringLiteral("lastError")] = QStringLiteral("图像写入失败：%1（%2）").arg(path, why);
             m_outputImage.Clear();
