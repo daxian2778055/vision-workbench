@@ -158,30 +158,15 @@ public:
         m_lines[index]->replace(pts);
 
         const ChartSeries &series = m_ctrl.chartSeries.at(index);
-        double lo = pts.first().y();
-        double hi = pts.first().y();
-        for (const QPointF &p : pts) {
-            lo = qMin(lo, p.y());
-            hi = qMax(hi, p.y());
-        }
-        if (series.showLimits) {
-            lo = qMin(lo, series.lower);
-            hi = qMax(hi, series.upper);
-        }
-        if (qAbs(hi - lo) < 1e-9) {
-            lo -= 1.0;
-            hi += 1.0;
-        }
-        const double pad = (hi - lo) * 0.1;
-        m_axesY[index]->setRange(lo - pad, hi + pad);
-        const double x0 = pts.first().x();
-        const double x1 = qMax(x0 + 1.0, pts.last().x());
-        m_axesX[index]->setRange(x0, x1);
+        const RuntimeChartRange range = runtimeChartAxisRange(
+            QList<ChartSeries>{series}, QList<QVector<QPointF>>{pts}, m_ctrl.chartHistoryLimit);
+        m_axesY[index]->setRange(range.yMin, range.yMax);
+        m_axesX[index]->setRange(range.xMin, range.xMax);
         if (series.showLimits && m_upper[index] && m_lower[index]) {
-            m_upper[index]->replace(QVector<QPointF>{QPointF(x0, series.upper),
-                                                     QPointF(x1, series.upper)});
-            m_lower[index]->replace(QVector<QPointF>{QPointF(x0, series.lower),
-                                                     QPointF(x1, series.lower)});
+            m_upper[index]->replace(QVector<QPointF>{QPointF(range.xMin, series.upper),
+                                                     QPointF(range.xMax, series.upper)});
+            m_lower[index]->replace(QVector<QPointF>{QPointF(range.xMin, series.lower),
+                                                     QPointF(range.xMax, series.lower)});
         }
     }
 
@@ -278,34 +263,13 @@ public:
     }
 
 private:
-    /// 共享坐标轴自动量程：Y 取全部系列数据（含上下限）包络，X 取 [最早首点, 最晚末点]
+    /// 共享坐标轴自动量程走绑定层纯函数（与线图阵列同口径）
     void updateAxes()
     {
-        double lo = 0.0, hi = 0.0;
-        bool hasY = false;
-        double x0 = 0.0, x1 = 0.0;
-        bool hasX = false;
-        for (int i = 0; i < m_points.size(); ++i) {
-            const ChartSeries &series = m_ctrl.chartSeries.at(i);
-            if (series.showLimits) {
-                if (!hasY) { lo = series.lower; hi = series.upper; hasY = true; }
-                else { lo = qMin(lo, series.lower); hi = qMax(hi, series.upper); }
-            }
-            const QVector<QPointF> &pts = m_points.at(i);
-            if (pts.isEmpty()) continue;
-            if (!hasX) { x0 = pts.first().x(); x1 = pts.last().x(); hasX = true; }
-            else { x0 = qMin(x0, pts.first().x()); x1 = qMax(x1, pts.last().x()); }
-            for (const QPointF &p : pts) {
-                if (!hasY) { lo = p.y(); hi = p.y(); hasY = true; }
-                else { lo = qMin(lo, p.y()); hi = qMax(hi, p.y()); }
-            }
-        }
-        if (!hasY) { lo = 0.0; hi = 100.0; }
-        if (qAbs(hi - lo) < 1e-9) { lo -= 1.0; hi += 1.0; }
-        const double pad = (hi - lo) * 0.1;
-        m_axisY->setRange(lo - pad, hi + pad);
-        if (!hasX) { x0 = 0.0; x1 = qMax(9, m_ctrl.chartHistoryLimit - 1); }
-        m_axisX->setRange(x0, qMax(x0 + 1.0, x1));
+        const RuntimeChartRange range = runtimeChartAxisRange(m_ctrl.chartSeries, m_points,
+                                                              m_ctrl.chartHistoryLimit);
+        m_axisY->setRange(range.yMin, range.yMax);
+        m_axisX->setRange(range.xMin, range.xMax);
     }
 
     RuntimeControl m_ctrl;

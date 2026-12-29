@@ -164,6 +164,7 @@ private slots:
     void testAtomicNodeFlagsSerialization();
     void testCropBasic();
     void testRotateNearestNeighborTruth();   // OP-051
+    void testRotateBilinearTruth();   // OP-051
     void testImageFailureReasonsAndClampedRoiEcho();   // Y2
     void testDnnFailureFieldsDoNotStale();             // AA2
     void testImageArithDivByZero();
@@ -1690,6 +1691,74 @@ void NodeCoreTest::testRotateNearestNeighborTruth()
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 5; ++c)
             QCOMPARE(int(out.at<uchar>(r, c)), int(rect.at<uchar>(r, c)));
+}
+
+// OP-051：旋转双线性插值——整数角度逐像素对位，45° 常量图内部保持原值、外部常量填充。
+void NodeCoreTest::testRotateBilinearTruth()
+{
+    auto runOn = [](OpencvRotateNode &node, const cv::Mat &gray) -> cv::Mat {
+        node.setInputImage(OpencvUtil::matToImage(gray));
+        node.run(false);
+        return OpencvUtil::imageToMat(ImageFrame(node.getOutputImage()));
+    };
+    cv::Mat src(3, 3, CV_8UC1);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            src.at<uchar>(r, c) = uchar(r * 3 + c + 1);   // 1..9 互异
+
+    OpencvRotateNode node;
+    node.init();
+    node.setParam(QStringLiteral("interpolation"), 1);       // 双线性
+    node.setParam(QStringLiteral("extensionType"), 0);
+    node.setParam(QStringLiteral("extensionValue"), 0);
+    node.setParam(QStringLiteral("lockOutputImageSize"), true);
+
+    // 3×3 锁尺寸：0°/90°/180°/270° 落在整数像素上，双线性与最近邻映射一致
+    for (int angle : {0, 90, 180, 270}) {
+        node.setParam(QStringLiteral("rotateAngle"), double(angle));
+        cv::Mat out = runOn(node, src);
+        QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+                 "图像旋转用例的前置执行失败了");
+        QCOMPARE(out.rows, 3);
+        QCOMPARE(out.cols, 3);
+        const int n = 2;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                int sr = r;
+                int sc = c;
+                if (angle == 90) { sr = c; sc = n - r; }
+                else if (angle == 180) { sr = n - r; sc = n - c; }
+                else if (angle == 270) { sr = n - c; sc = r; }
+                QVERIFY2(int(out.at<uchar>(r, c)) == int(src.at<uchar>(sr, sc)),
+                         qPrintable(QStringLiteral("双线性角度 %1 像素 (%2,%3) 期望 %4 实际 %5")
+                                        .arg(angle).arg(r).arg(c)
+                                        .arg(int(src.at<uchar>(sr, sc)))
+                                        .arg(int(out.at<uchar>(r, c)))));
+            }
+        }
+    }
+
+    // 45° 常量图 9×9 锁尺寸双线性：源方块内部点保持常量 100，源方块外常量填充 0。
+    // 逆映射 x_src = 4 + a(u-v)、y_src = 4 + a(u+v)（u=c-4、v=r-4、a=√2/2）：
+    // 中心与四边中点在源图内（如 (4,0) → (1.17,1.17)），四角在源图外（(0,0) → (4,-1.66)）。
+    cv::Mat flat(9, 9, CV_8UC1, cv::Scalar(100));
+    node.setParam(QStringLiteral("lockOutputImageSize"), true);
+    node.setParam(QStringLiteral("rotateAngle"), 45.0);
+    node.setParam(QStringLiteral("extensionValue"), 0);
+    cv::Mat out = runOn(node, flat);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "图像旋转用例的前置执行失败了");
+    QCOMPARE(out.rows, 9);
+    QCOMPARE(out.cols, 9);
+    QCOMPARE(int(out.at<uchar>(4, 4)), 100);
+    QCOMPARE(int(out.at<uchar>(4, 0)), 100);
+    QCOMPARE(int(out.at<uchar>(0, 4)), 100);
+    QCOMPARE(int(out.at<uchar>(4, 8)), 100);
+    QCOMPARE(int(out.at<uchar>(8, 4)), 100);
+    QCOMPARE(int(out.at<uchar>(0, 0)), 0);
+    QCOMPARE(int(out.at<uchar>(0, 8)), 0);
+    QCOMPARE(int(out.at<uchar>(8, 0)), 0);
+    QCOMPARE(int(out.at<uchar>(8, 8)), 0);
 }
 
 void NodeCoreTest::testBlobThresholdVmModes()

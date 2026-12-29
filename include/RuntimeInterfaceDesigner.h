@@ -39,7 +39,7 @@ public:
     /// 默认布局文件路径（应用目录下）
     static QString defaultLayoutPath();
     /// 撤销栈深度（回归测试 / 现场诊断用）
-    int undoDepth() const { return m_undoStack.size(); }
+    int undoDepth() const { return m_undo.undoDepth(); }
 
 protected:
     void showEvent(QShowEvent *event) override;
@@ -153,8 +153,7 @@ private:
 
     RuntimeInterface m_layout;
     QStringList m_nodeNames;
-    QList<RuntimeInterface> m_undoStack;   /// 结构性操作快照（值语义深拷贝）
-    QList<RuntimeInterface> m_redoStack;
+    RuntimeInterfaceUndoStack m_undo;   /// 结构性操作快照的撤销/重做栈（值语义深拷贝）
     /// 几何手势的「改前快照」：手势开始时拷一份，结束时与当前布局比对后再入栈
     RuntimeInterface m_geometryUndoBefore;
     bool m_geometryEditActive = false;

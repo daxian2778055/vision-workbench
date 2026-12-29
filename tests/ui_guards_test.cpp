@@ -167,6 +167,9 @@ void runtimeMultiImageRunStatusAndUiLog();
 void runtimeTextEntryComboFormatsAndColors();
 void runtimeBindingEvaluationIsPure();
 void runtimeChartAndIoBindingArePure();
+void runtimeChartAxisRangeIsPure();
+void runtimeIoStatusViewRendersPureDecision();
+void runtimeInterfaceUndoStackKeepsSnapshotsAndDepth();
 void windowClampPolicyKeepsWindowOnScreen();
 void windowPolicyHostCappedAvailableAndMaxSize();
 void subInterfacePagesRoundTripAndDepth();
@@ -4872,6 +4875,157 @@ void UiGuardsTest::runtimeChartAndIoBindingArePure()
     QVERIFY(d.hasError);
     QVERIFY(d.text.startsWith(QStringLiteral("--")));
     QVERIFY(d.text.contains(QStringLiteral("[断链]")));
+}
+
+void UiGuardsTest::runtimeChartAxisRangeIsPure()
+{
+    // OP-063：图表自动量程走绑定层纯函数，线图阵列与多数据线图共用同一口径。
+    const auto seriesOf = [](bool limits, double lower, double upper) {
+        ChartSeries s;
+        s.showLimits = limits;
+        s.lower = lower;
+        s.upper = upper;
+        return s;
+    };
+    // 无数据：Y 0~100 再留 10% 边，X 按历史长度
+    RuntimeChartRange r = runtimeChartAxisRange({}, {}, 20);
+    QCOMPARE(r.yMin, -10.0);
+    QCOMPARE(r.yMax, 110.0);
+    QCOMPARE(r.xMin, 0.0);
+    QCOMPARE(r.xMax, 19.0);
+    r = runtimeChartAxisRange({}, {}, 1);
+    QCOMPARE(r.xMax, 9.0);
+    // 单系列：Y 取数据包络留 10% 边，X 取首末点
+    r = runtimeChartAxisRange({seriesOf(false, 0, 0)},
+                              {QVector<QPointF>{QPointF(0, 10), QPointF(1, 20)}}, 10);
+    QCOMPARE(r.yMin, 9.0);
+    QCOMPARE(r.yMax, 21.0);
+    QCOMPARE(r.xMin, 0.0);
+    QCOMPARE(r.xMax, 1.0);
+    // 平直序列：向两侧各扩 1.0 再留 10% 边
+    r = runtimeChartAxisRange({seriesOf(false, 0, 0)},
+                              {QVector<QPointF>{QPointF(0, 5), QPointF(1, 5)}}, 10);
+    QCOMPARE(r.yMin, 3.8);
+    QCOMPARE(r.yMax, 6.2);
+    // 上下限纳入包络
+    r = runtimeChartAxisRange({seriesOf(true, 0, 100)},
+                              {QVector<QPointF>{QPointF(0, 10), QPointF(1, 20)}}, 10);
+    QCOMPARE(r.yMin, -10.0);
+    QCOMPARE(r.yMax, 110.0);
+    // 多系列：Y 取全部系列包络，X 取最早/最晚点
+    r = runtimeChartAxisRange({seriesOf(false, 0, 0), seriesOf(false, 0, 0)},
+                              {QVector<QPointF>{QPointF(0, 1), QPointF(1, 2), QPointF(2, 3)},
+                               QVector<QPointF>{QPointF(5, 50), QPointF(6, 55), QPointF(7, 60)}},
+                              10);
+    QCOMPARE(r.yMin, -4.9);
+    QCOMPARE(r.yMax, 65.9);
+    QCOMPARE(r.xMin, 0.0);
+    QCOMPARE(r.xMax, 7.0);
+    // 带上下限但尚无数据的系列也计入 Y 包络
+    r = runtimeChartAxisRange({seriesOf(false, 0, 0), seriesOf(true, 0, 100)},
+                              {QVector<QPointF>{QPointF(0, 10), QPointF(1, 20)}, QVector<QPointF>()},
+                              10);
+    QCOMPARE(r.yMin, -10.0);
+    QCOMPARE(r.yMax, 110.0);
+    QCOMPARE(r.xMin, 0.0);
+    QCOMPARE(r.xMax, 1.0);
+}
+
+void UiGuardsTest::runtimeIoStatusViewRendersPureDecision()
+{
+    // OP-063：运行视图 IO 状态只套样式与文字，判定来自 evaluateIoStatus 纯函数。
+    RuntimeInterface layout;
+    auto *io = layout.currentPage()->addControl(RuntimeControlType::IoStatus,
+                                                QRect(10, 10, 260, 80));
+    io->bindType = QStringLiteral("node");
+    io->bindKey = QStringLiteral("模块1");
+    RuntimeInterfaceView view;
+    view.setInterface(layout);
+    auto *light = view.findChild<QLabel *>(QStringLiteral("RuntimeIoLight"));
+    auto *text = view.findChild<QLabel *>(QStringLiteral("RuntimeIoText"));
+    QVERIFY2(light && text, "IO 状态控件缺灯/文本");
+
+    QVariantMap ports;
+    ports.insert(QStringLiteral("成功"), true);
+    ports.insert(QStringLiteral("值"), true);
+    view.updateNodePortMap(QStringLiteral("模块1"), ports);
+    QCOMPARE(text->text(), QStringLiteral("ON"));
+    QVERIFY2(light->styleSheet().contains(QStringLiteral("#3db97a")),
+             "执行成功灯应为绿色");
+
+    ports.insert(QStringLiteral("成功"), false);
+    ports.insert(QStringLiteral("值"), 12);
+    ports.insert(QStringLiteral("错误"), QStringLiteral("超时"));
+    view.updateNodePortMap(QStringLiteral("模块1"), ports);
+    QCOMPARE(text->text(), QStringLiteral("12  [超时]"));
+    QVERIFY2(light->styleSheet().contains(QStringLiteral("#e74c4c")),
+             "执行失败灯应为红色");
+    QVERIFY2(text->styleSheet().contains(QStringLiteral("#e74c4c")),
+             "带错误端口时文字应为错误色");
+
+    // 缺「成功」不动灯，缺值显示占位 --
+    view.updateNodePortMap(QStringLiteral("模块1"), QVariantMap());
+    QVERIFY2(light->styleSheet().contains(QStringLiteral("#e74c4c")),
+             "端口表缺成功时不得改灯");
+    QCOMPARE(text->text(), QStringLiteral("--"));
+}
+
+void UiGuardsTest::runtimeInterfaceUndoStackKeepsSnapshotsAndDepth()
+{
+    // OP-063：设计器撤销栈抽成纯类；撤销/重做/重做截断/快照自持/深度上限都可单测。
+    RuntimeInterfaceUndoStack stack;
+    RuntimeInterface cur;
+    cur.currentPage()->addControl(RuntimeControlType::TextLabel, QRect(0, 0, 100, 30));
+    QVERIFY(!stack.canUndo());
+    QVERIFY(!stack.canRedo());
+    QVERIFY(!stack.undo(cur));
+    QVERIFY(!stack.redo(cur));
+    stack.push(cur);
+    QVERIFY(stack.canUndo());
+    QVERIFY(!stack.canRedo());
+    cur.currentPage()->addControl(RuntimeControlType::TextLabel, QRect(10, 10, 100, 30));
+    QCOMPARE(cur.totalControlCount(), 2);
+    QVERIFY(stack.undo(cur));
+    QCOMPARE(cur.totalControlCount(), 1);
+    QVERIFY(stack.canRedo());
+    QVERIFY(!stack.canUndo());
+    QVERIFY(stack.redo(cur));
+    QCOMPARE(cur.totalControlCount(), 2);
+    QVERIFY(!stack.canRedo());
+    // 新快照截断重做分支
+    QVERIFY(stack.undo(cur));
+    stack.push(cur);
+    QVERIFY(!stack.canRedo());
+
+    // 入栈快照必须自持控件数组：push 后经裸指针写回当前布局不得污染快照
+    RuntimeControl *ctrl = cur.currentPage()->addControl(RuntimeControlType::TextLabel,
+                                                         QRect(20, 20, 120, 30));
+    ctrl->title = QStringLiteral("改前");
+    stack.push(cur);
+    ctrl->title = QStringLiteral("改后");   // push 前抓到的裸指针写回，不经过 QList 访问器
+    QVERIFY(stack.undo(cur));
+    bool foundBefore = false;
+    for (const RuntimeControl &c : cur.currentPage()->controls) {
+        if (c.title == QStringLiteral("改前")) foundBefore = true;
+        if (c.title == QStringLiteral("改后")) foundBefore = false;
+    }
+    QVERIFY2(foundBefore, "入栈快照必须自持控件数组，裸指针写回不得污染快照");
+
+    // 深度上限 50：最早 5 份快照被挤掉
+    RuntimeInterfaceUndoStack capped;
+    RuntimeInterface state;
+    for (int i = 0; i < 55; ++i) {
+        state.currentPage()->addControl(RuntimeControlType::TextLabel, QRect(0, 0, 100, 30));
+        capped.push(state);
+    }
+    QCOMPARE(capped.undoDepth(), RuntimeInterfaceUndoStack::kMaxDepth);
+    int undos = 0;
+    while (capped.undo(state)) ++undos;
+    QCOMPARE(undos, 50);
+    QCOMPARE(state.totalControlCount(), 6);
+    capped.clear();
+    QVERIFY(!capped.canUndo());
+    QVERIFY(!capped.canRedo());
 }
 
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()

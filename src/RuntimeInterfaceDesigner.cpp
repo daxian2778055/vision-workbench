@@ -52,20 +52,6 @@ const char *kItemModelMime = "application/x-qabstractitemmodeldatalist";
 const char *kControlMime = "application/x-vfp-runtime-control";
 
 /// 控件库条目 → 控件类型（组标题的 UserRole 为空，返回 false）
-/// 让一份撤销/重做快照彻底自持。Qt 隐式共享是**三层**：
-/// RuntimeInterface.pages → page.controls → 以及子界面 subPages 里的页与控件。
-/// B1f 已修前两层；2026-11-10 审核发现 effectivePage() 会返回 subPages 元素的裸指针，
-/// 在 pushUndo() 之后经它写回会同样污染快照（子界面编辑撤销失效）。
-void detachLayoutSnapshot(RuntimeInterface &snap)
-{
-    snap.pages.detach();
-    for (RuntimeInterfacePage &page : snap.pages)
-        page.controls.detach();
-    snap.subPages.detach();
-    for (auto it = snap.subPages.begin(); it != snap.subPages.end(); ++it)
-        it.value().controls.detach();
-}
-
 bool paletteTypeOf(const QListWidgetItem *item, RuntimeControlType *out)
 {
     if (!item || !out) return false;
@@ -1208,14 +1194,10 @@ void RuntimeInterfaceDesigner::fitCanvasWorkspaceToHost()
     if (!avail.isValid())
         return;
 
-    const QRect frame = frameGeometry();
-    const int frameW = qMax(0, frame.width() - width());
-    const int frameH = qMax(0, frame.height() - height());
-    const int maxW = qMax(640, avail.width() - frameW);
-    const int maxH = qMax(480, avail.height() - frameH);
     // 默认画布 1200×760，左右栏还要占宽。大屏先铺满可用区，避免视口只露出一半。
-    if (width() < maxW || height() < maxH)
-        resize(qMax(width(), maxW), qMax(height(), maxH));
+    const QSize maxSize = windowMaxContentSize(avail, frameGeometry(), size());
+    if (width() < maxSize.width() || height() < maxSize.height())
+        resize(qMax(width(), maxSize.width()), qMax(height(), maxSize.height()));
 }
 
 void RuntimeInterfaceDesigner::clampToAvailableScreen()
@@ -2604,8 +2586,8 @@ void RuntimeInterfaceDesigner::onControlContextMenu(int index, const QPoint &glo
     menu.addSeparator();
     QAction *undoAct = menu.addAction(QStringLiteral("撤销"));
     QAction *redoAct = menu.addAction(QStringLiteral("重做"));
-    undoAct->setEnabled(!m_undoStack.isEmpty());
-    redoAct->setEnabled(!m_redoStack.isEmpty());
+    undoAct->setEnabled(m_undo.canUndo());
+    redoAct->setEnabled(m_undo.canRedo());
     menu.addSeparator();
     QMenu *layerMenu = menu.addMenu(QStringLiteral("图层位置"));
     QAction *topAct = layerMenu->addAction(QStringLiteral("置于顶层"));
@@ -2901,8 +2883,7 @@ void RuntimeInterfaceDesigner::loadLayout()
         // 换了整套布局后，旧快照指向的是另一套页/控件，撤销回去既无意义也可能
         // 引用已不存在的页（2026-11-10 审核）。停掉挂起的合并窗口并清栈。
         if (m_propUndoTimer) m_propUndoTimer->stop();
-        m_undoStack.clear();
-        m_redoStack.clear();
+        m_undo.clear();
         m_layout = tmp;
         m_layout.ensurePage();
         m_dirty = false;
@@ -3292,26 +3273,13 @@ void RuntimeInterfaceDesigner::onGeometryEditFinished()
     m_geometryEditActive = false;
     if (m_geometryUndoBefore.toJson() == m_layout.toJson())
         return;                         // 只点选没挪动：不建撤销点
-    m_undoStack.append(m_geometryUndoBefore);
-    while (m_undoStack.size() > 50)
-        m_undoStack.removeFirst();
-    m_redoStack.clear();                // 新操作截断重做分支（与 pushUndo 同口径）
+    m_undo.push(m_geometryUndoBefore);
     m_dirty = true;
 }
 
 void RuntimeInterfaceDesigner::pushUndo()
 {
-    m_undoStack.append(m_layout);          // 快照与 m_layout 暂时共享页数组（写时复制）
-    // 让快照立即自持一份页数组与每页的控件数组。属性编辑 / 列编辑 / 图层调整等路径都是
-    // 在 pushUndo() 之前抓到页或控件指针、之后才写回；若快照仍共享同一块存储，写回会
-    // 同时改到快照，撤销「撤不掉」这次编辑（属性撤销的回归用例已钉住）。注意写时复制是
-    // 两层的：pages.detach() 只复制页对象，页里的 controls 仍是共享数组，而裸控件指针
-    // 写回不经过 QList 访问器、不会触发 detach，所以每页的 controls 也要 detach。
-    // detach 快照而不是 m_layout，是为了让预先抓到的指针继续指向 m_layout 原地址。
-    detachLayoutSnapshot(m_undoStack.last());
-    while (m_undoStack.size() > 50)
-        m_undoStack.removeFirst();
-    m_redoStack.clear();                   // 新操作截断重做分支
+    m_undo.push(m_layout);
     m_dirty = true;
 }
 
@@ -3342,25 +3310,19 @@ void RuntimeInterfaceDesigner::afterRestore()
 
 void RuntimeInterfaceDesigner::undo()
 {
-    if (m_undoStack.isEmpty()) return;
+    if (!m_undo.canUndo()) return;
     // 挂起中的 600ms 属性合并窗口若在撤销后再触发，会把刚恢复的状态又压成
     // 一枚"改前快照"，导致撤销栈错乱（2026-11-10 审核）。
     if (m_propUndoTimer) m_propUndoTimer->stop();
-    // 不在这里 detach：快照在 pushUndo() 入栈时已经由 detachLayoutSnapshot()
-    // 彻底自持，取出时无需再做。实测在 undo 路径重复 detach 会触发访问违规
-    // （2026-11-10 审核轮对照实验：去掉该句后单腿连跑 5/5 通过）。
-    m_redoStack.append(m_layout);
-    m_layout = m_undoStack.takeLast();
+    if (!m_undo.undo(m_layout)) return;
     afterRestore();
 }
 
 void RuntimeInterfaceDesigner::redo()
 {
-    if (m_redoStack.isEmpty()) return;
+    if (!m_undo.canRedo()) return;
     if (m_propUndoTimer) m_propUndoTimer->stop();
-    // 同 undo()：入栈前已自持，这里不重复 detach
-    m_undoStack.append(m_layout);
-    m_layout = m_redoStack.takeLast();
+    if (!m_undo.redo(m_layout)) return;
     afterRestore();
 }
 

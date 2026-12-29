@@ -12,6 +12,54 @@
 #include <QColor>
 #include <utility>
 
+namespace {
+/// 让一份撤销/重做快照彻底自持。Qt 隐式共享是**三层**：
+/// RuntimeInterface.pages → page.controls → 以及子界面 subPages 里的页与控件。
+/// 子界面页会返回裸指针，写回不经过 QList 访问器，所以每页的 controls 也要 detach。
+void detachRuntimeSnapshot(RuntimeInterface &snap)
+{
+    snap.pages.detach();
+    for (RuntimeInterfacePage &page : snap.pages)
+        page.controls.detach();
+    snap.subPages.detach();
+    for (auto it = snap.subPages.begin(); it != snap.subPages.end(); ++it)
+        it.value().controls.detach();
+}
+}   // namespace
+
+void RuntimeInterfaceUndoStack::push(const RuntimeInterface &snapshot)
+{
+    m_undo.append(snapshot);
+    detachRuntimeSnapshot(m_undo.last());
+    while (m_undo.size() > kMaxDepth)
+        m_undo.removeFirst();
+    m_redo.clear();
+}
+
+bool RuntimeInterfaceUndoStack::undo(RuntimeInterface &current)
+{
+    if (m_undo.isEmpty())
+        return false;
+    m_redo.append(current);
+    current = m_undo.takeLast();
+    return true;
+}
+
+bool RuntimeInterfaceUndoStack::redo(RuntimeInterface &current)
+{
+    if (m_redo.isEmpty())
+        return false;
+    m_undo.append(current);
+    current = m_redo.takeLast();
+    return true;
+}
+
+void RuntimeInterfaceUndoStack::clear()
+{
+    m_undo.clear();
+    m_redo.clear();
+}
+
 QString runtimeControlTypeName(RuntimeControlType type)
 {
     switch (type) {
@@ -250,6 +298,49 @@ RuntimeIoStatusDecision evaluateIoStatus(const QVariantMap &ports)
         decision.hasError = true;
     }
     return decision;
+}
+
+RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
+                                        const QList<QVector<QPointF>> &points,
+                                        int historyLimit)
+{
+    double lo = 0.0;
+    double hi = 0.0;
+    bool hasY = false;
+    double x0 = 0.0;
+    double x1 = 0.0;
+    bool hasX = false;
+    const int count = qMax(series.size(), points.size());
+    for (int i = 0; i < count; ++i) {
+        if (i < series.size() && series.at(i).showLimits) {
+            const ChartSeries &s = series.at(i);
+            if (!hasY) { lo = s.lower; hi = s.upper; hasY = true; }
+            else { lo = qMin(lo, s.lower); hi = qMax(hi, s.upper); }
+        }
+        if (i >= points.size()) continue;
+        const QVector<QPointF> &pts = points.at(i);
+        if (pts.isEmpty()) continue;
+        if (!hasX) { x0 = pts.first().x(); x1 = pts.last().x(); hasX = true; }
+        else { x0 = qMin(x0, pts.first().x()); x1 = qMax(x1, pts.last().x()); }
+        for (const QPointF &p : pts) {
+            if (!hasY) { lo = p.y(); hi = p.y(); hasY = true; }
+            else { lo = qMin(lo, p.y()); hi = qMax(hi, p.y()); }
+        }
+    }
+    if (!hasY) { lo = 0.0; hi = 100.0; }
+    if (qAbs(hi - lo) < 1e-9) { lo -= 1.0; hi += 1.0; }
+    const double pad = (hi - lo) * 0.1;
+    RuntimeChartRange range;
+    range.yMin = lo - pad;
+    range.yMax = hi + pad;
+    if (!hasX) {
+        range.xMin = 0.0;
+        range.xMax = qMax(9, historyLimit - 1);
+    } else {
+        range.xMin = x0;
+        range.xMax = qMax(x0 + 1.0, x1);
+    }
+    return range;
 }
 
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)

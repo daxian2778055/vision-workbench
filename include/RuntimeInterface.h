@@ -7,6 +7,8 @@
 #include <QJsonObject>
 #include <QVariant>
 #include <QVariantMap>
+#include <QPointF>
+#include <QVector>
 #include <QSet>
 #include <QStringList>
 #include <QHash>
@@ -277,6 +279,21 @@ struct RuntimeIoStatusDecision {
 /// IO 状态绑定求值：成功/值/错误三个语义端口 -> 灯与文字判定。
 RuntimeIoStatusDecision evaluateIoStatus(const QVariantMap &ports);
 
+/// 图表坐标轴量程（线图阵列/多数据线图共用）：Y 取全部系列数据与上下限包络，
+/// 平直序列向两侧各扩 1.0 后再留 10% 边；X 取数据最早/最晚点，无数据时按历史长度。
+struct RuntimeChartRange {
+    double yMin = 0.0;
+    double yMax = 100.0;
+    double xMin = 0.0;
+    double xMax = 9.0;
+};
+
+/// points 按系列给出历史点（x=执行次数，y=值），与 series 按索引对应；
+/// 带上下限的系列即使尚无数据也计入 Y 包络；无任何数据时 Y 退回 0~100 再留边。
+RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
+                                        const QList<QVector<QPointF>> &points,
+                                        int historyLimit);
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。
@@ -410,6 +427,33 @@ public:
 
 private:
     QString m_loadWarning;
+};
+
+/// 运行界面设计器的撤销/重做栈（OP-063 编辑命令基础设施）：保存整份 RuntimeInterface 快照。
+/// 深度上限 kMaxDepth；push 截断重做分支，并在入栈前把快照的页数组/控件数组/子界面数组
+/// 分离自持——设计器常在 push 前抓页/控件裸指针、push 后才写回，若快照仍共享存储，
+/// 写回会同时改到快照导致撤销失效（写时复制是两层的，裸指针写回不触发 detach）。
+/// undo/redo 把当前状态入对侧栈时不重复 detach：入栈快照已自持，重复 detach 曾触发访问违规。
+class RuntimeInterfaceUndoStack
+{
+public:
+    static constexpr int kMaxDepth = 50;
+
+    /// 压入「改前」快照；清空重做分支；超过上限挤掉最旧。
+    void push(const RuntimeInterface &snapshot);
+    bool canUndo() const { return !m_undo.isEmpty(); }
+    bool canRedo() const { return !m_redo.isEmpty(); }
+    int undoDepth() const { return m_undo.size(); }
+    int redoDepth() const { return m_redo.size(); }
+    /// 把 current 记入重做栈并恢复上一份快照；无快照返回 false 且不动 current。
+    bool undo(RuntimeInterface &current);
+    /// 把 current 记入撤销栈并重放下一份快照；无快照返回 false 且不动 current。
+    bool redo(RuntimeInterface &current);
+    void clear();
+
+private:
+    QList<RuntimeInterface> m_undo;
+    QList<RuntimeInterface> m_redo;
 };
 
 /// 控件类型 → 中文名
