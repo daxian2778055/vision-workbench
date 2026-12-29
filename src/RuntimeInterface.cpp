@@ -343,6 +343,30 @@ RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
     return range;
 }
 
+QPointF runtimeChartNextPoint(const QVector<QPointF> &history, double value)
+{
+    const double x = history.isEmpty() ? 0.0 : history.last().x() + 1.0;
+    return QPointF(x, value);
+}
+
+void runtimeChartTrimHistory(QVector<QPointF> &history, int historyLimit)
+{
+    const int limit = qBound(1, historyLimit, 1000);
+    while (history.size() > limit)
+        history.removeFirst();
+}
+
+QString runtimeWorldClockText(const QDateTime &utcNow, int offsetMinutes)
+{
+    return utcNow.addSecs(static_cast<qint64>(offsetMinutes) * 60)
+        .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+}
+
+QString runtimeRunStatusText(bool busy)
+{
+    return busy ? QStringLiteral("运行中") : QStringLiteral("停止运行");
+}
+
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)
 {
     if (name == QStringLiteral("图像显示")) { out = RuntimeControlType::ImageView; return true; }

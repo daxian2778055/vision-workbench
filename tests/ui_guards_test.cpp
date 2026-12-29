@@ -168,6 +168,7 @@ void runtimeTextEntryComboFormatsAndColors();
 void runtimeBindingEvaluationIsPure();
 void runtimeChartAndIoBindingArePure();
 void runtimeChartAxisRangeIsPure();
+void runtimeChartHistoryAndDisplayTextsArePure();
 void runtimeIoStatusViewRendersPureDecision();
 void runtimeInterfaceUndoStackKeepsSnapshotsAndDepth();
 void windowClampPolicyKeepsWindowOnScreen();
@@ -5028,6 +5029,39 @@ void UiGuardsTest::runtimeInterfaceUndoStackKeepsSnapshotsAndDepth()
     QVERIFY(!capped.canRedo());
 }
 
+void UiGuardsTest::runtimeChartHistoryAndDisplayTextsArePure()
+{
+    // OP-063：图表历史追加/裁剪、世界时钟与运行状态文本同属绑定层纯函数。
+    QPointF p = runtimeChartNextPoint({}, 7.5);
+    QCOMPARE(p, QPointF(0.0, 7.5));
+    p = runtimeChartNextPoint(QVector<QPointF>{QPointF(0.0, 1.0), QPointF(1.0, 2.0)}, 3.5);
+    QCOMPARE(p, QPointF(2.0, 3.5));
+
+    QVector<QPointF> history;
+    for (int i = 0; i < 5; ++i)
+        history.append(QPointF(i, i * 10.0));
+    runtimeChartTrimHistory(history, 3);
+    QCOMPARE(history.size(), 3);
+    QCOMPARE(history.first().x(), 2.0);
+    QCOMPARE(history.last().x(), 4.0);
+    runtimeChartTrimHistory(history, 0);   // 下限 1：至少留最新一点
+    QCOMPARE(history.size(), 1);
+    QCOMPARE(history.last().x(), 4.0);
+    QVector<QPointF> many;
+    for (int i = 0; i < 1005; ++i)
+        many.append(QPointF(i, 0.0));
+    runtimeChartTrimHistory(many, 5000);   // 上限 1000
+    QCOMPARE(many.size(), 1000);
+    QCOMPARE(many.first().x(), 5.0);
+
+    const QDateTime utc(QDate(2026, 12, 29), QTime(23, 30, 5), Qt::UTC);
+    QCOMPARE(runtimeWorldClockText(utc, 480), QStringLiteral("2026-12-30 07:30:05"));
+    QCOMPARE(runtimeWorldClockText(utc, -300), QStringLiteral("2026-12-29 18:30:05"));
+    QCOMPARE(runtimeWorldClockText(utc, 0), QStringLiteral("2026-12-29 23:30:05"));
+    QCOMPARE(runtimeRunStatusText(true), QStringLiteral("运行中"));
+    QCOMPARE(runtimeRunStatusText(false), QStringLiteral("停止运行"));
+}
+
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
 {
     // OP-061：窗口收进可用区的几何计算已抽成纯函数，不建窗口也能验。
@@ -5111,6 +5145,14 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
              && commSrc.contains(QStringLiteral("windowMaxContentSize("))
              && !commSrc.contains(QStringLiteral("avail.right() - next.width() + 1")),
              "通信管理对话框必须走 WindowGeometryPolicy 夹持");
+    const QString annotSrc = readSrc("src/BoxAnnotatorDialog.cpp");
+    QVERIFY2(annotSrc.contains(QStringLiteral("clampWindowToAvailable("))
+             && !annotSrc.contains(QStringLiteral("avail.right() - frame.width() + 1")),
+             "标注对话框必须走 WindowGeometryPolicy 夹持");
+    const QString trainSrc = readSrc("src/TrainingRunnerDialog.cpp");
+    QVERIFY2(trainSrc.contains(QStringLiteral("clampWindowToAvailable("))
+             && !trainSrc.contains(QStringLiteral("avail.right() - frame.width() + 1")),
+             "训练运行对话框必须走 WindowGeometryPolicy 夹持");
 }
 
 void UiGuardsTest::subInterfacePagesRoundTripAndDepth()

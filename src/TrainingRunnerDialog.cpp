@@ -1,4 +1,5 @@
 #include "TrainingRunnerDialog.h"
+#include "WindowGeometryPolicy.h"
 
 #include <QtConcurrent>
 
@@ -291,28 +292,13 @@ void TrainingRunnerDialog::clampToHostOrScreen()
             return;
         avail = scr->availableGeometry();
     }
-    QRect frame = frameGeometry();
-    int newW = width();
-    int newH = height();
-    if (frame.width() > avail.width())
-        newW = qMax(640, width() - (frame.width() - avail.width()));
-    if (frame.height() > avail.height())
-        newH = qMax(480, height() - (frame.height() - avail.height()));
-    if (newW != width() || newH != height())
-        resize(newW, newH);
-    frame = frameGeometry();
-    int x = frame.x();
-    int y = frame.y();
-    if (frame.right() > avail.right())
-        x = avail.right() - frame.width() + 1;
-    if (frame.bottom() > avail.bottom())
-        y = avail.bottom() - frame.height() + 1;
-    if (x < avail.left())
-        x = avail.left();
-    if (y < avail.top())
-        y = avail.top();
-    if (x != frame.x() || y != frame.y())
-        move(pos() + QPoint(x - frame.x(), y - frame.y()));
+    const WindowClampResult fit = clampWindowToAvailable(avail, frameGeometry(), size());
+    if (fit.sizeChanged)
+        resize(fit.size);
+    const QRect frame = frameGeometry();
+    const WindowClampResult placed = clampWindowToAvailable(avail, frame, size());
+    if (placed.positionChanged)
+        move(pos() + (placed.position - frame.topLeft()));
 }
 
 void TrainingRunnerDialog::loadSettings()

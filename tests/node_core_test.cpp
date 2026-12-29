@@ -166,6 +166,7 @@ private slots:
     void testRotateNearestNeighborTruth();   // OP-051
     void testRotateBilinearTruth();   // OP-051
     void testImageFailureReasonsAndClampedRoiEcho();   // Y2
+    void testCropExactPixelsAndFailureCleanup();   // OP-051
     void testDnnFailureFieldsDoNotStale();             // AA2
     void testImageArithDivByZero();
     void testImageArithSecondImageSlot();      // Y1
@@ -2078,6 +2079,67 @@ void NodeCoreTest::testImageFailureReasonsAndClampedRoiEcho()
     QVERIFY2(!conv.execute(), "颜色转换无输入不得判绿");
     QVERIFY2(conv.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("输入图像")),
              qPrintable(conv.getParam(QStringLiteral("lastError")).toString()));
+}
+
+// OP-051：裁剪精确像素真值、越界钳到 1×1 与缺输入清理。
+void NodeCoreTest::testCropExactPixelsAndFailureCleanup()
+{
+    cv::Mat src(5, 5, CV_8UC1);
+    for (int r = 0; r < 5; ++r)
+        for (int c = 0; c < 5; ++c)
+            src.at<uchar>(r, c) = uchar(r * 10 + c + 1);
+
+    OpencvCropNode crop;
+    crop.init();
+    crop.setParam(QStringLiteral("row"), 1);
+    crop.setParam(QStringLiteral("column"), 2);
+    crop.setParam(QStringLiteral("height"), 3);
+    crop.setParam(QStringLiteral("width"), 2);
+    crop.setInputImage(OpencvUtil::matToImage(src));
+    crop.run(false);
+    QVERIFY2(crop.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "ROI 裁剪精确区域应成功");
+    cv::Mat out = OpencvUtil::imageToMat(ImageFrame(crop.getOutputImage()));
+    QCOMPARE(out.rows, 3);
+    QCOMPARE(out.cols, 2);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 2; ++c)
+            QCOMPARE(int(out.at<uchar>(r, c)), int(src.at<uchar>(r + 1, c + 2)));
+    // 回显与实际输出同口径
+    const RoiShape roi = crop.geometryRoi();
+    QCOMPARE(roi.p1, QPointF(2, 1));
+    QCOMPARE(roi.p2, QPointF(4, 4));
+    QCOMPARE(crop.getParam(QStringLiteral("roiEffectiveCol")).toInt(), 2);
+    QCOMPARE(crop.getParam(QStringLiteral("roiEffectiveRow")).toInt(), 1);
+    QCOMPARE(crop.getParam(QStringLiteral("roiEffectiveWidth")).toInt(), 2);
+    QCOMPARE(crop.getParam(QStringLiteral("roiEffectiveHeight")).toInt(), 3);
+
+    // 起点落在最后一像素：宽高钳到 1×1，回显 1×1
+    crop.setParam(QStringLiteral("row"), 4);
+    crop.setParam(QStringLiteral("column"), 4);
+    crop.setParam(QStringLiteral("height"), 10);
+    crop.setParam(QStringLiteral("width"), 10);
+    crop.run(false);
+    QVERIFY2(crop.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "越界裁剪钳到 1×1 应成功");
+    out = OpencvUtil::imageToMat(ImageFrame(crop.getOutputImage()));
+    QCOMPARE(out.rows, 1);
+    QCOMPARE(out.cols, 1);
+    QCOMPARE(int(out.at<uchar>(0, 0)), int(src.at<uchar>(4, 4)));
+    const RoiShape tail = crop.geometryRoi();
+    QCOMPARE(tail.p1, QPointF(4, 4));
+    QCOMPARE(tail.p2, QPointF(5, 5));
+
+    // 缺输入：判红并清掉上一轮输出与有效区域回显，不残留旧裁剪图
+    crop.setInputImage(ImageFrame());
+    crop.run(false);
+    QVERIFY2(!crop.getParam(QStringLiteral("moduleStatus")).toBool(), "缺输入必须判红");
+    QVERIFY2(crop.getParam(QStringLiteral("lastError")).toString().contains(QStringLiteral("输入图像")),
+             qPrintable(crop.getParam(QStringLiteral("lastError")).toString()));
+    QVERIFY(!crop.getOutputData(1));
+    QVERIFY2(!crop.getParam(QStringLiteral("roiEffectiveCol")).isValid()
+             && !crop.getParam(QStringLiteral("roiEffectiveRow")).isValid(),
+             "失败轮不得残留上一轮有效区域回显");
 }
 
 void NodeCoreTest::testDnnFailureFieldsDoNotStale()

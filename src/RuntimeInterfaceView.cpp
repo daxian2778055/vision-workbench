@@ -150,11 +150,8 @@ public:
         if (index < 0 || index >= m_lines.size())
             return;
         QVector<QPointF> &pts = m_points[index];
-        const double x = pts.isEmpty() ? 0.0 : pts.last().x() + 1.0;
-        pts.append(QPointF(x, value));
-        const int limit = qBound(1, m_ctrl.chartHistoryLimit, 1000);
-        while (pts.size() > limit)
-            pts.removeFirst();
+        pts.append(runtimeChartNextPoint(pts, value));
+        runtimeChartTrimHistory(pts, m_ctrl.chartHistoryLimit);
         m_lines[index]->replace(pts);
 
         const ChartSeries &series = m_ctrl.chartSeries.at(index);
@@ -230,7 +227,6 @@ public:
             line->attachAxis(m_axisY);
             m_lines.append(line);
             m_points.append(QVector<QPointF>());
-            m_lastX.append(-1.0);   // 首点 x=0，与线图阵列口径一致
         }
         auto *view = new QChartView(chart, this);
         view->setObjectName(QStringLiteral("RuntimeMultiLineChartView0"));
@@ -252,12 +248,8 @@ public:
         if (index < 0 || index >= m_lines.size())
             return;
         QVector<QPointF> &pts = m_points[index];
-        const double x = m_lastX[index] + 1.0;   // 该系列的绝对执行次数
-        m_lastX[index] = x;
-        pts.append(QPointF(x, value));
-        const int limit = qBound(1, m_ctrl.chartHistoryLimit, 1000);
-        while (pts.size() > limit)
-            pts.removeFirst();
+        pts.append(runtimeChartNextPoint(pts, value));
+        runtimeChartTrimHistory(pts, m_ctrl.chartHistoryLimit);
         m_lines[index]->replace(pts);
         updateAxes();
     }
@@ -275,7 +267,6 @@ private:
     RuntimeControl m_ctrl;
     QVector<QLineSeries *> m_lines;
     QVector<QVector<QPointF>> m_points;
-    QVector<double> m_lastX;
     QValueAxis *m_axisX = nullptr;
     QValueAxis *m_axisY = nullptr;
 };
@@ -1024,9 +1015,7 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
                                  .arg(ctrl.color).arg(ctrl.fontSize));
         const int offsetMin = ctrl.timeZoneOffsetMinutes;
         auto tick = [label, offsetMin]() {
-            label->setText(QDateTime::currentDateTimeUtc()
-                               .addSecs(offsetMin * 60)
-                               .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+            label->setText(runtimeWorldClockText(QDateTime::currentDateTimeUtc(), offsetMin));
         };
         tick();
         auto *timer = new QTimer(label);   // parent = label：控件销毁时定时器一起销毁
@@ -1771,7 +1760,7 @@ void RuntimeInterfaceView::updateRunStatusLabels()
             }
         }
         QLabel *label = m_statusLabels[i];
-        label->setText(busy ? QStringLiteral("运行中") : QStringLiteral("停止运行"));
+        label->setText(runtimeRunStatusText(busy));
         label->setStyleSheet(QStringLiteral(
             "QLabel { background-color: %1; color: %2; font-size: %3px; font-weight: bold;"
             " border: 1px solid #3a3a5c; border-radius: %4px; }")

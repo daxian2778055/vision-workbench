@@ -9,6 +9,7 @@
 #include <QVariantMap>
 #include <QPointF>
 #include <QVector>
+#include <QDateTime>
 #include <QSet>
 #include <QStringList>
 #include <QHash>
@@ -293,6 +294,18 @@ struct RuntimeChartRange {
 RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
                                         const QList<QVector<QPointF>> &points,
                                         int historyLimit);
+
+/// 图表下一个历史点：首点 x=0，其后每次 x+1（横轴=执行次数）。
+QPointF runtimeChartNextPoint(const QVector<QPointF> &history, double value);
+
+/// 图表历史裁剪：只留最近 historyLimit 个点（钳到 1..1000），从头部移除最旧。
+void runtimeChartTrimHistory(QVector<QPointF> &history, int historyLimit);
+
+/// 世界时钟显示文本：UTC 时间加时区偏移（分钟）后按 yyyy-MM-dd HH:mm:ss 格式化。
+QString runtimeWorldClockText(const QDateTime &utcNow, int offsetMinutes);
+
+/// 运行状态控件文本：运行/暂停中为「运行中」，其余为「停止运行」。
+QString runtimeRunStatusText(bool busy);
 
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
