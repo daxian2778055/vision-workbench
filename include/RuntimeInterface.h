@@ -307,6 +307,15 @@ QString runtimeWorldClockText(const QDateTime &utcNow, int offsetMinutes);
 /// 运行状态控件文本：运行/暂停中为「运行中」，其余为「停止运行」。
 QString runtimeRunStatusText(bool busy);
 
+/// 多图像网格排布：layoutMode 0=自动（每画面一列）、1=纵向单列、2=两行（列数=(画面数+1)/2）。
+struct RuntimeMultiImageGrid {
+    int cols = 1;
+    int rows = 1;
+};
+
+/// 按画面数与排布模式算列/行（画面数下限 1，行数=ceil(画面数/列数)）。
+RuntimeMultiImageGrid runtimeMultiImageGrid(int panelCount, int layoutMode);
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。

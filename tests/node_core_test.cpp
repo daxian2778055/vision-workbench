@@ -136,6 +136,7 @@ private slots:
     void testFilterVmParamsAndRoi();
     void testEnhanceVmParamsAndRoi();
     void testNormalizeAndResizeVmParams();
+    void testResizeNearestAndAreaTruth();   // OP-051
     void testAffineVmParams();
     void testBlobThresholdVmModes();
     void testBlobShapeFilters();
@@ -1472,6 +1473,68 @@ void NodeCoreTest::testNormalizeAndResizeVmParams()
         QCOMPARE(out.rows, 100);
         QCOMPARE(int(out.at<uchar>(50, 150)), 255);
         QCOMPARE(int(out.at<uchar>(50, 50)), 0);
+    }
+}
+
+// OP-051：缩放最近邻缩小逐像素真值与抗混叠区域平均真值。
+void NodeCoreTest::testResizeNearestAndAreaTruth()
+{
+    auto runOn = [](ResizeNode &node, const cv::Mat &gray) -> cv::Mat {
+        node.setInputImage(OpencvUtil::matToImage(gray));
+        node.run(false);
+        return OpencvUtil::imageToMat(ImageFrame(node.getOutputImage()));
+    };
+    ResizeNode node;
+    node.init();
+    node.setParam(QStringLiteral("interType"), 0);   // 最近邻
+    node.setParam(QStringLiteral("antiAliasing"), false);
+
+    // 12×12 缩到 8×8（输出下限 8）：dst(x,y) = src(floor(x*12/8), floor(y*12/8))，
+    // 索引 0/1/3/4/6/7/9/10
+    cv::Mat src(12, 12, CV_8UC1);
+    for (int r = 0; r < 12; ++r)
+        for (int c = 0; c < 12; ++c)
+            src.at<uchar>(r, c) = uchar(r * 12 + c + 1);
+    node.setParam(QStringLiteral("widthValue"), 8);
+    node.setParam(QStringLiteral("heightValue"), 8);
+    cv::Mat out = runOn(node, src);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "缩放用例的前置执行失败了");
+    QCOMPARE(out.rows, 8);
+    QCOMPARE(out.cols, 8);
+    const int idx[8] = {0, 1, 3, 4, 6, 7, 9, 10};
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const int expected = int(src.at<uchar>(idx[r], idx[c]));
+            QVERIFY2(int(out.at<uchar>(r, c)) == expected,
+                     qPrintable(QStringLiteral("最近邻缩小 (%1,%2) 期望 %3 实际 %4")
+                                    .arg(r).arg(c).arg(expected)
+                                    .arg(int(out.at<uchar>(r, c)))));
+        }
+    }
+
+    // 16×16 四象限常量缩到 8×8：缩小 + 抗混叠走区域平均，输出等于各 2×2 源块均值
+    cv::Mat blocks(16, 16, CV_8UC1, cv::Scalar(0));
+    blocks(cv::Rect(0, 0, 8, 8)).setTo(10);
+    blocks(cv::Rect(8, 0, 8, 8)).setTo(20);
+    blocks(cv::Rect(0, 8, 8, 8)).setTo(30);
+    blocks(cv::Rect(8, 8, 8, 8)).setTo(40);
+    node.setParam(QStringLiteral("widthValue"), 8);
+    node.setParam(QStringLiteral("heightValue"), 8);
+    node.setParam(QStringLiteral("antiAliasing"), true);
+    out = runOn(node, blocks);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "缩放用例的前置执行失败了");
+    QCOMPARE(out.rows, 8);
+    QCOMPARE(out.cols, 8);
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const int expected = (r < 4 ? 0 : 20) + (c < 4 ? 10 : 20);
+            QVERIFY2(int(out.at<uchar>(r, c)) == expected,
+                     qPrintable(QStringLiteral("抗混叠区域平均 (%1,%2) 期望 %3 实际 %4")
+                                    .arg(r).arg(c).arg(expected)
+                                    .arg(int(out.at<uchar>(r, c)))));
+        }
     }
 }
 

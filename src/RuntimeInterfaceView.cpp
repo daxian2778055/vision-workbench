@@ -1221,9 +1221,7 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
         grid->setContentsMargins(2, 2, 2, 2);
         grid->setSpacing(2);
         const int n = qMax(1, ctrl.imagePanels.size());
-        int cols = n;
-        if (ctrl.multiImageLayout == 1) cols = 1;
-        else if (ctrl.multiImageLayout == 2) cols = qMax(1, (n + 1) / 2);
+        const int cols = runtimeMultiImageGrid(n, ctrl.multiImageLayout).cols;
         for (int i = 0; i < n; ++i) {
             auto *cell = new QWidget(host);
             auto *cl = new QVBoxLayout(cell);
@@ -1246,7 +1244,7 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
         return host;
     }
     case RuntimeControlType::RunStatus: {
-        auto *label = new QLabel(QStringLiteral("停止运行"), nullptr);
+        auto *label = new QLabel(runtimeRunStatusText(false), nullptr);
         label->setObjectName(QStringLiteral("RuntimeRunStatusLabel"));
         label->setAlignment(Qt::AlignCenter);
         label->setStyleSheet(QStringLiteral(

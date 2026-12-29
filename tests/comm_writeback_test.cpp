@@ -63,6 +63,12 @@
 #include "OpencvThresholdNode.h"
 #include "OpencvFitLineNode.h"
 #include "OpencvFitCircleNode.h"
+#include "OpencvBlobNode.h"
+#include "OpencvMorphNode.h"
+#include "OpencvCropNode.h"
+#include "OpencvDefectNode.h"
+#include "OpencvTemplateMatchNode.h"
+#include "OpencvFeatureMatchNode.h"
 #include "ReceiveDataNode.h"
 #include "SendDataNode.h"
 #include "NodeTemplateStore.h"
@@ -166,6 +172,7 @@ private slots:
     void testRecipeExportFailurePreservesExistingFile();
     void testCommunicationConfigSaveFailurePreservesExistingFile();
     void testRoiParamRoundTrip();
+    void testActiveRoiNodesRoundTrip();
     void testRecipeTypeMismatchSkipped();
     void testRecipePartialApplyReportsMismatches();
     void testRecipeAllOrNothingLeavesParametersUntouched();
@@ -1893,6 +1900,105 @@ void CommWritebackTest::testRoiParamRoundTrip()
     QVERIFY(fitCircle.geometryRoi().type == RoiType::None);
 }
 
+
+void CommWritebackTest::testActiveRoiNodesRoundTrip()
+{
+    // OP-062：现役 OpenCV 节点「几何 ⇄ 参数」往返契约（补齐卡尺/阈值/拟合之外的矩形与旋转框节点）。
+    RoiShape rect;
+    rect.type = RoiType::Rect;
+    rect.p1 = QPointF(30.0, 40.0);
+    rect.p2 = QPointF(130.0, 140.0);
+
+    // 矩形 ROI 节点：往返一致；清除几何后回到无 ROI
+    OpencvBlobNode blob;
+    blob.init();
+    blob.applyGeometryRoi(rect);
+    RoiShape back = blob.geometryRoi();
+    QVERIFY(back.type == RoiType::Rect);
+    QCOMPARE(back.p1, QPointF(30.0, 40.0));
+    QCOMPARE(back.p2, QPointF(130.0, 140.0));
+    blob.applyGeometryRoi(RoiShape());
+    QVERIFY(blob.geometryRoi().type == RoiType::None);
+
+    OpencvMorphNode morph;
+    morph.init();
+    morph.applyGeometryRoi(rect);
+    back = morph.geometryRoi();
+    QVERIFY(back.type == RoiType::Rect);
+    QCOMPARE(back.p1, QPointF(30.0, 40.0));
+    QCOMPARE(back.p2, QPointF(130.0, 140.0));
+    morph.applyGeometryRoi(RoiShape());
+    QVERIFY(morph.geometryRoi().type == RoiType::None);
+
+    OpencvCropNode crop;
+    crop.init();
+    crop.applyGeometryRoi(rect);
+    back = crop.geometryRoi();
+    QVERIFY(back.type == RoiType::Rect);
+    QCOMPARE(back.p1, QPointF(30.0, 40.0));
+    QCOMPARE(back.p2, QPointF(130.0, 140.0));
+    // 旋转框按轴对齐包围盒落进裁剪参数
+    RoiShape rotated;
+    rotated.type = RoiType::RotatedRect;
+    rotated.p1 = QPointF(100.0, 80.0);
+    rotated.width = 60.0;
+    rotated.height = 40.0;
+    rotated.angleDeg = 30.0;
+    crop.applyGeometryRoi(rotated);
+    const RoiShape rotatedBack = crop.geometryRoi();
+    QVERIFY(rotatedBack.type == RoiType::Rect);
+    QVERIFY(rotatedBack.p1.x() < rotatedBack.p2.x());
+    QVERIFY(rotatedBack.p1.y() < rotatedBack.p2.y());
+
+    OpencvDefectNode defect;
+    defect.init();
+    defect.applyGeometryRoi(rect);
+    back = defect.geometryRoi();
+    QVERIFY(back.type == RoiType::Rect);
+    QCOMPARE(back.p1, QPointF(30.0, 40.0));
+    QCOMPARE(back.p2, QPointF(130.0, 140.0));
+    QVERIFY2(defect.getParam(QStringLiteral("trainGolden")).toBool(),
+             "缺陷节点拖框后必须进入待训练态");
+
+    // 旋转框节点：旋转框往返保中心/宽高/角度；矩形框转成角度 0 的旋转框；清除后无 ROI
+    OpencvTemplateMatchNode tmpl;
+    tmpl.init();
+    tmpl.applyGeometryRoi(rotated);
+    back = tmpl.geometryRoi();
+    QVERIFY(back.type == RoiType::RotatedRect);
+    QCOMPARE(back.p1, QPointF(100.0, 80.0));
+    QCOMPARE(back.width, 60.0);
+    QCOMPARE(back.height, 40.0);
+    QCOMPARE(back.angleDeg, 30.0);
+    tmpl.applyGeometryRoi(rect);
+    back = tmpl.geometryRoi();
+    QVERIFY(back.type == RoiType::RotatedRect);
+    QCOMPARE(back.p1, QPointF(80.0, 90.0));
+    QCOMPARE(back.width, 100.0);
+    QCOMPARE(back.height, 100.0);
+    QCOMPARE(back.angleDeg, 0.0);
+    tmpl.applyGeometryRoi(RoiShape());
+    QVERIFY(tmpl.geometryRoi().type == RoiType::None);
+
+    OpencvFeatureMatchNode feature;
+    feature.init();
+    feature.applyGeometryRoi(rotated);
+    back = feature.geometryRoi();
+    QVERIFY(back.type == RoiType::RotatedRect);
+    QCOMPARE(back.p1, QPointF(100.0, 80.0));
+    QCOMPARE(back.width, 60.0);
+    QCOMPARE(back.height, 40.0);
+    QCOMPARE(back.angleDeg, 30.0);
+    feature.applyGeometryRoi(rect);
+    back = feature.geometryRoi();
+    QVERIFY(back.type == RoiType::RotatedRect);
+    QCOMPARE(back.p1, QPointF(80.0, 90.0));
+    QCOMPARE(back.width, 100.0);
+    QCOMPARE(back.height, 100.0);
+    QCOMPARE(back.angleDeg, 0.0);
+    feature.applyGeometryRoi(RoiShape());
+    QVERIFY(feature.geometryRoi().type == RoiType::None);
+}
 
 void CommWritebackTest::testRecipeTypeMismatchSkipped()
 {

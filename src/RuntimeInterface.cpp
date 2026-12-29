@@ -367,6 +367,20 @@ QString runtimeRunStatusText(bool busy)
     return busy ? QStringLiteral("运行中") : QStringLiteral("停止运行");
 }
 
+RuntimeMultiImageGrid runtimeMultiImageGrid(int panelCount, int layoutMode)
+{
+    const int n = qMax(1, panelCount);
+    int cols = n;
+    if (layoutMode == 1)
+        cols = 1;
+    else if (layoutMode == 2)
+        cols = qMax(1, (n + 1) / 2);
+    RuntimeMultiImageGrid grid;
+    grid.cols = cols;
+    grid.rows = (n + cols - 1) / cols;
+    return grid;
+}
+
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)
 {
     if (name == QStringLiteral("图像显示")) { out = RuntimeControlType::ImageView; return true; }

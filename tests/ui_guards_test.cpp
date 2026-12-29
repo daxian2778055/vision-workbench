@@ -169,6 +169,7 @@ void runtimeBindingEvaluationIsPure();
 void runtimeChartAndIoBindingArePure();
 void runtimeChartAxisRangeIsPure();
 void runtimeChartHistoryAndDisplayTextsArePure();
+void runtimeMultiImageGridIsPure();
 void runtimeIoStatusViewRendersPureDecision();
 void runtimeInterfaceUndoStackKeepsSnapshotsAndDepth();
 void windowClampPolicyKeepsWindowOnScreen();
@@ -5060,6 +5061,29 @@ void UiGuardsTest::runtimeChartHistoryAndDisplayTextsArePure()
     QCOMPARE(runtimeWorldClockText(utc, 0), QStringLiteral("2026-12-29 23:30:05"));
     QCOMPARE(runtimeRunStatusText(true), QStringLiteral("运行中"));
     QCOMPARE(runtimeRunStatusText(false), QStringLiteral("停止运行"));
+}
+
+void UiGuardsTest::runtimeMultiImageGridIsPure()
+{
+    // OP-063：多图像网格排布走绑定层纯函数。
+    RuntimeMultiImageGrid g = runtimeMultiImageGrid(0, 0);
+    QCOMPARE(g.cols, 1);
+    QCOMPARE(g.rows, 1);
+    g = runtimeMultiImageGrid(3, 0);   // 自动：每画面一列
+    QCOMPARE(g.cols, 3);
+    QCOMPARE(g.rows, 1);
+    g = runtimeMultiImageGrid(3, 1);   // 纵向单列
+    QCOMPARE(g.cols, 1);
+    QCOMPARE(g.rows, 3);
+    g = runtimeMultiImageGrid(3, 2);   // 两行
+    QCOMPARE(g.cols, 2);
+    QCOMPARE(g.rows, 2);
+    g = runtimeMultiImageGrid(2, 2);
+    QCOMPARE(g.cols, 1);
+    QCOMPARE(g.rows, 2);
+    g = runtimeMultiImageGrid(5, 2);
+    QCOMPARE(g.cols, 3);
+    QCOMPARE(g.rows, 2);
 }
 
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
