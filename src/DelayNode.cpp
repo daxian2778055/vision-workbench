@@ -24,6 +24,8 @@ void DelayNode::init()
     // 延时是配置参数：登记 spec 后修改它才推进配置版本，并进入描述/加载归一化契约。
     registerParams({makeIntParam(QStringLiteral("delayMs"), 100, 0, 3600000,
                                  QStringLiteral("延时时间"), QStringLiteral("ms"))});
+    setParamTooltip(QStringLiteral("delayMs"),
+                    QStringLiteral("每轮在此节点停留的毫秒数（0~3600000），停止流程时立即中断等待"));
 }
 
 bool DelayNode::process()

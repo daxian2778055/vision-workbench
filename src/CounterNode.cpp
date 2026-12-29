@@ -28,6 +28,10 @@ void CounterNode::init()
                           QStringLiteral("条件模式")),
         makeDoubleParam(QStringLiteral("threshold"), 0.0, -1e12, 1e12,
                         QStringLiteral("数值阈值"))});
+    setParamTooltip(QStringLiteral("conditionMode"),
+                    QStringLiteral("bool 模式输入非零即计数；number 模式输入不小于阈值才计数"));
+    setParamTooltip(QStringLiteral("threshold"),
+                    QStringLiteral("number 模式下判定计数的数值门槛"));
 }
 
 bool CounterNode::process()

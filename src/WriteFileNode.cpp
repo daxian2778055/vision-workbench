@@ -104,6 +104,8 @@ void WriteFileNode::init()
                                        QStringLiteral("输出文件路径")),
                     makeStringParam(QStringLiteral("namePattern"), QString(),
                                     QStringLiteral("命名规则"))});
+    setParamTooltip(QStringLiteral("filePath"),
+                    QStringLiteral("输出文件路径；相对路径按方案目录解析，文件名部分同样支持占位符"));
     setParamTooltip(QStringLiteral("namePattern"),
                     QStringLiteral("可用占位：%yyyyMMdd%、%HHmmss%、%f（帧号）、%n（自动序号）；"
                                    "留空则直接用输出路径（路径里的文件名同样支持占位）"));

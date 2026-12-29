@@ -31,6 +31,7 @@
 #include <QFileDialog>
 #include <QTimer>
 #include <QSignalBlocker>
+#include <QRegularExpression>
 #include "DataObject.h"
 #include "Port.h"
 #include "Connection.h"
@@ -54,6 +55,83 @@ void invalidateReasonFields(ThreadSafeParams &params)
         if (isNodeReasonKey(k))
             params.insert(k, QVariant());
     }
+}
+
+/// OP-062：编辑期参数引用体检——把「引用了不存在的模块/全局变量」定位到具体字段。
+/// 只做提示（红框 + tooltip），不阻止编辑；执行期仍由 FlowExecutor::validateParamReferencesForExecution 判红。
+QStringList invalidParamReferenceReasons(const HalconNode *node, const QString &text)
+{
+    QStringList reasons;
+    if (!node || text.isEmpty() || !text.contains(QLatin1Char('{')))
+        return reasons;
+    static const QRegularExpression refPattern(QStringLiteral(R"(\{([^{}]+)\})"));
+    static const QRegularExpression modulePattern(QStringLiteral(R"(\A(\d+)(?:\.(.+))?\z)"));
+    FlowScene *scene = node->flowSceneRef();
+    auto matches = refPattern.globalMatch(text);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        const QString token = match.captured(1).trimmed();
+        if (token.startsWith(QStringLiteral("global."))) {
+            const QString name = token.mid(7).trimmed();
+            if (name.isEmpty() || !GlobalVariableManager::instance()->variableExists(name))
+                reasons << QStringLiteral("全局变量「%1」不存在").arg(name);
+            continue;
+        }
+        const QRegularExpressionMatch moduleMatch = modulePattern.match(token);
+        if (!moduleMatch.hasMatch())
+            continue;   // 非参数引用语法（如 {round.sequence}），不在这里判
+        const int moduleId = moduleMatch.captured(1).toInt();
+        if (moduleId == node->moduleId()) {
+            reasons << QStringLiteral("不能引用本节点自身：%1").arg(match.captured(0));
+            continue;
+        }
+        if (!scene)
+            continue;   // 没有场景上下文（独立面板）时只查自身引用与全局变量
+        bool found = false;
+        for (NodeBase *n : scene->nodes()) {
+            if (n && n->moduleId() == moduleId) {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            reasons << QStringLiteral("模块 %1 不在当前流程里（可能已删除）").arg(moduleId);
+    }
+    return reasons;
+}
+
+void applyParamReferenceHint(QLineEdit *edit, const HalconNode *node)
+{
+    if (!edit || !node)
+        return;
+    const QStringList reasons = invalidParamReferenceReasons(node, edit->text());
+    if (reasons.isEmpty()) {
+        if (edit->property("vfpRefInvalid").toBool()) {
+            edit->setStyleSheet(QString());
+            edit->setToolTip(edit->property("vfpBaseTooltip").toString());
+            edit->setProperty("vfpRefInvalid", false);
+        }
+        return;
+    }
+    if (!edit->property("vfpRefInvalid").toBool()) {
+        edit->setProperty("vfpBaseTooltip", edit->toolTip());
+        edit->setProperty("vfpRefInvalid", true);
+    }
+    edit->setStyleSheet(QStringLiteral("QLineEdit{border:1px solid #e05252;}"));
+    edit->setToolTip(QStringLiteral("参数引用无效：%1").arg(reasons.join(QStringLiteral("；"))));
+}
+
+void attachParamReferenceHint(QLineEdit *edit, HalconNode *node)
+{
+    if (!edit || !node)
+        return;
+    QPointer<HalconNode> guard(node);
+    QObject::connect(edit, &QLineEdit::textChanged, edit, [edit, guard](const QString &) {
+        if (!guard)
+            return;
+        applyParamReferenceHint(edit, guard.data());
+    });
+    applyParamReferenceHint(edit, node);
 }
 
 } // namespace
@@ -1549,11 +1627,13 @@ QWidget *HalconNode::createAutoParamPanel()
             }
 
             // 动态候选只用于补全提示：没有候选时保持普通输入框，不把候选变成合法值白名单。
-            if (spec.type == ParamType::String) {
+            if (spec.type == ParamType::String || spec.type == ParamType::FilePath) {
                 QLineEdit *lineEdit = qobject_cast<QLineEdit *>(editor);
                 if (!lineEdit)
                     lineEdit = editor->findChild<QLineEdit *>(spec.name);
-                attachParamCandidates(lineEdit, spec.name);
+                if (spec.type == ParamType::String)
+                    attachParamCandidates(lineEdit, spec.name);
+                attachParamReferenceHint(lineEdit, this);
             }
 
             QString labelText = spec.label.isEmpty() ? spec.name : spec.label;
@@ -1872,6 +1952,7 @@ void HalconNode::updateAutoParamPanel(QWidget *panel)
                 w->setText(cur.toString());
                 if (spec.type == ParamType::String)
                     attachParamCandidates(w, spec.name);
+                applyParamReferenceHint(w, this);
             }
             break;
         case ParamType::MultiLine:

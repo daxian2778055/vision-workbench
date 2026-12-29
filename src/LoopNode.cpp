@@ -15,6 +15,8 @@ void LoopNode::init()
         makeIntParam(QStringLiteral("loopCount"), 1, 1, 1000,
                      QStringLiteral("循环次数（循环体重复执行次数，1=不循环）")),
     });
+    setParamTooltip(QStringLiteral("loopCount"),
+                    QStringLiteral("循环体重复执行的次数（1~1000），1 表示只执行一次、不循环"));
     m_params[QStringLiteral("loopStatus")] = QString();
 }
 

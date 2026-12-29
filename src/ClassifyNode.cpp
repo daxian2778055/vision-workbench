@@ -35,6 +35,16 @@ void ClassifyNode::init()
                         QStringLiteral("中分类名")),
         makeStringParam(QStringLiteral("nameHigh"), QStringLiteral("\u9AD8"),
                         QStringLiteral("高分类名"))});
+    setParamTooltip(QStringLiteral("thresholdLow"),
+                    QStringLiteral("低于该值归入低分类"));
+    setParamTooltip(QStringLiteral("thresholdHigh"),
+                    QStringLiteral("高于该值归入高分类，其余归中分类"));
+    setParamTooltip(QStringLiteral("nameLow"),
+                    QStringLiteral("低于低限阈值时输出的分类名"));
+    setParamTooltip(QStringLiteral("nameMid"),
+                    QStringLiteral("介于低限与高限之间时输出的分类名"));
+    setParamTooltip(QStringLiteral("nameHigh"),
+                    QStringLiteral("高于高限阈值时输出的分类名"));
 }
 
 bool ClassifyNode::process()

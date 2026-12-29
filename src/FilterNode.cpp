@@ -29,6 +29,10 @@ void FilterNode::init()
                           QStringLiteral("比较符")),
         makeDoubleParam(QStringLiteral("threshold"), 0.0, -1e12, 1e12,
                         QStringLiteral("阈值"))});
+    setParamTooltip(QStringLiteral("operator"),
+                    QStringLiteral("数值输入与阈值比较时使用的比较符"));
+    setParamTooltip(QStringLiteral("threshold"),
+                    QStringLiteral("参与比较的阈值"));
 }
 
 bool FilterNode::process()

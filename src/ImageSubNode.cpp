@@ -19,6 +19,8 @@ void ImageSubNode::init()
         makeDoubleParam(QStringLiteral("value"), 0.0, -255.0, 255.0,
                         QStringLiteral("减数（未连接图像2时使用）")),
     });
+    setParamTooltip(QStringLiteral("value"),
+                    QStringLiteral("未连接「图像2」时使用的减数常数（-255~255）；连接后按两图逐像素相减"));
 }
 
 void ImageSubNode::run(bool)

@@ -26,6 +26,8 @@ void SortNode::init()
         {QStringLiteral("升序"), QStringLiteral("降序")},
         {QStringLiteral("asc"), QStringLiteral("desc")},
         QStringLiteral("排序方式"))});
+    setParamTooltip(QStringLiteral("order"),
+                    QStringLiteral("升序从小到大，降序从大到小"));
 }
 
 bool SortNode::process()

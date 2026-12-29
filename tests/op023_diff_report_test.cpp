@@ -782,6 +782,8 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
     int withVisualPorts = 0;
     int withExecutionThread = 0;
     int withDescription = 0;
+    int totalParams = 0;
+    int withTooltip = 0;
     QSet<QString> knownIds;
     for (const QString &group : registry.groups()) {
         for (const NodeRegistration *reg : registry.byGroup(group))
@@ -817,6 +819,9 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                 QVERIFY2(!p.name.isEmpty(), qPrintable(reg->id));
                 QVERIFY2(!paramNames.contains(p.name), qPrintable(reg->id + QLatin1Char(':') + p.name));
                 paramNames.insert(p.name);
+                ++totalParams;
+                if (!p.tooltip.trimmed().isEmpty())
+                    ++withTooltip;
                 // 结构契约：枚举必须有候选值；声明范围就必须两端有效且下界不大于上界。
                 if (p.type == ParamType::Enum) {
                     QVERIFY2(!p.enumValues.isEmpty(),
@@ -902,6 +907,11 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
     qInfo().noquote() << QStringLiteral("[OP050] registered=%1 params=%2 results=%3 visualPorts=%4 executionThread=%5 description=%6")
                              .arg(checked).arg(withParams).arg(withResults)
                              .arg(withVisualPorts).arg(withExecutionThread).arg(withDescription);
+    qInfo().noquote() << QStringLiteral("[OP050-TOOLTIP] params=%1 withTooltip=%2")
+                             .arg(totalParams).arg(withTooltip);
+    // 参数 tooltip 覆盖下限（EXEC-20261227-21 补齐 40 条后为 159/634）：只增不减，防新增参数漏写说明。
+    QVERIFY2(withTooltip >= 159,
+             qPrintable(QStringLiteral("参数 tooltip 覆盖回退：%1/%2").arg(withTooltip).arg(totalParams)));
     // 线程契约是迁移所需：至少要有声明，不能全靠 Unspecified。
     QVERIFY(withExecutionThread > 0);
     QCOMPARE(withDescription, checked);

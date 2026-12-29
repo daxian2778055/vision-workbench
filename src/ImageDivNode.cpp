@@ -20,6 +20,8 @@ void ImageDivNode::init()
         makeDoubleParam(QStringLiteral("value"), 1.0, 0.0001, 255.0,
                         QStringLiteral("除数（未连接图像2时使用）")),
     });
+    setParamTooltip(QStringLiteral("value"),
+                    QStringLiteral("未连接「图像2」时使用的除数常数（0.0001~255）；连接后按两图逐像素相除"));
 }
 
 void ImageDivNode::run(bool)

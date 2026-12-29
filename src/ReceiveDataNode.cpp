@@ -41,6 +41,14 @@ void ReceiveDataNode::init()
                      QStringLiteral("数据有效期"), QStringLiteral("ms")),
         makeBoolParam(QStringLiteral("requireNewData"), false, QStringLiteral("每次执行要求新数据"))
     });
+    setParamTooltip(QStringLiteral("deviceName"),
+                    QStringLiteral("接收所用的通信设备名，候选取自通信管理里的设备列表"));
+    setParamTooltip(QStringLiteral("filterPattern"),
+                    QStringLiteral("只接收以该前缀开头的报文，留空表示不过滤"));
+    setParamTooltip(QStringLiteral("maxDataAgeMs"),
+                    QStringLiteral("报文超过该毫秒数视为过期，不再作为本轮数据"));
+    setParamTooltip(QStringLiteral("requireNewData"),
+                    QStringLiteral("开启后每次执行都必须收到新报文，否则本轮判失败"));
 
     // 连接 CommunicationManager 的 dataReceived 信号
     if (auto *cm = CommunicationManager::instance()) {

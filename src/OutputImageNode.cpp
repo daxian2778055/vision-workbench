@@ -109,6 +109,16 @@ void OutputImageNode::init()
     });
     setParamTooltip(QStringLiteral("saveEnable"),
                     QStringLiteral("关闭后只把图像传给下游，不写盘"));
+    setParamTooltip(QStringLiteral("saveDir"),
+                    QStringLiteral("存图目录；留空时写到当前方案所在目录，相对路径按方案目录解析"));
+    setParamTooltip(QStringLiteral("format"),
+                    QStringLiteral("保存图片的编码格式；jpg 受「图片压缩质量」影响，png/bmp/tif 无损"));
+    setParamTooltip(QStringLiteral("jpegQuality"),
+                    QStringLiteral("仅 jpg 生效：1~100，数值越大画质越好、文件越大"));
+    setParamTooltip(QStringLiteral("overwrite"),
+                    QStringLiteral("开启后同名文件直接覆盖；关闭时自动追加序号，不覆盖已有图片"));
+    setParamTooltip(QStringLiteral("triggerSave"),
+                    QStringLiteral("开启后由「触发变量」决定是否存图，并受「保存条件」与「存图间隔」约束"));
     setParamTooltip(QStringLiteral("dateDir"),
                     QStringLiteral("按月份和日期建子目录，如 202612/20261227"));
     setParamTooltip(QStringLiteral("triggerVar"),

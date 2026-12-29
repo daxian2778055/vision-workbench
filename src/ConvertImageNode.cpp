@@ -19,6 +19,8 @@ void ConvertImageNode::init()
                        QStringLiteral("uint2"), QStringLiteral("int4"), QStringLiteral("real")},
                       QStringLiteral("目标类型")),
     });
+    setParamTooltip(QStringLiteral("targetType"),
+                    QStringLiteral("输出像素类型：byte/int1/int2/uint2/int4/real，按 OpenCV 类型转换规则映射"));
 }
 
 void ConvertImageNode::run(bool)

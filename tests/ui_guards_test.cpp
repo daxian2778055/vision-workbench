@@ -98,6 +98,7 @@ private slots:
     void annotationClassDirRejectsJunctionEscape();
     void finishTextExportSucceedsOnWritableFile();
     void staleBindingsFindsMissingTargets();
+    void networkApisOnlyInCommunicationNodes();
 void mainWindowP1ClosureGuards();       // 语言重启确认序 / 切页清理序 / dock 勾选回写（源码守卫）
 void p2CanvasEditGuards();              // Delete 删连线 / 右键进撤销 / 撤销焦点守卫（源码守卫）
 void p3ModuleEditorGuards();            // 多行/浏览按钮标脏、判断条件重算、回滚回填（源码守卫）
@@ -6475,6 +6476,66 @@ void UiGuardsTest::halconWindowZoomUsesOriginalPixels()
     QVERIFY2(pureDark > 30000 && pureLight > 30000 && mismatched < 2000,
              qPrintable(QStringLiteral("100%% 放大必须绘制原始像素（暗=%1 亮=%2 不符=%3）")
                             .arg(pureDark).arg(pureLight).arg(mismatched)));
+}
+
+// OP-083 网络隔离复核：全仓只有通信节点（Fins/Tcp/Udp 与通信节点基类）允许使用套接字/网络 API，
+// 其余源码不得引入网络客户端、监听端口或硬编码外部地址（防止隐藏联网/后台上报）。
+void UiGuardsTest::networkApisOnlyInCommunicationNodes()
+{
+    const QStringList tokens = {
+        QStringLiteral("QNetworkAccessManager"), QStringLiteral("QNetworkRequest"),
+        QStringLiteral("QNetworkReply"), QStringLiteral("QTcpSocket"),
+        QStringLiteral("QUdpSocket"), QStringLiteral("QTcpServer"),
+        QStringLiteral("QWebSocket"), QStringLiteral("QSslSocket"),
+        QStringLiteral("QHostAddress"), QStringLiteral("QNetworkInterface"),
+        QStringLiteral("QNetworkProxy"), QStringLiteral("QNetworkDatagram"),
+    };
+    const QStringList allowed = {
+        QStringLiteral("src/FinsCommNode.cpp"), QStringLiteral("src/TcpCommNode.cpp"),
+        QStringLiteral("src/UdpCommNode.cpp"), QStringLiteral("include/CommunicationNodeBase.h"),
+        QStringLiteral("include/FinsCommNode.h"), QStringLiteral("include/TcpCommNode.h"),
+        QStringLiteral("include/UdpCommNode.h"),
+    };
+    QStringList offenders;
+    QStringList allowedInUse;
+    QStringList urlOffenders;
+    int scanned = 0;
+    for (const QString &dir : {QStringLiteral("src"), QStringLiteral("include")}) {
+        QDir d(QStringLiteral(SRC_DIR "/") + dir);
+        const QStringList files = d.entryList(QStringList{QStringLiteral("*.cpp"), QStringLiteral("*.h")},
+                                              QDir::Files);
+        for (const QString &name : files) {
+            const QString rel = dir + QLatin1Char('/') + name;
+            QFile f(QStringLiteral(SRC_DIR "/") + rel);
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+                continue;
+            const QString text = QString::fromUtf8(f.readAll());
+            ++scanned;
+            bool usesNetwork = false;
+            for (const QString &token : tokens) {
+                if (!text.contains(token))
+                    continue;
+                usesNetwork = true;
+                if (!allowed.contains(rel))
+                    offenders << rel + QLatin1Char(':') + token;
+            }
+            if (usesNetwork && allowed.contains(rel))
+                allowedInUse << rel;
+            if (rel != QStringLiteral("src/MainWindow.cpp")
+                && (text.contains(QStringLiteral("http://")) || text.contains(QStringLiteral("https://")))) {
+                urlOffenders << rel;
+            }
+        }
+    }
+    QVERIFY2(scanned > 100, qPrintable(QString::number(scanned)));
+    QVERIFY2(offenders.isEmpty(), qPrintable(offenders.join(QStringLiteral(", "))));
+    // 允许清单不得过期：列进去的文件必须真的在用网络 API（否则清单变成空转白名单）
+    for (const QString &rel : allowed) {
+        QVERIFY2(allowedInUse.contains(rel),
+                 qPrintable(QStringLiteral("允许清单里的 %1 已不再使用网络 API，请同步收窄清单").arg(rel)));
+    }
+    // 硬编码外部地址只允许出现在帮助菜单（MainWindow.cpp 的 3 个帮助链接）
+    QVERIFY2(urlOffenders.isEmpty(), qPrintable(urlOffenders.join(QStringLiteral(", "))));
 }
 
 QTEST_MAIN(UiGuardsTest)

@@ -30,6 +30,10 @@ void SendDataNode::init()
         makeStringParam(QStringLiteral("suffix"), QStringLiteral("\r\n"),
                         QStringLiteral("行尾后缀"))
     });
+    setParamTooltip(QStringLiteral("deviceName"),
+                    QStringLiteral("绑定的通信设备名，候选来自通信管理里的设备列表"));
+    setParamTooltip(QStringLiteral("suffix"),
+                    QStringLiteral("追加在发送内容末尾的行尾后缀，默认回车换行"));
 }
 
 bool SendDataNode::process()

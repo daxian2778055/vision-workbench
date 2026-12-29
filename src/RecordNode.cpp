@@ -30,6 +30,12 @@ void RecordNode::init()
         makeStringParam(QStringLiteral("nodeName"), QStringLiteral("\u6570\u636E\u8BB0\u5F55"),
                         QStringLiteral("节点名")),
         makeBoolParam(QStringLiteral("passed"), true, QStringLiteral("记录为通过"))});
+    setParamTooltip(QStringLiteral("flowName"),
+                    QStringLiteral("记录里显示的流程名"));
+    setParamTooltip(QStringLiteral("nodeName"),
+                    QStringLiteral("记录里显示的节点名"));
+    setParamTooltip(QStringLiteral("passed"),
+                    QStringLiteral("记录为通过（OK）还是不通过（NG）"));
 }
 
 bool RecordNode::process()

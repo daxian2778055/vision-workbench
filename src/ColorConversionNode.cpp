@@ -49,6 +49,8 @@ void ColorConversionNode::init()
     registerParams({makeEnumParam(QStringLiteral("conversionType"),
                                   static_cast<int>(RGB_TO_GRAY), getAvailableConversions(),
                                   QStringLiteral("转换类型"))});
+    setParamTooltip(QStringLiteral("conversionType"),
+                    QStringLiteral("选择色彩空间转换方向（RGB 与灰度/HSV/HSL 互转），算子内部自动拆分与合并通道"));
 }
 
 bool ColorConversionNode::process()

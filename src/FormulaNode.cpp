@@ -232,6 +232,8 @@ void FormulaNode::init()
     expressionSpec.defaultValue = QStringLiteral("p0 + p1");
     expressionSpec.label = QStringLiteral("表达式");
     registerParam(expressionSpec);
+    setParamTooltip(QStringLiteral("expression"),
+                    QStringLiteral("用 p0~p3 与 + - * / 括号写表达式，结果从「计算结果」端口输出"));
 }
 
 bool FormulaNode::process()

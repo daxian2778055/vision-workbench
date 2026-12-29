@@ -23,6 +23,8 @@ void ConditionalNode::init()
         makeBoolParam(QStringLiteral("condition"), true,
                       QStringLiteral("条件结果（无输入数据时使用）")),
     });
+    setParamTooltip(QStringLiteral("condition"),
+                    QStringLiteral("无输入数据时使用的条件结果；有输入数据时按输入值判真假"));
     m_params[QStringLiteral("conditionResult")] = true;
 }
 

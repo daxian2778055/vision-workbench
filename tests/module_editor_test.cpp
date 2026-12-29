@@ -39,6 +39,7 @@
 #include "OpencvTemplateMatchNode.h"
 #include "OpencvPixelStatsNode.h"
 #include "DelayNode.h"
+#include "GlobalVariableManager.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
@@ -79,6 +80,8 @@ private slots:
     void testTemplateConfigCopyMaskDuplicatesShape();
     // P1-8：ROI「继承方式 / 屏蔽区创建」UI 写回参数 + 屏蔽区绘制请求
     void testTemplateRoiInheritAndMaskUiWritesParams();
+    // OP-062：编辑期参数引用体检——无效引用定位到字段（红框 + 原因），改回有效后清除
+    void testInvalidParamReferenceHintLocatedAtField();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -938,6 +941,58 @@ void ModuleEditorTest::testCancelKeepsRuntimeResultStatus()
     }
     QVERIFY(statusRow >= 0);
     QCOMPARE(table->item(statusRow, 1)->text(), QStringLiteral("OK"));
+}
+
+void ModuleEditorTest::testInvalidParamReferenceHintLocatedAtField()
+{
+    // OP-062：编辑期参数引用体检——无效的 {global.x} / {模块号.字段} 在字段上给出红框与原因提示，
+    // 改回有效引用后提示清除；只做定位提示，不阻止编辑（执行期仍由 FlowExecutor 判红）。
+    FlowScene scene;
+    NodeBase *fmt = scene.createNode(NodeBase::SHAPE_ANALYSIS, QPointF(100, 100), QStringLiteral("N点标定"));
+    NodeBase *other = scene.createNode(NodeBase::SHAPE_ANALYSIS, QPointF(300, 100), QStringLiteral("N点标定"));
+    QVERIFY(fmt && other);
+    QVERIFY(fmt->moduleId() != other->moduleId());
+    QWidget *panel = fmt->createParamPanel();
+    QVERIFY(panel);
+    QLineEdit *edit = panel->findChild<QLineEdit *>(QStringLiteral("saveName"));
+    QVERIFY2(edit, "N点标定节点应有 saveName 字符串参数编辑框");
+    QVERIFY(!edit->property("vfpRefInvalid").toBool());
+
+    // 不存在的全局变量 → 字段红框 + 原因
+    edit->setText(QStringLiteral("{global.不存在的变量}"));
+    QVERIFY2(edit->property("vfpRefInvalid").toBool(), "无效全局变量引用应标红");
+    QVERIFY2(edit->styleSheet().contains(QStringLiteral("e05252")), qPrintable(edit->styleSheet()));
+    QVERIFY2(edit->toolTip().contains(QStringLiteral("不存在的变量")), qPrintable(edit->toolTip()));
+
+    // 不存在的模块号 → 字段红框 + 原因
+    edit->setText(QStringLiteral("{9999.value}"));
+    QVERIFY(edit->property("vfpRefInvalid").toBool());
+    QVERIFY2(edit->toolTip().contains(QStringLiteral("9999")), qPrintable(edit->toolTip()));
+
+    // 引用自身 → 判无效
+    edit->setText(QStringLiteral("{%1.value}").arg(fmt->moduleId()));
+    QVERIFY(edit->property("vfpRefInvalid").toBool());
+    QVERIFY2(edit->toolTip().contains(QStringLiteral("自身")), qPrintable(edit->toolTip()));
+
+    // 引用同场景其它模块 → 提示清除
+    edit->setText(QStringLiteral("{%1.value}").arg(other->moduleId()));
+    QVERIFY2(!edit->property("vfpRefInvalid").toBool(), qPrintable(edit->toolTip()));
+    QVERIFY2(edit->styleSheet().isEmpty(), qPrintable(edit->styleSheet()));
+
+    // 存在的全局变量 → 提示清除；删除变量后重新判无效
+    GlobalVariableManager *gvm = GlobalVariableManager::instance();
+    const QString varName = QStringLiteral("OP062计数");
+    QVERIFY(gvm->addVariable(varName, GlobalVariableManager::IntType, 0));
+    edit->setText(QStringLiteral("{global.%1}").arg(varName));
+    QVERIFY2(!edit->property("vfpRefInvalid").toBool(), qPrintable(edit->toolTip()));
+    QVERIFY(gvm->removeVariable(varName));
+    edit->setText(QStringLiteral("{global.%1} ").arg(varName));
+    QVERIFY2(edit->property("vfpRefInvalid").toBool(), "删除全局变量后引用应重新判无效");
+
+    // 非参数引用花括号（如 {round.sequence}）不误报
+    edit->setText(QStringLiteral("{round.sequence}"));
+    QVERIFY2(!edit->property("vfpRefInvalid").toBool(), qPrintable(edit->toolTip()));
+    delete panel;
 }
 
 // 复核（扫描清单「删除节点时脏编辑器继续执行」）：编辑器窗口可能比节点活得久。

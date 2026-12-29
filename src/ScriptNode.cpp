@@ -111,6 +111,10 @@ void ScriptNode::init()
     contentSpec.defaultValue = getParam(QStringLiteral("scriptContent")).toString();
     contentSpec.label = QStringLiteral("脚本内容");
     registerParam(contentSpec);
+    setParamTooltip(QStringLiteral("language"),
+                    QStringLiteral("脚本语言（Python 或 Lua），未知语言在执行前被安全策略拒绝"));
+    setParamTooltip(QStringLiteral("scriptContent"),
+                    QStringLiteral("脚本正文；以独立进程运行，受沙箱、超时与审计策略约束"));
 }
 
 void ScriptNode::run(bool /*autoSwitch*/)

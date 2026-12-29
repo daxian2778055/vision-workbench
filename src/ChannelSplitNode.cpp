@@ -43,6 +43,8 @@ void ChannelSplitNode::init()
                       {QStringLiteral("RGB（红/绿/蓝）"), QStringLiteral("HSV（色相/饱和度/明度）")},
                       QStringLiteral("色彩空间"))
     });
+    setParamTooltip(QStringLiteral("colorSpace"),
+                    QStringLiteral("拆分前图像所处的色彩空间：RGB 拆成红/绿/蓝，HSV 拆成色相/饱和度/明度"));
 }
 
 bool ChannelSplitNode::process()

@@ -135,6 +135,10 @@ void ProtocolParseNode::init()
                                     QStringLiteral("分隔符")),
                     makeVariantListParam(QStringLiteral("fieldDefs"), defaultFieldDefs(),
                                          QStringLiteral("字段定义"))});
+    setParamTooltip(QStringLiteral("delimiter"),
+                    QStringLiteral("字段分隔符，按它把原始报文切成多段"));
+    setParamTooltip(QStringLiteral("fieldDefs"),
+                    QStringLiteral("字段定义列表：每项含字段名、类型与取值序号"));
 }
 
 bool ProtocolParseNode::process()

@@ -33,6 +33,10 @@ void FormatNode::init()
     registerParams({
         templateSpec,
         makeStringParam(QStringLiteral("outputSuffix"), QString(), QStringLiteral("输出后缀"))});
+    setParamTooltip(QStringLiteral("template"),
+                    QStringLiteral("格式模板，可含 {模块号.字段} 与 {global.变量名} 占位符"));
+    setParamTooltip(QStringLiteral("outputSuffix"),
+                    QStringLiteral("追加在格式化结果末尾的后缀文本（可为空）"));
 }
 
 bool FormatNode::process()
