@@ -268,6 +268,7 @@ src/ModelCache.cpp
     src/ExecutionControlPolicy.cpp
     src/OpenCvThreadPolicy.cpp
     src/StartupSettings.cpp
+    src/WindowGeometryPolicy.cpp
     src/DatabaseSettings.cpp
     src/SchemeSwitchTable.cpp
     src/HalconWindow.cpp
@@ -399,6 +400,7 @@ set(HEADERS
     include/FlowCanvasStyle.h
     include/OpenCvThreadPolicy.h
     include/StartupSettings.h
+    include/WindowGeometryPolicy.h
     include/DatabaseSettings.h
     include/SchemeSwitchTable.h
     include/StatisticsReport.h

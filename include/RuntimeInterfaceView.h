@@ -135,7 +135,6 @@ private:
     QWidget *createIoStatusWidget(const RuntimeControl &ctrl);
     void updateValueLabel(QLabel *label, const RuntimeControl &ctrl, const QVariant &value);
     void updateStatusLight(QLabel *light, const RuntimeControl &ctrl, const QVariant &value);
-    static QString cellText(const QVariant &value);
 
     RuntimeInterface m_current;
     QTabWidget *m_tabs = nullptr;                /// 多页时使用（单页直接铺在本控件上）

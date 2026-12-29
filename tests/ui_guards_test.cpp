@@ -13,6 +13,7 @@
 #include "YoloAnnotation.h"
 #include "RuntimeInterface.h"
 #include "RuntimeInterfaceView.h"
+#include "WindowGeometryPolicy.h"
 #include "HalconWindow.h"
 #include "DisplayImageConverter.h"
 #include "UiLogBus.h"
@@ -164,6 +165,8 @@ void runtimeRunControlEmitsActions();
 void runtimeOkNgAndConditionalLightUpdate();
 void runtimeMultiImageRunStatusAndUiLog();
 void runtimeTextEntryComboFormatsAndColors();
+void runtimeBindingEvaluationIsPure();
+void windowClampPolicyKeepsWindowOnScreen();
 void subInterfacePagesRoundTripAndDepth();
 void b3NewControlsRoundTrip();
 void designerB3PropertyPanelsWork();
@@ -4754,6 +4757,107 @@ void UiGuardsTest::runtimeTextEntryComboFormatsAndColors()
              "文本框组合节点绑定未参与体检");
 
     gv->removeVariable(varName);
+}
+
+void UiGuardsTest::runtimeBindingEvaluationIsPure()
+{
+    // 绑定求值已从视图抽到 RuntimeInterface.cpp（OP-063）：不建 QWidget 也能验判定与取色。
+    QCOMPARE(runtimeCellText(QVariant(1.5)), QStringLiteral("1.500"));
+    QCOMPARE(runtimeCellText(QVariant(2.0f)), QStringLiteral("2.000"));
+    QCOMPARE(runtimeCellText(QVariant(true)), QStringLiteral("True"));
+    QCOMPARE(runtimeCellText(QVariant(false)), QStringLiteral("False"));
+    QCOMPARE(runtimeCellText(QVariant(QStringLiteral("abc"))), QStringLiteral("abc"));
+
+    RuntimeControl light;
+    light.type = RuntimeControlType::ConditionalLight;
+    light.color = QStringLiteral("#112233");
+    light.title = QStringLiteral("主标题");
+    LightCondition over;
+    over.op = 1;   // >
+    over.threshold = 10.0;
+    over.color = QStringLiteral("#ff0000");
+    over.text = QStringLiteral("超限");
+    LightCondition low;
+    low.op = 2;   // <=
+    low.threshold = 5.0;
+    low.color = QStringLiteral("not-a-color");
+    low.text.clear();
+    light.lightConditions << over << low;
+
+    // 按顺序取首个命中：颜色与文字都用条件值
+    RuntimeLightDecision d = evaluateConditionalLight(light, 12.0);
+    QVERIFY(d.matched);
+    QCOMPARE(d.color, QStringLiteral("#ff0000"));
+    QCOMPARE(d.text, QStringLiteral("超限"));
+    // 命中但颜色无效、文本为空：保留主色与标题
+    d = evaluateConditionalLight(light, 3.0);
+    QVERIFY(d.matched);
+    QCOMPARE(d.color, QStringLiteral("#112233"));
+    QCOMPARE(d.text, QStringLiteral("主标题"));
+    // 布尔按 0/1 参与阈值比较
+    d = evaluateConditionalLight(light, true);
+    QVERIFY(d.matched);
+    QCOMPARE(d.color, QStringLiteral("#112233"));
+    QCOMPARE(d.text, QStringLiteral("主标题"));
+    // 都不命中 / 非数值字符串：退回主色与标题
+    d = evaluateConditionalLight(light, 7.0);
+    QVERIFY(!d.matched);
+    QCOMPARE(d.color, QStringLiteral("#112233"));
+    QCOMPARE(d.text, QStringLiteral("主标题"));
+    d = evaluateConditionalLight(light, QStringLiteral("abc"));
+    QVERIFY(!d.matched);
+    QCOMPARE(d.text, QStringLiteral("主标题"));
+
+    // 状态灯 OK 判定：布尔取真值；字符串认 ok/true/1/pass，忽略大小写与首尾空白
+    QVERIFY(runtimeStatusLightOk(QVariant(true)));
+    QVERIFY(!runtimeStatusLightOk(QVariant(false)));
+    QVERIFY(runtimeStatusLightOk(QVariant(QStringLiteral(" OK "))));
+    QVERIFY(runtimeStatusLightOk(QVariant(QStringLiteral("True"))));
+    QVERIFY(runtimeStatusLightOk(QVariant(QStringLiteral("1"))));
+    QVERIFY(runtimeStatusLightOk(QVariant(QStringLiteral("Pass"))));
+    QVERIFY(!runtimeStatusLightOk(QVariant(QStringLiteral("NG"))));
+    QVERIFY(!runtimeStatusLightOk(QVariant(0)));
+}
+
+void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
+{
+    // OP-061：窗口收进可用区的几何计算已抽成纯函数，不建窗口也能验。
+    const QRect avail(0, 0, 1366, 728);
+    // ① 超出可用区：内容缩到可用区，位置对齐可用区左上角
+    WindowClampResult r = clampWindowToAvailable(avail, QRect(0, 0, 1400, 860), QSize(1400, 860));
+    QVERIFY(r.sizeChanged);
+    QCOMPARE(r.size, QSize(1366, 728));
+    QCOMPARE(r.position, QPoint(0, 0));
+    QVERIFY(!r.positionChanged);
+    // ② 右下越界：尺寸不变，位置移回可用区
+    r = clampWindowToAvailable(avail, QRect(1200, 700, 400, 300), QSize(400, 300));
+    QVERIFY(!r.sizeChanged);
+    QCOMPARE(r.size, QSize(400, 300));
+    QVERIFY(r.positionChanged);
+    QCOMPARE(r.position, QPoint(1366 - 400, 728 - 300));
+    // ③ 边框计入：frame 比内容多 16×39，最大内容区按可用区减边框算
+    r = clampWindowToAvailable(avail, QRect(10, 10, 1416, 899), QSize(1400, 860));
+    QCOMPARE(r.size, QSize(1350, 689));
+    QCOMPARE(r.position, QPoint(0, 0));
+    // ④ 已在可用区内：尺寸与位置都不动
+    r = clampWindowToAvailable(avail, QRect(50, 60, 800, 600), QSize(800, 600));
+    QVERIFY(!r.sizeChanged);
+    QVERIFY(!r.positionChanged);
+    QCOMPARE(r.size, QSize(800, 600));
+    QCOMPARE(r.position, QPoint(50, 60));
+    // ⑤ 可用区小于下限：缩到下限 640×480 为止，再按夹持后的边框左上对齐可用区
+    r = clampWindowToAvailable(QRect(100, 100, 500, 400), QRect(90, 90, 1000, 800), QSize(1000, 800));
+    QCOMPARE(r.size, QSize(640, 480));
+    QCOMPARE(r.position, QPoint(100, 100));
+    // ⑥ 内容本来小于下限：保持原尺寸，不放大到 640×480
+    r = clampWindowToAvailable(QRect(100, 100, 500, 400), QRect(110, 110, 300, 200), QSize(300, 200));
+    QVERIFY(!r.sizeChanged);
+    QCOMPARE(r.size, QSize(300, 200));
+    // 空可用区：原样返回，不做夹持
+    r = clampWindowToAvailable(QRect(), QRect(0, 0, 100, 100), QSize(100, 100));
+    QVERIFY(!r.sizeChanged);
+    QVERIFY(!r.positionChanged);
+    QCOMPARE(r.size, QSize(100, 100));
 }
 
 void UiGuardsTest::subInterfacePagesRoundTripAndDepth()

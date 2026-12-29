@@ -1,6 +1,7 @@
 #include <QElapsedTimer>
 #include "MainWindow.h"
 #include "SingleInstanceLock.h"
+#include "WindowGeometryPolicy.h"
 #include "CalibrationManager.h"   // X1：新建空方案时清空标定单例
 #include "FocusGuard.h"
 #include "VmSharedText.h"
@@ -9580,29 +9581,12 @@ void MainWindow::clampToAvailableScreen()
         scr = QGuiApplication::primaryScreen();
     if (!scr)
         return;
-    const QRect avail = scr->availableGeometry();
-    const QRect frame = frameGeometry();
-    const int frameW = qMax(0, frame.width() - width());
-    const int frameH = qMax(0, frame.height() - height());
-    const int maxW = qMax(640, avail.width() - frameW);
-    const int maxH = qMax(480, avail.height() - frameH);
-    const int newW = qMin(width(), maxW);
-    const int newH = qMin(height(), maxH);
-    if (newW != width() || newH != height())
-        resize(newW, newH);
-    QRect next = frameGeometry();
-    int x = next.x();
-    int y = next.y();
-    if (next.right() > avail.right())
-        x = avail.right() - next.width() + 1;
-    if (next.bottom() > avail.bottom())
-        y = avail.bottom() - next.height() + 1;
-    if (x < avail.left())
-        x = avail.left();
-    if (y < avail.top())
-        y = avail.top();
-    if (x != next.x() || y != next.y())
-        move(x, y);
+    const WindowClampResult result = clampWindowToAvailable(
+        scr->availableGeometry(), frameGeometry(), size());
+    if (result.sizeChanged)
+        resize(result.size);
+    if (result.positionChanged)
+        move(result.position);
 }
 
 void MainWindow::ensureWorkbenchDocksUsable()

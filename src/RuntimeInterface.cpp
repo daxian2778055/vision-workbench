@@ -9,6 +9,7 @@
 #include <QCryptographicHash>
 #include <QRandomGenerator>
 #include <QPair>
+#include <QColor>
 #include <utility>
 
 QString runtimeControlTypeName(RuntimeControlType type)
@@ -150,6 +151,66 @@ QString textEntryDisplayColor(const TextEntryItem &item, const QVariant &value, 
         if (hit) return c.color;
     }
     return item.color;
+}
+
+QString runtimeCellText(const QVariant &value)
+{
+    switch (value.typeId()) {
+    case QMetaType::Double:
+    case QMetaType::Float:
+        return QString::number(value.toDouble(), 'f', 3);
+    case QMetaType::Bool:
+        return value.toBool() ? QStringLiteral("True") : QStringLiteral("False");
+    default:
+        return value.toString();
+    }
+}
+
+namespace {
+bool lightConditionMatches(const LightCondition &cond, double value)
+{
+    switch (cond.op) {
+    case 0: return value >= cond.threshold;
+    case 1: return value > cond.threshold;
+    case 2: return value <= cond.threshold;
+    case 3: return value < cond.threshold;
+    case 4: return value == cond.threshold;
+    case 5: return value != cond.threshold;
+    default: return false;
+    }
+}
+}   // namespace
+
+RuntimeLightDecision evaluateConditionalLight(const RuntimeControl &ctrl, const QVariant &value)
+{
+    RuntimeLightDecision decision;
+    decision.color = ctrl.color;
+    decision.text = ctrl.displayTitle();
+    bool ok = false;
+    double v = value.toDouble(&ok);
+    if (!ok && value.metaType().id() == QMetaType::Bool) {
+        v = value.toBool() ? 1.0 : 0.0;
+        ok = true;
+    }
+    if (!ok)
+        return decision;
+    for (const LightCondition &cond : ctrl.lightConditions) {
+        if (!lightConditionMatches(cond, v)) continue;
+        decision.matched = true;
+        if (QColor(cond.color).isValid()) decision.color = cond.color;
+        if (!cond.text.isEmpty()) decision.text = cond.text;
+        break;
+    }
+    return decision;
+}
+
+bool runtimeStatusLightOk(const QVariant &value)
+{
+    if (value.typeId() == QMetaType::Bool)
+        return value.toBool();
+    const QString s = value.toString().trimmed().toLower();
+    return (s == QStringLiteral("ok") || s == QStringLiteral("true") || s == QStringLiteral("1")
+            || s == QStringLiteral("pass"));
 }
 
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)

@@ -244,6 +244,24 @@ struct RuntimeControl {
     }
 };
 
+/// 运行控件绑定值的显示文本（数值显示/OK-NG/设置变量回显共用）：
+/// 浮点保留 3 位小数；布尔显示 True/False；其余原样 toString。
+QString runtimeCellText(const QVariant &value);
+
+/// 条件信号灯绑定求值结果：视图只负责套样式与文字，判定与取色都在绑定层。
+struct RuntimeLightDecision {
+    QString color;          ///< 生效颜色（命中用条件色，否则用控件主色）
+    QString text;           ///< 生效文字（命中用条件文本，否则用控件标题）
+    bool matched = false;   ///< 是否有条件命中
+};
+
+/// 条件信号灯求值：按顺序取首个满足的阈值条件；都不命中退回主色与标题。
+/// 非数值且非布尔的绑定值不参与阈值比较，直接退回主色与标题。
+RuntimeLightDecision evaluateConditionalLight(const RuntimeControl &ctrl, const QVariant &value);
+
+/// 状态灯 OK 判定：布尔取真值；字符串认 ok/true/1/pass（忽略大小写与首尾空白）。
+bool runtimeStatusLightOk(const QVariant &value);
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。

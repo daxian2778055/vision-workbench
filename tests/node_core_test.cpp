@@ -163,6 +163,7 @@ private slots:
     void testRuntimeParamNormalization();
     void testAtomicNodeFlagsSerialization();
     void testCropBasic();
+    void testRotateNearestNeighborTruth();   // OP-051
     void testImageFailureReasonsAndClampedRoiEcho();   // Y2
     void testDnnFailureFieldsDoNotStale();             // AA2
     void testImageArithDivByZero();
@@ -1548,6 +1549,77 @@ void NodeCoreTest::testAffineVmParams()
 }
 
 // VM Blob 阈值口径：不二值化/单阈值/双阈值/自动/软阈值（固定/相对）+ 极性 + ROI。
+// OP-051：旋转最近邻 + 锁尺寸的 90°/180°/270° 逐像素真值（奇数尺寸避开 0.5 取整歧义）。
+void NodeCoreTest::testRotateNearestNeighborTruth()
+{
+    auto runOn = [](OpencvRotateNode &node, const cv::Mat &gray) -> cv::Mat {
+        node.setInputImage(OpencvUtil::matToImage(gray));
+        node.run(false);
+        return OpencvUtil::imageToMat(ImageFrame(node.getOutputImage()));
+    };
+    auto expectMapped = [](const cv::Mat &out, const cv::Mat &src, int angle) {
+        QCOMPARE(out.rows, src.rows);
+        QCOMPARE(out.cols, src.cols);
+        const int n = src.rows - 1;
+        for (int r = 0; r < out.rows; ++r) {
+            for (int c = 0; c < out.cols; ++c) {
+                int sr = r;
+                int sc = c;
+                if (angle == 90) {          // dst(r,c) = src(c, n-r)
+                    sr = c;
+                    sc = n - r;
+                } else if (angle == 180) {  // dst(r,c) = src(n-r, n-c)
+                    sr = n - r;
+                    sc = n - c;
+                } else if (angle == 270) {  // dst(r,c) = src(n-c, r)
+                    sr = n - c;
+                    sc = r;
+                }
+                QVERIFY2(int(out.at<uchar>(r, c)) == int(src.at<uchar>(sr, sc)),
+                         qPrintable(QStringLiteral("角度 %1 像素 (%2,%3) 期望 %4 实际 %5")
+                                        .arg(angle).arg(r).arg(c)
+                                        .arg(int(src.at<uchar>(sr, sc)))
+                                        .arg(int(out.at<uchar>(r, c)))));
+            }
+        }
+    };
+
+    cv::Mat src(3, 3, CV_8UC1);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            src.at<uchar>(r, c) = uchar(r * 3 + c + 1);   // 1..9 互异
+
+    OpencvRotateNode node;
+    node.init();
+    node.setParam(QStringLiteral("interpolation"), 0);       // 最近邻
+    node.setParam(QStringLiteral("extensionType"), 0);       // 常量
+    node.setParam(QStringLiteral("extensionValue"), 0);
+    node.setParam(QStringLiteral("lockOutputImageSize"), true);
+
+    // 3×3 锁尺寸：0° 恒等，90°/180°/270° 逐像素对位
+    for (int angle : {0, 90, 180, 270}) {
+        node.setParam(QStringLiteral("rotateAngle"), double(angle));
+        cv::Mat out = runOn(node, src);
+        QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+                 "图像旋转用例的前置执行失败了");
+        QCOMPARE(out.rows, 3);
+        QCOMPARE(out.cols, 3);
+        expectMapped(out, src, angle);
+    }
+
+    // 5×5 方形不锁尺寸：90° 旋转后画布仍 5×5，逐像素同映射
+    cv::Mat square(5, 5, CV_8UC1);
+    for (int r = 0; r < 5; ++r)
+        for (int c = 0; c < 5; ++c)
+            square.at<uchar>(r, c) = uchar(r * 5 + c + 1);   // 1..25 互异
+    node.setParam(QStringLiteral("lockOutputImageSize"), false);
+    node.setParam(QStringLiteral("rotateAngle"), 90.0);
+    cv::Mat out = runOn(node, square);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "图像旋转用例的前置执行失败了");
+    expectMapped(out, square, 90);
+}
+
 void NodeCoreTest::testBlobThresholdVmModes()
 {
     OpencvBlobNode blob;

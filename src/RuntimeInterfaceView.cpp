@@ -1141,7 +1141,7 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
                 return;
             }
             if (gv->setVariable(globalName, value))
-                current->setText(QStringLiteral("当前值：%1").arg(RuntimeInterfaceView::cellText(value)));
+                current->setText(QStringLiteral("当前值：%1").arg(runtimeCellText(value)));
             else
                 current->setText(QStringLiteral("写入失败：%1").arg(globalName));
         };
@@ -1151,7 +1151,7 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
         auto *gv = GlobalVariableManager::instance();
         if (!globalName.isEmpty() && gv->variableExists(globalName)) {
             const QVariant v = gv->getVariable(globalName);
-            current->setText(QStringLiteral("当前值：%1").arg(cellText(v)));
+            current->setText(QStringLiteral("当前值：%1").arg(runtimeCellText(v)));
             edit->setText(v.toString());
         } else if (!globalName.isEmpty()) {
             current->setText(QStringLiteral("变量不存在：%1").arg(globalName));
@@ -1555,57 +1555,16 @@ QWidget *RuntimeInterfaceView::createIoStatusWidget(const RuntimeControl &ctrl)
     return host;
 }
 
-QString RuntimeInterfaceView::cellText(const QVariant &value)
-{
-    switch (value.typeId()) {
-    case QMetaType::Double:
-    case QMetaType::Float:
-        return QString::number(value.toDouble(), 'f', 3);
-    case QMetaType::Bool:
-        return value.toBool() ? QStringLiteral("True") : QStringLiteral("False");
-    default:
-        return value.toString();
-    }
-}
-
 namespace {
-bool lightConditionMatches(const LightCondition &cond, double value)
-{
-    switch (cond.op) {
-    case 0: return value >= cond.threshold;
-    case 1: return value > cond.threshold;
-    case 2: return value <= cond.threshold;
-    case 3: return value < cond.threshold;
-    case 4: return value == cond.threshold;
-    case 5: return value != cond.threshold;
-    default: return false;
-    }
-}
-
-/// 条件信号灯求值：按顺序取首个满足的条件；都不满足则用控件主色与标题。
+/// 条件信号灯求值走 RuntimeInterface.cpp 的纯函数，这里只负责套样式与文字。
 void applyConditionalLight(QLabel *light, QLabel *text, const RuntimeControl &ctrl,
                            const QVariant &value)
 {
-    bool ok = false;
-    double v = value.toDouble(&ok);
-    if (!ok && value.metaType().id() == QMetaType::Bool) {
-        v = value.toBool() ? 1.0 : 0.0;
-        ok = true;
-    }
-    QString color = ctrl.color;
-    QString label = ctrl.displayTitle();
-    if (ok) {
-        for (const LightCondition &cond : ctrl.lightConditions) {
-            if (!lightConditionMatches(cond, v)) continue;
-            if (QColor(cond.color).isValid()) color = cond.color;
-            if (!cond.text.isEmpty()) label = cond.text;
-            break;
-        }
-    }
+    const RuntimeLightDecision decision = evaluateConditionalLight(ctrl, value);
     if (light)
         light->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 13px;")
-                                 .arg(color));
-    if (text) text->setText(label);
+                                 .arg(decision.color));
+    if (text) text->setText(decision.text);
 }
 }   // namespace
 
@@ -1645,12 +1604,12 @@ void RuntimeInterfaceView::updateVariable(const QString &name, const QVariant &v
             if (ctrl->bindKey == name) {
                 if (auto *ok = m_widgets.at(i)->findChild<QLabel *>(
                         QStringLiteral("RuntimeOkValue")))
-                    ok->setText(QStringLiteral("OK\n%1").arg(cellText(value)));
+                    ok->setText(QStringLiteral("OK\n%1").arg(runtimeCellText(value)));
             }
             if (!ctrl->bindKey2.isEmpty() && ctrl->bindKey2 == name) {
                 if (auto *ng = m_widgets.at(i)->findChild<QLabel *>(
                         QStringLiteral("RuntimeNgValue")))
-                    ng->setText(QStringLiteral("NG\n%1").arg(cellText(value)));
+                    ng->setText(QStringLiteral("NG\n%1").arg(runtimeCellText(value)));
             }
         } else if (ctrl->type == RuntimeControlType::ConditionalLight
                    && (ctrl->bindType.isEmpty()
@@ -1666,7 +1625,7 @@ void RuntimeInterfaceView::updateVariable(const QString &name, const QVariant &v
                    && ctrl->bindKey == name) {
             if (auto *cur = m_widgets.at(i)->findChild<QLabel *>(
                     QStringLiteral("RuntimeSetterCurrent")))
-                cur->setText(QStringLiteral("当前值：%1").arg(cellText(value)));
+                cur->setText(QStringLiteral("当前值：%1").arg(runtimeCellText(value)));
         }
     }
     // 文本框组合（全局变量绑定的行）
@@ -1786,7 +1745,7 @@ void RuntimeInterfaceView::updateNodePortMap(const QString &nodeFullName, const 
             if (valV.isValid()) {
                 txt = valV.typeId() == QMetaType::Bool
                           ? (valV.toBool() ? QStringLiteral("ON") : QStringLiteral("OFF"))
-                          : cellText(valV);
+                          : runtimeCellText(valV);
             }
             if (!errS.isEmpty()) {
                 txt += QStringLiteral("  [%1]").arg(errS);
@@ -1812,7 +1771,7 @@ void RuntimeInterfaceView::commitTableRows()
         table->insertRow(row);
         for (int c = 0; c < cols; ++c) {
             const QVariant v = m_tableCurrent[t].value(QString::number(c));
-            table->setItem(row, c, new QTableWidgetItem(cellText(v)));
+            table->setItem(row, c, new QTableWidgetItem(runtimeCellText(v)));
         }
         m_tableDirty[t] = false;
         m_tableCurrent[t].clear();
@@ -1923,7 +1882,7 @@ QStringList RuntimeInterfaceView::statsBoardKeys() const
 void RuntimeInterfaceView::updateValueLabel(QLabel *label, const RuntimeControl &ctrl, const QVariant &value)
 {
     if (!label) return;
-    label->setText(cellText(value));
+    label->setText(runtimeCellText(value));
     label->setStyleSheet(QStringLiteral("font-size: %1px; font-weight: bold; color: %2;")
                              .arg(ctrl.fontSize).arg(ctrl.color));
 }
@@ -1944,15 +1903,8 @@ void RuntimeInterfaceView::updateTextEntryRow(int index, const QVariant &value)
 void RuntimeInterfaceView::updateStatusLight(QLabel *light, const RuntimeControl &ctrl, const QVariant &value)
 {
     if (!light) return;
-    bool ok = false;
-    if (value.typeId() == QMetaType::Bool) {
-        ok = value.toBool();
-    } else {
-        const QString s = value.toString().trimmed().toLower();
-        ok = (s == QStringLiteral("ok") || s == QStringLiteral("true") || s == QStringLiteral("1")
-              || s == QStringLiteral("pass"));
-    }
-    const QColor c = ok ? QColor(0x3d, 0xb9, 0x7a) : QColor(0xe7, 0x4c, 0x4c);
+    const QColor c = runtimeStatusLightOk(value) ? QColor(0x3d, 0xb9, 0x7a)
+                                                 : QColor(0xe7, 0x4c, 0x4c);
     light->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 13px;")
                              .arg(c.name()));
 }
