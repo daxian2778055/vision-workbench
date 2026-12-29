@@ -33,6 +33,7 @@
 #include <QScopeGuard>
 
 #include "ReportAutoExport.h"
+#include "WindowGeometryPolicy.h"
 
 #include <QtCharts/QChart>
 #include <QtCharts/QChartView>
@@ -300,24 +301,14 @@ void StatisticsReportDialog::clampToAvailableScreen()
         scr = QGuiApplication::primaryScreen();
     if (!scr)
         return;
-    const QRect avail = scr->availableGeometry();
-    const int maxW = qMax(640, avail.width() - 24);
-    const int maxH = qMax(480, avail.height() - 24);
-    if (width() > maxW || height() > maxH)
-        resize(qMin(width(), maxW), qMin(height(), maxH));
-    const QRect frame = frameGeometry();
-    int x = frame.x();
-    int y = frame.y();
-    if (frame.right() > avail.right())
-        x = avail.right() - frame.width() + 1;
-    if (frame.bottom() > avail.bottom())
-        y = avail.bottom() - frame.height() + 1;
-    if (x < avail.left())
-        x = avail.left();
-    if (y < avail.top())
-        y = avail.top();
-    if (x != frame.x() || y != frame.y())
-        move(x, y);
+    // OP-061：与其他窗口共用 WindowGeometryPolicy（可用区减边框、下限 640×480、
+    // 按新边框夹回可用区），不再单独用固定 24px 内缩口径。
+    const WindowClampResult clamp = clampWindowToAvailable(
+        scr->availableGeometry(), frameGeometry(), size());
+    if (clamp.sizeChanged)
+        resize(clamp.size);
+    if (clamp.positionChanged)
+        move(clamp.position);
 }
 
 void StatisticsReportDialog::reload()

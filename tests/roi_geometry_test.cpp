@@ -101,6 +101,7 @@ private slots:
     void testWidgetPosFromImageGuards();// OP-051：正向控件映射非有限/超范围守卫
     void testAxisAlignedBoundsAllTypes(); // OP-051：线段/点的包围盒契约
     void testHitAndDragRejectNonFiniteAndExtreme(); // OP-051：非有限 ROI/拖拽拒绝与极端坐标算术
+    void testFieldPickNormalizesRect();  // OP-062：检测区域单字段取点归一化（含左/上反向）
 };
 
 void RoiGeometryTest::testWidgetImageRoundTripBound()
@@ -644,6 +645,77 @@ void RoiGeometryTest::testHitAndDragRejectNonFiniteAndExtreme()
     hugeLine.p1 = QPointF(-1e300, 0.0);
     hugeLine.p2 = QPointF(1e300, 0.0);
     QCOMPARE(RoiGeometry::hitTest(hugeLine, QPoint(100, 0), 1.0, 0, 0, false), RoiHandle::None);
+}
+
+void RoiGeometryTest::testFieldPickNormalizesRect()
+{
+    // OP-062：检测区域单字段取点（field 0=左列 1=上行 2=宽度 3=高度）。
+    // 初始检测区域：col=40,row=30,w=200,h=160。
+    const RoiFieldPick base = RoiGeometry::applyFieldPick(40, 30, 200, 160, 0, QPointF(12.4, 99.0));
+    QCOMPARE(base.col, 12);          // int(12.4+0.5)=12
+    QCOMPARE(base.row, 30);
+    QCOMPARE(base.width, 200);
+    QCOMPARE(base.height, 160);
+    const RoiFieldPick rounded = RoiGeometry::applyFieldPick(40, 30, 200, 160, 0, QPointF(12.5, 99.0));
+    QCOMPARE(rounded.col, 13);       // int(12.5+0.5)=13
+
+    const RoiFieldPick top = RoiGeometry::applyFieldPick(40, 30, 200, 160, 1, QPointF(99.0, 25.6));
+    QCOMPARE(top.col, 40);
+    QCOMPARE(top.row, 26);
+    QCOMPARE(top.width, 200);
+    QCOMPARE(top.height, 160);
+
+    // 宽度：点右/下方按距离取正；点左/上方时左列/上行一起挪过去保证尺寸为正
+    const RoiFieldPick widthRight =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 2, QPointF(250.4, 100.0));
+    QCOMPARE(widthRight.col, 40);
+    QCOMPARE(widthRight.width, 210);
+    QCOMPARE(widthRight.row, 30);
+    QCOMPARE(widthRight.height, 160);
+    const RoiFieldPick widthLeft =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 2, QPointF(12.0, 100.0));
+    QCOMPARE(widthLeft.col, 12);
+    QCOMPARE(widthLeft.width, 28);
+    const RoiFieldPick widthSame =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 2, QPointF(40.0, 100.0));
+    QCOMPARE(widthSame.col, 40);
+    QCOMPARE(widthSame.width, 1);    // 尺寸下限 1，不能写出 0 宽
+    const RoiFieldPick widthJustLeft =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 2, QPointF(39.0, 100.0));
+    QCOMPARE(widthJustLeft.col, 39);
+    QCOMPARE(widthJustLeft.width, 1);
+
+    const RoiFieldPick heightDown =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 3, QPointF(100.0, 200.0));
+    QCOMPARE(heightDown.row, 30);
+    QCOMPARE(heightDown.height, 170);
+    const RoiFieldPick heightUp =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 3, QPointF(100.0, 10.0));
+    QCOMPARE(heightUp.row, 10);
+    QCOMPARE(heightUp.height, 20);
+    const RoiFieldPick heightSame =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 3, QPointF(100.0, 30.0));
+    QCOMPARE(heightSame.row, 30);
+    QCOMPARE(heightSame.height, 1);
+
+    // 其它字段值沿用原 switch default = 高度语义
+    const RoiFieldPick fallback =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 99, QPointF(100.0, 10.0));
+    QCOMPARE(fallback.row, 10);
+    QCOMPARE(fallback.height, 20);
+    QCOMPARE(fallback.width, 200);
+
+    // 非有限取点：原样返回，不把 NaN/Inf 写进参数
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const RoiFieldPick badNan =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 2, QPointF(nan, 100.0));
+    QCOMPARE(badNan.col, 40);
+    QCOMPARE(badNan.width, 200);
+    const RoiFieldPick badInf =
+        RoiGeometry::applyFieldPick(40, 30, 200, 160, 3, QPointF(100.0, inf));
+    QCOMPARE(badInf.row, 30);
+    QCOMPARE(badInf.height, 160);
 }
 
 QTEST_MAIN(RoiGeometryTest)

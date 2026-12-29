@@ -316,6 +316,17 @@ struct RuntimeMultiImageGrid {
 /// 按画面数与排布模式算列/行（画面数下限 1，行数=ceil(画面数/列数)）。
 RuntimeMultiImageGrid runtimeMultiImageGrid(int panelCount, int layoutMode);
 
+/// 多选批量对齐/分布模式（官方 9.1 工具条 6 对齐 + 2 分布）
+enum class RuntimeAlignMode {
+    Left, HCenter, Right, Top, VCenter, Bottom, HSpread, VSpread
+};
+
+/// 批量对齐/分布的纯几何计算（OP-063 编辑命令对象模型首片）：
+/// 输入为选中控件在画布绝对坐标下的几何（按选中顺序），返回同顺序的新几何。
+/// 对齐以所有选中控件的并集外接框为基准；分布要求至少 3 个（按左/上坐标排序，
+/// 首尾固定、中间等距，坐标相同时保持选中顺序）；不满足条件时原样返回。
+QVector<QRect> runtimeAlignRects(const QVector<QRect> &rects, RuntimeAlignMode mode);
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。

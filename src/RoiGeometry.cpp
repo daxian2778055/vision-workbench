@@ -261,6 +261,45 @@ QPointF RoiGeometry::handleImagePos(const RoiShape &shape, RoiHandle handle)
     return QPointF();
 }
 
+RoiFieldPick RoiGeometry::applyFieldPick(int col, int row, int width, int height, int field,
+                                         const QPointF &imagePos)
+{
+    RoiFieldPick out{col, row, width, height};
+    if (!finitePoint(imagePos))
+        return out;
+    const int x = widgetComponent(imagePos.x() + 0.5);
+    const int y = widgetComponent(imagePos.y() + 0.5);
+    switch (field) {
+    case 0:
+        out.col = x;
+        break;
+    case 1:
+        out.row = y;
+        break;
+    case 2:
+        if (x < col) {
+            out.width = int(qBound<qint64>(1, qint64(col) - x,
+                                           qint64(std::numeric_limits<int>::max())));
+            out.col = x;
+        } else {
+            out.width = int(qBound<qint64>(1, qint64(x) - col,
+                                           qint64(std::numeric_limits<int>::max())));
+        }
+        break;
+    default:
+        if (y < row) {
+            out.height = int(qBound<qint64>(1, qint64(row) - y,
+                                            qint64(std::numeric_limits<int>::max())));
+            out.row = y;
+        } else {
+            out.height = int(qBound<qint64>(1, qint64(y) - row,
+                                            qint64(std::numeric_limits<int>::max())));
+        }
+        break;
+    }
+    return out;
+}
+
 QPoint RoiGeometry::widgetPosFromImage(const QPointF &imgPos, double scaleFactor,
                                         qreal imageOffsetX, qreal imageOffsetY)
 {

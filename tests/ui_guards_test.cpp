@@ -170,6 +170,8 @@ void runtimeChartAndIoBindingArePure();
 void runtimeChartAxisRangeIsPure();
 void runtimeChartHistoryAndDisplayTextsArePure();
 void runtimeMultiImageGridIsPure();
+void runtimeAlignRectsIsPure();
+void runtimeDesignerSpreadRespectsZoneOffsets();
 void runtimeIoStatusViewRendersPureDecision();
 void runtimeInterfaceUndoStackKeepsSnapshotsAndDepth();
 void windowClampPolicyKeepsWindowOnScreen();
@@ -5086,6 +5088,124 @@ void UiGuardsTest::runtimeMultiImageGridIsPure()
     QCOMPARE(g.rows, 2);
 }
 
+void UiGuardsTest::runtimeAlignRectsIsPure()
+{
+    // OP-063：批量对齐/分布纯几何（对齐基准 = 选中控件并集外接框）。
+    const QVector<QRect> rects{QRect(10, 20, 30, 40), QRect(100, 80, 20, 60),
+                               QRect(50, 10, 40, 20)};
+
+    // 少于 2 个：原样返回
+    const QVector<QRect> one = runtimeAlignRects({QRect(1, 2, 3, 4)}, RuntimeAlignMode::Left);
+    QCOMPARE(one.size(), 1);
+    QCOMPARE(one.at(0), QRect(1, 2, 3, 4));
+    // 分布少于 3 个：原样返回
+    const QVector<QRect> two = runtimeAlignRects(
+        {QRect(0, 0, 10, 10), QRect(50, 50, 10, 10)}, RuntimeAlignMode::HSpread);
+    QCOMPARE(two.size(), 2);
+    QCOMPARE(two.at(0), QRect(0, 0, 10, 10));
+    QCOMPARE(two.at(1), QRect(50, 50, 10, 10));
+
+    // 并集外接框 = QRect(10,10,110,130)，中心 (64,74)
+    QVector<QRect> out = runtimeAlignRects(rects, RuntimeAlignMode::Left);
+    QCOMPARE(out.at(0), QRect(10, 20, 30, 40));
+    QCOMPARE(out.at(1), QRect(10, 80, 20, 60));
+    QCOMPARE(out.at(2), QRect(10, 10, 40, 20));
+    out = runtimeAlignRects(rects, RuntimeAlignMode::Right);
+    QCOMPARE(out.at(0), QRect(90, 20, 30, 40));
+    QCOMPARE(out.at(1), QRect(100, 80, 20, 60));
+    QCOMPARE(out.at(2), QRect(80, 10, 40, 20));
+    out = runtimeAlignRects(rects, RuntimeAlignMode::HCenter);
+    QCOMPARE(out.at(0), QRect(49, 20, 30, 40));
+    QCOMPARE(out.at(1), QRect(54, 80, 20, 60));
+    QCOMPARE(out.at(2), QRect(44, 10, 40, 20));
+    out = runtimeAlignRects(rects, RuntimeAlignMode::Top);
+    QCOMPARE(out.at(0), QRect(10, 10, 30, 40));
+    QCOMPARE(out.at(1), QRect(100, 10, 20, 60));
+    QCOMPARE(out.at(2), QRect(50, 10, 40, 20));
+    out = runtimeAlignRects(rects, RuntimeAlignMode::Bottom);
+    QCOMPARE(out.at(0), QRect(10, 100, 30, 40));
+    QCOMPARE(out.at(1), QRect(100, 80, 20, 60));
+    QCOMPARE(out.at(2), QRect(50, 120, 40, 20));
+    out = runtimeAlignRects(rects, RuntimeAlignMode::VCenter);
+    QCOMPARE(out.at(0), QRect(10, 54, 30, 40));
+    QCOMPARE(out.at(1), QRect(100, 44, 20, 60));
+    QCOMPARE(out.at(2), QRect(50, 64, 40, 20));
+
+    // 水平分布：按左坐标 10/50/100 排序，首尾固定，中间 = 10 + 45 = 55
+    out = runtimeAlignRects(rects, RuntimeAlignMode::HSpread);
+    QCOMPARE(out.at(0), QRect(10, 20, 30, 40));
+    QCOMPARE(out.at(1), QRect(100, 80, 20, 60));
+    QCOMPARE(out.at(2), QRect(55, 10, 40, 20));
+    // 垂直分布：按上坐标 10/20/80 排序，中间 = 10 + 35 = 45
+    out = runtimeAlignRects(rects, RuntimeAlignMode::VSpread);
+    QCOMPARE(out.at(0), QRect(10, 45, 30, 40));
+    QCOMPARE(out.at(1), QRect(100, 80, 20, 60));
+    QCOMPARE(out.at(2), QRect(50, 10, 40, 20));
+
+    // 四个控件等距取整：0/1/2/10 → 步长 10/3，中间取整到 3、7
+    const QVector<QRect> four{QRect(0, 0, 10, 10), QRect(1, 20, 10, 10),
+                              QRect(2, 40, 10, 10), QRect(10, 60, 10, 10)};
+    out = runtimeAlignRects(four, RuntimeAlignMode::HSpread);
+    QCOMPARE(out.at(0).left(), 0);
+    QCOMPARE(out.at(1).left(), 3);
+    QCOMPARE(out.at(2).left(), 7);
+    QCOMPARE(out.at(3).left(), 10);
+
+    // 首尾同坐标：无可分配间隙，原样返回
+    const QVector<QRect> same{QRect(5, 0, 10, 10), QRect(5, 20, 10, 10),
+                              QRect(5, 40, 10, 10)};
+    out = runtimeAlignRects(same, RuntimeAlignMode::HSpread);
+    QCOMPARE(out.at(0), QRect(5, 0, 10, 10));
+    QCOMPARE(out.at(1), QRect(5, 20, 10, 10));
+    QCOMPARE(out.at(2), QRect(5, 40, 10, 10));
+}
+
+void UiGuardsTest::runtimeDesignerSpreadRespectsZoneOffsets()
+{
+    // OP-063：分布写回存储坐标必须减去固定栏/内层 Tab 偏移（与对齐同一口径）。
+    RuntimeInterfacePage page;
+    page.leftBarWidth = 50;
+    page.topBarHeight = 30;
+    page.innerTabNames = { QStringLiteral("T1") };
+    page.innerTabHeight = 20;
+    page.addControl(RuntimeControlType::Button, QRect(10, 10, 40, 40));
+    page.addControl(RuntimeControlType::Button, QRect(100, 100, 40, 40));
+    page.addControl(RuntimeControlType::Button, QRect(300, 100, 40, 40));
+    RuntimeDesignerCanvas canvas;
+    canvas.setCanvasSize(QSize(1200, 760));
+    canvas.setPage(&page);
+    canvas.selectIndex(0);
+    canvas.selectIndex(1, true);
+    canvas.selectIndex(2, true);
+    canvas.alignSelected(RuntimeDesignerCanvas::AlignHSpread);
+    // 画布绝对 x 偏移 = 左固定栏 50：绝对左缘 60/150/350 → 中间 205 → 存储 155
+    QCOMPARE(page.controls.at(0).geometry, QRect(10, 10, 40, 40));
+    QCOMPARE(page.controls.at(1).geometry, QRect(155, 100, 40, 40));
+    QCOMPARE(page.controls.at(2).geometry, QRect(300, 100, 40, 40));
+    QCOMPARE(canvas.toCanvasRect(page.controls.at(1)), QRect(205, 150, 40, 40));
+
+    // 纵向分布同理：绝对 y 偏移 = 上固定栏 30 + 内层 Tab 20 = 50
+    RuntimeInterfacePage page2;
+    page2.leftBarWidth = 50;
+    page2.topBarHeight = 30;
+    page2.innerTabNames = { QStringLiteral("T1") };
+    page2.innerTabHeight = 20;
+    page2.addControl(RuntimeControlType::Button, QRect(10, 10, 40, 40));
+    page2.addControl(RuntimeControlType::Button, QRect(100, 100, 40, 40));
+    page2.addControl(RuntimeControlType::Button, QRect(100, 300, 40, 40));
+    RuntimeDesignerCanvas canvas2;
+    canvas2.setCanvasSize(QSize(1200, 760));
+    canvas2.setPage(&page2);
+    canvas2.selectIndex(0);
+    canvas2.selectIndex(1, true);
+    canvas2.selectIndex(2, true);
+    canvas2.alignSelected(RuntimeDesignerCanvas::AlignVSpread);
+    QCOMPARE(page2.controls.at(0).geometry, QRect(10, 10, 40, 40));
+    QCOMPARE(page2.controls.at(1).geometry, QRect(100, 155, 40, 40));
+    QCOMPARE(page2.controls.at(2).geometry, QRect(100, 300, 40, 40));
+    QCOMPARE(canvas2.toCanvasRect(page2.controls.at(1)), QRect(150, 205, 40, 40));
+}
+
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
 {
     // OP-061：窗口收进可用区的几何计算已抽成纯函数，不建窗口也能验。
@@ -5177,6 +5297,12 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
     QVERIFY2(trainSrc.contains(QStringLiteral("clampWindowToAvailable("))
              && !trainSrc.contains(QStringLiteral("avail.right() - frame.width() + 1")),
              "训练运行对话框必须走 WindowGeometryPolicy 夹持");
+    const QString statsSrc = readSrc("src/StatisticsReportDialog.cpp");
+    QVERIFY2(statsSrc.contains(QStringLiteral("clampWindowToAvailable("))
+             && !statsSrc.contains(QStringLiteral("avail.width() - 24"))
+             && !statsSrc.contains(QStringLiteral("avail.height() - 24"))
+             && !statsSrc.contains(QStringLiteral("frame.right() > avail.right()")),
+             "统计报表对话框必须走 WindowGeometryPolicy 夹持（不再固定 24px 内缩）");
 }
 
 void UiGuardsTest::subInterfacePagesRoundTripAndDepth()

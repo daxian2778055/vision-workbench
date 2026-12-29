@@ -37,6 +37,7 @@
 #include "FlowScene.h"
 #include "NodeBase.h"
 #include "OpencvTemplateMatchNode.h"
+#include "OpencvBlobNode.h"
 #include "OpencvPixelStatsNode.h"
 #include "DelayNode.h"
 #include "GlobalVariableManager.h"
@@ -60,6 +61,9 @@ private slots:
     void testVmModuleWindowTabs();
     void testDrawRequestsMainCanvas();
     void testCanvasPickWritesRegionWithoutTraining();
+    // OP-062：ROI 模式切换/取消不残留旧目标，掩膜编辑结束清掉叠加
+    void testRoiModeSwitchAndCancelLeaveNoStaleTarget();
+    void testMaskEditStopClearsOverlay();
     void testTemplateConfigUndoRedo();
     void testAllModuleWindowsArePureTabs();
     void testResultOverlayUsesDisplayConfig();
@@ -552,6 +556,23 @@ void ModuleEditorTest::testCanvasPickWritesRegionWithoutTraining()
     QVERIFY(controller.writeRoiToNode(pointH) != nullptr);
     QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionHeight")).toInt(), 170);
 
+    // ③b 单字段取点反向：点在左/上方时左列/上行一起挪过去，宽高仍为正
+    QVERIFY(controller.startCoordinatePick(node, 2));   // 宽度
+    RoiShape pointWLeft;
+    pointWLeft.type = RoiType::Point;
+    pointWLeft.p1 = QPointF(10.0, 100.0);
+    QVERIFY(controller.writeRoiToNode(pointWLeft) != nullptr);
+    QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionCol")).toInt(), 10);
+    QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionWidth")).toInt(), 30);
+
+    QVERIFY(controller.startCoordinatePick(node, 3));   // 高度
+    RoiShape pointHUp;
+    pointHUp.type = RoiType::Point;
+    pointHUp.p1 = QPointF(100.0, 5.0);
+    QVERIFY(controller.writeRoiToNode(pointHUp) != nullptr);
+    QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionRow")).toInt(), 5);
+    QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionHeight")).toInt(), 25);
+
     // ④ 检测区域：多边形 → 写点串，矩形宽高归零（多边形优先于矩形）
     QVERIFY(controller.startSearchRegionPick(node, /*polygon=*/true));
     RoiShape poly;
@@ -579,6 +600,53 @@ void ModuleEditorTest::testCanvasPickWritesRegionWithoutTraining()
     const QString bothMasks = tmpl->getParam(QStringLiteral("maskRegionPolygon")).toString();
     QVERIFY2(bothMasks.contains(QLatin1Char(';')) && bothMasks.contains(QStringLiteral("200,200")),
              qPrintable(QStringLiteral("第二块屏蔽区没有追加：%1").arg(bothMasks)));
+}
+
+// OP-062：ROI 模式互斥与取消无污染——屏蔽区绘制中切检测区域/取消选择后，
+// 后续多边形不得继续写旧节点；结束掩膜编辑后画布不得残留掩膜叠加。
+void ModuleEditorTest::testRoiModeSwitchAndCancelLeaveNoStaleTarget()
+{
+    FlowScene scene;
+    NodeBase *tmplNode = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(80, 80),
+                                          QStringLiteral("模板匹配"));
+    QVERIFY(tmplNode);
+    HalconWindow view;
+    ImageDisplayController controller(&view, nullptr);
+
+    // ① 屏蔽区绘制中切到「主画布编辑：搜索区域」
+    QVERIFY(controller.startMaskRegionPick(tmplNode));
+    QVERIFY(controller.showNodeSearchRegion(tmplNode));
+    RoiShape poly;
+    poly.type = RoiType::Polygon;
+    poly.points = {QPointF(20.0, 20.0), QPointF(120.0, 20.0), QPointF(70.0, 90.0)};
+    QVERIFY(controller.writeRoiToNode(poly) == tmplNode);
+    QVERIFY2(tmplNode->getParam(QStringLiteral("maskRegionPolygon")).toString().isEmpty(),
+             "切到检测区域编辑后仍把多边形写回旧屏蔽区");
+    QVERIFY(!tmplNode->getParam(QStringLiteral("searchRegionPolygon")).toString().isEmpty());
+
+    // ② 屏蔽区绘制中取消选择（showNodeGeometry(nullptr)）：后续多边形不得再落旧节点
+    QVERIFY(controller.startMaskRegionPick(tmplNode));
+    controller.showNodeGeometry(nullptr);
+    QVERIFY2(controller.writeRoiToNode(poly) == nullptr,
+             "取消选择后仍把多边形写回上一节点");
+    QVERIFY(tmplNode->getParam(QStringLiteral("maskRegionPolygon")).toString().isEmpty());
+}
+
+// OP-062：掩膜编辑结束/切换后画布不得残留上一节点的掩膜叠加（取消无污染）。
+void ModuleEditorTest::testMaskEditStopClearsOverlay()
+{
+    HalconWindow view;
+    QImage img(32, 32, QImage::Format_Grayscale8);
+    img.fill(200);
+    view.setQImage(img);
+    OpencvBlobNode blob;
+    ImageDisplayController maskCtrl(&view, nullptr);
+    QVERIFY(maskCtrl.startMaskEdit(&blob));
+    QVERIFY(maskCtrl.maskEditActive());
+    QVERIFY(!view.maskImage().isNull());
+    maskCtrl.stopMaskEdit();
+    QVERIFY(!maskCtrl.maskEditActive());
+    QVERIFY2(view.maskImage().isNull(), "结束掩膜编辑后画布残留上一节点掩膜叠加");
 }
 
 // 模板配置工具条的撤销/重做：形状落下一块 → 撤销回到空 → 重做恢复。

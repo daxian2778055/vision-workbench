@@ -1,6 +1,7 @@
 #include "ImageDisplayController.h"
 
 #include "NodeOverlayCollector.h"
+#include "RoiGeometry.h"
 
 #include "NodeBase.h"
 #include "HalconNode.h"
@@ -203,6 +204,7 @@ bool ImageDisplayController::showNodeGeometry(NodeBase *node, bool preferSearchR
     if (!hn || hn->geometryRoiType() == RoiType::None) {
         m_geometryRoiNode = nullptr;
         m_searchRegionNode = nullptr;
+        m_maskRegionNode = nullptr;
         m_coordinatePickNode = nullptr;
         m_imageView->clearRoi();
         m_imageView->setFeaturePoints({});
@@ -260,8 +262,10 @@ bool ImageDisplayController::showNodeSearchRegion(NodeBase *node)
     if (!m_imageView || !hasSearchRegion(node))
         return false;
     HalconNode *hn = qobject_cast<HalconNode *>(node);
+    stopMaskEdit();
     m_searchRegionNode = node;
     m_geometryRoiNode = nullptr;
+    m_maskRegionNode = nullptr;
     m_roiPickNode = nullptr;
     m_coordinatePickNode = nullptr;
     const double col = hn->getParam(QStringLiteral("searchRegionCol")).toDouble();
@@ -422,8 +426,10 @@ bool ImageDisplayController::startMaskEdit(NodeBase *node)
 
 void ImageDisplayController::stopMaskEdit()
 {
-    if (m_imageView)
+    if (m_imageView) {
         m_imageView->setMaskEditable(false);
+        m_imageView->setMaskImage(QImage());   // 取消/切换后不残留上一节点掩膜叠加
+    }
     m_maskEditNode = nullptr;
 }
 
@@ -451,34 +457,12 @@ NodeBase *ImageDisplayController::writeRoiToNode(const RoiShape &shape)
         int row = hn->getParam(QStringLiteral("searchRegionRow")).toInt();
         int w = hn->getParam(QStringLiteral("searchRegionWidth")).toInt();
         int h = hn->getParam(QStringLiteral("searchRegionHeight")).toInt();
-        const int x = int(shape.p1.x() + 0.5);
-        const int y = int(shape.p1.y() + 0.5);
-        switch (m_coordinatePickField) {
-        case 0:   // 左列
-            col = x;
-            break;
-        case 1:   // 上行
-            row = y;
-            break;
-        case 2:   // 宽度：点在左边时把左列一起挪过去，保证宽高为正
-            if (x < col) {
-                w = col - x;
-                col = x;
-            } else {
-                w = x - col;
-            }
-            w = qMax(1, w);
-            break;
-        default:  // 高度
-            if (y < row) {
-                h = row - y;
-                row = y;
-            } else {
-                h = y - row;
-            }
-            h = qMax(1, h);
-            break;
-        }
+        const RoiFieldPick pick = RoiGeometry::applyFieldPick(
+            col, row, w, h, m_coordinatePickField, shape.p1);
+        col = pick.col;
+        row = pick.row;
+        w = pick.width;
+        h = pick.height;
         if (FlowScene *fs = hn->flowSceneRef())
             fs->recordUndo();
         hn->setParam(QStringLiteral("searchRegionCol"), col);

@@ -10,6 +10,7 @@
 #include <QRandomGenerator>
 #include <QPair>
 #include <QColor>
+#include <algorithm>
 #include <utility>
 
 namespace {
@@ -379,6 +380,54 @@ RuntimeMultiImageGrid runtimeMultiImageGrid(int panelCount, int layoutMode)
     grid.cols = cols;
     grid.rows = (n + cols - 1) / cols;
     return grid;
+}
+
+QVector<QRect> runtimeAlignRects(const QVector<QRect> &rects, RuntimeAlignMode mode)
+{
+    if (rects.size() < 2)
+        return rects;
+    const bool spread = (mode == RuntimeAlignMode::HSpread || mode == RuntimeAlignMode::VSpread);
+    if (spread && rects.size() < 3)
+        return rects;
+    QRect bound = rects.first();
+    for (const QRect &r : rects)
+        bound |= r;
+    if (!spread) {
+        QVector<QRect> out = rects;
+        for (QRect &g : out) {
+            switch (mode) {
+            case RuntimeAlignMode::Left:    g.moveLeft(bound.left()); break;
+            case RuntimeAlignMode::HCenter: g.moveLeft(bound.center().x() - g.width() / 2); break;
+            case RuntimeAlignMode::Right:   g.moveRight(bound.right()); break;
+            case RuntimeAlignMode::Top:     g.moveTop(bound.top()); break;
+            case RuntimeAlignMode::VCenter: g.moveTop(bound.center().y() - g.height() / 2); break;
+            case RuntimeAlignMode::Bottom:  g.moveBottom(bound.bottom()); break;
+            default: break;
+            }
+        }
+        return out;
+    }
+    QVector<QPair<int, int>> order;
+    order.reserve(rects.size());
+    for (int k = 0; k < rects.size(); ++k)
+        order.append({ mode == RuntimeAlignMode::HSpread ? rects[k].left() : rects[k].top(), k });
+    std::sort(order.begin(), order.end());
+    const int n = order.size();
+    const int firstKey = order.first().first;
+    const int lastKey = order.last().first;
+    if (lastKey == firstKey)
+        return rects;
+    QVector<QRect> out = rects;
+    const double step = double(lastKey - firstKey) / (n - 1);
+    for (int rank = 1; rank < n - 1; ++rank) {
+        const int k = order[rank].second;
+        const int want = qRound(firstKey + step * rank);
+        if (mode == RuntimeAlignMode::HSpread)
+            out[k].moveLeft(want);
+        else
+            out[k].moveTop(want);
+    }
+    return out;
 }
 
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)

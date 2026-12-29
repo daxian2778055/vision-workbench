@@ -411,47 +411,23 @@ void RuntimeDesignerCanvas::alignSelected(AlignMode mode)
         rects.append(m_frames[i]->geometry());
     }
 
-    // 官方 9.1：以选中控件组成的**区域**为基准做对齐
-    QRect bound = rects.first();
-    for (const QRect &r : rects) bound |= r;
-
-    if (mode != AlignHSpread && mode != AlignVSpread) {
-        for (int k = 0; k < idx.size(); ++k) {
-            QRect g = rects[k];
-            switch (mode) {
-            case AlignLeft:    g.moveLeft(bound.left()); break;
-            case AlignHCenter: g.moveLeft(bound.center().x() - g.width() / 2); break;
-            case AlignRight:   g.moveRight(bound.right()); break;
-            case AlignTop:     g.moveTop(bound.top()); break;
-            case AlignVCenter: g.moveTop(bound.center().y() - g.height() / 2); break;
-            case AlignBottom:  g.moveBottom(bound.bottom()); break;
-            default: return;
-            }
-            m_frames[idx[k]]->setGeometry(g);
-            m_layout->controls[idx[k]].geometry = toStoredRect(m_layout->controls[idx[k]], g);
-            m_frames[idx[k]]->update();
-        }
-        return;
+    RuntimeAlignMode pureMode = RuntimeAlignMode::Left;
+    switch (mode) {
+    case AlignLeft:    pureMode = RuntimeAlignMode::Left; break;
+    case AlignHCenter: pureMode = RuntimeAlignMode::HCenter; break;
+    case AlignRight:   pureMode = RuntimeAlignMode::Right; break;
+    case AlignTop:     pureMode = RuntimeAlignMode::Top; break;
+    case AlignVCenter: pureMode = RuntimeAlignMode::VCenter; break;
+    case AlignBottom:  pureMode = RuntimeAlignMode::Bottom; break;
+    case AlignHSpread: pureMode = RuntimeAlignMode::HSpread; break;
+    case AlignVSpread: pureMode = RuntimeAlignMode::VSpread; break;
     }
-
-    // 分布：官方要求选中 3 个以上才起作用；按坐标排序，首尾固定，中间等距
-    if (idx.size() < 3) return;
-    QList<QPair<int, int>> order;   // (排序键, 选中序号)
-    for (int k = 0; k < idx.size(); ++k)
-        order.append({ mode == AlignHSpread ? rects[k].left() : rects[k].top(), k });
-    std::sort(order.begin(), order.end());
-    const int n = order.size();
-    const int firstKey = order.first().first;
-    const int lastKey = order.last().first;
-    if (lastKey == firstKey) return;   // 无可分配间隙
-    const double step = double(lastKey - firstKey) / (n - 1);
-    for (int rank = 1; rank < n - 1; ++rank) {
-        const int k = order[rank].second;
-        const int want = qRound(firstKey + step * rank);
-        QRect g = rects[k];
-        if (mode == AlignHSpread) g.moveLeft(want); else g.moveTop(want);
+    const QVector<QRect> aligned = runtimeAlignRects(rects, pureMode);
+    for (int k = 0; k < idx.size(); ++k) {
+        const QRect &g = aligned.at(k);
         m_frames[idx[k]]->setGeometry(g);
-        m_layout->controls[idx[k]].geometry = g;
+        // 分布/对齐结果都是画布绝对坐标：写回存储坐标必须减去所属区域偏移
+        m_layout->controls[idx[k]].geometry = toStoredRect(m_layout->controls[idx[k]], g);
         m_frames[idx[k]]->update();
     }
 }

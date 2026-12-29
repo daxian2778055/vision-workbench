@@ -6,6 +6,14 @@
 #include <QPoint>
 #include <QPointF>
 
+/// 检测区域单字段取点结果（图像像素坐标，左列/上行/宽/高）。
+struct RoiFieldPick {
+    int col = 0;
+    int row = 0;
+    int width = 0;
+    int height = 0;
+};
+
 /// ROI 交互判定面（词条切片 B 图元族首抽，从 HalconWindow 抽出）：
 /// 手柄命中与手柄拖拽两段几何判定——**纯几何**（只吃形状、点、缩放与偏移），
 /// 不触控件、不触画布、不触图像，可脱离 GUI 座化。
@@ -32,6 +40,12 @@ public:
 
     /// 手柄在图像坐标系的位置（未知手柄返回原点）。
     static QPointF handleImagePos(const RoiShape &shape, RoiHandle handle);
+
+    /// 检测区域单字段取点：field 0=左列 1=上行 2=宽度 3=高度（其它按高度处理）。
+    /// 取点坐标按 +0.5 截断到像素；宽度/高度取点到左列/上行的距离，点在左/上方时
+    /// 同步把左列/上行挪到取点处保证尺寸为正，尺寸下限 1。非有限取点原样返回。
+    static RoiFieldPick applyFieldPick(int col, int row, int width, int height, int field,
+                                       const QPointF &imagePos);
 
     /// 图像坐标 → 控件坐标（偏移加缩放后取整）。
     static QPoint widgetPosFromImage(const QPointF &imgPos, double scaleFactor,
