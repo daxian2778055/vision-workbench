@@ -166,7 +166,9 @@ void runtimeOkNgAndConditionalLightUpdate();
 void runtimeMultiImageRunStatusAndUiLog();
 void runtimeTextEntryComboFormatsAndColors();
 void runtimeBindingEvaluationIsPure();
+void runtimeChartAndIoBindingArePure();
 void windowClampPolicyKeepsWindowOnScreen();
+void windowPolicyHostCappedAvailableAndMaxSize();
 void subInterfacePagesRoundTripAndDepth();
 void b3NewControlsRoundTrip();
 void designerB3PropertyPanelsWork();
@@ -4819,6 +4821,59 @@ void UiGuardsTest::runtimeBindingEvaluationIsPure()
     QVERIFY(!runtimeStatusLightOk(QVariant(0)));
 }
 
+void UiGuardsTest::runtimeChartAndIoBindingArePure()
+{
+    // OP-063：图表采样与 IO 状态绑定求值同属绑定层纯函数。
+    double sample = -1.0;
+    QVERIFY(runtimeChartSample(QVariant(3), &sample));
+    QCOMPARE(sample, 3.0);
+    QVERIFY(runtimeChartSample(QVariant(2.5), &sample));
+    QCOMPARE(sample, 2.5);
+    QVERIFY(runtimeChartSample(QVariant(1.5f), &sample));
+    QCOMPARE(sample, 1.5);
+    QVERIFY(runtimeChartSample(QVariant(true), &sample));
+    QCOMPARE(sample, 1.0);
+    QVERIFY(runtimeChartSample(QVariant(false), &sample));
+    QCOMPARE(sample, 0.0);
+    sample = -1.0;
+    QVERIFY(!runtimeChartSample(QVariant(QStringLiteral("3")), &sample));
+    QVERIFY(!runtimeChartSample(QVariant(QStringLiteral("abc")), &sample));
+    QVERIFY(!runtimeChartSample(QVariant(), &sample));
+    QCOMPARE(sample, -1.0);
+
+    // IO 状态：成功/值/错误三端口；缺「成功」不动灯，缺值显示 --，错误追加后缀并标红
+    QVariantMap ports;
+    RuntimeIoStatusDecision d = evaluateIoStatus(ports);
+    QVERIFY(!d.hasSuccess);
+    QVERIFY(!d.hasError);
+    QCOMPARE(d.text, QStringLiteral("--"));
+    ports.insert(QStringLiteral("成功"), true);
+    ports.insert(QStringLiteral("值"), true);
+    d = evaluateIoStatus(ports);
+    QVERIFY(d.hasSuccess);
+    QVERIFY(d.successOk);
+    QVERIFY(!d.hasError);
+    QCOMPARE(d.text, QStringLiteral("ON"));
+    ports.insert(QStringLiteral("成功"), false);
+    ports.insert(QStringLiteral("值"), 12);
+    d = evaluateIoStatus(ports);
+    QVERIFY(d.hasSuccess);
+    QVERIFY(!d.successOk);
+    QCOMPARE(d.text, QStringLiteral("12"));
+    ports.insert(QStringLiteral("错误"), QStringLiteral("超时"));
+    d = evaluateIoStatus(ports);
+    QVERIFY(d.hasError);
+    QVERIFY(d.text.contains(QStringLiteral("超时")));
+    QVERIFY(d.text.startsWith(QStringLiteral("12")));
+    // 仅错误、缺值：从 -- 起步追加错误
+    QVariantMap errOnly;
+    errOnly.insert(QStringLiteral("错误"), QStringLiteral("  断链 "));
+    d = evaluateIoStatus(errOnly);
+    QVERIFY(d.hasError);
+    QVERIFY(d.text.startsWith(QStringLiteral("--")));
+    QVERIFY(d.text.contains(QStringLiteral("[断链]")));
+}
+
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
 {
     // OP-061：窗口收进可用区的几何计算已抽成纯函数，不建窗口也能验。
@@ -4858,6 +4913,50 @@ void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
     QVERIFY(!r.sizeChanged);
     QVERIFY(!r.positionChanged);
     QCOMPARE(r.size, QSize(100, 100));
+}
+
+void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
+{
+    // OP-061：父窗口受限可用区与最大内容尺寸是纯函数；设计器/通信管理对话框共用同一口径。
+    const QRect screenAvail(0, 0, 1366, 728);
+    // ① 父窗口在屏幕内且足够大：取交集
+    QCOMPARE(hostCappedAvailableRect(screenAvail, QRect(100, 50, 1200, 650)),
+             QRect(100, 50, 1200, 650));
+    // ② 父窗口超出屏幕：裁到交集（交集仍够大）
+    QCOMPARE(hostCappedAvailableRect(screenAvail, QRect(100, 50, 1600, 900)),
+             QRect(100, 50, 1266, 678));
+    // ③ 父窗口小于 640×480：不采用，退回屏幕可用区
+    QCOMPARE(hostCappedAvailableRect(screenAvail, QRect(100, 50, 500, 400)), screenAvail);
+    // ④ 父窗口与屏幕交集小于 640×480：不采用，退回屏幕可用区
+    QCOMPARE(hostCappedAvailableRect(screenAvail, QRect(1200, 600, 800, 600)), screenAvail);
+    // ⑤ 无父窗口 frame：退回屏幕可用区
+    QCOMPARE(hostCappedAvailableRect(screenAvail, QRect()), screenAvail);
+
+    // 最大内容尺寸：可用区减边框，下限 640×480
+    QCOMPARE(windowMaxContentSize(screenAvail, QRect(0, 0, 1416, 899), QSize(1400, 860)),
+             QSize(1350, 689));
+    QCOMPARE(windowMaxContentSize(QRect(100, 100, 500, 400), QRect(90, 90, 500, 400), QSize(500, 400)),
+             QSize(640, 480));
+
+    // 调用方统一走 WindowGeometryPolicy：设计器与通信管理对话框不再各写一份夹持循环
+    const auto readSrc = [](const char *rel) {
+        QFile f(QStringLiteral(SRC_DIR "/") + QString::fromLatin1(rel));
+        f.open(QIODevice::ReadOnly | QIODevice::Text);
+        const QString s = QString::fromUtf8(f.readAll());
+        f.close();
+        return s;
+    };
+    const QString designerSrc = readSrc("src/RuntimeInterfaceDesigner.cpp");
+    QVERIFY2(designerSrc.contains(QStringLiteral("clampWindowToAvailable("))
+             && designerSrc.contains(QStringLiteral("hostCappedAvailableRect("))
+             && !designerSrc.contains(QStringLiteral("avail.right() - next.width() + 1")),
+             "运行界面设计器必须走 WindowGeometryPolicy 夹持");
+    const QString commSrc = readSrc("src/CommunicationManagerDialog.cpp");
+    QVERIFY2(commSrc.contains(QStringLiteral("clampWindowToAvailable("))
+             && commSrc.contains(QStringLiteral("hostCappedAvailableRect("))
+             && commSrc.contains(QStringLiteral("windowMaxContentSize("))
+             && !commSrc.contains(QStringLiteral("avail.right() - next.width() + 1")),
+             "通信管理对话框必须走 WindowGeometryPolicy 夹持");
 }
 
 void UiGuardsTest::subInterfacePagesRoundTripAndDepth()

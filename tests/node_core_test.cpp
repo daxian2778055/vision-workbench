@@ -1618,6 +1618,78 @@ void NodeCoreTest::testRotateNearestNeighborTruth()
     QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
              "图像旋转用例的前置执行失败了");
     expectMapped(out, square, 90);
+
+    // 5×3 非方形不锁尺寸 90°：画布取原画布∪旋转后画布=5×5，列 0/4 落在源图外填 0，
+    // 中间三列逐像素 dst(r,c) = src(row=c-1, col=4-r)
+    cv::Mat rect(3, 5, CV_8UC1);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 5; ++c)
+            rect.at<uchar>(r, c) = uchar(r * 5 + c + 1);   // 1..15 互异
+    node.setParam(QStringLiteral("extensionType"), 0);
+    node.setParam(QStringLiteral("extensionValue"), 0);
+    out = runOn(node, rect);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "图像旋转用例的前置执行失败了");
+    QCOMPARE(out.rows, 5);
+    QCOMPARE(out.cols, 5);
+    for (int r = 0; r < 5; ++r) {
+        for (int c = 0; c < 5; ++c) {
+            const int expected = (c == 0 || c == 4) ? 0 : int(rect.at<uchar>(c - 1, 4 - r));
+            QVERIFY2(int(out.at<uchar>(r, c)) == expected,
+                     qPrintable(QStringLiteral("非方形不锁尺寸 90° 像素 (%1,%2) 期望 %3 实际 %4")
+                                    .arg(r).arg(c).arg(expected)
+                                    .arg(int(out.at<uchar>(r, c)))));
+        }
+    }
+
+    // 5×3 锁尺寸 90°：画布仍 5×3，列 0/4 落在源图外填常量 77
+    node.setParam(QStringLiteral("lockOutputImageSize"), true);
+    node.setParam(QStringLiteral("rotateAngle"), 90.0);
+    node.setParam(QStringLiteral("extensionType"), 0);
+    node.setParam(QStringLiteral("extensionValue"), 77);
+    out = runOn(node, rect);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "图像旋转用例的前置执行失败了");
+    QCOMPARE(out.rows, 3);
+    QCOMPARE(out.cols, 5);
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 5; ++c) {
+            const int expected = (c == 0 || c == 4) ? 77 : int(rect.at<uchar>(c - 1, 3 - r));
+            QVERIFY2(int(out.at<uchar>(r, c)) == expected,
+                     qPrintable(QStringLiteral("锁尺寸 90° 像素 (%1,%2) 期望 %3 实际 %4")
+                                    .arg(r).arg(c).arg(expected)
+                                    .arg(int(out.at<uchar>(r, c)))));
+        }
+    }
+
+    // 邻近复制：越界列复制源图边界行
+    node.setParam(QStringLiteral("extensionType"), 1);
+    out = runOn(node, rect);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "图像旋转用例的前置执行失败了");
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 5; ++c) {
+            const int sr = (c == 0) ? 0 : ((c == 4) ? 2 : c - 1);
+            const int expected = int(rect.at<uchar>(sr, 3 - r));
+            QVERIFY2(int(out.at<uchar>(r, c)) == expected,
+                     qPrintable(QStringLiteral("邻近复制 90° 像素 (%1,%2) 期望 %3 实际 %4")
+                                    .arg(r).arg(c).arg(expected)
+                                    .arg(int(out.at<uchar>(r, c)))));
+        }
+    }
+
+    // 360° 锁尺寸等同 0°：原样返回
+    node.setParam(QStringLiteral("extensionType"), 0);
+    node.setParam(QStringLiteral("extensionValue"), 0);
+    node.setParam(QStringLiteral("rotateAngle"), 360.0);
+    out = runOn(node, rect);
+    QVERIFY2(node.getParam(QStringLiteral("moduleStatus")).toBool(),
+             "图像旋转用例的前置执行失败了");
+    QCOMPARE(out.rows, 3);
+    QCOMPARE(out.cols, 5);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 5; ++c)
+            QCOMPARE(int(out.at<uchar>(r, c)), int(rect.at<uchar>(r, c)));
 }
 
 void NodeCoreTest::testBlobThresholdVmModes()

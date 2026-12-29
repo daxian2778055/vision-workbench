@@ -1,5 +1,6 @@
 #include "RuntimeInterfaceDesigner.h"
 #include "RuntimeInterfaceView.h"
+#include "WindowGeometryPolicy.h"
 #include "GlobalVariableManager.h"
 #include "GlobalTriggerManager.h"
 #include "FocusGuard.h"
@@ -1197,16 +1198,8 @@ QRect RuntimeInterfaceDesigner::designerAvailableRect() const
     if (!scr)
         return QRect();
 
-    QRect avail = scr->availableGeometry();
-    if (QWidget *host = parentWidget()) {
-        const QRect hostFrame = host->frameGeometry();
-        if (hostFrame.isValid() && hostFrame.width() >= 640 && hostFrame.height() >= 480) {
-            const QRect capped = avail.intersected(hostFrame);
-            if (capped.width() >= 640 && capped.height() >= 480)
-                avail = capped;
-        }
-    }
-    return avail;
+    QWidget *host = parentWidget();
+    return hostCappedAvailableRect(scr->availableGeometry(), host ? host->frameGeometry() : QRect());
 }
 
 void RuntimeInterfaceDesigner::fitCanvasWorkspaceToHost()
@@ -1230,28 +1223,11 @@ void RuntimeInterfaceDesigner::clampToAvailableScreen()
     const QRect avail = designerAvailableRect();
     if (!avail.isValid())
         return;
-
-    const QRect frame = frameGeometry();
-    const int frameW = qMax(0, frame.width() - width());
-    const int frameH = qMax(0, frame.height() - height());
-    const int maxW = qMax(640, avail.width() - frameW);
-    const int maxH = qMax(480, avail.height() - frameH);
-    if (width() > maxW || height() > maxH)
-        resize(qMin(width(), maxW), qMin(height(), maxH));
-
-    QRect next = frameGeometry();
-    int x = next.x();
-    int y = next.y();
-    if (next.right() > avail.right())
-        x = avail.right() - next.width() + 1;
-    if (next.bottom() > avail.bottom())
-        y = avail.bottom() - next.height() + 1;
-    if (x < avail.left())
-        x = avail.left();
-    if (y < avail.top())
-        y = avail.top();
-    if (x != next.x() || y != next.y())
-        move(x, y);
+    const WindowClampResult result = clampWindowToAvailable(avail, frameGeometry(), size());
+    if (result.sizeChanged)
+        resize(result.size);
+    if (result.positionChanged)
+        move(result.position);
 }
 
 RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNames, QWidget *parent)

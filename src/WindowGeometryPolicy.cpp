@@ -1,6 +1,23 @@
 #include "WindowGeometryPolicy.h"
 #include <QtGlobal>
 
+QSize windowMaxContentSize(const QRect &available, const QRect &frame, const QSize &contentSize)
+{
+    const int frameW = qMax(0, frame.width() - contentSize.width());
+    const int frameH = qMax(0, frame.height() - contentSize.height());
+    return QSize(qMax(640, available.width() - frameW), qMax(480, available.height() - frameH));
+}
+
+QRect hostCappedAvailableRect(const QRect &screenAvail, const QRect &hostFrame)
+{
+    if (!hostFrame.isValid() || hostFrame.width() < 640 || hostFrame.height() < 480)
+        return screenAvail;
+    const QRect capped = screenAvail.intersected(hostFrame);
+    if (capped.width() >= 640 && capped.height() >= 480)
+        return capped;
+    return screenAvail;
+}
+
 WindowClampResult clampWindowToAvailable(const QRect &available, const QRect &frame,
                                          const QSize &contentSize)
 {
@@ -11,10 +28,9 @@ WindowClampResult clampWindowToAvailable(const QRect &available, const QRect &fr
         return result;
     const int frameW = qMax(0, frame.width() - contentSize.width());
     const int frameH = qMax(0, frame.height() - contentSize.height());
-    const int maxW = qMax(640, available.width() - frameW);
-    const int maxH = qMax(480, available.height() - frameH);
-    const int newW = qMin(contentSize.width(), maxW);
-    const int newH = qMin(contentSize.height(), maxH);
+    const QSize maxSize = windowMaxContentSize(available, frame, contentSize);
+    const int newW = qMin(contentSize.width(), maxSize.width());
+    const int newH = qMin(contentSize.height(), maxSize.height());
     const int newFrameW = newW + frameW;
     const int newFrameH = newH + frameH;
     int x = frame.x();

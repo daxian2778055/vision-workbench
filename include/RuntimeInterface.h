@@ -6,6 +6,7 @@
 #include <QString>
 #include <QJsonObject>
 #include <QVariant>
+#include <QVariantMap>
 #include <QSet>
 #include <QStringList>
 #include <QHash>
@@ -261,6 +262,20 @@ RuntimeLightDecision evaluateConditionalLight(const RuntimeControl &ctrl, const 
 
 /// 状态灯 OK 判定：布尔取真值；字符串认 ok/true/1/pass（忽略大小写与首尾空白）。
 bool runtimeStatusLightOk(const QVariant &value);
+
+/// 图表数据源采样：只接受 int/float/bool（bool 取 1/0），其余类型返回 false 不喂数。
+bool runtimeChartSample(const QVariant &value, double *sample);
+
+/// IO 状态控件的绑定求值结果：视图只负责套灯色/文字色。
+struct RuntimeIoStatusDecision {
+    bool hasSuccess = false;   ///< 端口表带「成功」时才更新指示灯
+    bool successOk = false;    ///< 成功端口真值
+    QString text;              ///< 值文本：布尔 ON/OFF、数值走 runtimeCellText、缺值 "--"，非空错误追加后缀
+    bool hasError = false;     ///< 错误端口非空（文字用错误色）
+};
+
+/// IO 状态绑定求值：成功/值/错误三个语义端口 -> 灯与文字判定。
+RuntimeIoStatusDecision evaluateIoStatus(const QVariantMap &ports);
 
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。

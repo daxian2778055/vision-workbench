@@ -213,6 +213,45 @@ bool runtimeStatusLightOk(const QVariant &value)
             || s == QStringLiteral("pass"));
 }
 
+bool runtimeChartSample(const QVariant &value, double *sample)
+{
+    const int typeId = value.metaType().id();
+    if (typeId != QMetaType::Int && typeId != QMetaType::UInt
+        && typeId != QMetaType::LongLong && typeId != QMetaType::ULongLong
+        && typeId != QMetaType::Double && typeId != QMetaType::Float
+        && typeId != QMetaType::Bool) {
+        return false;
+    }
+    if (sample) {
+        if (typeId == QMetaType::Bool)
+            *sample = value.toBool() ? 1.0 : 0.0;
+        else
+            *sample = value.toDouble();
+    }
+    return true;
+}
+
+RuntimeIoStatusDecision evaluateIoStatus(const QVariantMap &ports)
+{
+    RuntimeIoStatusDecision decision;
+    decision.hasSuccess = ports.contains(QStringLiteral("成功"));
+    if (decision.hasSuccess)
+        decision.successOk = ports.value(QStringLiteral("成功")).toBool();
+    decision.text = QStringLiteral("--");
+    const QVariant value = ports.value(QStringLiteral("值"));
+    if (value.isValid()) {
+        decision.text = value.typeId() == QMetaType::Bool
+                            ? (value.toBool() ? QStringLiteral("ON") : QStringLiteral("OFF"))
+                            : runtimeCellText(value);
+    }
+    const QString error = ports.value(QStringLiteral("错误")).toString().trimmed();
+    if (!error.isEmpty()) {
+        decision.text += QStringLiteral("  [%1]").arg(error);
+        decision.hasError = true;
+    }
+    return decision;
+}
+
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)
 {
     if (name == QStringLiteral("图像显示")) { out = RuntimeControlType::ImageView; return true; }

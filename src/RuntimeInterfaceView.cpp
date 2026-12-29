@@ -1690,16 +1690,9 @@ void RuntimeInterfaceView::updateNodeOutput(const QString &nodeFullName, const Q
 void RuntimeInterfaceView::updateCharts(const QString &bindType, const QString &key,
                                         const QVariant &value)
 {
-    const int typeId = value.metaType().id();
-    if (typeId != QMetaType::Int && typeId != QMetaType::UInt
-        && typeId != QMetaType::LongLong && typeId != QMetaType::ULongLong
-        && typeId != QMetaType::Double && typeId != QMetaType::Float
-        && typeId != QMetaType::Bool) {
+    double sample = 0.0;
+    if (!runtimeChartSample(value, &sample))
         return;   // 官方图表数据只接受 int/float
-    }
-    double sample = value.toDouble();
-    if (typeId == QMetaType::Bool)
-        sample = value.toBool() ? 1.0 : 0.0;
     for (int i = 0; i < m_widgets.size() && i < m_widgetCtrls.size(); ++i) {
         auto *panel = dynamic_cast<RuntimeChartBase *>(m_widgets.at(i));
         if (!panel) continue;
@@ -1720,10 +1713,7 @@ void RuntimeInterfaceView::updateNodePortMap(const QString &nodeFullName, const 
     if (iit == m_nodeIoMap.constEnd() || iit.value().isEmpty()) return;
 
     // 优先取语义端口（CameraIoNode：0=值, 1=成功, 2=错误）
-    const QVariant succV = ports.value(QStringLiteral("成功"));
-    const QVariant valV = ports.value(QStringLiteral("值"));
-    const QString errS = ports.value(QStringLiteral("错误")).toString().trimmed();
-    const bool hasSucc = ports.contains(QStringLiteral("成功"));
+    const RuntimeIoStatusDecision decision = evaluateIoStatus(ports);
 
     for (int vi : iit.value()) {
         if (vi < 0 || vi >= m_ioLights.size()) continue;
@@ -1732,28 +1722,19 @@ void RuntimeInterfaceView::updateNodePortMap(const QString &nodeFullName, const 
         const RuntimeControl &ctrl = *m_ioCtrls[vi];
 
         // 灯：执行成功=绿，失败=红
-        if (hasSucc && light) {
-            const QColor c = succV.toBool() ? QColor(0x3d, 0xb9, 0x7a)
-                                            : QColor(0xe7, 0x4c, 0x4c);
+        if (decision.hasSuccess && light) {
+            const QColor c = decision.successOk ? QColor(0x3d, 0xb9, 0x7a)
+                                                : QColor(0xe7, 0x4c, 0x4c);
             light->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 12px;")
                                      .arg(c.name()));
         }
         // 文本：线值 / 错误
         if (text) {
-            QString txt = QStringLiteral("--");
-            QColor tc(0x8a, 0x8a, 0x9a);
-            if (valV.isValid()) {
-                txt = valV.typeId() == QMetaType::Bool
-                          ? (valV.toBool() ? QStringLiteral("ON") : QStringLiteral("OFF"))
-                          : runtimeCellText(valV);
-            }
-            if (!errS.isEmpty()) {
-                txt += QStringLiteral("  [%1]").arg(errS);
-                tc = QColor(0xe7, 0x4c, 0x4c);
-            }
-            text->setText(txt);
+            const QColor tc = decision.hasError ? QColor(0xe7, 0x4c, 0x4c)
+                                                : QColor(0x8a, 0x8a, 0x9a);
+            text->setText(decision.text);
             text->setStyleSheet(QStringLiteral("font-size: %1px; color: %2;")
-                                     .arg(qMin(ctrl.fontSize, 14)).arg(tc.name()));
+                                    .arg(qMin(ctrl.fontSize, 14)).arg(tc.name()));
         }
     }
 }
