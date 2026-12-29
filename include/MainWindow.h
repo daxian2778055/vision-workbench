@@ -125,6 +125,7 @@ private:
     friend class SchemeSwitchTest;
     friend class DatabaseSettingsTest;
     friend class OperatorBoardTest;
+    friend class PermissionMenuTest;
     // 下列访问器仅供 MainWindowPlanUiTest 断言真实菜单/执行器/轮末结果，不转移所有权。
     QVector<FlowExecutor *> registeredExecutorsForDiagnostics() const;
     int flowSceneCountForDiagnostics() const;

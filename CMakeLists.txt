@@ -1115,6 +1115,14 @@ if(MSVC)
     vfp_configure_gui_test(OutputImageRenderTest)
 endif()
 
+# OP-083：角色/写闸对菜单写入入口的收口回归（Operator 与写闸开启时写入入口置灰，只读视图保留）
+if(MSVC)
+    add_executable(permission_menu_test tests/permission_menu_test.cpp)
+    target_link_libraries(permission_menu_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME PermissionMenuTest TARGET permission_menu_test)
+    vfp_configure_gui_test(PermissionMenuTest)
+endif()
+
 # WS-06：图片路径写入轮次记录（DB 往返 / 旧库升级 / JSONL 兜底 / 真实流程轮末记录）
 if(MSVC)
     add_executable(inspection_image_path_test tests/inspection_image_path_test.cpp)

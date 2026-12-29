@@ -1,0 +1,213 @@
+// OP-083：角色/写闸对菜单写入入口的收口回归（Operator 与写闸开启时配置写入入口全部置灰，只读视图保留）。
+#include <QtTest>
+#include <QAction>
+#include <QMenu>
+#include <QScopeGuard>
+#include <QSettings>
+#include <QTemporaryDir>
+
+#include "MainWindow.h"
+#include "SessionManager.h"
+
+namespace {
+
+QAction *actionByName(QObject *root, const char *name)
+{
+    return root->findChild<QAction *>(QString::fromLatin1(name));
+}
+
+QMenu *menuByName(QObject *root, const char *name)
+{
+    return root->findChild<QMenu *>(QString::fromLatin1(name));
+}
+
+} // namespace
+
+class PermissionMenuTest : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+    void cleanup();
+
+    void operatorRoleDisablesWriteEntries();
+    void adminWithWriteGateDisablesWriteEntries();
+    void adminWithoutGateEnablesWriteEntries();
+    void loggedOutDisablesWriteEntries();
+    void readOnlyViewsStayEnabledForOperator();
+
+private:
+    void ensureWindow();
+    void checkWriteEntriesDisabled(const char *context);
+    void checkWriteEntriesEnabled(const char *context);
+
+    QTemporaryDir m_settingsDir;
+    MainWindow *m_window = nullptr;
+};
+
+void PermissionMenuTest::initTestCase()
+{
+    QVERIFY(m_settingsDir.isValid());
+    QCoreApplication::setOrganizationName(QStringLiteral("VisionFlowPlatform-Test"));
+    QCoreApplication::setApplicationName(QStringLiteral("PermissionMenuTest"));
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_settingsDir.path());
+    QSettings().clear();
+    QSettings().setValue(QStringLiteral("recovery/promptOnClose"), false);
+    QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), false);
+    QSettings().setValue(QStringLiteral("recovery/autoSaveIntervalSec"), 0);
+    QSettings().setValue(QStringLiteral("welcome/dontShow"), true);
+    QSettings().sync();
+}
+
+void PermissionMenuTest::cleanup()
+{
+    if (m_window) {
+        m_window->close();
+        delete m_window;
+        m_window = nullptr;
+    }
+    SessionManager::instance()->logout();
+    SessionManager::instance()->setWritesBlocked(false);
+}
+
+void PermissionMenuTest::ensureWindow()
+{
+    if (m_window)
+        return;
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+}
+
+void PermissionMenuTest::checkWriteEntriesDisabled(const char *context)
+{
+    const char *writeActions[] = {
+        "actionSave", "actionLoad", "actionNew", "actionOpenScheme", "actionSaveAs",
+        "actionExportEncrypted", "actionImportFlow", "actionOpenExample", "actionCodeExport",
+        "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
+        "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
+        "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat"
+    };
+    for (const char *name : writeActions) {
+        QAction *a = actionByName(m_window, name);
+        QVERIFY2(a, name);
+        QVERIFY2(!a->isEnabled(),
+                 qPrintable(QStringLiteral("%1: %2 应被禁用")
+                                .arg(QString::fromLatin1(context), QString::fromLatin1(name))));
+    }
+    const char *writeMenus[] = { "menuEdit", "menuCommunication", "menuComputeBackend", "recentFilesMenu" };
+    for (const char *name : writeMenus) {
+        QMenu *m = menuByName(m_window, name);
+        QVERIFY2(m, name);
+        QVERIFY2(!m->isEnabled(),
+                 qPrintable(QStringLiteral("%1: %2 应被禁用")
+                                .arg(QString::fromLatin1(context), QString::fromLatin1(name))));
+    }
+}
+
+void PermissionMenuTest::checkWriteEntriesEnabled(const char *context)
+{
+    const char *writeActions[] = {
+        "actionSave", "actionLoad", "actionNew", "actionOpenScheme", "actionSaveAs",
+        "actionExportEncrypted", "actionImportFlow", "actionCodeExport",
+        "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
+        "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
+        "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat"
+    };
+    for (const char *name : writeActions) {
+        QAction *a = actionByName(m_window, name);
+        QVERIFY2(a, name);
+        QVERIFY2(a->isEnabled(),
+                 qPrintable(QStringLiteral("%1: %2 应可用")
+                                .arg(QString::fromLatin1(context), QString::fromLatin1(name))));
+    }
+    const char *writeMenus[] = { "menuEdit", "menuCommunication", "menuComputeBackend", "recentFilesMenu" };
+    for (const char *name : writeMenus) {
+        QMenu *m = menuByName(m_window, name);
+        QVERIFY2(m, name);
+        QVERIFY2(m->isEnabled(),
+                 qPrintable(QStringLiteral("%1: %2 应可用")
+                                .arg(QString::fromLatin1(context), QString::fromLatin1(name))));
+    }
+    // 打开示例是否可用取决于安装目录是否有示例方案：与 bundledExamplePath 口径一致
+    QAction *openExample = actionByName(m_window, "actionOpenExample");
+    QVERIFY(openExample);
+    QCOMPARE(openExample->isEnabled(), !m_window->bundledExamplePath().isEmpty());
+}
+
+void PermissionMenuTest::operatorRoleDisablesWriteEntries()
+{
+    ensureWindow();
+    SessionManager::instance()->login(QStringLiteral("operator-ui"), QStringLiteral("Operator"));
+    SessionManager::instance()->setWritesBlocked(false);
+    m_window->applyPermissionRestrictions();
+    checkWriteEntriesDisabled("Operator");
+}
+
+void PermissionMenuTest::adminWithWriteGateDisablesWriteEntries()
+{
+    ensureWindow();
+    SessionManager::instance()->login(QStringLiteral("admin-ui"), QStringLiteral("Admin"));
+    SessionManager::instance()->setWritesBlocked(true);
+    m_window->applyPermissionRestrictions();
+    checkWriteEntriesDisabled("Admin+写闸");
+}
+
+void PermissionMenuTest::adminWithoutGateEnablesWriteEntries()
+{
+    ensureWindow();
+    SessionManager::instance()->login(QStringLiteral("admin-ui"), QStringLiteral("Admin"));
+    SessionManager::instance()->setWritesBlocked(false);
+    m_window->applyPermissionRestrictions();
+    checkWriteEntriesEnabled("Admin");
+}
+
+void PermissionMenuTest::loggedOutDisablesWriteEntries()
+{
+    ensureWindow();
+    SessionManager::instance()->logout();
+    m_window->applyPermissionRestrictions();
+    const char *writeActions[] = {
+        "actionSave", "actionLoad", "actionNew", "actionOpenScheme", "actionSaveAs",
+        "actionExportEncrypted", "actionImportFlow", "actionOpenExample", "actionCodeExport",
+        "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
+        "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
+        "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat",
+        "actionCommMonitor"
+    };
+    for (const char *name : writeActions) {
+        QAction *a = actionByName(m_window, name);
+        QVERIFY2(a, name);
+        QVERIFY2(!a->isEnabled(),
+                 qPrintable(QStringLiteral("未登录: %1 应被禁用").arg(QString::fromLatin1(name))));
+    }
+    const char *writeMenus[] = { "menuEdit", "menuCommunication", "menuComputeBackend", "recentFilesMenu" };
+    for (const char *name : writeMenus) {
+        QMenu *m = menuByName(m_window, name);
+        QVERIFY2(m, name);
+        QVERIFY2(!m->isEnabled(),
+                 qPrintable(QStringLiteral("未登录: %1 应被禁用").arg(QString::fromLatin1(name))));
+    }
+}
+
+void PermissionMenuTest::readOnlyViewsStayEnabledForOperator()
+{
+    ensureWindow();
+    SessionManager::instance()->login(QStringLiteral("operator-ui"), QStringLiteral("Operator"));
+    SessionManager::instance()->setWritesBlocked(false);
+    m_window->applyPermissionRestrictions();
+    // 只读视图不因角色/写闸置灰：通讯监视、报表、操作日志、统计报表
+    const char *readOnlyActions[] = { "actionCommMonitor", "actionReport", "actionOperationLog",
+                                      "actionStatisticsReport" };
+    for (const char *name : readOnlyActions) {
+        QAction *a = actionByName(m_window, name);
+        QVERIFY2(a, name);
+        QVERIFY2(a->isEnabled(),
+                 qPrintable(QStringLiteral("Operator: 只读入口 %1 应保持可用")
+                                .arg(QString::fromLatin1(name))));
+    }
+}
+
+QTEST_MAIN(PermissionMenuTest)
+#include "permission_menu_test.moc"

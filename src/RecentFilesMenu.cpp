@@ -14,6 +14,7 @@ RecentFilesMenu::RecentFilesMenu(QMenu *menuParent, std::function<void(const QSt
     , m_menu(new QMenu(QStringLiteral("最近打开方案"), menuParent))
     , m_openCallback(std::move(openCallback))
 {
+    m_menu->setObjectName(QStringLiteral("recentFilesMenu"));
     if (settingsIniPath.isEmpty())
         m_settings.reset(new QSettings());   // 应用默认配置（正式运行）
     else

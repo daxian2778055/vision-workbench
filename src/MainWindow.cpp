@@ -3201,6 +3201,7 @@ void MainWindow::initActions()
     // 加密 / 只读方案导出（G-P1-10）：文件菜单下追加入口（此段在 m_recentFiles 之前执行，
     // 故动作落在"最近文件"子菜单之前，顺序合理）
     m_actionExportEncrypted = new QAction(tr("导出加密/只读方案…"), this);
+    m_actionExportEncrypted->setObjectName(QStringLiteral("actionExportEncrypted"));
     m_actionExportEncrypted->setStatusTip(QStringLiteral(
         "把当前方案加密并可选只读打包，分发后现场无法反编译/覆盖保存"));
     if (ui->menuFile)
@@ -9842,10 +9843,13 @@ void MainWindow::setupSchemeMenu()
     // 其中「导出加密」还和 m_actionExportEncrypted 重复调用了同一个槽。
     // 文案与 VM 4.4 实际菜单（2026-11-07 逐屏截图）一致
     m_actionSaveAs = new QAction(tr("方案另存为"), this);
+    m_actionSaveAs->setObjectName(QStringLiteral("actionSaveAs"));
     connect(m_actionSaveAs, &QAction::triggered, this, [this]() { saveProjectInteractively(); });
     m_actionImportFlow = new QAction(tr("导入流程"), this);
+    m_actionImportFlow->setObjectName(QStringLiteral("actionImportFlow"));
     connect(m_actionImportFlow, &QAction::triggered, this, &MainWindow::onImportSnippet);
     m_actionOpenExample = new QAction(tr("打开示例"), this);
+    m_actionOpenExample->setObjectName(QStringLiteral("actionOpenExample"));
     m_actionOpenExample->setStatusTip(tr("打开安装目录 examples/ 下的示例方案"));
     connect(m_actionOpenExample, &QAction::triggered, this, &MainWindow::onOpenExampleProject);
 
@@ -10230,6 +10234,7 @@ void MainWindow::setupSystemMenu()
         ScriptSecurityPolicy &policy = ScriptSecurityPolicy::instance();
         m_confirmScriptAct = ui->menuSystem->addAction(
             tr("脚本安全：执行前确认"));
+        m_confirmScriptAct->setObjectName(QStringLiteral("confirmScriptAct"));
         m_confirmScriptAct->setToolTip(tr("取消勾选则脚本直接执行，不再弹出确认"));
         m_confirmScriptAct->setCheckable(true);
         // 计算后端（2026-10-27）：T-API 透明加速，现场要能关掉（驱动异常回退）并看得见。
@@ -10346,6 +10351,7 @@ void MainWindow::setupSystemMenu()
         // 换机器拷方案就能跑——显式动作，不在保存时偷偷搬用户文件。
         // 让用户选方案目录（MainWindow 没有公开的"当前方案路径"，选目录比猜更明确）。
         m_packModelsAct = ui->menuFile->addAction(tr("打包模型与依赖…"));
+        m_packModelsAct->setObjectName(QStringLiteral("packModelsAct"));
         connect(m_packModelsAct, &QAction::triggered, this, [this]() {
             // 入口再查一次（2026-10-29 r15 P2-13）：菜单可能在运行开始前就已打开
             auto *sess = SessionManager::instance();
@@ -10519,6 +10525,35 @@ void MainWindow::applyPermissionRestrictions()
             ui->actionCodeExport->setEnabled(false);
         if (ui->actionReplayInspectionJsonl)
             ui->actionReplayInspectionJsonl->setEnabled(false);
+        // OP-083：未登录时其余写入入口同样 fail-closed（保存/载入/新建、配方、用户管理、
+        // 通信配置、计算后端、通讯监视），与已登录分支的判据保持同一覆盖面，避免退登后
+        // （放弃修改出厂口令等路径）菜单仍可点、只能靠底层写闸兜底。
+        if (ui->actionSave)
+            ui->actionSave->setEnabled(false);
+        if (ui->actionLoad)
+            ui->actionLoad->setEnabled(false);
+        if (ui->actionNew)
+            ui->actionNew->setEnabled(false);
+        if (ui->actionRecipeManager)
+            ui->actionRecipeManager->setEnabled(false);
+        if (ui->actionUserManagement)
+            ui->actionUserManagement->setEnabled(false);
+        if (ui->menuCommunication)
+            ui->menuCommunication->setEnabled(false);
+        for (QAction *act : { ui->actionCommDevice, ui->actionCommReceiveEvent,
+                              ui->actionCommSendEvent, ui->actionCommHeartbeat }) {
+            if (act)
+                act->setEnabled(false);
+        }
+        if (ui->actionCommMonitor)
+            ui->actionCommMonitor->setEnabled(false);
+        if (ui->menuSystem) {
+            if (auto *backendMenu =
+                    ui->menuSystem->findChild<QMenu *>(QStringLiteral("menuComputeBackend")))
+                backendMenu->setEnabled(false);
+        }
+        if (ui->menuEdit)
+            ui->menuEdit->setEnabled(false);
         if (m_editMenu)
             m_editMenu->setEnabled(false);
         if (m_actionAcquisitionStrategy)
