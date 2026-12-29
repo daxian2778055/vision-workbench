@@ -815,6 +815,7 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
             QVERIFY2(!reg->displayName.startsWith(QLatin1String("OpenCV"), Qt::CaseInsensitive),
                      qPrintable(reg->id + QLatin1Char(':') + reg->displayName));
             QSet<QString> paramNames;
+            QStringList missingTooltips;
             for (const ParamSpec &p : d.params) {
                 QVERIFY2(!p.name.isEmpty(), qPrintable(reg->id));
                 QVERIFY2(!paramNames.contains(p.name), qPrintable(reg->id + QLatin1Char(':') + p.name));
@@ -822,6 +823,8 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                 ++totalParams;
                 if (!p.tooltip.trimmed().isEmpty())
                     ++withTooltip;
+                else
+                    missingTooltips << p.name;
                 // 结构契约：枚举必须有候选值；声明范围就必须两端有效且下界不大于上界。
                 if (p.type == ParamType::Enum) {
                     QVERIFY2(!p.enumValues.isEmpty(),
@@ -868,6 +871,11 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                     QVERIFY2(field.group.isEmpty(),
                              qPrintable(reg->id + QLatin1Char(':') + field.key));
             }
+            // 诊断开关：VFP_TOOLTIP_REPORT=1 时逐算子列出仍缺参数 tooltip 的参数名（供补齐排期）。
+            if (qEnvironmentVariableIsSet("VFP_TOOLTIP_REPORT") && !missingTooltips.isEmpty())
+                qInfo().noquote() << QStringLiteral("[OP050-TOOLTIP-MISSING] %1 %2: %3")
+                                         .arg(reg->id, QString::number(missingTooltips.size()),
+                                              missingTooltips.join(QLatin1Char(',')));
             QVERIFY(d.inputPortCount >= 0);
             QVERIFY(d.outputPortCount >= 0);
             QVERIFY(d.inputSlotCount >= 0);
@@ -909,9 +917,9 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                              .arg(withVisualPorts).arg(withExecutionThread).arg(withDescription);
     qInfo().noquote() << QStringLiteral("[OP050-TOOLTIP] params=%1 withTooltip=%2")
                              .arg(totalParams).arg(withTooltip);
-    // 参数 tooltip 覆盖下限（EXEC-20261227-22 再补 40 条后为 199/634）：只增不减，防新增参数漏写说明。
-    QVERIFY2(withTooltip >= 199,
-             qPrintable(QStringLiteral("参数 tooltip 覆盖回退：%1/%2").arg(withTooltip).arg(totalParams)));
+    // 参数 tooltip 全覆盖（EXEC-20261227-23 补齐剩余 435 条后 634/634）：新增参数漏写说明直接判红。
+    QVERIFY2(withTooltip == totalParams,
+             qPrintable(QStringLiteral("参数 tooltip 未全覆盖：%1/%2").arg(withTooltip).arg(totalParams)));
     // 线程契约是迁移所需：至少要有声明，不能全靠 Unspecified。
     QVERIFY(withExecutionThread > 0);
     QCOMPARE(withDescription, checked);

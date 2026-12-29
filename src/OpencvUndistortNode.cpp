@@ -89,6 +89,30 @@ void OpencvUndistortNode::init()
         makeIntParam(QStringLiteral("calibExpectedHeight"), 0, 0, 100000,
                      QStringLiteral("标定时的图像高度（0=不核对）"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("intrinsicSource"),
+                    QStringLiteral("内参来源：0=从标定单例按键读取；1=手填内参"));
+    setParamTooltip(QStringLiteral("calibKey"),
+                    QStringLiteral("标定单例里的键名，与标定节点保存时填的键一致"));
+    setParamTooltip(QStringLiteral("fx"),
+                    QStringLiteral("手填内参的 X 方向焦距（0 表示未填）"));
+    setParamTooltip(QStringLiteral("fy"),
+                    QStringLiteral("手填内参的 Y 方向焦距（0 表示未填）"));
+    setParamTooltip(QStringLiteral("cx"),
+                    QStringLiteral("手填内参的主点列坐标"));
+    setParamTooltip(QStringLiteral("cy"),
+                    QStringLiteral("手填内参的主点行坐标"));
+    setParamTooltip(QStringLiteral("k1"),
+                    QStringLiteral("一阶径向畸变系数"));
+    setParamTooltip(QStringLiteral("k2"),
+                    QStringLiteral("二阶径向畸变系数"));
+    setParamTooltip(QStringLiteral("p1"),
+                    QStringLiteral("一阶切向畸变系数"));
+    setParamTooltip(QStringLiteral("p2"),
+                    QStringLiteral("二阶切向畸变系数"));
+    setParamTooltip(QStringLiteral("calibExpectedWidth"),
+                    QStringLiteral("标定时的图像宽度；当前帧宽度不一致时判红（0=不核对）"));
+    setParamTooltip(QStringLiteral("calibExpectedHeight"),
+                    QStringLiteral("标定时的图像高度；当前帧高度不一致时判红（0=不核对）"));
     // 结果字段（不进参数面板）：判红时输出端口会被 process() 清空，原因只能留在这里
     m_params[QStringLiteral("calibNote")] = QString();
 }

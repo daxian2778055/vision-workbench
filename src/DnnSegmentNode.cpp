@@ -423,6 +423,40 @@ void DnnSegmentNode::init()
         makeBoolParam(QStringLiteral("swapRB"), true,
                       QStringLiteral("BGR/RGB 交换")),
     });
+    setParamTooltip(QStringLiteral("modelPath"),
+                    QStringLiteral("分割模型的 ONNX 文件路径"));
+    setParamTooltip(QStringLiteral("classNamesPath"),
+                    QStringLiteral("类别名表 classes.txt 路径；留空则取模型同目录（仅实例分割用）"));
+    setParamTooltip(QStringLiteral("segMode"),
+                    QStringLiteral("分割模式：0=自动识别；1=语义分割；2=实例分割（YOLO-Seg）"));
+    setParamTooltip(QStringLiteral("inputWidth"),
+                    QStringLiteral("网络输入宽度（像素，32~4096）"));
+    setParamTooltip(QStringLiteral("inputHeight"),
+                    QStringLiteral("网络输入高度（像素，32~4096）"));
+    setParamTooltip(QStringLiteral("keepRatio"),
+                    QStringLiteral("开启后保持长宽比做 letterbox，关闭则直接拉伸到输入尺寸"));
+    setParamTooltip(QStringLiteral("paddingValue"),
+                    QStringLiteral("letterbox 灰边填充灰度，应与训练导出时的填充值一致"));
+    setParamTooltip(QStringLiteral("padTrim"),
+                    QStringLiteral("清理紧邻灰边的掩膜污染带宽度（网络输入空间像素，深网络调大）"));
+    setParamTooltip(QStringLiteral("classIndex"),
+                    QStringLiteral("语义多类时判定前景的类别索引（argmax 等于它即前景）"));
+    setParamTooltip(QStringLiteral("binaryThresh"),
+                    QStringLiteral("单通道语义输出的二值化阈值"));
+    setParamTooltip(QStringLiteral("sigmoidMode"),
+                    QStringLiteral("单通道输出是否套 sigmoid：0=自动（按值域判断）；1=强制开；2=强制关"));
+    setParamTooltip(QStringLiteral("confThresh"),
+                    QStringLiteral("实例分割的置信度阈值"));
+    setParamTooltip(QStringLiteral("nmsThresh"),
+                    QStringLiteral("实例分割的 NMS 重叠阈值"));
+    setParamTooltip(QStringLiteral("minArea"),
+                    QStringLiteral("最小连通域面积，低于它从掩膜里剔除"));
+    setParamTooltip(QStringLiteral("mean"),
+                    QStringLiteral("分割模型前处理的均值（R,G,B 逗号分隔）"));
+    setParamTooltip(QStringLiteral("scale"),
+                    QStringLiteral("分割模型前处理的缩放系数"));
+    setParamTooltip(QStringLiteral("swapRB"),
+                    QStringLiteral("分割模型前处理是否交换 BGR 与 RGB 通道"));
     m_params[QStringLiteral("segmentCount")] = 0;
     m_params[QStringLiteral("maskArea")] = 0;
     m_params[QStringLiteral("sigmoidApplied")] = false;

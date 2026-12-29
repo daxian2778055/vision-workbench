@@ -28,6 +28,12 @@ void OpencvImageArithNode::init()
         makeDoubleParam(QStringLiteral("constant"), 0.0, -1000.0, 1000.0,
                         QStringLiteral("常数（operandType=常数 时有效）")),
     });
+    setParamTooltip(QStringLiteral("op"),
+                    QStringLiteral("图像运算类型：0=加法；1=减法；2=乘法；3=除法"));
+    setParamTooltip(QStringLiteral("operandType"),
+                    QStringLiteral("运算对象：0=常数；1=第二路图像"));
+    setParamTooltip(QStringLiteral("constant"),
+                    QStringLiteral("运算对象为常数时使用的数值"));
     m_params[QStringLiteral("moduleStatus")] = true;
 }
 

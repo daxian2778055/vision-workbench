@@ -90,6 +90,14 @@ void NPointCalibNode::init()
                         QStringLiteral("最大允许 RMS 误差（0=不校验）"),
                         QStringLiteral("世界单位")),
     });
+    setParamTooltip(QStringLiteral("pointsText"),
+                    QStringLiteral("点对文本，每行格式为 像素X,像素Y 世界X,世界Y"));
+    setParamTooltip(QStringLiteral("saveName"),
+                    QStringLiteral("保存名称，供坐标系换算等节点按名复用"));
+    setParamTooltip(QStringLiteral("calibModel"),
+                    QStringLiteral("标定模型：0=仿射（6 参数）；1=刚体（旋转加等比缩放，4 参数）"));
+    setParamTooltip(QStringLiteral("maxRmsError"),
+                    QStringLiteral("允许的最大 RMS 误差（世界单位，0=不校验）"));
     // 结果字段（不进参数面板）：判红时输出端口会被 process() 清空，原因只能留在这里
     m_params[QStringLiteral("calibNote")] = QString();
     m_params[QStringLiteral("pointCount")] = 0;

@@ -88,6 +88,48 @@ void AnomalyDetectNode::init()
                      QStringLiteral("旋转搜索范围 ±（仅“平移+旋转”模式，步长 0.5°）"),
                      QStringLiteral("°")),
     });
+    setParamTooltip(QStringLiteral("baselinePath"),
+                    QStringLiteral("异常检测基线文件路径；留空则基线只保存在内存里，重启后丢失"));
+    setParamTooltip(QStringLiteral("trainMode"),
+                    QStringLiteral("教学模式：0=只推理；1=覆盖式教学（清空基线后以当前图为第 1 个样本）；2=累加教学（在现有基线上追加）"));
+    setParamTooltip(QStringLiteral("roiCol"),
+                    QStringLiteral("异常检测区域的起始列坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiRow"),
+                    QStringLiteral("异常检测区域的起始行坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiWidth"),
+                    QStringLiteral("异常检测区域宽度（像素；0=整幅图）"));
+    setParamTooltip(QStringLiteral("roiHeight"),
+                    QStringLiteral("异常检测区域高度（像素；0=整幅图）"));
+    setParamTooltip(QStringLiteral("sigmaFloor"),
+                    QStringLiteral("灰度标准差的下限，防止平坦区域除零把分数放到无穷大"));
+    setParamTooltip(QStringLiteral("scoreSmooth"),
+                    QStringLiteral("异常分数图的均值滤波核大小（0=关闭），用于抑制椒盐噪声"));
+    setParamTooltip(QStringLiteral("kSigma"),
+                    QStringLiteral("判定倍数：偏离基线均值超过几个标准差才算异常"));
+    setParamTooltip(QStringLiteral("morphSize"),
+                    QStringLiteral("异常区域的形态学处理核大小（像素）"));
+    setParamTooltip(QStringLiteral("minArea"),
+                    QStringLiteral("允许的最小异常连通域面积（像素²）"));
+    setParamTooltip(QStringLiteral("maxArea"),
+                    QStringLiteral("允许的最大异常连通域面积（像素²）"));
+    setParamTooltip(QStringLiteral("ngArea"),
+                    QStringLiteral("异常总面积超过该值判 NG（像素²）"));
+    setParamTooltip(QStringLiteral("overlayMode"),
+                    QStringLiteral("输出图像形式：0=纯热图；1=热图叠加原图；2=原图加异常框"));
+    setParamTooltip(QStringLiteral("backend"),
+                    QStringLiteral("建模后端：0=统计基线（逐像素 μ/σ，适合小缺陷）；1=PCA 残差（适合结构异常）"));
+    setParamTooltip(QStringLiteral("pcaComponents"),
+                    QStringLiteral("PCA 保留的主成分数量（OK 样本的主要变化方向数）"));
+    setParamTooltip(QStringLiteral("pcaAnalysisSide"),
+                    QStringLiteral("PCA 分析图像的长边上限（像素，越大越慢越占内存也越细）"));
+    setParamTooltip(QStringLiteral("alignMode"),
+                    QStringLiteral("对齐归一化：0=不对齐；1=平移对齐；2=平移加旋转对齐（打分前把当前图对回基线）"));
+    setParamTooltip(QStringLiteral("alignMaxShift"),
+                    QStringLiteral("平移对齐允许的最大偏移（像素），超出按对齐失败处理"));
+    setParamTooltip(QStringLiteral("alignMinResponse"),
+                    QStringLiteral("对齐置信度下限，低于它就不做变换以免低纹理图乱移"));
+    setParamTooltip(QStringLiteral("alignAngleRange"),
+                    QStringLiteral("旋转搜索的半角范围（度，仅平移加旋转模式，步长 0.5°）"));
     m_params[QStringLiteral("anomalyCount")] = 0;
     m_params[QStringLiteral("anomalyArea")] = 0.0;
     m_params[QStringLiteral("scoreMax")] = 0.0;

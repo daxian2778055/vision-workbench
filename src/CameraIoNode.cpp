@@ -61,6 +61,16 @@ void CameraIoNode::init()
         makeBoolParam(QStringLiteral("writeValue"), false,
                       QStringLiteral("写入值（action=写 时生效）")),
     });
+    setParamTooltip(QStringLiteral("cameraName"),
+                    QStringLiteral("全局相机名，需在相机管理里绑定并打开（如 Camera1）"));
+    setParamTooltip(QStringLiteral("lineIndex"),
+                    QStringLiteral("相机 IO 线序号（从 0 开始，对应 Line1 起）"));
+    setParamTooltip(QStringLiteral("lineMode"),
+                    QStringLiteral("线方向：0=输入；1=输出"));
+    setParamTooltip(QStringLiteral("action"),
+                    QStringLiteral("动作：0=读；1=写"));
+    setParamTooltip(QStringLiteral("writeValue"),
+                    QStringLiteral("写入的电平值（动作选写时生效）"));
     m_params[QStringLiteral("lastError")] = QString();
     setParamDirect(QStringLiteral("moduleStatus"), false);
 }

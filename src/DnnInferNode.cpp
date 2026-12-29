@@ -54,6 +54,20 @@ void DnnInferNode::init()
         makeFilePathParam(QStringLiteral("classNamesPath"), QString(),
                           QStringLiteral("类别名文件 classes.txt（空则模型同目录）")),
     });
+    setParamTooltip(QStringLiteral("modelPath"),
+                    QStringLiteral("分类推理模型的 ONNX 文件路径"));
+    setParamTooltip(QStringLiteral("inputSize"),
+                    QStringLiteral("分类网络输入的正方形边长（像素）"));
+    setParamTooltip(QStringLiteral("mean"),
+                    QStringLiteral("分类模型前处理的均值（R,G,B 逗号分隔）"));
+    setParamTooltip(QStringLiteral("scale"),
+                    QStringLiteral("分类模型前处理的缩放系数"));
+    setParamTooltip(QStringLiteral("swapRB"),
+                    QStringLiteral("分类模型前处理是否交换 BGR 与 RGB 通道"));
+    setParamTooltip(QStringLiteral("topK"),
+                    QStringLiteral("输出置信度最高的前 K 个类别"));
+    setParamTooltip(QStringLiteral("classNamesPath"),
+                    QStringLiteral("类别名表 classes.txt 的路径，留空时使用模型同目录下的同名文件"));
     m_params[QStringLiteral("topClass")] = -1;
     m_params[QStringLiteral("topClassName")] = QString();
     m_params[QStringLiteral("topConfidence")] = 0.0;

@@ -45,6 +45,16 @@ void TesseractOcrNode::init()
         makeDoubleParam(QStringLiteral("minConfidence"), 0.0, 0.0, 100.0,
                         QStringLiteral("最低平均置信度（0=不校验）")),
     });
+    setParamTooltip(QStringLiteral("language"),
+                    QStringLiteral("识别语言代码（eng、chi_sim，多语言用逗号分隔）"));
+    setParamTooltip(QStringLiteral("tessdataPath"),
+                    QStringLiteral("语言数据目录；留空则自动查找 exe 旁的 tessdata"));
+    setParamTooltip(QStringLiteral("pageSegMode"),
+                    QStringLiteral("版面模式：0=自动；1=单行；2=单块；3=稀疏文本；4=单字"));
+    setParamTooltip(QStringLiteral("charWhitelist"),
+                    QStringLiteral("允许识别的字符白名单（如 0123456789.，留空不限）"));
+    setParamTooltip(QStringLiteral("minConfidence"),
+                    QStringLiteral("最低平均置信度，低于它判识别失败（0=不校验）"));
     m_params[QStringLiteral("ocrText")] = QString();
     m_params[QStringLiteral("confidence")] = 0.0;
     m_params[QStringLiteral("ocrTextLength")] = 0;

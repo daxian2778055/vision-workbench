@@ -26,6 +26,12 @@ void OpencvEdgeNode::init()
         makeIntParam(QStringLiteral("gaussKernel"), 3, 1, 31,
                      QStringLiteral("高斯预滤波核（1=不滤波）")),
     });
+    setParamTooltip(QStringLiteral("lowThreshold"),
+                    QStringLiteral("Canny 低阈值，低于它的梯度被抑制"));
+    setParamTooltip(QStringLiteral("highThreshold"),
+                    QStringLiteral("Canny 高阈值，高于它的梯度被保留"));
+    setParamTooltip(QStringLiteral("gaussKernel"),
+                    QStringLiteral("高斯预滤波核大小（1=不做预滤波）"));
     m_params[QStringLiteral("edgePixels")] = 0;
 }
 

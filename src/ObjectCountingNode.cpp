@@ -184,6 +184,38 @@ void ObjectCountingNode::init()
                                 DnnDetectNode::labelSwapRB()));
     registerParam(makeStringParam(QStringLiteral("mean"), QStringLiteral("0,0,0"),
                                   DnnDetectNode::labelMean()));
+    setParamTooltip(QStringLiteral("modelPath"),
+                    QStringLiteral("计数所用的 YOLO ONNX 模型文件路径"));
+    setParamTooltip(QStringLiteral("classNamesPath"),
+                    QStringLiteral("类别名文件 classes.txt 路径，留空时取模型同目录下的同名文件"));
+    setParamTooltip(QStringLiteral("inputSize"),
+                    QStringLiteral("计数网络输入的正方形边长（像素）"));
+    setParamTooltip(QStringLiteral("confThresh"),
+                    QStringLiteral("计数检测框的置信度阈值"));
+    setParamTooltip(QStringLiteral("nmsThresh"),
+                    QStringLiteral("计数检测框的 NMS 重叠阈值"));
+    setParamTooltip(QStringLiteral("lineA_x"),
+                    QStringLiteral("计数线端点 A 的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("lineA_y"),
+                    QStringLiteral("计数线端点 A 的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("lineB_x"),
+                    QStringLiteral("计数线端点 B 的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("lineB_y"),
+                    QStringLiteral("计数线端点 B 的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("direction"),
+                    QStringLiteral("计数方向：0=双向；1=只计 A→B 侧；2=只计 B→A 侧"));
+    setParamTooltip(QStringLiteral("minHits"),
+                    QStringLiteral("目标连续被检测到多少帧才确认并参与计数"));
+    setParamTooltip(QStringLiteral("maxMissed"),
+                    QStringLiteral("允许目标连续漏检多少帧仍保持跟踪"));
+    setParamTooltip(QStringLiteral("resetCounter"),
+                    QStringLiteral("开启后下一次运行前清零累计计数"));
+    setParamTooltip(QStringLiteral("scale"),
+                    QStringLiteral("计数模型前处理的缩放系数"));
+    setParamTooltip(QStringLiteral("swapRB"),
+                    QStringLiteral("计数模型前处理是否交换 BGR 与 RGB"));
+    setParamTooltip(QStringLiteral("mean"),
+                    QStringLiteral("计数模型前处理的均值（R,G,B 逗号分隔）"));
     m_params[QStringLiteral("countNote")] = QString();
 }
 

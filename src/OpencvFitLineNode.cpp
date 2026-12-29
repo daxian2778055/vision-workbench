@@ -163,6 +163,22 @@ void OpencvFitLineNode::init()
         makeDoubleParam(QStringLiteral("angleTolerance"), 10.0, 0.0, 90.0,
                         QStringLiteral("角度容忍范围"), QStringLiteral("°")),
     });
+    setParamTooltip(QStringLiteral("minPoints"),
+                    QStringLiteral("参与直线拟合所需的最小点数"));
+    setParamTooltip(QStringLiteral("maxContours"),
+                    QStringLiteral("直线拟合一次最多使用的轮廓数"));
+    setParamTooltip(QStringLiteral("roiRow"),
+                    QStringLiteral("直线拟合搜索区域的起始行坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiCol"),
+                    QStringLiteral("直线拟合搜索区域的起始列坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiWidth"),
+                    QStringLiteral("直线拟合搜索区域宽度（像素；0=整幅图）"));
+    setParamTooltip(QStringLiteral("roiHeight"),
+                    QStringLiteral("直线拟合搜索区域高度（像素；0=整幅图）"));
+    setParamTooltip(QStringLiteral("expectedAngle"),
+                    QStringLiteral("角度约束的期望直线角度（度）"));
+    setParamTooltip(QStringLiteral("angleTolerance"),
+                    QStringLiteral("角度约束允许偏离期望角的范围（度）"));
     // 参数说明（帮助页 tooltip 列）
     setParamTooltip(QStringLiteral("inputMode"),
                     QStringLiteral("按点：订阅一个点集（XLD/Region/卡尺点等）；按坐标：分别订阅"

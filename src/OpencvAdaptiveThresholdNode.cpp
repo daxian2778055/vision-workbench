@@ -19,12 +19,18 @@ void OpencvAdaptiveThresholdNode::init()
     addOutputPort(QStringLiteral("前景像素数"), PortDataType::Number);
     registerParams({
         makeEnumParam(QStringLiteral("direction"), 0, QStringList{"暗变亮", "亮变暗"},
-                      QStringLiteral("提取方向（亮变暗=前景为暗区域）")),
+                      QStringLiteral("提取方向（暗变亮=前景为暗区域）")),
         makeIntParam(QStringLiteral("blockSize"), 15, 3, 99,
                      QStringLiteral("邻域块大小（奇数）"), QStringLiteral("px")),
         makeIntParam(QStringLiteral("offset"), 5, -20, 20,
                      QStringLiteral("灰度偏移 C")),
     });
+    setParamTooltip(QStringLiteral("direction"),
+                    QStringLiteral("提取方向：暗变亮=前景取暗于局部阈值的像素；亮变暗=前景取亮于局部阈值的像素"));
+    setParamTooltip(QStringLiteral("blockSize"),
+                    QStringLiteral("计算局部阈值时使用的邻域块大小（奇数）"));
+    setParamTooltip(QStringLiteral("offset"),
+                    QStringLiteral("局部阈值上的灰度偏移 C"));
     m_params[QStringLiteral("foregroundPixels")] = 0;
 }
 
@@ -76,7 +82,7 @@ void OpencvAdaptiveThresholdNode::run(bool /*autoSwitch*/)
         const double offset = m_params.value(QStringLiteral("offset"), 5).toInt();
 
         cv::Mat bin;
-        // 暗变暗（提取暗区域）：THRESH_BINARY_INV；亮变暗：THRESH_BINARY
+        // 暗变亮（提取暗区域）：THRESH_BINARY_INV；亮变暗（提取亮区域）：THRESH_BINARY
         const int type = (direction == 0) ? cv::THRESH_BINARY_INV : cv::THRESH_BINARY;
         cv::adaptiveThreshold(mat, bin, 255, cv::ADAPTIVE_THRESH_MEAN_C, type, block, offset);
 

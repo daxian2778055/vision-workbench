@@ -48,6 +48,8 @@ void OpencvClassifyNode::init()
         makeFilePathParam(QStringLiteral("modelPath"), QString(),
                           QStringLiteral("模型文件 (.yaml，由 OpenCV分类器训练 生成)")),
     });
+    setParamTooltip(QStringLiteral("modelPath"),
+                    QStringLiteral("分类器模型文件路径（.yaml，由 OpenCV分类器训练 生成）"));
     m_params[QStringLiteral("classId")] = -1;
     m_params[QStringLiteral("className")] = QString();
     m_params[QStringLiteral("confidence")] = 0.0;

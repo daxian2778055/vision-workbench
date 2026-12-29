@@ -54,6 +54,8 @@
 #include "GlobalCameraManager.h"
 #include "HalconNode.h"
 #include "OpencvThresholdNode.h"
+#include "OpencvBlobNode.h"
+#include "OpencvCaliperNode.h"
 #include "OpencvUtil.h"
 #include "ReceiveDataNode.h"
 #include "RecordNode.h"
@@ -124,6 +126,18 @@ RoundTextSourceNode *addTextSource(FlowScene &scene, int moduleId)
     return node;
 }
 
+class RoundImageSourceNode final : public HalconNode {
+public:
+    void init() override { addOutputPort(QStringLiteral("图像"), PortDataType::Image); }
+    void run(bool = true) override
+    {
+        m_params[QStringLiteral("moduleStatus")] = true;
+        cv::Mat img(60, 80, CV_8UC1, cv::Scalar(0));
+        img(cv::Rect(10, 10, 30, 30)).setTo(200);
+        m_outputImage = OpencvUtil::matToImage(img);
+    }
+};
+
 class SendProbeNode final : public CommunicationNodeBase {
 public:
     bool openConnection() override { return true; }
@@ -171,6 +185,7 @@ private slots:
     void executorCaptureAbandonCancelsWithoutFinish();
     void roundConfigurationVersionIsPublished();
     void executorCaptureBeginFailureSkipsNodes();
+    void stopOnFailureErrorCarriesNodeReason();
     void roundStorageFailureSpillsToDisk();
     void roundStorageAndSpillFailureIsReported();
     void corruptDatabaseFileIsRejectedAndSpilled();
@@ -948,6 +963,92 @@ void ReliabilityRegressionTest::executorCaptureBeginFailureSkipsNodes()
     ex->setFlowScene(nullptr);
     ex->setRoundCapturePort(nullptr);
     ex->setInspectionSink(nullptr);
+}
+
+void ReliabilityRegressionTest::stopOnFailureErrorCarriesNodeReason()
+{
+    // OP-062 调试链：节点失败触发「判 NG/失败时停止流程」时，executionError 必须带上失败原因
+    // （lastError 优先，其次任一 *Note 原因字段），不能只说“节点 X 执行失败”让现场无从定位。
+
+    // ① 缺输入图像：HalconNode 失败分支写 lastError，执行错误消息应包含节点名与原因。
+    {
+        FlowScene scene;
+        auto *blob = new OpencvBlobNode;
+        blob->setModuleId(1);
+        blob->setName(QStringLiteral("Blob分析"));
+        blob->init();
+        scene.adoptNode(blob, QPointF(0, 0));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        auto *ex = token->executor();
+        ex->setFlowScene(&scene);
+        ex->setFlowName(QStringLiteral("stop-on-failure-last-error"));
+        ex->setStatsLogIntervalMs(0);
+        QStringList errors;
+        QObject receiver;
+        QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                         [&errors](const QString &message) { errors << message; });
+        QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+        QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(ex->wait(10000));
+        QTRY_COMPARE(rounds.count(), 1);
+        QCoreApplication::processEvents();
+        const QString joined = errors.join(QStringLiteral("\n"));
+        QVERIFY2(joined.contains(QStringLiteral("Blob分析")),
+                 qPrintable(QStringLiteral("失败消息缺节点名：%1").arg(joined)));
+        QVERIFY2(joined.contains(QStringLiteral("算子缺少输入图像")),
+                 qPrintable(QStringLiteral("失败消息缺 lastError 原因：%1").arg(joined)));
+        ex->setFlowScene(nullptr);
+    }
+
+    // ② 判 NG 但结果有效（卡尺结果判断）：原因写在 judgeNote（*Note）而不是 lastError，
+    //    执行错误消息同样要带上该原因。
+    {
+        FlowScene scene;
+        auto *src = new RoundImageSourceNode;
+        src->setModuleId(1);
+        src->setName(QStringLiteral("图像源"));
+        src->init();
+        scene.adoptNode(src, QPointF(0, 0));
+
+        auto *caliper = new OpencvCaliperNode;
+        caliper->setModuleId(2);
+        caliper->setName(QStringLiteral("卡尺"));
+        caliper->init();
+        caliper->setParam(QStringLiteral("edgeMode"), 0);
+        caliper->setParam(QStringLiteral("halfWidth"), 5);
+        caliper->setParam(QStringLiteral("row1"), 8.0);
+        caliper->setParam(QStringLiteral("col1"), 5.0);
+        caliper->setParam(QStringLiteral("row2"), 8.0);
+        caliper->setParam(QStringLiteral("col2"), 75.0);
+        caliper->setParam(QStringLiteral("numLimitEnable"), true);
+        caliper->setParam(QStringLiteral("numLimitLow"), 99);
+        caliper->setParam(QStringLiteral("numLimitHigh"), 99);
+        scene.adoptNode(caliper, QPointF(200, 0));
+        QVERIFY(scene.createConnection(src->outputPorts().first(),
+                                       caliper->inputPorts().first(), true));
+
+        auto token = FlowExecutorToken::create(new FlowExecutor());
+        auto *ex = token->executor();
+        ex->setFlowScene(&scene);
+        ex->setFlowName(QStringLiteral("stop-on-failure-judge-note"));
+        ex->setStatsLogIntervalMs(0);
+        QStringList errors;
+        QObject receiver;
+        QObject::connect(ex, &FlowExecutor::executionError, &receiver,
+                         [&errors](const QString &message) { errors << message; });
+        QSignalSpy rounds(ex, &FlowExecutor::roundFinished);
+        QCOMPARE(ex->startExecution(), FlowExecutor::StartOutcome::Started);
+        QVERIFY(ex->wait(10000));
+        QTRY_COMPARE(rounds.count(), 1);
+        QCoreApplication::processEvents();
+        const QString joined = errors.join(QStringLiteral("\n"));
+        QVERIFY2(joined.contains(QStringLiteral("数量判断失败")),
+                 qPrintable(QStringLiteral("失败消息缺 judgeNote 原因：%1").arg(joined)));
+        QVERIFY2(caliper->getParam(QStringLiteral("lastError")).toString().isEmpty(),
+                 "卡尺判 NG 的原因应只写在 judgeNote（本用例验证 *Note 回退路径）");
+        ex->setFlowScene(nullptr);
+    }
 }
 
 void ReliabilityRegressionTest::roundStorageFailureSpillsToDisk()

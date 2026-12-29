@@ -100,6 +100,7 @@ private slots:
     void staleBindingsFindsMissingTargets();
     void networkApisOnlyInCommunicationNodes();
     void logoutAndSwitchUserAreAudited();
+    void structuralFileActionsAreAudited();
 void mainWindowP1ClosureGuards();       // 语言重启确认序 / 切页清理序 / dock 勾选回写（源码守卫）
 void p2CanvasEditGuards();              // Delete 删连线 / 右键进撤销 / 撤销焦点守卫（源码守卫）
 void p3ModuleEditorGuards();            // 多行/浏览按钮标脏、判断条件重算、回滚回填（源码守卫）
@@ -6569,6 +6570,44 @@ void UiGuardsTest::logoutAndSwitchUserAreAudited()
     QVERIFY2(switchLog < switchCall, "切换用户审计必须写在 SessionManager::login() 之前（否则原用户已被覆盖）");
     QVERIFY2(switchBody.mid(switchLog, 200).contains(QStringLiteral("QStringLiteral(\"切换用户\")")),
              "切换用户审计的 action 应为「切换用户」");
+}
+
+// OP-083 审计复核（EXEC-20261227-23）：方案文件级结构写操作（新建/打开/导出加密/导入片段）必须写 operation_logs。
+void UiGuardsTest::structuralFileActionsAreAudited()
+{
+    QFile f(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    auto bodyOf = [&src](const QString &signature) {
+        const int begin = src.indexOf(signature);
+        if (begin < 0)
+            return QString();
+        const int end = src.indexOf(QStringLiteral("\nvoid MainWindow::"), begin + signature.size());
+        return src.mid(begin, end > begin ? end - begin : 6000);
+    };
+    const QString newBody = bodyOf(QStringLiteral("void MainWindow::onNewProject()"));
+    QVERIFY2(!newBody.isEmpty(), "找不到 MainWindow::onNewProject");
+    QVERIFY2(newBody.contains(QStringLiteral("logOperation("))
+                 && newBody.contains(QStringLiteral("QStringLiteral(\"新建方案\")")),
+             "新建方案必须写 operation_logs 审计");
+    const QString loadBody = bodyOf(QStringLiteral("bool MainWindow::loadProjectFile("));
+    QVERIFY2(!loadBody.isEmpty(), "找不到 MainWindow::loadProjectFile");
+    const int recentAdd = loadBody.indexOf(QStringLiteral("m_recentFiles->add(fileName);"));
+    QVERIFY2(recentAdd >= 0, "loadProjectFile 找不到最近文件登记");
+    const int openLog = loadBody.indexOf(QStringLiteral("logOperation("), recentAdd);
+    QVERIFY2(openLog > recentAdd && openLog - recentAdd < 600
+                 && loadBody.mid(openLog, 200).contains(QStringLiteral("QStringLiteral(\"打开方案\")")),
+             "打开方案审计必须紧跟最近文件登记（同属 !recoveryRestore 分支，崩溃恢复不记）");
+    const QString exportBody = bodyOf(QStringLiteral("void MainWindow::onExportEncryptedProject()"));
+    QVERIFY2(!exportBody.isEmpty(), "找不到 MainWindow::onExportEncryptedProject");
+    QVERIFY2(exportBody.contains(QStringLiteral("logOperation("))
+                 && exportBody.contains(QStringLiteral("QStringLiteral(\"导出加密方案\")")),
+             "导出加密方案必须写 operation_logs 审计");
+    const QString importBody = bodyOf(QStringLiteral("void MainWindow::onImportSnippet()"));
+    QVERIFY2(!importBody.isEmpty(), "找不到 MainWindow::onImportSnippet");
+    QVERIFY2(importBody.contains(QStringLiteral("logOperation("))
+                 && importBody.contains(QStringLiteral("QStringLiteral(\"导入流程片段\")")),
+             "导入流程片段必须写 operation_logs 审计");
 }
 
 QTEST_MAIN(UiGuardsTest)

@@ -23,6 +23,8 @@ void SubFlowNode::init()
     m_params[QStringLiteral("subFlowName")] = QString();
     registerParam(makeStringParam(QStringLiteral("subFlowName"), QString(),
                                   QStringLiteral("子流程名称")));
+    setParamTooltip(QStringLiteral("subFlowName"),
+                    QStringLiteral("要调用的子流程名称"));
 }
 
 bool SubFlowNode::invoke()

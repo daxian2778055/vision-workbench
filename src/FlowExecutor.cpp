@@ -251,6 +251,27 @@ void injectCommonResultVars(NodeBase *node, qint64 elapsedMs, QVariantMap *vars)
     for (auto it = common.cbegin(); it != common.cend(); ++it)
         vars->insert(it.key(), it.value());
 }
+
+/// OP-062 调试链：节点本轮失败原因（供停止流程/错误消息定位）。
+/// 优先 lastError；判 NG 但结果有效的算子把原因写在 judgeNote 等 *Note 字段，
+/// 这里按 NodeResultFields.h 的同一口径回退取第一条非空原因，消息不再只说「执行失败」。
+QString nodeFailureReason(NodeBase *node)
+{
+    if (!node)
+        return QString();
+    const QString lastError = node->getParam(QStringLiteral("lastError")).toString().trimmed();
+    if (!lastError.isEmpty())
+        return lastError;
+    const QList<QString> keys = node->getAllParamNames();
+    for (const QString &key : keys) {
+        if (!isNodeReasonKey(key) || key == QLatin1String("lastError"))
+            continue;
+        const QString reason = node->getParam(key).toString().trimmed();
+        if (!reason.isEmpty())
+            return reason;
+    }
+    return QString();
+}
 } // namespace
 
 QString FlowExecutor::workerPhaseName() const
@@ -1430,8 +1451,12 @@ void FlowExecutor::run()
                     setRunState(ExecutionState::Stopped);
                 }
                 UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
-                emit executionError(QStringLiteral("节点 %1 执行失败，流程已停止（可在流程标签右键菜单或「设置 → 运行策略」关闭「判 NG/失败时停止流程」）")
-                                        .arg(node->fullName()), workerSession);
+                QString failMessage = QStringLiteral("节点 %1 执行失败，流程已停止（可在流程标签右键菜单或「设置 → 运行策略」关闭「判 NG/失败时停止流程」）")
+                                          .arg(node->fullName());
+                const QString failReason = nodeFailureReason(node);
+                if (!failReason.isEmpty())
+                    failMessage += QStringLiteral("；原因：%1").arg(failReason);
+                emit executionError(failMessage, workerSession);
                 break;
             }
             // 节点内部取消（例如 DelayNode 的可取消等待返回 false）：即使 stopOnFailure=false
@@ -3537,8 +3562,12 @@ void FlowExecutor::executeLoop(NodeBase *loopNode, int loopCount)
                     setRunState(ExecutionState::Stopped);
                 }
                 UiEventProfiler::noteEmit(this, UiEventKinds::ExecutionError);
-                emit executionError(QStringLiteral("循环体节点 %1 执行失败，流程已停止")
-                                        .arg(bn->fullName()), controlSignalSession());
+                QString loopFailMessage = QStringLiteral("循环体节点 %1 执行失败，流程已停止")
+                                              .arg(bn->fullName());
+                const QString loopFailReason = nodeFailureReason(bn);
+                if (!loopFailReason.isEmpty())
+                    loopFailMessage += QStringLiteral("；原因：%1").arg(loopFailReason);
+                emit executionError(loopFailMessage, controlSignalSession());
                 return;
             }
             if (m_lastNodeAborted)

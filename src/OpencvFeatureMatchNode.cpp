@@ -127,6 +127,42 @@ void OpencvFeatureMatchNode::init()
         makeStringParam(QStringLiteral("writeFixtureName"), QString(),
                         QStringLiteral("匹配位姿写入 Fixture 名（空=不写）")),
     });
+    setParamTooltip(QStringLiteral("templatePath"),
+                    QStringLiteral("特征匹配的模板图像文件路径"));
+    setParamTooltip(QStringLiteral("templateSource"),
+                    QStringLiteral("参照来源：0=模板文件；1=特征库样本"));
+    setParamTooltip(QStringLiteral("librarySampleName"),
+                    QStringLiteral("参照来源选特征库样本时使用的样本名"));
+    setParamTooltip(QStringLiteral("trainFromImage"),
+                    QStringLiteral("开启后从图像 ROI 教学特征模板，落盘后自动取消勾选"));
+    setParamTooltip(QStringLiteral("detector"),
+                    QStringLiteral("特征检测器：0=ORB（快）；1=SIFT（尺度不变）"));
+    setParamTooltip(QStringLiteral("matcher"),
+                    QStringLiteral("描述子匹配器：0=暴力匹配 BF；1=FLANN"));
+    setParamTooltip(QStringLiteral("nFeatures"),
+                    QStringLiteral("最多保留的特征点数量（0=不限）"));
+    setParamTooltip(QStringLiteral("ratioThreshold"),
+                    QStringLiteral("Lowe 比值阈值，越小筛选越严格"));
+    setParamTooltip(QStringLiteral("minMatches"),
+                    QStringLiteral("进入 RANSAC 前所需的最少候选点对数"));
+    setParamTooltip(QStringLiteral("minInliers"),
+                    QStringLiteral("判定匹配成功所需的最少 RANSAC 内点数"));
+    setParamTooltip(QStringLiteral("minScore"),
+                    QStringLiteral("最低内点率，低于它判匹配失败"));
+    setParamTooltip(QStringLiteral("ransacThreshold"),
+                    QStringLiteral("RANSAC 重投影误差阈值（像素）"));
+    setParamTooltip(QStringLiteral("roiCenterCol"),
+                    QStringLiteral("模板框中心的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiCenterRow"),
+                    QStringLiteral("模板框中心的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiWidth"),
+                    QStringLiteral("模板框宽度（像素；0=自动取图像中心 50%）"));
+    setParamTooltip(QStringLiteral("roiHeight"),
+                    QStringLiteral("模板框高度（像素；0=自动取图像中心 50%）"));
+    setParamTooltip(QStringLiteral("roiAngle"),
+                    QStringLiteral("模板框旋转角度（度）"));
+    setParamTooltip(QStringLiteral("writeFixtureName"),
+                    QStringLiteral("把匹配位姿写入该 Fixture（留空不写）"));
     m_params[QStringLiteral("matchRow")] = 0.0;
     m_params[QStringLiteral("matchCol")] = 0.0;
     m_params[QStringLiteral("matchScore")] = 0.0;

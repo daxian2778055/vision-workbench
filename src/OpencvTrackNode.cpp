@@ -34,6 +34,20 @@ void OpencvTrackNode::init()
         makeBoolParam(QStringLiteral("drawBox"), true,
                       QStringLiteral("输出图像绘制跟踪框")),
     });
+    setParamTooltip(QStringLiteral("initX"),
+                    QStringLiteral("初始跟踪区域的左上角列坐标（像素）"));
+    setParamTooltip(QStringLiteral("initY"),
+                    QStringLiteral("初始跟踪区域的左上角行坐标（像素）"));
+    setParamTooltip(QStringLiteral("initW"),
+                    QStringLiteral("初始跟踪区域宽度（像素）"));
+    setParamTooltip(QStringLiteral("initH"),
+                    QStringLiteral("初始跟踪区域高度（像素）"));
+    setParamTooltip(QStringLiteral("searchMargin"),
+                    QStringLiteral("每帧在上一帧位置周围扩展的搜索窗口边距（像素）"));
+    setParamTooltip(QStringLiteral("minScore"),
+                    QStringLiteral("匹配得分低于它视为跟踪丢失"));
+    setParamTooltip(QStringLiteral("drawBox"),
+                    QStringLiteral("是否在输出图上绘制跟踪框"));
     m_params[QStringLiteral("trackRow")] = 0.0;
     m_params[QStringLiteral("trackCol")] = 0.0;
     m_params[QStringLiteral("trackScore")] = 0.0;

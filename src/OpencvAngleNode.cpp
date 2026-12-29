@@ -49,6 +49,26 @@ void OpencvAngleNode::init()
         makeBoolParam(QStringLiteral("showAngleLines"), true,
                       QStringLiteral("显示两条测量线段")),
     });
+    setParamTooltip(QStringLiteral("r1a"),
+                    QStringLiteral("第一条线段的起点行坐标（像素）"));
+    setParamTooltip(QStringLiteral("c1a"),
+                    QStringLiteral("第一条线段的起点列坐标（像素）"));
+    setParamTooltip(QStringLiteral("r1b"),
+                    QStringLiteral("第一条线段的终点行坐标（像素）"));
+    setParamTooltip(QStringLiteral("c1b"),
+                    QStringLiteral("第一条线段的终点列坐标（像素）"));
+    setParamTooltip(QStringLiteral("r2a"),
+                    QStringLiteral("第二条线段的起点行坐标（像素）"));
+    setParamTooltip(QStringLiteral("c2a"),
+                    QStringLiteral("第二条线段的起点列坐标（像素）"));
+    setParamTooltip(QStringLiteral("r2b"),
+                    QStringLiteral("第二条线段的终点行坐标（像素）"));
+    setParamTooltip(QStringLiteral("c2b"),
+                    QStringLiteral("第二条线段的终点列坐标（像素）"));
+    setParamTooltip(QStringLiteral("angleRange"),
+                    QStringLiteral("角度范围：0=0~180° 无向夹角；1=0~360° 有向夹角"));
+    setParamTooltip(QStringLiteral("showAngleLines"),
+                    QStringLiteral("是否在结果图上画出两条测量线段"));
     setParamDirect(QStringLiteral("angle"), 0.0);
     setParamDirect(QStringLiteral("signedAngle"), 0.0);
     setParamDirect(QStringLiteral("angle360"), 0.0);

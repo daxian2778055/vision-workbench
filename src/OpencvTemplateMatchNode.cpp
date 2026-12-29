@@ -1112,6 +1112,47 @@ void OpencvTemplateMatchNode::init()
                 s.tooltip = it->second;
             }
         }
+        // 其余参数只补 tooltip、沿用 registerParams 里的面板短标签（不在这里改 label）。
+        static const QMap<QString, QString> kExtraTips = {
+            {QStringLiteral("templatePath"), QStringLiteral("模板图像文件路径（png/bmp/jpg）；训练后自动回填")},
+            {QStringLiteral("trainFromImage"), QStringLiteral("开启后从图像 ROI 训练并保存模板，落盘后自动取消勾选")},
+            {QStringLiteral("method"), QStringLiteral("匹配方式：0=灰度平方差；1=灰度相关系数；2=高精度边缘梯度")},
+            {QStringLiteral("minChainLength"), QStringLiteral("特征链的最小长度，短于此值的链不保留")},
+            {QStringLiteral("chainMode"), QStringLiteral("链长模式开关：关=使用上面的最小链长，开=自动链长")},
+            {QStringLiteral("outputMask"), QStringLiteral("是否把最终搜索区域作为具名子结果输出")},
+            {QStringLiteral("roiType"), QStringLiteral("ROI 区域类型：0=图形类型；1=图像类型")},
+            {QStringLiteral("roiSource"), QStringLiteral("ROI 创建方式：0=绘制；1=继承上游区域或参数")},
+            {QStringLiteral("outputSearchMask"), QStringLiteral("是否把检测区域作为算子掩膜输出")},
+            {QStringLiteral("scaleMode"), QStringLiteral("速度尺度模式：0=手动（用速度尺度）；1=自动（按图像大小定）")},
+            {QStringLiteral("showSearchRegion"), QStringLiteral("是否在图上显示检测区域")},
+            {QStringLiteral("showMatchResult"), QStringLiteral("是否在图上显示匹配结果框")},
+            {QStringLiteral("showMatchPoint"), QStringLiteral("是否在图上显示匹配点")},
+            {QStringLiteral("showFeaturePoints"), QStringLiteral("是否在图上显示模板特征点")},
+            {QStringLiteral("contrastThreshold"), QStringLiteral("特征点与背景的灰度差阈值，越大淘汰的特征点越多")},
+            {QStringLiteral("autoContrastThreshold"), QStringLiteral("开启后按模板对比度自动生成阈值，忽略手动对比度阈值")},
+            {QStringLiteral("featureScale"), QStringLiteral("特征金字塔底层粒度（1 最精细，越大特征点越稀疏）")},
+            {QStringLiteral("speedScale"), QStringLiteral("特征金字塔顶层降采样倍率（越大越快但越容易漏检）")},
+            {QStringLiteral("roiInheritMode"), QStringLiteral("继承方式：0=按区域（上游命中框）；1=按参数（逐项订阅）")},
+            {QStringLiteral("roiInheritX"), QStringLiteral("按参数继承时的模板框中心列坐标")},
+            {QStringLiteral("roiInheritY"), QStringLiteral("按参数继承时的模板框中心行坐标")},
+            {QStringLiteral("roiInheritWidth"), QStringLiteral("按参数继承时的模板框宽度（0=未设置）")},
+            {QStringLiteral("roiInheritHeight"), QStringLiteral("按参数继承时的模板框高度（0=未设置）")},
+            {QStringLiteral("roiInheritAngle"), QStringLiteral("按参数继承时的模板框角度（度）")},
+            {QStringLiteral("maskSource"), QStringLiteral("屏蔽区创建方式：0=绘制；1=继承上游屏蔽区")},
+            {QStringLiteral("maskRegionPolygon"), QStringLiteral("屏蔽区多边形坐标串，多条用分号分隔，每条至少 3 个点")},
+            {QStringLiteral("positionCorrectMode"), QStringLiteral("位置修正方式：0=不启用；1=按信息；2=按点；3=按坐标")},
+            {QStringLiteral("positionFixtureName"), QStringLiteral("位置修正的 Fixture 名称（按信息方式使用）")},
+            {QStringLiteral("positionRunX"), QStringLiteral("位置修正运行点的列坐标（按点/按坐标方式）")},
+            {QStringLiteral("positionRunY"), QStringLiteral("位置修正运行点的行坐标（按点/按坐标方式）")},
+            {QStringLiteral("positionRunAngle"), QStringLiteral("位置修正运行点的角度（度）")},
+            {QStringLiteral("positionRunScaleX"), QStringLiteral("位置修正运行点的 X 方向尺度")},
+            {QStringLiteral("positionRunScaleY"), QStringLiteral("位置修正运行点的 Y 方向尺度")},
+        };
+        for (auto &s : m_paramSpecs) {
+            const auto it = kExtraTips.constFind(s.name);
+            if (it != kExtraTips.constEnd() && s.tooltip.trimmed().isEmpty())
+                s.tooltip = it.value();
+        }
     }
 
     m_params[QStringLiteral("matchRow")] = 0.0;

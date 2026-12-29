@@ -31,6 +31,26 @@ void CoordinateTransformNode::init()
         makeDoubleParam(QStringLiteral("m22"), 1.0, -1000.0, 1000.0, QStringLiteral("M22")),
         makeDoubleParam(QStringLiteral("m23"), 0.0, -100000.0, 100000.0, QStringLiteral("M23 (Ty)")),
     });
+    setParamTooltip(QStringLiteral("fixtureName"),
+                    QStringLiteral("取位姿的 Fixture 名称；留空表示手填变换矩阵"));
+    setParamTooltip(QStringLiteral("useFixturePose"),
+                    QStringLiteral("开启后以 Fixture 的匹配位姿作为输入点"));
+    setParamTooltip(QStringLiteral("x"),
+                    QStringLiteral("待变换点的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("y"),
+                    QStringLiteral("待变换点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("m11"),
+                    QStringLiteral("变换矩阵第 1 行第 1 列元素"));
+    setParamTooltip(QStringLiteral("m12"),
+                    QStringLiteral("变换矩阵第 1 行第 2 列元素"));
+    setParamTooltip(QStringLiteral("m13"),
+                    QStringLiteral("变换矩阵第 1 行的平移量 Tx"));
+    setParamTooltip(QStringLiteral("m21"),
+                    QStringLiteral("变换矩阵第 2 行第 1 列元素"));
+    setParamTooltip(QStringLiteral("m22"),
+                    QStringLiteral("变换矩阵第 2 行第 2 列元素"));
+    setParamTooltip(QStringLiteral("m23"),
+                    QStringLiteral("变换矩阵第 2 行的平移量 Ty"));
     // 结果字段（不进参数面板）：判红时输出端口会被 process() 清空，原因只能留在这里
     m_params[QStringLiteral("transformNote")] = QString();
 }

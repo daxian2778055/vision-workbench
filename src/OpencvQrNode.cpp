@@ -21,6 +21,8 @@ void OpencvQrNode::init()
         makeIntParam(QStringLiteral("minMargin"), 0, 0, 100,
                      QStringLiteral("QR 最小边距（像素）")),
     });
+    setParamTooltip(QStringLiteral("minMargin"),
+                    QStringLiteral("QR 码四周要求的最小静区边距（像素）"));
     m_params[QStringLiteral("qrText")] = QString();
     m_params[QStringLiteral("decodeCount")] = 0;
 }

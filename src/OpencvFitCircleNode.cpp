@@ -451,6 +451,18 @@ void OpencvFitCircleNode::init()
         makeDoubleParam(QStringLiteral("rejectDistance"), 0.0, 0.0, 100000.0,
                         QStringLiteral("剔除距离"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("minPoints"),
+                    QStringLiteral("参与圆拟合所需的最小点数"));
+    setParamTooltip(QStringLiteral("maxContours"),
+                    QStringLiteral("一次拟合最多使用多少个轮廓"));
+    setParamTooltip(QStringLiteral("roiRow"),
+                    QStringLiteral("圆拟合搜索区域的起始行坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiCol"),
+                    QStringLiteral("圆拟合搜索区域的起始列坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiWidth"),
+                    QStringLiteral("圆拟合搜索区域宽度（像素；0=整幅图）"));
+    setParamTooltip(QStringLiteral("roiHeight"),
+                    QStringLiteral("圆拟合搜索区域高度（像素；0=整幅图）"));
     setParamTooltip(QStringLiteral("inputMode"),
                     QStringLiteral("按点：订阅一个点集；按坐标：分别订阅点集X与点集Y的数值序列，"
                                    "数量必须一致，按序配对成圆的输入点"));

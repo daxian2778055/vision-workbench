@@ -21,6 +21,8 @@ void ZxingBarcodeNode::init()
         makeBoolParam(QStringLiteral("tryHarder"), true,
                       QStringLiteral("尝试更努力（对模糊/低对比度条码更鲁棒）")),
     });
+    setParamTooltip(QStringLiteral("tryHarder"),
+                    QStringLiteral("开启后对模糊或低对比度条码尝试更多解码策略"));
     m_params[QStringLiteral("barcodeText")] = QString();
     m_params[QStringLiteral("barcodeFormat")] = QString();
 }

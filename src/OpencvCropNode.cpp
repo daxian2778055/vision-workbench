@@ -26,6 +26,14 @@ void OpencvCropNode::init()
         makeIntParam(QStringLiteral("width"), 100, 1, 100000,
                      QStringLiteral("裁剪宽度"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("row"),
+                    QStringLiteral("裁剪区域起始行坐标（像素）"));
+    setParamTooltip(QStringLiteral("column"),
+                    QStringLiteral("裁剪区域起始列坐标（像素）"));
+    setParamTooltip(QStringLiteral("height"),
+                    QStringLiteral("裁剪区域高度（像素）"));
+    setParamTooltip(QStringLiteral("width"),
+                    QStringLiteral("裁剪区域宽度（像素）"));
 }
 
 void OpencvCropNode::run(bool /*autoSwitch*/)

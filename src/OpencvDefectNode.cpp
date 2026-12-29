@@ -84,6 +84,40 @@ void OpencvDefectNode::init()
         makeIntParam(QStringLiteral("edgeThresh"), 60, 1, 255,
                      QStringLiteral("边缘抑制的 Sobel 幅值阈值")),
     });
+    setParamTooltip(QStringLiteral("goldenPath"),
+                    QStringLiteral("黄金模板图像文件路径；留空表示从当前图 ROI 教学生成"));
+    setParamTooltip(QStringLiteral("trainGolden"),
+                    QStringLiteral("开启后本轮用当前图 ROI 更新黄金模板"));
+    setParamTooltip(QStringLiteral("roiCol"),
+                    QStringLiteral("缺陷检测区域的起始列坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiRow"),
+                    QStringLiteral("缺陷检测区域的起始行坐标（像素）"));
+    setParamTooltip(QStringLiteral("roiWidth"),
+                    QStringLiteral("缺陷检测区域宽度（像素；0=整幅图）"));
+    setParamTooltip(QStringLiteral("roiHeight"),
+                    QStringLiteral("缺陷检测区域高度（像素）"));
+    setParamTooltip(QStringLiteral("diffThreshold"),
+                    QStringLiteral("差影阈值：与黄金模板灰度差超过它的像素算缺陷候选"));
+    setParamTooltip(QStringLiteral("morphSize"),
+                    QStringLiteral("缺陷候选区域的形态学处理核大小（像素）"));
+    setParamTooltip(QStringLiteral("minArea"),
+                    QStringLiteral("允许的最小缺陷面积（像素²）"));
+    setParamTooltip(QStringLiteral("maxArea"),
+                    QStringLiteral("允许的最大缺陷面积（像素²）"));
+    setParamTooltip(QStringLiteral("ngArea"),
+                    QStringLiteral("缺陷总面积超过该值判 NG（像素²）"));
+    setParamTooltip(QStringLiteral("alignMode"),
+                    QStringLiteral("对齐归一化：0=不对齐；1=平移对齐；2=平移加旋转对齐（比对前把当前图对回黄金模板）"));
+    setParamTooltip(QStringLiteral("alignMaxShift"),
+                    QStringLiteral("平移对齐的最大允许偏移（像素），超出按对齐失败处理"));
+    setParamTooltip(QStringLiteral("alignMinResponse"),
+                    QStringLiteral("对齐置信度下限，低于它就不做变换以防低纹理乱移"));
+    setParamTooltip(QStringLiteral("alignAngleRange"),
+                    QStringLiteral("旋转搜索的半角范围（度，仅平移加旋转模式生效，步长 0.5°）"));
+    setParamTooltip(QStringLiteral("edgeGuard"),
+                    QStringLiteral("黄金模板强边缘两侧不判缺陷的保护带宽（像素，0=关闭）"));
+    setParamTooltip(QStringLiteral("edgeThresh"),
+                    QStringLiteral("边缘抑制的 Sobel 幅值阈值，超过才算强边缘"));
     m_params[QStringLiteral("defectCount")] = 0;
     m_params[QStringLiteral("defectArea")] = 0.0;
     m_params[QStringLiteral("trainStatus")] = QString();

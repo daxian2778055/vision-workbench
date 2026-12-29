@@ -71,6 +71,10 @@ void FeatureSearchNode::init()
         sp.label = QStringLiteral("样本名（入库用）");
         registerParam(sp);
     }
+    setParamTooltip(QStringLiteral("topK"),
+                    QStringLiteral("检索时返回相似度最高的前 K 个样本"));
+    setParamTooltip(QStringLiteral("sampleName"),
+                    QStringLiteral("入库模式下为新样本指定的名称"));
     m_params[QStringLiteral("searchNote")] = QString();
 }
 

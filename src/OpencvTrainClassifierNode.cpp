@@ -35,6 +35,16 @@ void OpencvTrainClassifierNode::init()
         makeIntParam(QStringLiteral("maxIterations"), 800, 50, 20000,
                      QStringLiteral("最大迭代次数")),
     });
+    setParamTooltip(QStringLiteral("trainDir"),
+                    QStringLiteral("训练图片目录，子目录名即类别名（如 0/1 或 good/bad）"));
+    setParamTooltip(QStringLiteral("saveModelPath"),
+                    QStringLiteral("训练完成后模型保存的 yaml 路径"));
+    setParamTooltip(QStringLiteral("featureMode"),
+                    QStringLiteral("特征提取方式：0=HOG 64x64；1=32x32 灰度"));
+    setParamTooltip(QStringLiteral("hiddenNeurons"),
+                    QStringLiteral("隐藏层神经元数量"));
+    setParamTooltip(QStringLiteral("maxIterations"),
+                    QStringLiteral("训练的最大迭代次数"));
     m_params[QStringLiteral("trainStatus")] = QString();
     m_params[QStringLiteral("sampleCount")] = 0;
     m_params[QStringLiteral("classCount")] = 0;

@@ -256,6 +256,26 @@ void DnnDetectNode::init()
                       yoloLayoutLabels(),
                       QStringLiteral("输出布局")),
     });
+    setParamTooltip(QStringLiteral("modelPath"),
+                    QStringLiteral("目标检测模型的 ONNX 文件路径"));
+    setParamTooltip(QStringLiteral("classNamesPath"),
+                    QStringLiteral("类别名表 classes.txt 的路径，留空时在模型所在目录查找"));
+    setParamTooltip(QStringLiteral("inputSize"),
+                    QStringLiteral("检测网络输入的正方形边长（像素）"));
+    setParamTooltip(QStringLiteral("confThresh"),
+                    QStringLiteral("检测框的置信度阈值"));
+    setParamTooltip(QStringLiteral("nmsThresh"),
+                    QStringLiteral("检测框的 NMS 重叠阈值"));
+    setParamTooltip(QStringLiteral("mean"),
+                    QStringLiteral("检测模型前处理的均值（R,G,B 逗号分隔）"));
+    setParamTooltip(QStringLiteral("scale"),
+                    QStringLiteral("检测模型前处理的缩放系数"));
+    setParamTooltip(QStringLiteral("swapRB"),
+                    QStringLiteral("检测模型前处理是否交换 BGR 与 RGB 通道"));
+    setParamTooltip(QStringLiteral("dnnBackend"),
+                    QStringLiteral("推理后端：0=CPU；1=OpenCL（GPU，不可用时回退 CPU）"));
+    setParamTooltip(QStringLiteral("yoloLayout"),
+                    QStringLiteral("模型输出张量布局，需与导出模型一致"));
     m_params[QStringLiteral("detCount")] = 0;
     m_params[QStringLiteral("lastError")] = QString();
 }

@@ -15,6 +15,8 @@ void DisplaySinkNode::init()
         makeEnumParam(QStringLiteral("windowIndex"), 0, QStringList{"主窗口", "窗口 1", "窗口 2", "窗口 3", "窗口 4"},
                       QStringLiteral("目标显示窗口")),
     });
+    setParamTooltip(QStringLiteral("windowIndex"),
+                    QStringLiteral("显示目标窗口：0=主窗口；1~4 为独立显示窗口"));
     m_params[QStringLiteral("windowIndex")] = 0;
 }
 

@@ -27,6 +27,20 @@ void PositionCorrectNode::init()
         makeDoubleParam(QStringLiteral("offsetX"), 0.0, -100000.0, 100000.0, QStringLiteral("偏移X"), QStringLiteral("px")),
         makeDoubleParam(QStringLiteral("offsetY"), 0.0, -100000.0, 100000.0, QStringLiteral("偏移Y"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("fixtureName"),
+                    QStringLiteral("取位姿的 Fixture 名称；留空表示手填变换参数"));
+    setParamTooltip(QStringLiteral("srcX"),
+                    QStringLiteral("待修正点的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("srcY"),
+                    QStringLiteral("待修正点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("angle"),
+                    QStringLiteral("修正用旋转角（度）"));
+    setParamTooltip(QStringLiteral("scale"),
+                    QStringLiteral("修正用缩放倍数"));
+    setParamTooltip(QStringLiteral("offsetX"),
+                    QStringLiteral("修正用 X 方向平移量（像素）"));
+    setParamTooltip(QStringLiteral("offsetY"),
+                    QStringLiteral("修正用 Y 方向平移量（像素）"));
     // 结果字段（不进参数面板）：判红时输出端口会被 process() 清空，原因只能留在这里
     m_params[QStringLiteral("correctNote")] = QString();
 }

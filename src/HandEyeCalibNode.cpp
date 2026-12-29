@@ -191,6 +191,10 @@ void HandEyeCalibNode::init()
         makeStringParam(QStringLiteral("saveName"), QStringLiteral("handeye1"),
                         QStringLiteral("保存名称（供坐标系换算复用）")),
     });
+    setParamTooltip(QStringLiteral("pointsText"),
+                    QStringLiteral("点对文本，每行格式为 像素X,像素Y 机器人X,机器人Y"));
+    setParamTooltip(QStringLiteral("saveName"),
+                    QStringLiteral("手眼结果的保存名称，供坐标系换算等节点按名复用"));
     // 结果字段（不进参数面板）：判红时输出端口会被 process() 清空，原因只能留在这里
     m_params[QStringLiteral("calibNote")] = QString();
     // R-1 残差读数（px）：-1 = 本轮没有可报的拟合结果。只报数不判阈值（阈值属 R-1b／真机）。

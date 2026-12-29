@@ -4580,6 +4580,11 @@ void MainWindow::onNewProject()
     applyReadonlyUI();
 
     logMessage("新方案创建完成");
+    // OP-083：新建会整体替换当前方案，属结构级写操作，写 operation_logs 留痕。
+    AppDatabase::instance()->logOperation(
+        SessionManager::instance()->currentUser(),
+        QStringLiteral("新建方案"),
+        QStringLiteral("新建空白方案"));
 }
 
 void MainWindow::onSaveProject()
@@ -5019,6 +5024,11 @@ void MainWindow::onExportEncryptedProject()
         const QString msg = tr("已导出%1方案：%2").arg(tag, path);
         ui->statusBar->showMessage(msg, 8000);
         logMessage(msg);
+        // OP-083：导出加密/只读方案会落盘一份新方案文件，写 operation_logs 留痕。
+        AppDatabase::instance()->logOperation(
+            SessionManager::instance()->currentUser(),
+            QStringLiteral("导出加密方案"),
+            msg);
     } else {
         QMessageBox::warning(this, tr("导出加密/只读方案"),
                              tr("导出失败：\n%1").arg(path));
@@ -5052,8 +5062,15 @@ void MainWindow::onImportSnippet()
         return;
     }
     logMessage(tr("导入片段：%1").arg(path));
-    if (!insertSnippetIntoScene(scene, snippet, &error))
+    if (!insertSnippetIntoScene(scene, snippet, &error)) {
         QMessageBox::warning(this, tr("导入方案片段"), error);
+        return;
+    }
+    // OP-083：导入流程片段会改动当前方案结构，写 operation_logs 留痕。
+    AppDatabase::instance()->logOperation(
+        SessionManager::instance()->currentUser(),
+        QStringLiteral("导入流程片段"),
+        tr("导入片段: %1").arg(path));
 }
 
 void MainWindow::initCrashRecovery()
@@ -5913,8 +5930,14 @@ bool MainWindow::loadProjectFile(const QString &fileName, bool recoveryRestore,
     CommResponseManager::instance()->notifySchemeLoaded();
     // P2-2：顶栏方案名跟随载入文件名（崩溃恢复也显示来源方案名）
     updateSchemeLabel(fileName);
-    if (!recoveryRestore)
+    if (!recoveryRestore) {
         m_recentFiles->add(fileName);
+        // OP-083：打开/自动切换方案属结构级写操作，写 operation_logs 留痕（崩溃恢复不算打开）。
+        AppDatabase::instance()->logOperation(
+            SessionManager::instance()->currentUser(),
+            QStringLiteral("打开方案"),
+            tr("打开方案: %1").arg(fileName));
+    }
 
     // 添加加载的场景到标签页，并逐个注册到全局触发管理器。
     // 修复：此前只有 createNewFlow 才做 flowName/registerFlow，载入方案的所有流程在 GTM 里

@@ -486,6 +486,137 @@ void OpencvBlobNode::init()
                 QStringLiteral("输出")),
     });
 
+    setParamTooltip(QStringLiteral("thresholdType"),
+                    QStringLiteral("二值化方式：0=不二值化（非零即前景）；1=单阈值；2=双阈值；3=自动（OTSU）；4=软阈值（固定）；5=软阈值（相对）"));
+    setParamTooltip(QStringLiteral("polarity"),
+                    QStringLiteral("0=亮于背景（灰度不低于阈值为前景）；1=暗于背景"));
+    setParamTooltip(QStringLiteral("lowThreshold"),
+                    QStringLiteral("单阈值模式下的阈值；双阈值模式下为区间的一端"));
+    setParamTooltip(QStringLiteral("highThreshold"),
+                    QStringLiteral("双阈值模式下为区间的另一端；低阈值大于高阈值时改取区间外为前景"));
+    setParamTooltip(QStringLiteral("softLowThreshold"),
+                    QStringLiteral("软阈值（固定）的低端灰度"));
+    setParamTooltip(QStringLiteral("softHighThreshold"),
+                    QStringLiteral("软阈值（固定）的高端灰度"));
+    setParamTooltip(QStringLiteral("softness"),
+                    QStringLiteral("软阈值权重的量化级数（0=不量化），越大过渡越细腻"));
+    setParamTooltip(QStringLiteral("softLeftRatio"),
+                    QStringLiteral("软阈值（相对）先裁掉的低端直方图尾部百分比"));
+    setParamTooltip(QStringLiteral("softRightRatio"),
+                    QStringLiteral("软阈值（相对）先裁掉的高端直方图尾部百分比"));
+    setParamTooltip(QStringLiteral("softLowRatio"),
+                    QStringLiteral("裁尾后的灰度区间内取低阈值的百分比位置"));
+    setParamTooltip(QStringLiteral("softHighRatio"),
+                    QStringLiteral("裁尾后的灰度区间内取高阈值的百分比位置"));
+    setParamTooltip(QStringLiteral("selectByArea"),
+                    QStringLiteral("是否按面积筛选 Blob"));
+    setParamTooltip(QStringLiteral("minArea"),
+                    QStringLiteral("面积筛选下限（像素）"));
+    setParamTooltip(QStringLiteral("maxArea"),
+                    QStringLiteral("面积筛选上限（像素）"));
+    setParamTooltip(QStringLiteral("selectByRectWidth"),
+                    QStringLiteral("是否按外接矩形宽度筛选"));
+    setParamTooltip(QStringLiteral("minRectWidth"),
+                    QStringLiteral("外接矩形宽度筛选下限（像素）"));
+    setParamTooltip(QStringLiteral("maxRectWidth"),
+                    QStringLiteral("外接矩形宽度筛选上限（像素）"));
+    setParamTooltip(QStringLiteral("selectByRectHeight"),
+                    QStringLiteral("是否按外接矩形高度筛选"));
+    setParamTooltip(QStringLiteral("minRectHeight"),
+                    QStringLiteral("外接矩形高度筛选下限（像素）"));
+    setParamTooltip(QStringLiteral("maxRectHeight"),
+                    QStringLiteral("外接矩形高度筛选上限（像素）"));
+    setParamTooltip(QStringLiteral("selectByPerimeter"),
+                    QStringLiteral("是否按周长筛选 Blob"));
+    setParamTooltip(QStringLiteral("minPerimeter"),
+                    QStringLiteral("周长筛选下限"));
+    setParamTooltip(QStringLiteral("maxPerimeter"),
+                    QStringLiteral("周长筛选上限"));
+    setParamTooltip(QStringLiteral("selectByShortAxis"),
+                    QStringLiteral("是否按拟合椭圆短轴筛选"));
+    setParamTooltip(QStringLiteral("minShortAxis"),
+                    QStringLiteral("短轴筛选下限"));
+    setParamTooltip(QStringLiteral("maxShortAxis"),
+                    QStringLiteral("短轴筛选上限"));
+    setParamTooltip(QStringLiteral("selectByLongAxis"),
+                    QStringLiteral("是否按拟合椭圆长轴筛选"));
+    setParamTooltip(QStringLiteral("minLongAxis"),
+                    QStringLiteral("长轴筛选下限"));
+    setParamTooltip(QStringLiteral("maxLongAxis"),
+                    QStringLiteral("长轴筛选上限"));
+    setParamTooltip(QStringLiteral("selectByCircularity"),
+                    QStringLiteral("是否按圆形度筛选（越接近 1 越圆）"));
+    setParamTooltip(QStringLiteral("minCircularity"),
+                    QStringLiteral("圆形度筛选下限"));
+    setParamTooltip(QStringLiteral("maxCircularity"),
+                    QStringLiteral("圆形度筛选上限"));
+    setParamTooltip(QStringLiteral("selectByRectangularity"),
+                    QStringLiteral("是否按矩形度筛选（面积与外接矩形面积之比）"));
+    setParamTooltip(QStringLiteral("minRectangularity"),
+                    QStringLiteral("矩形度筛选下限"));
+    setParamTooltip(QStringLiteral("maxRectangularity"),
+                    QStringLiteral("矩形度筛选上限"));
+    setParamTooltip(QStringLiteral("selectByCentraBias"),
+                    QStringLiteral("是否按质心偏移筛选（质心到外接框中心的距离）"));
+    setParamTooltip(QStringLiteral("minCenterBias"),
+                    QStringLiteral("质心偏移筛选下限（像素）"));
+    setParamTooltip(QStringLiteral("maxCenterBias"),
+                    QStringLiteral("质心偏移筛选上限（像素）"));
+    setParamTooltip(QStringLiteral("axisRatioEnable"),
+                    QStringLiteral("是否按短轴与长轴的轴比筛选"));
+    setParamTooltip(QStringLiteral("minAxisRatio"),
+                    QStringLiteral("轴比筛选下限"));
+    setParamTooltip(QStringLiteral("maxAxisRatio"),
+                    QStringLiteral("轴比筛选上限"));
+    setParamTooltip(QStringLiteral("selectByBoxAngle"),
+                    QStringLiteral("是否按外接旋转框的角度筛选"));
+    setParamTooltip(QStringLiteral("minBoxAngle"),
+                    QStringLiteral("外接框角度筛选下限（度）"));
+    setParamTooltip(QStringLiteral("maxBoxAngle"),
+                    QStringLiteral("外接框角度筛选上限（度）"));
+    setParamTooltip(QStringLiteral("connectivity"),
+                    QStringLiteral("连通域判定邻域：0=8 邻域；1=4 邻域"));
+    setParamTooltip(QStringLiteral("holeMinArea"),
+                    QStringLiteral("面积小于该值的内部孔洞会被填平（0=不填洞）"));
+    setParamTooltip(QStringLiteral("findNum"),
+                    QStringLiteral("最多输出的 Blob 个数"));
+    setParamTooltip(QStringLiteral("sortFeature"),
+                    QStringLiteral("排序所依据的 Blob 特征（面积、周长、圆形度、质心、外接框等）"));
+    setParamTooltip(QStringLiteral("sortMode"),
+                    QStringLiteral("排序方向：0=升序；1=降序；2=不排序"));
+    setParamTooltip(QStringLiteral("okWhenNumIsZero"),
+                    QStringLiteral("开启后一个 Blob 都没找到也判 OK（默认判 NG）"));
+    setParamTooltip(QStringLiteral("blobNumLimitEnable"),
+                    QStringLiteral("是否启用 Blob 数量范围判断"));
+    setParamTooltip(QStringLiteral("blobNumLimitLow"),
+                    QStringLiteral("Blob 数量判断下限"));
+    setParamTooltip(QStringLiteral("blobNumLimitHigh"),
+                    QStringLiteral("Blob 数量判断上限"));
+    setParamTooltip(QStringLiteral("blobAreaLimitEnable"),
+                    QStringLiteral("是否启用单个 Blob 的面积范围判断"));
+    setParamTooltip(QStringLiteral("blobAreaLimitLow"),
+                    QStringLiteral("单个 Blob 面积判断下限"));
+    setParamTooltip(QStringLiteral("blobAreaLimitHigh"),
+                    QStringLiteral("单个 Blob 面积判断上限"));
+    setParamTooltip(QStringLiteral("blobTotalAreaLimitEnable"),
+                    QStringLiteral("是否启用 Blob 总面积范围判断"));
+    setParamTooltip(QStringLiteral("blobTotalAreaLimitLow"),
+                    QStringLiteral("总面积判断下限"));
+    setParamTooltip(QStringLiteral("blobTotalAreaLimitHigh"),
+                    QStringLiteral("总面积判断上限"));
+    setParamTooltip(QStringLiteral("showBlobBox"),
+                    QStringLiteral("是否在结果图上绘制每个 Blob 的检测框"));
+    setParamTooltip(QStringLiteral("boundaryPixelEnable"),
+                    QStringLiteral("开启后剔除与图像或 ROI 边缘重合像素过多的 Blob"));
+    setParamTooltip(QStringLiteral("maxBoundaryPixels"),
+                    QStringLiteral("允许的最大超界像素数，超过就删除该 Blob"));
+    setParamTooltip(QStringLiteral("maxInscribedRectCount"),
+                    QStringLiteral("为前 N 个 Blob 计算最大内接矩形（0=不计算）"));
+    setParamTooltip(QStringLiteral("contourOutputEnable"),
+                    QStringLiteral("开启后在结果图上画出 Blob 轮廓"));
+    setParamTooltip(QStringLiteral("blobImageOutput"),
+                    QStringLiteral("关闭后不产出分析后的标记图"));
+
     setParamDirect(QStringLiteral("blobCount"), 0);
     setParamDirect(QStringLiteral("totalBlobArea"), 0.0);
     setParamDirect(QStringLiteral("minBlobArea"), 0.0);

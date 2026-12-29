@@ -52,6 +52,28 @@ void OpencvCalibNode::init()
         makeBoolParam(QStringLiteral("fixK3"), true,
                       QStringLiteral("固定 K3（仅估 K1/K2/P1/P2，与去畸变侧同模型）")),
     });
+    setParamTooltip(QStringLiteral("patternW"),
+                    QStringLiteral("棋盘格横向内角点数量"));
+    setParamTooltip(QStringLiteral("patternH"),
+                    QStringLiteral("棋盘格纵向内角点数量"));
+    setParamTooltip(QStringLiteral("squareSize"),
+                    QStringLiteral("棋盘格每个方格的边长（毫米）"));
+    setParamTooltip(QStringLiteral("requiredFrames"),
+                    QStringLiteral("完成标定所需的有效图像帧数"));
+    setParamTooltip(QStringLiteral("detectMethod"),
+                    QStringLiteral("角点检测方式：0=自动（SB 优先）；1=经典角点检测；2=仅 SB 检测器"));
+    setParamTooltip(QStringLiteral("subpixWindow"),
+                    QStringLiteral("亚像素角点细化的窗口半径（像素）"));
+    setParamTooltip(QStringLiteral("maxReprojError"),
+                    QStringLiteral("允许的最大重投影误差（像素，0=不校验）"));
+    setParamTooltip(QStringLiteral("fixPrincipalPoint"),
+                    QStringLiteral("开启后固定主点，只估计焦距与畸变"));
+    setParamTooltip(QStringLiteral("zeroTangentDist"),
+                    QStringLiteral("开启后把切向畸变系数置零"));
+    setParamTooltip(QStringLiteral("calibKey"),
+                    QStringLiteral("标定结果保存的键名（多相机时每台相机填不同键，去畸变节点按同名读取）"));
+    setParamTooltip(QStringLiteral("fixK3"),
+                    QStringLiteral("开启后固定 K3，只估计 K1/K2/P1/P2 与去畸变侧保持一致"));
     m_params[QStringLiteral("collectedFrames")] = 0;
     m_params[QStringLiteral("calibrated")] = false;
     m_params[QStringLiteral("reprojectionError")] = 0.0;

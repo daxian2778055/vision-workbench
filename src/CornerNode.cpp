@@ -25,6 +25,14 @@ void CornerNode::init()
         makeDoubleParam(QStringLiteral("threshold"), 500.0, 0.0, 100000.0,
                         QStringLiteral("响应阈值")),
     });
+    setParamTooltip(QStringLiteral("sigmaGrad"),
+                    QStringLiteral("梯度平滑的高斯标准差"));
+    setParamTooltip(QStringLiteral("sigmaSmooth"),
+                    QStringLiteral("响应平滑的高斯标准差"));
+    setParamTooltip(QStringLiteral("alpha"),
+                    QStringLiteral("Harris 响应中的系数"));
+    setParamTooltip(QStringLiteral("threshold"),
+                    QStringLiteral("角点响应的判定阈值"));
 }
 
 void CornerNode::run(bool)

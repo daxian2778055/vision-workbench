@@ -33,6 +33,18 @@ void DeepOcrNode::init()
         makeStringParam(QStringLiteral("joinSeparator"), QStringLiteral(" "),
                         QStringLiteral("词间分隔符")),
     });
+    setParamTooltip(QStringLiteral("mode"),
+                    QStringLiteral("识别模式：auto=检测加识别；detection=只定位文字；recognition=只识别裁剪文字"));
+    setParamTooltip(QStringLiteral("runtime"),
+                    QStringLiteral("推理设备：cpu 或 auto"));
+    setParamTooltip(QStringLiteral("minConfidence"),
+                    QStringLiteral("置信度低于它的词会被丢弃"));
+    setParamTooltip(QStringLiteral("minWordLength"),
+                    QStringLiteral("最短词长度，短于它的词被丢弃（0=不限）"));
+    setParamTooltip(QStringLiteral("maxWords"),
+                    QStringLiteral("最多输出的词数（0=不限）"));
+    setParamTooltip(QStringLiteral("joinSeparator"),
+                    QStringLiteral("输出文本里词与词之间的分隔符"));
     m_params[QStringLiteral("ocrText")] = QString();
     m_params[QStringLiteral("ocrCount")] = 0;
     m_params[QStringLiteral("ocrConfidence")] = 0.0;

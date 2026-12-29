@@ -391,6 +391,225 @@ void OpencvCaliperNode::init()
                              QStringLiteral("边缘点1Y上限")), QStringLiteral("结果判断")),
     });
 
+    setParamTooltip(QStringLiteral("row1"),
+                    QStringLiteral("卡尺线的起点行坐标（像素，向下为正）"));
+    setParamTooltip(QStringLiteral("col1"),
+                    QStringLiteral("卡尺线的起点列坐标（像素，向右为正）"));
+    setParamTooltip(QStringLiteral("row2"),
+                    QStringLiteral("卡尺线的终点行坐标（像素，向下为正）"));
+    setParamTooltip(QStringLiteral("col2"),
+                    QStringLiteral("卡尺线的终点列坐标（像素，向右为正）"));
+    setParamTooltip(QStringLiteral("halfWidth"),
+                    QStringLiteral("每个采样剖面沿法线向两侧各取的像素数，至少为 2"));
+    setParamTooltip(QStringLiteral("step"),
+                    QStringLiteral("相邻剖面沿卡尺线方向的采样间隔（像素）"));
+    setParamTooltip(QStringLiteral("projectionDirection"),
+                    QStringLiteral("0=横向投影（信号沿法线，投向矩形高）；1=纵向投影（信号沿卡尺线，投向矩形宽）"));
+    setParamTooltip(QStringLiteral("blurEdge"),
+                    QStringLiteral("开启后把梯度门槛减半，把更弱的边缘也纳入候选"));
+    setParamTooltip(QStringLiteral("edgeMode"),
+                    QStringLiteral("0=单边（只输出一条边缘）；1=边对（输出两条边缘及两者宽度）"));
+    setParamTooltip(QStringLiteral("expectedPairWidth"),
+                    QStringLiteral("边缘对宽度的基准值（像素），作为间距与位置类评分的横轴归一化分母"));
+    setParamTooltip(QStringLiteral("scoreSpacing"),
+                    QStringLiteral("是否启用间距评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("spacingCurve"),
+                    QStringLiteral("间距曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("spacingX0"),
+                    QStringLiteral("间距曲线起点 X0（横轴：边对距离÷边缘对宽度），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("spacingX1"),
+                    QStringLiteral("间距曲线中点 X1（横轴：边对距离÷边缘对宽度），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("spacingXC"),
+                    QStringLiteral("间距曲线终点 XC（横轴：边对距离÷边缘对宽度），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("spacingY0"),
+                    QStringLiteral("间距曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("spacingY1"),
+                    QStringLiteral("间距曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scoreSpacingDiff"),
+                    QStringLiteral("是否启用间距差评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("spacingDiffCurve"),
+                    QStringLiteral("间距差曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("spacingDiffX0"),
+                    QStringLiteral("间距差曲线起点 X0（横轴：|边对距离−边缘对宽度|÷边缘对宽度），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("spacingDiffX1"),
+                    QStringLiteral("间距差曲线中点 X1（横轴：|边对距离−边缘对宽度|÷边缘对宽度），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("spacingDiffXC"),
+                    QStringLiteral("间距差曲线终点 XC（横轴：|边对距离−边缘对宽度|÷边缘对宽度），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("spacingDiffY0"),
+                    QStringLiteral("间距差曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("spacingDiffY1"),
+                    QStringLiteral("间距差曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scoreRelativeSpacingDiff"),
+                    QStringLiteral("是否启用相对间距差左曲线评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeCurve"),
+                    QStringLiteral("相对间距差左曲线曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeX0"),
+                    QStringLiteral("相对间距差左曲线曲线起点 X0（横轴：带符号宽度偏差的负侧），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeX1"),
+                    QStringLiteral("相对间距差左曲线曲线中点 X1（横轴：带符号宽度偏差的负侧），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeXC"),
+                    QStringLiteral("相对间距差左曲线曲线终点 XC（横轴：带符号宽度偏差的负侧），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeY0"),
+                    QStringLiteral("相对间距差左曲线曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeY1"),
+                    QStringLiteral("相对间距差左曲线曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeCurveH"),
+                    QStringLiteral("相对间距差右曲线曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeX0H"),
+                    QStringLiteral("相对间距差右曲线曲线起点 X0（横轴：带符号宽度偏差的正侧），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeX1H"),
+                    QStringLiteral("相对间距差右曲线曲线中点 X1（横轴：带符号宽度偏差的正侧），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeXCH"),
+                    QStringLiteral("相对间距差右曲线曲线终点 XC（横轴：带符号宽度偏差的正侧），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeY0H"),
+                    QStringLiteral("相对间距差右曲线曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("spacingDiffRelativeY1H"),
+                    QStringLiteral("相对间距差右曲线曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scoreContrast"),
+                    QStringLiteral("是否启用对比度评分项（单边模式下使用）"));
+    setParamTooltip(QStringLiteral("scorePairContrast"),
+                    QStringLiteral("是否启用边缘对对比度评分项（边对模式下使用）"));
+    setParamTooltip(QStringLiteral("contrastCurve"),
+                    QStringLiteral("对比度曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("contrastX0"),
+                    QStringLiteral("对比度曲线起点 X0（横轴为边缘对比度 0~255），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("contrastX1"),
+                    QStringLiteral("对比度曲线中点 X1（横轴为边缘对比度 0~255），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("contrastXC"),
+                    QStringLiteral("对比度曲线终点 XC（横轴为边缘对比度 0~255），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("contrastY0"),
+                    QStringLiteral("对比度曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("contrastY1"),
+                    QStringLiteral("对比度曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scorePosition"),
+                    QStringLiteral("是否启用位置评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("positionCurve"),
+                    QStringLiteral("位置曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("positionX0"),
+                    QStringLiteral("位置曲线起点 X0（横轴：位置偏移绝对值（像素）），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("positionX1"),
+                    QStringLiteral("位置曲线中点 X1（横轴：位置偏移绝对值（像素）），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("positionXC"),
+                    QStringLiteral("位置曲线终点 XC（横轴：位置偏移绝对值（像素）），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("positionY0"),
+                    QStringLiteral("位置曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("positionY1"),
+                    QStringLiteral("位置曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scoreRelativePosition"),
+                    QStringLiteral("是否启用相对位置评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("positionRelativeCurve"),
+                    QStringLiteral("相对位置曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("positionRelativeX0"),
+                    QStringLiteral("相对位置曲线起点 X0（横轴：带符号位置偏移（像素）），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("positionRelativeX1"),
+                    QStringLiteral("相对位置曲线中点 X1（横轴：带符号位置偏移（像素）），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("positionRelativeXC"),
+                    QStringLiteral("相对位置曲线终点 XC（横轴：带符号位置偏移（像素）），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("positionRelativeY0"),
+                    QStringLiteral("相对位置曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("positionRelativeY1"),
+                    QStringLiteral("相对位置曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scoreNormPosition"),
+                    QStringLiteral("是否启用归一位置评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("positionNormCurve"),
+                    QStringLiteral("归一位置曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("positionNormX0"),
+                    QStringLiteral("归一位置曲线起点 X0（横轴：位置偏移绝对值÷边缘对宽度），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("positionNormX1"),
+                    QStringLiteral("归一位置曲线中点 X1（横轴：位置偏移绝对值÷边缘对宽度），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("positionNormXC"),
+                    QStringLiteral("归一位置曲线终点 XC（横轴：位置偏移绝对值÷边缘对宽度），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("positionNormY0"),
+                    QStringLiteral("归一位置曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("positionNormY1"),
+                    QStringLiteral("归一位置曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scoreNormRelativePosition"),
+                    QStringLiteral("是否启用归一相对位置评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("positionNormRelativeCurve"),
+                    QStringLiteral("归一相对位置曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("positionNormRelativeX0"),
+                    QStringLiteral("归一相对位置曲线起点 X0（横轴：带符号位置偏移÷边缘对宽度），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("positionNormRelativeX1"),
+                    QStringLiteral("归一相对位置曲线中点 X1（横轴：带符号位置偏移÷边缘对宽度），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("positionNormRelativeXC"),
+                    QStringLiteral("归一相对位置曲线终点 XC（横轴：带符号位置偏移÷边缘对宽度），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("positionNormRelativeY0"),
+                    QStringLiteral("归一相对位置曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("positionNormRelativeY1"),
+                    QStringLiteral("归一相对位置曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("scoreGray"),
+                    QStringLiteral("是否启用灰度评分项（各项相乘后开 N 次方得到总分）"));
+    setParamTooltip(QStringLiteral("grayCurve"),
+                    QStringLiteral("灰度曲线的类型：0=递增（X1~XC 由 Y0 升到 Y1）；1=递减（X0~X1 由 Y1 降到 Y0）"));
+    setParamTooltip(QStringLiteral("grayX0"),
+                    QStringLiteral("灰度曲线起点 X0（横轴：边缘灰度（0~255）），递减段从这里开始由 Y1 下降"));
+    setParamTooltip(QStringLiteral("grayX1"),
+                    QStringLiteral("灰度曲线中点 X1（横轴：边缘灰度（0~255）），递增段从 X1 起升、递减段到 X1 止"));
+    setParamTooltip(QStringLiteral("grayXC"),
+                    QStringLiteral("灰度曲线终点 XC（横轴：边缘灰度（0~255）），递增段在 XC 处升到 Y1"));
+    setParamTooltip(QStringLiteral("grayY0"),
+                    QStringLiteral("灰度曲线左端的得分 Y0（0~100）"));
+    setParamTooltip(QStringLiteral("grayY1"),
+                    QStringLiteral("灰度曲线右端的得分 Y1（0~100）"));
+    setParamTooltip(QStringLiteral("threshold"),
+                    QStringLiteral("边缘梯度阈值（0~255），低于它的梯度极值不算边缘"));
+    setParamTooltip(QStringLiteral("filterSize"),
+                    QStringLiteral("高斯滤波半核尺寸，实际核宽 = 2×值+1"));
+    setParamTooltip(QStringLiteral("polarity"),
+                    QStringLiteral("边缘0的极性：0=从黑到白（上升沿）；1=从白到黑（下降沿）；2=任意极性"));
+    setParamTooltip(QStringLiteral("edge1Polarity"),
+                    QStringLiteral("边缘1（边对中的第二条边）的极性：0=从黑到白；1=从白到黑；2=任意"));
+    setParamTooltip(QStringLiteral("projectionType"),
+                    QStringLiteral("剖面聚合方式：0=均值；1=最大值；2=最小值"));
+    setParamTooltip(QStringLiteral("profileWidth"),
+                    QStringLiteral("沿卡尺方向参与聚合的剖面宽度（像素，1=逐像素）"));
+    setParamTooltip(QStringLiteral("subpixel"),
+                    QStringLiteral("开启后对梯度极值做亚像素插值，边缘坐标可取小数"));
+    setParamTooltip(QStringLiteral("maxCount"),
+                    QStringLiteral("最多输出多少个边缘或边缘对结果"));
+    setParamTooltip(QStringLiteral("sortType"),
+                    QStringLiteral("结果排序：0=方向正向；1=分数降序；2=分数升序；3=方向逆向"));
+    setParamTooltip(QStringLiteral("showCaliperEdge"),
+                    QStringLiteral("是否在结果图上画出边缘点"));
+    setParamTooltip(QStringLiteral("showCaliperPair"),
+                    QStringLiteral("是否在结果图上画出边缘对连线"));
+    setParamTooltip(QStringLiteral("numLimitEnable"),
+                    QStringLiteral("是否启用数量判断（结果数不在范围内判 NG）"));
+    setParamTooltip(QStringLiteral("numLimitLow"),
+                    QStringLiteral("数量判断下限"));
+    setParamTooltip(QStringLiteral("numLimitHigh"),
+                    QStringLiteral("数量判断上限"));
+    setParamTooltip(QStringLiteral("edgeWidthLimitEnable"),
+                    QStringLiteral("是否启用边缘对宽度判断（仅边对模式）"));
+    setParamTooltip(QStringLiteral("edgeWidthLimitLow"),
+                    QStringLiteral("边缘对宽度下限（像素）"));
+    setParamTooltip(QStringLiteral("edgeWidthLimitHigh"),
+                    QStringLiteral("边缘对宽度上限（像素）"));
+    setParamTooltip(QStringLiteral("edge0PointXLimitEnable"),
+                    QStringLiteral("是否启用边缘点0 的 X 列坐标判断"));
+    setParamTooltip(QStringLiteral("edge0PointXLimitLow"),
+                    QStringLiteral("边缘点0 X 列坐标下限（像素）"));
+    setParamTooltip(QStringLiteral("edge0PointXLimitHigh"),
+                    QStringLiteral("边缘点0 X 列坐标上限（像素）"));
+    setParamTooltip(QStringLiteral("edge0PointYLimitEnable"),
+                    QStringLiteral("是否启用边缘点0 的 Y 行坐标判断"));
+    setParamTooltip(QStringLiteral("edge0PointYLimitLow"),
+                    QStringLiteral("边缘点0 Y 行坐标下限（像素）"));
+    setParamTooltip(QStringLiteral("edge0PointYLimitHigh"),
+                    QStringLiteral("边缘点0 Y 行坐标上限（像素）"));
+    setParamTooltip(QStringLiteral("edge1PointXLimitEnable"),
+                    QStringLiteral("是否启用边缘点1 的 X 列坐标判断（仅边对模式）"));
+    setParamTooltip(QStringLiteral("edge1PointXLimitLow"),
+                    QStringLiteral("边缘点1 X 列坐标下限（像素）"));
+    setParamTooltip(QStringLiteral("edge1PointXLimitHigh"),
+                    QStringLiteral("边缘点1 X 列坐标上限（像素）"));
+    setParamTooltip(QStringLiteral("edge1PointYLimitEnable"),
+                    QStringLiteral("是否启用边缘点1 的 Y 行坐标判断（仅边对模式）"));
+    setParamTooltip(QStringLiteral("edge1PointYLimitLow"),
+                    QStringLiteral("边缘点1 Y 行坐标下限（像素）"));
+    setParamTooltip(QStringLiteral("edge1PointYLimitHigh"),
+                    QStringLiteral("边缘点1 Y 行坐标上限（像素）"));
+
     setParamDirect(QStringLiteral("edgeCount"), 0);
     setParamDirect(QStringLiteral("rawEdgeCount"), 0);
     setParamDirect(QStringLiteral("pairCount"), 0);
