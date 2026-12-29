@@ -5,6 +5,7 @@
 #include "DataObject.h"
 #include "NodeResultFields.h"
 #include "GlobalVariableManager.h"
+#include "RoiGeometry.h"
 
 #include <QRegularExpression>
 #include <cmath>
@@ -452,12 +453,7 @@ QVector<OverlayShape> collectNodeOverlay(NodeBase *node, const QVariantMap &vars
             const QString poly =
                 hn->getParam(QStringLiteral("searchRegionPolygon")).toString().trimmed();
             if (!poly.isEmpty()) {
-                QVector<QPointF> pts;
-                for (const QString &it : poly.split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
-                    const QStringList xy = it.split(QLatin1Char(','));
-                    if (xy.size() == 2)
-                        pts.append(QPointF(xy[0].toDouble(), xy[1].toDouble()));
-                }
+                const QVector<QPointF> pts = parseRoiPolygonText(poly);
                 for (int i = 0; i + 1 < pts.size(); ++i) {
                     OverlayShape e;
                     e.type = OverlayShape::Type::Line;

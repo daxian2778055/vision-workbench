@@ -1,5 +1,6 @@
 #include "RoiGeometry.h"
 
+#include <QStringList>
 #include <cmath>
 #include <limits>
 
@@ -298,6 +299,29 @@ RoiFieldPick RoiGeometry::applyFieldPick(int col, int row, int width, int height
         break;
     }
     return out;
+}
+
+QVector<QPointF> parseRoiPolygonText(const QString &text)
+{
+    QVector<QPointF> pts;
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty())
+        return pts;
+    const QStringList items = trimmed.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    pts.reserve(items.size());
+    for (const QString &item : items) {
+        const QStringList xy = item.split(QLatin1Char(','));
+        if (xy.size() != 2)
+            continue;
+        bool okX = false;
+        bool okY = false;
+        const double x = xy.at(0).toDouble(&okX);
+        const double y = xy.at(1).toDouble(&okY);
+        if (!okX || !okY || !std::isfinite(x) || !std::isfinite(y))
+            continue;
+        pts.append(QPointF(x, y));
+    }
+    return pts;
 }
 
 QPoint RoiGeometry::widgetPosFromImage(const QPointF &imgPos, double scaleFactor,

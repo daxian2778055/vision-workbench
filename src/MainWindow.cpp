@@ -9812,7 +9812,7 @@ void MainWindow::loadRuntimeInterfaceLayout()
         QHash<QString, QString> combos;
         FlowScene *scene = currentFlowScene();
         if (scene) {
-            for (const RuntimeInterfacePage &pg : layout.pages) {
+            const auto collectPage = [&](const RuntimeInterfacePage &pg) {
                 for (const RuntimeControl &c : pg.controls) {
                     if (c.bindKey.isEmpty() || c.paramKey.isEmpty()) continue;
                     const QString id = c.bindKey + QLatin1Char('|') + c.paramKey;
@@ -9829,7 +9829,11 @@ void MainWindow::loadRuntimeInterfaceLayout()
                         break;
                     }
                 }
-            }
+            };
+            for (const RuntimeInterfacePage &pg : layout.pages)
+                collectPage(pg);
+            for (auto it = layout.subPages.constBegin(); it != layout.subPages.constEnd(); ++it)
+                collectPage(it.value());
         }
         m_runtimeView->setParameterValues(seeds);
         m_runtimeView->setComboSelections(combos);

@@ -5,6 +5,7 @@
 #include <QLineF>
 #include <QPoint>
 #include <QPointF>
+#include <QString>
 
 /// 检测区域单字段取点结果（图像像素坐标，左列/上行/宽/高）。
 struct RoiFieldPick {
@@ -57,3 +58,7 @@ public:
                                    int imageOffsetX, int imageOffsetY,
                                    int imageWidth, int imageHeight, QPointF &imgPos);
 };
+
+/// 解析 ROI 多边形顶点串（"x,y x,y ..."，空格分隔）：
+/// 每项必须恰好两段且均为有限数值；空串/非法项忽略（不生成 NaN/Inf 顶点）。
+QVector<QPointF> parseRoiPolygonText(const QString &text);

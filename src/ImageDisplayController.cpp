@@ -213,27 +213,40 @@ bool ImageDisplayController::showNodeGeometry(NodeBase *node, bool preferSearchR
     }
 
     // VM 口径：检测区域（搜索区域）是画布上的主编辑对象，模板框只作只读参照。
-    // 只有真的设了检测区域（宽高 > 1）才走这条；没设=整图搜索，退回编辑模板框。
+    // 多边形优先于矩形：有有效多边形（≥3 点）时显示多边形且不给句柄（重画走「绘制」）；
+    // 否则真的设了矩形检测区域（宽高 > 1）才走这条；没设=整图搜索，退回编辑模板框。
     if (preferSearchRegion && hasSearchRegion(node)) {
+        const QString polyText =
+            hn->getParam(QStringLiteral("searchRegionPolygon")).toString().trimmed();
+        const QVector<QPointF> polyPts = parseRoiPolygonText(polyText);
         const double col = hn->getParam(QStringLiteral("searchRegionCol")).toDouble();
         const double row = hn->getParam(QStringLiteral("searchRegionRow")).toDouble();
         const double w = hn->getParam(QStringLiteral("searchRegionWidth")).toDouble();
         const double h = hn->getParam(QStringLiteral("searchRegionHeight")).toDouble();
-        if (w > 1.0 && h > 1.0) {
+        if (polyPts.size() >= 3 || (w > 1.0 && h > 1.0)) {
             m_searchRegionNode = node;
             m_maskRegionNode = nullptr;
             m_geometryRoiNode = nullptr;
             m_roiPickNode = nullptr;
             m_coordinatePickNode = nullptr;
-            RoiShape s;
-            s.type = RoiType::Rect;
-            s.p1 = QPointF(col, row);
-            s.p2 = QPointF(col + w, row + h);
             m_imageView->setRoiEditable(false);
             m_imageView->setRoiColor(QColor(0, 200, 255));
-            m_imageView->setRoiShape(s);
-            m_imageView->setFeaturePoints(hn->editorFeaturePoints());
-            m_imageView->setRoiHandleEditEnabled(true);
+            if (polyPts.size() >= 3) {
+                RoiShape s;
+                s.type = RoiType::Polygon;
+                s.points = polyPts;
+                m_imageView->setRoiShape(s);
+                m_imageView->setFeaturePoints(hn->editorFeaturePoints());
+                m_imageView->setRoiHandleEditEnabled(false);
+            } else {
+                RoiShape s;
+                s.type = RoiType::Rect;
+                s.p1 = QPointF(col, row);
+                s.p2 = QPointF(col + w, row + h);
+                m_imageView->setRoiShape(s);
+                m_imageView->setFeaturePoints(hn->editorFeaturePoints());
+                m_imageView->setRoiHandleEditEnabled(true);
+            }
             return true;
         }
     }
@@ -268,6 +281,20 @@ bool ImageDisplayController::showNodeSearchRegion(NodeBase *node)
     m_maskRegionNode = nullptr;
     m_roiPickNode = nullptr;
     m_coordinatePickNode = nullptr;
+    const QString polyText =
+        hn->getParam(QStringLiteral("searchRegionPolygon")).toString().trimmed();
+    const QVector<QPointF> polyPts = parseRoiPolygonText(polyText);
+    m_imageView->setRoiEditable(false);
+    m_imageView->setRoiColor(QColor(0, 200, 255));
+    m_imageView->setFeaturePoints(hn->editorFeaturePoints());
+    if (polyPts.size() >= 3) {
+        RoiShape s;
+        s.type = RoiType::Polygon;
+        s.points = polyPts;
+        m_imageView->setRoiShape(s);
+        m_imageView->setRoiHandleEditEnabled(false);   // 顶点不拖：重画走「绘制」
+        return true;
+    }
     const double col = hn->getParam(QStringLiteral("searchRegionCol")).toDouble();
     const double row = hn->getParam(QStringLiteral("searchRegionRow")).toDouble();
     const double w = hn->getParam(QStringLiteral("searchRegionWidth")).toDouble();
@@ -276,8 +303,6 @@ bool ImageDisplayController::showNodeSearchRegion(NodeBase *node)
     s.type = RoiType::Rect;
     s.p1 = QPointF(col, row);
     s.p2 = QPointF(col + qMax(0.0, w), row + qMax(0.0, h));
-    m_imageView->setRoiEditable(false);
-    m_imageView->setRoiColor(QColor(0, 200, 255));
     m_imageView->setRoiShape(s);
     m_imageView->setRoiHandleEditEnabled(true);
     return true;
@@ -469,6 +494,8 @@ NodeBase *ImageDisplayController::writeRoiToNode(const RoiShape &shape)
         hn->setParam(QStringLiteral("searchRegionRow"), row);
         hn->setParam(QStringLiteral("searchRegionWidth"), w);
         hn->setParam(QStringLiteral("searchRegionHeight"), h);
+        // 单字段取点写的是矩形区域：清掉旧多边形，否则"多边形优先"会遮掉新写的矩形
+        hn->setParam(QStringLiteral("searchRegionPolygon"), QString());
         if (m_imageView) {
             m_imageView->setRoiEditable(false);
             if (w > 1 && h > 1) {

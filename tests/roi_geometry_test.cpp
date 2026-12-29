@@ -102,6 +102,7 @@ private slots:
     void testAxisAlignedBoundsAllTypes(); // OP-051：线段/点的包围盒契约
     void testHitAndDragRejectNonFiniteAndExtreme(); // OP-051：非有限 ROI/拖拽拒绝与极端坐标算术
     void testFieldPickNormalizesRect();  // OP-062：检测区域单字段取点归一化（含左/上反向）
+    void testPolygonTextParsing();       // OP-062：ROI 多边形顶点串统一解析
 };
 
 void RoiGeometryTest::testWidgetImageRoundTripBound()
@@ -716,6 +717,22 @@ void RoiGeometryTest::testFieldPickNormalizesRect()
         RoiGeometry::applyFieldPick(40, 30, 200, 160, 3, QPointF(100.0, inf));
     QCOMPARE(badInf.row, 30);
     QCOMPARE(badInf.height, 160);
+}
+
+void RoiGeometryTest::testPolygonTextParsing()
+{
+    // OP-062：检测区域/屏蔽区多边形顶点串统一解析（空格分隔 x,y；非法项忽略，不产出 NaN/Inf）。
+    QVERIFY(parseRoiPolygonText(QString()).isEmpty());
+    QVERIFY(parseRoiPolygonText(QStringLiteral("   ")).isEmpty());
+    QVector<QPointF> pts = parseRoiPolygonText(QStringLiteral(" 10,20  30.5,40  "));
+    QCOMPARE(pts.size(), 2);
+    QCOMPARE(pts.at(0), QPointF(10, 20));
+    QCOMPARE(pts.at(1), QPointF(30.5, 40));
+
+    pts = parseRoiPolygonText(QStringLiteral("10,20 bad 30, 40,50,60 nan,5 inf,6 70,80"));
+    QCOMPARE(pts.size(), 2);
+    QCOMPARE(pts.at(0), QPointF(10, 20));
+    QCOMPARE(pts.at(1), QPointF(70, 80));
 }
 
 QTEST_MAIN(RoiGeometryTest)

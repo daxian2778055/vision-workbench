@@ -22,6 +22,7 @@
 #include "VariablePanel.h"
 #include "VisionWorkbenchStyle.h"
 #include "NodeResultFields.h"
+#include "RoiGeometry.h"
 
 #include <QHBoxLayout>
 #include <QVBoxLayout>
@@ -2530,33 +2531,27 @@ void ModuleEditorDialog::applyEditTarget()
     m_view->setMaskEditable(false);
     m_view->setRoiColor(m_editTarget == 1 ? QColor(0, 200, 255) : QColor(0, 200, 80));
     if (m_editTarget == 1 && hn->geometryRoiType() != RoiType::None) {
-        // 搜索区域：取当前 searchRegion* 参数回显成可编辑矩形（句柄只在这一个对象上）
+        // 搜索区域：多边形优先于矩形（与节点执行口径一致）；无有效多边形再回显矩形。
+        m_view->setRoiEditable(false);
+        const QString poly =
+            hn->getParam(QStringLiteral("searchRegionPolygon")).toString().trimmed();
+        const QVector<QPointF> pts = parseRoiPolygonText(poly);
+        if (pts.size() >= 3) {
+            RoiShape s;
+            s.type = RoiType::Polygon;
+            s.points = pts;
+            m_view->setRoiShape(s);
+            m_view->setRoiHandleEditEnabled(false);   // 顶点不可拖：重画走「绘制多边形区域」
+            return;
+        }
         const double col = hn->getParam(QStringLiteral("searchRegionCol")).toDouble();
         const double row = hn->getParam(QStringLiteral("searchRegionRow")).toDouble();
         const double w = hn->getParam(QStringLiteral("searchRegionWidth")).toDouble();
         const double h = hn->getParam(QStringLiteral("searchRegionHeight")).toDouble();
-        m_view->setRoiEditable(false);
         if (w <= 1.0 || h <= 1.0) {
-            // 没有矩形（=整图搜索，或当前生效的是多边形）：不要把 0×0 的框挂在原点当句柄
-            const QString poly =
-                hn->getParam(QStringLiteral("searchRegionPolygon")).toString().trimmed();
-            if (!poly.isEmpty()) {
-                QVector<QPointF> pts;
-                const QStringList items = poly.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-                for (const QString &it : items) {
-                    const QStringList xy = it.split(QLatin1Char(','));
-                    if (xy.size() == 2)
-                        pts.append(QPointF(xy[0].toDouble(), xy[1].toDouble()));
-                }
-                RoiShape s;
-                s.type = pts.size() >= 3 ? RoiType::Polygon : RoiType::None;
-                s.points = pts;
-                m_view->setRoiShape(s);
-                m_view->setRoiHandleEditEnabled(false);   // 顶点不可拖：重画走「绘制多边形区域」
-            } else {
-                m_view->clearRoi();
-                m_view->setRoiHandleEditEnabled(false);
-            }
+            // 没有矩形（=整图搜索）：不要把 0×0 的框挂在原点当句柄
+            m_view->clearRoi();
+            m_view->setRoiHandleEditEnabled(false);
             return;
         }
         RoiShape s;
@@ -2731,18 +2726,7 @@ void ModuleEditorDialog::refreshSearchOverlay()
     const QString polyText =
         hn ? hn->getParam(QStringLiteral("searchRegionPolygon")).toString().trimmed() : QString();
     if (!polyText.isEmpty()) {
-        QVector<QPointF> pts;
-        const QStringList items = polyText.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-        for (const QString &it : items) {
-            const QStringList xy = it.split(QLatin1Char(','));
-            if (xy.size() == 2) {
-                bool ok1 = false, ok2 = false;
-                const double x = xy[0].toDouble(&ok1);
-                const double y = xy[1].toDouble(&ok2);
-                if (ok1 && ok2)
-                    pts.append(QPointF(x, y));
-            }
-        }
+        const QVector<QPointF> pts = parseRoiPolygonText(polyText);
         for (int i = 0; i + 1 < pts.size(); ++i) {
             OverlayShape e;
             e.type = OverlayShape::Type::Line;
@@ -2764,17 +2748,7 @@ void ModuleEditorDialog::refreshSearchOverlay()
     const QString maskText =
         hn ? hn->getParam(QStringLiteral("maskRegionPolygon")).toString().trimmed() : QString();
     for (const QString &chunk : maskText.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
-        QVector<QPointF> pts;
-        for (const QString &it : chunk.split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
-            const QStringList xy = it.split(QLatin1Char(','));
-            if (xy.size() != 2)
-                continue;
-            bool ok1 = false, ok2 = false;
-            const double x = xy[0].toDouble(&ok1);
-            const double y = xy[1].toDouble(&ok2);
-            if (ok1 && ok2)
-                pts.append(QPointF(x, y));
-        }
+        const QVector<QPointF> pts = parseRoiPolygonText(chunk);
         if (pts.size() < 3)
             continue;
         for (int i = 0; i < pts.size(); ++i) {

@@ -64,6 +64,8 @@ private slots:
     // OP-062：ROI 模式切换/取消不残留旧目标，掩膜编辑结束清掉叠加
     void testRoiModeSwitchAndCancelLeaveNoStaleTarget();
     void testMaskEditStopClearsOverlay();
+    void testCanvasSearchRegionPolygonDisplay();
+    void testSearchRegionEditTargetPrefersPolygon();
     void testTemplateConfigUndoRedo();
     void testAllModuleWindowsArePureTabs();
     void testResultOverlayUsesDisplayConfig();
@@ -583,6 +585,17 @@ void ModuleEditorTest::testCanvasPickWritesRegionWithoutTraining()
     QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionWidth")).toInt(), 0);
     QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionHeight")).toInt(), 0);
 
+    // ④b 多边形后单字段取点：写矩形参数同时清掉旧多边形（多边形优先，否则新矩形被遮掉）
+    QVERIFY(controller.startCoordinatePick(node, 2));   // 宽度
+    RoiShape pointWAfterPoly;
+    pointWAfterPoly.type = RoiType::Point;
+    pointWAfterPoly.p1 = QPointF(60.0, 100.0);
+    QVERIFY(controller.writeRoiToNode(pointWAfterPoly) != nullptr);
+    QVERIFY2(tmpl->getParam(QStringLiteral("searchRegionPolygon")).toString().isEmpty(),
+             "单字段取点写矩形后旧多边形未清除");
+    QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionCol")).toInt(), 10);
+    QCOMPARE(tmpl->getParam(QStringLiteral("searchRegionWidth")).toInt(), 50);
+
     // ⑤ ROI 级屏蔽区：主画布每画一块追加到 maskRegionPolygon（';' 分隔，不覆盖旧块）
     QVERIFY(controller.startMaskRegionPick(node));
     RoiShape maskOne;
@@ -630,6 +643,72 @@ void ModuleEditorTest::testRoiModeSwitchAndCancelLeaveNoStaleTarget()
     QVERIFY2(controller.writeRoiToNode(poly) == nullptr,
              "取消选择后仍把多边形写回上一节点");
     QVERIFY(tmplNode->getParam(QStringLiteral("maskRegionPolygon")).toString().isEmpty());
+}
+
+// OP-062：检测区域多边形优先于矩形——主画布选中/勾选搜索区域时显示多边形且不给句柄；
+// 关闭搜索区域编辑仍可回到模板框。
+void ModuleEditorTest::testCanvasSearchRegionPolygonDisplay()
+{
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(80, 80),
+                                      QStringLiteral("模板匹配"));
+    QVERIFY(node);
+    node->setParam(QStringLiteral("searchRegionPolygon"),
+                   QStringLiteral("10,10 120,10 60,90"));
+    node->setParam(QStringLiteral("searchRegionCol"), 0);
+    node->setParam(QStringLiteral("searchRegionRow"), 0);
+    node->setParam(QStringLiteral("searchRegionWidth"), 0);
+    node->setParam(QStringLiteral("searchRegionHeight"), 0);
+    HalconWindow view;
+    ImageDisplayController controller(&view, nullptr);
+
+    QVERIFY(controller.showNodeGeometry(node, /*preferSearchRegion=*/true));
+    QCOMPARE(view.roiShape().type, RoiType::Polygon);
+    QCOMPARE(view.roiShape().points.size(), 3);
+    QCOMPARE(view.roiShape().points.at(1), QPointF(120, 10));
+    QVERIFY(!view.isRoiHandleEditEnabled());
+
+    QVERIFY(controller.showNodeSearchRegion(node));
+    QCOMPARE(view.roiShape().type, RoiType::Polygon);
+    QCOMPARE(view.roiShape().points.size(), 3);
+    QCOMPARE(view.roiShape().points.at(2), QPointF(60, 90));
+    QVERIFY(!view.isRoiHandleEditEnabled());
+
+    QVERIFY(controller.showNodeGeometry(node, /*preferSearchRegion=*/false));
+    QVERIFY(view.roiShape().type != RoiType::Polygon);
+    QVERIFY(view.isRoiHandleEditEnabled());
+}
+
+// OP-062：模块窗「编辑：搜索区域」与主画布/执行口径一致——多边形优先于矩形，
+// 即使矩形参数同时有值（旧布局/手工编辑）也显示多边形且不给句柄。
+void ModuleEditorTest::testSearchRegionEditTargetPrefersPolygon()
+{
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(80, 80),
+                                      QStringLiteral("模板匹配"));
+    QVERIFY(node);
+    node->setParam(QStringLiteral("searchRegionPolygon"),
+                   QStringLiteral("10,10 120,10 60,90"));
+    node->setParam(QStringLiteral("searchRegionCol"), 10);
+    node->setParam(QStringLiteral("searchRegionRow"), 20);
+    node->setParam(QStringLiteral("searchRegionWidth"), 200);
+    node->setParam(QStringLiteral("searchRegionHeight"), 100);
+    ModuleEditorDialog dlg(node);
+    HalconWindow *view = dlg.findChild<HalconWindow *>();
+    QVERIFY2(view, "模块窗缺少画布视图");
+    QToolButton *targetSearch = nullptr;
+    for (QToolButton *b : dlg.findChildren<QToolButton *>()) {
+        if (b->text() == QStringLiteral("编辑：搜索区域")) {
+            targetSearch = b;
+            break;
+        }
+    }
+    QVERIFY2(targetSearch, "模块窗缺少「编辑：搜索区域」按钮");
+    targetSearch->click();
+    QCOMPARE(view->roiShape().type, RoiType::Polygon);
+    QCOMPARE(view->roiShape().points.size(), 3);
+    QCOMPARE(view->roiShape().points.at(2), QPointF(60, 90));
+    QVERIFY(!view->isRoiHandleEditEnabled());
 }
 
 // OP-062：掩膜编辑结束/切换后画布不得残留上一节点的掩膜叠加（取消无污染）。

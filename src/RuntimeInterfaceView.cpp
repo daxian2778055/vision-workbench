@@ -591,6 +591,9 @@ void RuntimeInterfaceView::clearWidgets()
     m_textEntryCtrls.clear();
     m_textEntryRows.clear();
     m_nodeTextEntryMap.clear();
+    // 布局重载后旧布局的回填值/组合框选中不能留给新控件（否则新布局同名键显示上一份布局的值）
+    m_paramValues.clear();
+    m_comboSelections.clear();
     if (m_statusTimer) m_statusTimer->stop();
 }
 
@@ -1387,6 +1390,19 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
             view->setSubLevel(m_subLevel + 1);
             view->setKnownNodeNames(m_knownNodeNames);
             view->setInterface(sub);
+            // 子界面控件与主运行界面同源：回填同一份参数/组合框值，动作与参数写回信号转发到父视图
+            view->setParameterValues(m_paramValues);
+            view->setComboSelections(m_comboSelections);
+            connect(view, &RuntimeInterfaceView::actionTriggered, this,
+                    &RuntimeInterfaceView::actionTriggered);
+            connect(view, &RuntimeInterfaceView::runtimeActionTriggered, this,
+                    &RuntimeInterfaceView::runtimeActionTriggered);
+            connect(view, &RuntimeInterfaceView::parameterChangeRequested, this,
+                    &RuntimeInterfaceView::parameterChangeRequested);
+            connect(view, &RuntimeInterfaceView::switchChangeRequested, this,
+                    &RuntimeInterfaceView::switchChangeRequested);
+            connect(view, &RuntimeInterfaceView::comboChangeRequested, this,
+                    &RuntimeInterfaceView::comboChangeRequested);
             lay->addWidget(view);
             dlg->show();
         });

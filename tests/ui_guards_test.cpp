@@ -172,6 +172,8 @@ void runtimeChartHistoryAndDisplayTextsArePure();
 void runtimeMultiImageGridIsPure();
 void runtimeAlignRectsIsPure();
 void runtimeDesignerSpreadRespectsZoneOffsets();
+void runtimeViewClearsParamSeedsOnInterfaceReload();
+void subInterfaceForwardsControlSignalsAndSeeds();
 void runtimeIoStatusViewRendersPureDecision();
 void runtimeInterfaceUndoStackKeepsSnapshotsAndDepth();
 void windowClampPolicyKeepsWindowOnScreen();
@@ -5204,6 +5206,148 @@ void UiGuardsTest::runtimeDesignerSpreadRespectsZoneOffsets()
     QCOMPARE(page2.controls.at(1).geometry, QRect(100, 155, 40, 40));
     QCOMPARE(page2.controls.at(2).geometry, QRect(100, 300, 40, 40));
     QCOMPARE(canvas2.toCanvasRect(page2.controls.at(1)), QRect(150, 205, 40, 40));
+}
+
+void UiGuardsTest::runtimeViewClearsParamSeedsOnInterfaceReload()
+{
+    // OP-063：运行视图重载布局时清掉上一份布局的参数/组合框回填值，不把旧值留给新控件。
+    const auto makeLayout = [](double minValue, double maxValue, const QStringList &options) {
+        RuntimeInterface layout;
+        RuntimeInterfacePage *p = layout.currentPage();
+        RuntimeControl *param = p->addControl(RuntimeControlType::ParamSetting,
+                                              QRect(0, 0, 200, 60));
+        param->bindKey = QStringLiteral("节点A");
+        param->paramKey = QStringLiteral("p");
+        param->paramMin = minValue;
+        param->paramMax = maxValue;
+        RuntimeControl *combo = p->addControl(RuntimeControlType::ComboBox,
+                                              QRect(0, 70, 200, 60));
+        combo->bindKey = QStringLiteral("节点A");
+        combo->paramKey = QStringLiteral("mode");
+        combo->comboOptions = options;
+        return layout;
+    };
+
+    RuntimeInterfaceView view;
+    view.setInterface(makeLayout(0.0, 100.0, {QStringLiteral("A"), QStringLiteral("B"),
+                                              QStringLiteral("C")}));
+    QHash<QString, double> seeds;
+    seeds.insert(QStringLiteral("节点A|p"), 12.5);
+    view.setParameterValues(seeds);
+    QHash<QString, QString> combos;
+    combos.insert(QStringLiteral("节点A|mode"), QStringLiteral("B"));
+    view.setComboSelections(combos);
+    auto *spin = view.findChild<QDoubleSpinBox *>();
+    QVERIFY(spin);
+    QCOMPARE(spin->value(), 12.5);
+    auto *combo = view.findChild<QComboBox *>();
+    QVERIFY(combo);
+    QCOMPARE(combo->currentText(), QStringLiteral("B"));
+
+    view.setInterface(makeLayout(5.0, 50.0, {QStringLiteral("X"), QStringLiteral("Y")}));
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    spin = view.findChild<QDoubleSpinBox *>();
+    QVERIFY(spin);
+    QCOMPARE(spin->value(), 5.0);
+    combo = view.findChild<QComboBox *>();
+    QVERIFY(combo);
+    QCOMPARE(combo->currentIndex(), 0);
+    QCOMPARE(combo->currentText(), QStringLiteral("X"));
+}
+
+void UiGuardsTest::subInterfaceForwardsControlSignalsAndSeeds()
+{
+    // OP-063/OP-062：子界面弹窗控件与主运行界面同源——回填同一份参数/组合框值，
+    // 参数写回/开关/组合框/按钮动作信号转发到父视图（否则子界面里的控件点了没反应）。
+    RuntimeInterface layout;
+    RuntimeInterfacePage *root = layout.currentPage();
+    const QString subId = layout.createSubPage(QStringLiteral("参数页"));
+    RuntimeControl *entry = root->addControl(RuntimeControlType::SubInterface,
+                                             QRect(10, 10, 200, 60));
+    entry->subPageId = subId;
+    RuntimeInterfacePage *sub = layout.subPage(subId);
+    QVERIFY(sub);
+    RuntimeControl *param = sub->addControl(RuntimeControlType::ParamSetting,
+                                            QRect(0, 0, 200, 60));
+    param->bindKey = QStringLiteral("节点A");
+    param->paramKey = QStringLiteral("p");
+    param->paramMin = 0.0;
+    param->paramMax = 50.0;
+    RuntimeControl *sw = sub->addControl(RuntimeControlType::SwitchControl,
+                                         QRect(0, 70, 200, 60));
+    sw->bindKey = QStringLiteral("节点A");
+    sw->paramKey = QStringLiteral("enable");
+    RuntimeControl *combo = sub->addControl(RuntimeControlType::ComboBox,
+                                            QRect(0, 140, 200, 60));
+    combo->bindKey = QStringLiteral("节点A");
+    combo->paramKey = QStringLiteral("mode");
+    combo->comboOptions = {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C")};
+    RuntimeControl *btn = sub->addControl(RuntimeControlType::Button, QRect(0, 210, 200, 60));
+    btn->title = QStringLiteral("触发按钮");
+    btn->bindKey = QStringLiteral("start");
+
+    RuntimeInterfaceView view;
+    view.setInterface(layout);
+    QHash<QString, double> seeds;
+    seeds.insert(QStringLiteral("节点A|p"), 12.5);
+    seeds.insert(QStringLiteral("节点A|enable"), 1.0);
+    view.setParameterValues(seeds);
+    QHash<QString, QString> combos;
+    combos.insert(QStringLiteral("节点A|mode"), QStringLiteral("B"));
+    view.setComboSelections(combos);
+
+    QSignalSpy paramSpy(&view, &RuntimeInterfaceView::parameterChangeRequested);
+    QSignalSpy switchSpy(&view, &RuntimeInterfaceView::switchChangeRequested);
+    QSignalSpy comboSpy(&view, &RuntimeInterfaceView::comboChangeRequested);
+    QSignalSpy actionSpy(&view, &RuntimeInterfaceView::actionTriggered);
+
+    auto *entryBtn = view.findChild<QPushButton *>(QStringLiteral("RuntimeSubInterfaceButton"));
+    QVERIFY(entryBtn);
+    entryBtn->click();
+    RuntimeInterfaceView *subView = nullptr;
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+        auto *v = w->findChild<RuntimeInterfaceView *>(QStringLiteral("RuntimeInterfaceView"));
+        if (v && v != &view) {
+            subView = v;
+            break;
+        }
+    }
+    QVERIFY2(subView, "点击子界面未弹出子窗口");
+    auto *spin = subView->findChild<QDoubleSpinBox *>();
+    QVERIFY(spin);
+    QCOMPARE(spin->value(), 12.5);
+    auto *box = subView->findChild<QCheckBox *>();
+    QVERIFY(box);
+    QVERIFY(box->isChecked());
+    auto *subCombo = subView->findChild<QComboBox *>();
+    QVERIFY(subCombo);
+    QCOMPARE(subCombo->currentText(), QStringLiteral("B"));
+
+    spin->setValue(20.0);
+    QCOMPARE(paramSpy.count(), 1);
+    QCOMPARE(paramSpy.at(0).at(0).toString(), QStringLiteral("节点A"));
+    QCOMPARE(paramSpy.at(0).at(1).toString(), QStringLiteral("p"));
+    QCOMPARE(paramSpy.at(0).at(2).toDouble(), 20.0);
+    box->setChecked(false);
+    QCOMPARE(switchSpy.count(), 1);
+    QCOMPARE(switchSpy.at(0).at(2).toBool(), false);
+    subCombo->setCurrentText(QStringLiteral("C"));
+    QCOMPARE(comboSpy.count(), 1);
+    QCOMPARE(comboSpy.at(0).at(2).toString(), QStringLiteral("C"));
+    QPushButton *actionBtn = nullptr;
+    for (QPushButton *b : subView->findChildren<QPushButton *>()) {
+        if (b->text() == QStringLiteral("触发按钮")) {
+            actionBtn = b;
+            break;
+        }
+    }
+    QVERIFY(actionBtn);
+    actionBtn->click();
+    QCOMPARE(actionSpy.count(), 1);
+    QCOMPARE(actionSpy.at(0).at(0).toString(), QStringLiteral("start"));
+
+    subView->window()->close();
+    QCoreApplication::processEvents();
 }
 
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
