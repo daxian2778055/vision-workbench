@@ -139,6 +139,22 @@ void LineLineMeasureNode::init()
                       {QStringLiteral("-90°~90°"), QStringLiteral("-180°~180°")},
                       QStringLiteral("输出角度范围")),
     });
+    setParamTooltip(QStringLiteral("line1Col1"),
+                    QStringLiteral("绘制模式下直线1起点的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("line1Row1"),
+                    QStringLiteral("绘制模式下直线1起点的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("line1Col2"),
+                    QStringLiteral("绘制模式下直线1终点的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("line1Row2"),
+                    QStringLiteral("绘制模式下直线1终点的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("line2Col1"),
+                    QStringLiteral("绘制模式下直线2起点的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("line2Row1"),
+                    QStringLiteral("绘制模式下直线2起点的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("line2Col2"),
+                    QStringLiteral("绘制模式下直线2终点的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("line2Row2"),
+                    QStringLiteral("绘制模式下直线2终点的 Y 坐标（像素）"));
     setParamTooltip(QStringLiteral("sourceMode"),
                     QStringLiteral("订阅：从「直线1」「直线2」槽各读一条 Measure(line) 结果；"
                                    "绘制：使用下面的 8 个坐标参数"));

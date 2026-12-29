@@ -21,6 +21,16 @@ void PointCircleDistanceNode::init()
         makeDoubleParam(QStringLiteral("cCol"), 150.0, 0.0, 100000.0, QStringLiteral("圆心列"), QStringLiteral("px")),
         makeDoubleParam(QStringLiteral("radius"), 40.0, 0.0, 100000.0, QStringLiteral("半径"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("pRow"),
+                    QStringLiteral("被测点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("pCol"),
+                    QStringLiteral("被测点的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("cRow"),
+                    QStringLiteral("参考圆圆心的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("cCol"),
+                    QStringLiteral("参考圆圆心的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("radius"),
+                    QStringLiteral("参考圆的半径（像素），0 视为退化圆"));
 }
 
 void PointCircleDistanceNode::run(bool)

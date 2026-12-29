@@ -141,6 +141,20 @@ void LineCircleMeasureNode::init()
         makeDoubleParam(QStringLiteral("drawCircleRadius"), 60.0, 0.0, 100000.0,
                         QStringLiteral("圆半径"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("lineCol1"),
+                    QStringLiteral("绘制模式下直线起点的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("lineRow1"),
+                    QStringLiteral("绘制模式下直线起点的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("lineCol2"),
+                    QStringLiteral("绘制模式下直线终点的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("lineRow2"),
+                    QStringLiteral("绘制模式下直线终点的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("circleCol"),
+                    QStringLiteral("绘制模式下圆心的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("circleRow"),
+                    QStringLiteral("绘制模式下圆心的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("drawCircleRadius"),
+                    QStringLiteral("绘制模式下圆的半径（像素）"));
     setParamTooltip(QStringLiteral("sourceMode"),
                     QStringLiteral("订阅：直线槽读一条 Measure(line)、圆槽读一条 Measure(circle)；"
                                    "绘制：使用下面的直线端点与圆心/半径参数"));

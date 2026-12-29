@@ -6563,6 +6563,13 @@ void MainWindow::switchUser()
         return;
     const QString user = loginDialog.loggedInUser();
     const QString role = loginDialog.loggedInRole();
+    // OP-083：切换用户时给原用户留一条审计记录（新用户的登录由登录框写入 operation_logs）
+    const QString previousUser = SessionManager::instance()->currentUser();
+    if (!previousUser.isEmpty() && previousUser != user) {
+        AppDatabase::instance()->logOperation(
+            previousUser, QStringLiteral("切换用户"),
+            QStringLiteral("切换到 %1 [%2]").arg(user, role));
+    }
     SessionManager::instance()->login(user, role);
     // 会话信号已接上，标题/按钮/权限由 sessionChanged 自动刷新；显式调用保持兼容
     setWindowTitle(tr("视觉方案工作台 - %1 [%2]").arg(user, role));
@@ -6585,6 +6592,11 @@ void MainWindow::logoutUser()
             ex->stopExecution();
             ex->wait(1000);
         }
+    }
+    // OP-083：注销留痕（与登录审计同一张 operation_logs 表）
+    if (const QString user = SessionManager::instance()->currentUser(); !user.isEmpty()) {
+        AppDatabase::instance()->logOperation(user, QStringLiteral("注销"),
+                                              QStringLiteral("用户注销"));
     }
     SessionManager::instance()->logout();
     updateUserButton();

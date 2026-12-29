@@ -22,6 +22,18 @@ void PointLineDistanceNode::init()
         makeDoubleParam(QStringLiteral("lRow2"), 150.0, 0.0, 100000.0, QStringLiteral("线终点行"), QStringLiteral("px")),
         makeDoubleParam(QStringLiteral("lCol2"), 200.0, 0.0, 100000.0, QStringLiteral("线终点列"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("pRow"),
+                    QStringLiteral("被测点的行坐标（像素，向下为正）"));
+    setParamTooltip(QStringLiteral("pCol"),
+                    QStringLiteral("被测点的列坐标（像素，向右为正）"));
+    setParamTooltip(QStringLiteral("lRow1"),
+                    QStringLiteral("参考直线起点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("lCol1"),
+                    QStringLiteral("参考直线起点的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("lRow2"),
+                    QStringLiteral("参考直线终点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("lCol2"),
+                    QStringLiteral("参考直线终点的列坐标（像素）"));
 }
 
 void PointLineDistanceNode::run(bool)

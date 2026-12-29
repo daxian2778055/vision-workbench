@@ -45,6 +45,7 @@ private slots:
     void testConnectionDragHelperSnapsNearestPort();
     void testLargeFlowCanvasFrameBudget();
     void testEagleThumbnailRefreshImpact();
+    void testCanvasLayoutAcrossResolutions();
     void dumpCanvasCardsIfRequested();
 };
 
@@ -803,6 +804,98 @@ void FlowCanvasTest::testEagleThumbnailRefreshImpact()
     QVERIFY2(withThumbP95 < 33.0,
              qPrintable(QStringLiteral("夹带鹰眼刷新后主视口拖拽帧 p95 %1ms 超出 33ms 预算")
                             .arg(withThumbP95, 0, 'f', 2)));
+}
+
+// OP-060A 多分辨率视觉回归：同一流程在 1280×720 / 1920×1080 / 2560×1440 / 3840×2160 视口下
+// fitToFlow 后全部节点卡片落在视口内、场景几何不随视口变化、命中测试仍能点中节点、离屏渲染有像素。
+void FlowCanvasTest::testCanvasLayoutAcrossResolutions()
+{
+    const int nodeCount = 24;
+    FlowScene scene;
+    scene.beginUndoBatch();
+    QList<NodeBase *> nodes;
+    nodes.reserve(nodeCount);
+    for (int i = 0; i < nodeCount; ++i) {
+        const qreal x = 100.0 + (i % 6) * 180.0;
+        const qreal y = 100.0 + (i / 6) * 120.0;
+        NodeBase *node = addDelay(&scene, QPointF(x, y));
+        QVERIFY(node);
+        nodes.append(node);
+    }
+    for (int i = 0; i + 1 < nodes.size(); ++i) {
+        if (!nodes.at(i)->outputPorts().isEmpty() && !nodes.at(i + 1)->inputPorts().isEmpty())
+            scene.createConnection(nodes.at(i)->outputPorts().first(),
+                                   nodes.at(i + 1)->inputPorts().first());
+    }
+    scene.endUndoBatch();
+
+    QList<QRectF> sceneRects;
+    for (NodeBase *n : nodes) {
+        NodeGraphicsItem *item = scene.getGraphicsItemForNode(n);
+        QVERIFY(item);
+        sceneRects.append(item->sceneBoundingRect());
+    }
+
+    const QList<QSize> sizes = {QSize(1280, 720), QSize(1920, 1080),
+                                QSize(2560, 1440), QSize(3840, 2160)};
+    for (const QSize &size : sizes) {
+        FlowCanvasView view(&scene);
+        view.resize(size);
+        QCoreApplication::processEvents();
+        view.fitToFlow();
+        QCoreApplication::processEvents();
+
+        const QRect vp = view.viewport()->rect();
+        QVERIFY2(vp.width() > 300 && vp.height() > 200,
+                 qPrintable(QStringLiteral("%1×%2 视口尺寸异常").arg(size.width()).arg(size.height())));
+        for (int i = 0; i < nodes.size(); ++i) {
+            NodeGraphicsItem *item = scene.getGraphicsItemForNode(nodes.at(i));
+            QVERIFY(item);
+            // 场景几何不随视口分辨率变化
+            QCOMPARE(item->sceneBoundingRect(), sceneRects.at(i));
+            // 全部节点卡片落在视口内（fitToFlow 后允许 2px 取整误差）
+            const QRect mapped = view.mapFromScene(item->sceneBoundingRect()).boundingRect();
+            QVERIFY2(vp.adjusted(-2, -2, 2, 2).contains(mapped),
+                     qPrintable(QStringLiteral("%1×%2 节点 %3 越出视口：%4,%5 %6×%7")
+                                    .arg(size.width()).arg(size.height()).arg(i)
+                                    .arg(mapped.x()).arg(mapped.y()).arg(mapped.width()).arg(mapped.height())));
+            // 命中测试：节点卡片中心点应命中该节点或其子图元（端口/文本）
+            const QPoint vpPoint = view.mapFromScene(item->sceneBoundingRect().center());
+            QGraphicsItem *hit = view.itemAt(vpPoint);
+            QVERIFY2(hit != nullptr,
+                     qPrintable(QStringLiteral("%1×%2 节点 %3 中心未命中任何图元")
+                                    .arg(size.width()).arg(size.height()).arg(i)));
+            bool belongs = false;
+            for (QGraphicsItem *g = hit; g; g = g->parentItem()) {
+                if (g == item) {
+                    belongs = true;
+                    break;
+                }
+            }
+            QVERIFY2(belongs,
+                     qPrintable(QStringLiteral("%1×%2 节点 %3 中心命中的不是该节点")
+                                    .arg(size.width()).arg(size.height()).arg(i)));
+        }
+
+        // 离屏渲染必须产生像素（与帧预算用例同一路径：viewport()->render）
+        QImage frameBuffer(vp.size(), QImage::Format_ARGB32_Premultiplied);
+        frameBuffer.fill(Qt::transparent);
+        {
+            QPainter painter(&frameBuffer);
+            view.viewport()->render(&painter);
+        }
+        bool sawNonTransparent = false;
+        for (int y = 0; y < frameBuffer.height() && !sawNonTransparent; y += 8) {
+            for (int x = 0; x < frameBuffer.width(); x += 8) {
+                if (qAlpha(frameBuffer.pixel(x, y)) != 0) {
+                    sawNonTransparent = true;
+                    break;
+                }
+            }
+        }
+        QVERIFY2(sawNonTransparent,
+                 qPrintable(QStringLiteral("%1×%2 离屏渲染无像素").arg(size.width()).arg(size.height())));
+    }
 }
 
 void FlowCanvasTest::dumpCanvasCardsIfRequested()

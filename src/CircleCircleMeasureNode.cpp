@@ -76,6 +76,18 @@ void CircleCircleMeasureNode::init()
         makeDoubleParam(QStringLiteral("drawCircle2Radius"), 80.0, 0.0, 100000.0,
                         QStringLiteral("圆2半径"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("circle1Col"),
+                    QStringLiteral("绘制模式下圆1圆心的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("circle1Row"),
+                    QStringLiteral("绘制模式下圆1圆心的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("drawCircle1Radius"),
+                    QStringLiteral("绘制模式下圆1的半径（像素）"));
+    setParamTooltip(QStringLiteral("circle2Col"),
+                    QStringLiteral("绘制模式下圆2圆心的 X 坐标（像素）"));
+    setParamTooltip(QStringLiteral("circle2Row"),
+                    QStringLiteral("绘制模式下圆2圆心的 Y 坐标（像素）"));
+    setParamTooltip(QStringLiteral("drawCircle2Radius"),
+                    QStringLiteral("绘制模式下圆2的半径（像素）"));
     setParamTooltip(QStringLiteral("sourceMode"),
                     QStringLiteral("订阅：两个圆槽各读一条 Measure(circle)；"
                                    "绘制：使用下面的圆心/半径参数"));

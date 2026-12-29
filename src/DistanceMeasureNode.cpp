@@ -25,6 +25,14 @@ void DistanceMeasureNode::init()
                       {QStringLiteral("-90\u00B0~90\u00B0"), QStringLiteral("-180\u00B0~180\u00B0")},
                       QStringLiteral("输出角度范围")),
     });
+    setParamTooltip(QStringLiteral("p1Row"),
+                    QStringLiteral("第一个点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("p1Col"),
+                    QStringLiteral("第一个点的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("p2Row"),
+                    QStringLiteral("第二个点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("p2Col"),
+                    QStringLiteral("第二个点的列坐标（像素）"));
     setParamTooltip(QStringLiteral("angleRange"),
                     QStringLiteral("只影响角度字段：两点连线与水平线夹角，顺时针为正"));
 }

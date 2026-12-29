@@ -99,6 +99,7 @@ private slots:
     void finishTextExportSucceedsOnWritableFile();
     void staleBindingsFindsMissingTargets();
     void networkApisOnlyInCommunicationNodes();
+    void logoutAndSwitchUserAreAudited();
 void mainWindowP1ClosureGuards();       // 语言重启确认序 / 切页清理序 / dock 勾选回写（源码守卫）
 void p2CanvasEditGuards();              // Delete 删连线 / 右键进撤销 / 撤销焦点守卫（源码守卫）
 void p3ModuleEditorGuards();            // 多行/浏览按钮标脏、判断条件重算、回滚回填（源码守卫）
@@ -6536,6 +6537,38 @@ void UiGuardsTest::networkApisOnlyInCommunicationNodes()
     }
     // 硬编码外部地址只允许出现在帮助菜单（MainWindow.cpp 的 3 个帮助链接）
     QVERIFY2(urlOffenders.isEmpty(), qPrintable(urlOffenders.join(QStringLiteral(", "))));
+}
+
+// OP-083 审计复核：注销与切换用户必须写 operation_logs（与登录审计同一张表），且写在会话变更之前。
+void UiGuardsTest::logoutAndSwitchUserAreAudited()
+{
+    QFile f(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+
+    const int logoutFn = src.indexOf(QStringLiteral("void MainWindow::logoutUser()"));
+    QVERIFY2(logoutFn >= 0, "找不到 MainWindow::logoutUser");
+    const int logoutEnd = src.indexOf(QStringLiteral("void MainWindow::"), logoutFn + 10);
+    const QString logoutBody = src.mid(logoutFn, logoutEnd > logoutFn ? logoutEnd - logoutFn : 4000);
+    const int logoutLog = logoutBody.indexOf(QStringLiteral("logOperation("));
+    const int logoutCall = logoutBody.indexOf(QStringLiteral("SessionManager::instance()->logout()"));
+    QVERIFY2(logoutLog >= 0, "logoutUser 未写 operation_logs 审计");
+    QVERIFY2(logoutCall >= 0, "logoutUser 找不到 SessionManager::logout()");
+    QVERIFY2(logoutLog < logoutCall, "注销审计必须写在 SessionManager::logout() 之前（否则拿不到当前用户）");
+    QVERIFY2(logoutBody.mid(logoutLog, 200).contains(QStringLiteral("QStringLiteral(\"注销\")")),
+             "注销审计的 action 应为「注销」");
+
+    const int switchFn = src.indexOf(QStringLiteral("void MainWindow::switchUser()"));
+    QVERIFY2(switchFn >= 0, "找不到 MainWindow::switchUser");
+    const int switchEnd = src.indexOf(QStringLiteral("void MainWindow::"), switchFn + 10);
+    const QString switchBody = src.mid(switchFn, switchEnd > switchFn ? switchEnd - switchFn : 4000);
+    const int switchLog = switchBody.indexOf(QStringLiteral("logOperation("));
+    const int switchCall = switchBody.indexOf(QStringLiteral("SessionManager::instance()->login("));
+    QVERIFY2(switchLog >= 0, "switchUser 未给原用户写审计");
+    QVERIFY2(switchCall >= 0, "switchUser 找不到 SessionManager::login()");
+    QVERIFY2(switchLog < switchCall, "切换用户审计必须写在 SessionManager::login() 之前（否则原用户已被覆盖）");
+    QVERIFY2(switchBody.mid(switchLog, 200).contains(QStringLiteral("QStringLiteral(\"切换用户\")")),
+             "切换用户审计的 action 应为「切换用户」");
 }
 
 QTEST_MAIN(UiGuardsTest)

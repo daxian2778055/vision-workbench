@@ -31,6 +31,14 @@ void DistanceNode::init()
         makeDoubleParam(QStringLiteral("row2"), 100.0, 0.0, 1e7, QStringLiteral("终点行"), QStringLiteral("px")),
         makeDoubleParam(QStringLiteral("col2"), 100.0, 0.0, 1e7, QStringLiteral("终点列"), QStringLiteral("px")),
     });
+    setParamTooltip(QStringLiteral("row1"),
+                    QStringLiteral("线段起点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("col1"),
+                    QStringLiteral("线段起点的列坐标（像素）"));
+    setParamTooltip(QStringLiteral("row2"),
+                    QStringLiteral("线段终点的行坐标（像素）"));
+    setParamTooltip(QStringLiteral("col2"),
+                    QStringLiteral("线段终点的列坐标（像素）"));
 }
 
 void DistanceNode::run(bool /*autoSwitch*/)

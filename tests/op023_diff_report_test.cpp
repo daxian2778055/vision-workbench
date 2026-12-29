@@ -909,8 +909,8 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
                              .arg(withVisualPorts).arg(withExecutionThread).arg(withDescription);
     qInfo().noquote() << QStringLiteral("[OP050-TOOLTIP] params=%1 withTooltip=%2")
                              .arg(totalParams).arg(withTooltip);
-    // 参数 tooltip 覆盖下限（EXEC-20261227-21 补齐 40 条后为 159/634）：只增不减，防新增参数漏写说明。
-    QVERIFY2(withTooltip >= 159,
+    // 参数 tooltip 覆盖下限（EXEC-20261227-22 再补 40 条后为 199/634）：只增不减，防新增参数漏写说明。
+    QVERIFY2(withTooltip >= 199,
              qPrintable(QStringLiteral("参数 tooltip 覆盖回退：%1/%2").arg(withTooltip).arg(totalParams)));
     // 线程契约是迁移所需：至少要有声明，不能全靠 Unspecified。
     QVERIFY(withExecutionThread > 0);
