@@ -151,6 +151,7 @@ private slots:
     void loopBodyHonorsConditionalInPlanMode();
     void executeFromUnselectedBranchRecomputesStart();
     void descriptorContractForAllRegisteredNodes();
+    void manualCoversEveryRegisteredNodeName();
     void serializationRoundTripForAllRegisteredNodes();
     void skippedBranchReferenceFailsExplicitly();
     void roundSnapshotCarriesTypedModuleVars();
@@ -904,6 +905,27 @@ void Op023DiffReportTest::descriptorContractForAllRegisteredNodes()
     // 线程契约是迁移所需：至少要有声明，不能全靠 Unspecified。
     QVERIFY(withExecutionThread > 0);
     QCOMPARE(withDescription, checked);
+}
+
+void Op023DiffReportTest::manualCoversEveryRegisteredNodeName()
+{
+    // OP-054：用户手册第 7 章必须覆盖全部在册算子的工具库名称（注册名缺口清零后锁定，防新增算子漏写手册）。
+    QFile manual(QStringLiteral(":/docs/用户操作手册.md"));
+    QVERIFY2(manual.open(QIODevice::ReadOnly | QIODevice::Text), "打不开嵌入的用户操作手册资源");
+    const QString text = QString::fromUtf8(manual.readAll());
+    QVERIFY2(!text.isEmpty(), "嵌入的用户操作手册为空");
+    const NodeRegistry &registry = NodeRegistry::instance();
+    QStringList missing;
+    int checked = 0;
+    for (const NodeRegistration &reg : registry.all()) {
+        ++checked;
+        if (!text.contains(reg.displayName))
+            missing << reg.displayName + QLatin1Char('(') + reg.id + QLatin1Char(')');
+    }
+    QVERIFY2(checked >= 70, qPrintable(QString::number(checked)));
+    QVERIFY2(missing.isEmpty(),
+             qPrintable(QStringLiteral("手册第 7 章缺少 %1 个在册算子名称：%2")
+                            .arg(missing.size()).arg(missing.join(QStringLiteral("、")))));
 }
 
 void Op023DiffReportTest::serializationRoundTripForAllRegisteredNodes()

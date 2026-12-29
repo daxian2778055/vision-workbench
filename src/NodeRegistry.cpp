@@ -415,9 +415,9 @@ void registerAllNodes()
     r.setDescription(QStringLiteral("MedianFilterNode"),
                      QStringLiteral("中值滤波，去除椒盐噪声"));
     r.setDescription(QStringLiteral("ImageSubNode"),
-                     QStringLiteral("两幅图像逐像素相减（取绝对差）"));
+                     QStringLiteral("两幅图像逐像素相减（8 位饱和，结果小于 0 截为 0）"));
     r.setDescription(QStringLiteral("ImageDivNode"),
-                     QStringLiteral("两幅图像逐像素相除"));
+                     QStringLiteral("两幅图像逐像素相除（第二图 0 像素按 1 处理）"));
     r.setDescription(QStringLiteral("ImageInvertNode"),
                      QStringLiteral("灰度求反（255 - 像素值）"));
     r.setDescription(QStringLiteral("OpencvThresholdNode"),

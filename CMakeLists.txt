@@ -1131,6 +1131,14 @@ if(MSVC)
     vfp_configure_gui_test(RuntimeControlSchemaTest)
 endif()
 
+# OP-064：运行界面多分辨率/DPI 缩放契约（画布等比缩放、固定栏 1:1、最小尺寸夹持、内层 Tab 让位、高 DPI 逻辑坐标不变）
+if(MSVC)
+    add_executable(runtime_interface_dpi_test tests/runtime_interface_dpi_test.cpp)
+    target_link_libraries(runtime_interface_dpi_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME RuntimeInterfaceDpiTest TARGET runtime_interface_dpi_test)
+    vfp_configure_gui_test(RuntimeInterfaceDpiTest)
+endif()
+
 # WS-06：图片路径写入轮次记录（DB 往返 / 旧库升级 / JSONL 兜底 / 真实流程轮末记录）
 if(MSVC)
     add_executable(inspection_image_path_test tests/inspection_image_path_test.cpp)

@@ -2072,10 +2072,11 @@ QRect RuntimeInterfaceView::controlGeometry(const RuntimeControl &ctrl)
                      qMax(1, base.height() - topH - botH));
     int designW = qMax(1, m_designSize.width() - leftW - rightW);
     int designH = qMax(1, m_designSize.height() - topH - botH);
-    // 页内二级 Tab：标签条占画布区顶部一条，内容区相应让出高度
+    // 页内二级 Tab：标签条占画布区顶部一条，内容区相应让出高度。
+    // setTop 保持底边不变（高度已随之减少），不能再 setHeight 减一次——旧实现减了两次，
+    // 内层 Tab 页的画布内容被多缩一条标签高度，与设计器 toCanvasRect 的 1:1 口径不一致。
     if (pg && !pg->innerTabNames.isEmpty()) {
-        canvasRect.setTop(canvasRect.top() + pg->innerTabHeight);
-        canvasRect.setHeight(qMax(1, canvasRect.height() - pg->innerTabHeight));
+        canvasRect.setTop(qMin(canvasRect.top() + pg->innerTabHeight, canvasRect.bottom()));
         designH = qMax(1, designH - pg->innerTabHeight);
     }
     const double sx = double(canvasRect.width()) / designW;
