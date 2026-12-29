@@ -1123,6 +1123,14 @@ if(MSVC)
     vfp_configure_gui_test(PermissionMenuTest)
 endif()
 
+# OP-063：运行界面控件 schema 复核（枚举/名称/JSON 往返、设计器控件库覆盖与添加、运行视图逐类型建控件）
+if(MSVC)
+    add_executable(runtime_control_schema_test tests/runtime_control_schema_test.cpp)
+    target_link_libraries(runtime_control_schema_test PRIVATE vfp_core Qt6::Test Qt6::Widgets)
+    vfp_add_qtest(NAME RuntimeControlSchemaTest TARGET runtime_control_schema_test)
+    vfp_configure_gui_test(RuntimeControlSchemaTest)
+endif()
+
 # WS-06：图片路径写入轮次记录（DB 往返 / 旧库升级 / JSONL 兜底 / 真实流程轮末记录）
 if(MSVC)
     add_executable(inspection_image_path_test tests/inspection_image_path_test.cpp)

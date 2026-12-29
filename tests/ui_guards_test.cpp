@@ -5045,7 +5045,7 @@ void UiGuardsTest::subInterfacePagesRoundTripAndDepth()
 void UiGuardsTest::b3NewControlsRoundTrip()
 {
     // 类型名映射：枚举每一项都必须能按名字往返（新增类型漏映射会在这里判红）
-    for (int i = 0; i <= int(RuntimeControlType::SubInterface); ++i) {
+    for (int i = 0; i <= int(RuntimeControlType::StatsBoard); ++i) {
         const auto type = RuntimeControlType(i);
         RuntimeControlType back = RuntimeControlType::TextLabel;
         QVERIFY2(runtimeControlTypeFromName(runtimeControlTypeName(type), back),

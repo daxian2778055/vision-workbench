@@ -73,7 +73,7 @@ bool paletteTypeOf(const QListWidgetItem *item, RuntimeControlType *out)
     const int t = v.toInt();
     // 上界必须跟住枚举最后一项：旧实现停在 IoStatus，导致参数设置/图表等
     // 后加类型在「添加控件」按钮与双击路径里被静默丢弃。
-    if (t < 0 || t > int(RuntimeControlType::SubInterface)) return false;
+    if (t < 0 || t > int(RuntimeControlType::StatsBoard)) return false;
     *out = RuntimeControlType(t);
     return true;
 }
@@ -1311,6 +1311,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     // ---- 左下：控件面板 ----
     auto *paletteGroup = new QGroupBox(QStringLiteral("控件库"), this);
     m_palette = new QListWidget(paletteGroup);
+    m_palette->setObjectName(QStringLiteral("designerPalette"));
     // 官方 9.3 控件区按「基础 / 布局 / 图表 / 其它」分组，组标题右侧可折叠。
     // 这里只列**已实现**的控件（不放假条目），未实现的等 B3 逐种补齐；
     // 类型不再靠行号推断——行号里有不可选的组标题，改用 Qt::UserRole 存枚举。
@@ -1376,6 +1377,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     m_palette->setDragDropMode(QAbstractItemView::DragOnly);
 
     auto *addBtn = new QPushButton(QStringLiteral("添加控件"), paletteGroup);
+    addBtn->setObjectName(QStringLiteral("designerAddControlBtn"));
     addBtn->setStyleSheet("QPushButton{background:#3a6ea5;color:white;border:none;border-radius:4px;padding:6px;}");
     connect(addBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::addCurrentPaletteControl);
     connect(m_palette, &QListWidget::itemDoubleClicked, this,
