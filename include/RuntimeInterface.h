@@ -472,6 +472,9 @@ public:
     QJsonObject toJson() const;
     /// 校验版本与结构后才填充本对象；任何失败都**不改动现有状态**。
     bool fromJson(const QJsonObject &json);
+    /// 布局保存拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；空串 = 放行。
+    /// 设计器各保存入口与 saveToFile 共用同一判据与文案，避免只弹通用“目录不可写”。
+    static QString saveRefusalReason();
     bool saveToFile(const QString &fileName) const;
     bool loadFromFile(const QString &fileName);
 

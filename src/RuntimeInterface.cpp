@@ -1415,12 +1415,21 @@ bool RuntimeInterface::fromJson(const QJsonObject &json)
     return true;
 }
 
+QString RuntimeInterface::saveRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无方案编辑权限，禁止保存运行界面布局");
+    return QString();
+}
+
 bool RuntimeInterface::saveToFile(const QString &fileName) const
 {
     // OP-083：运行界面布局是全局配置，保存同样过写闸与角色闸，避免绕过设计器菜单限制。
-    SessionManager *session = SessionManager::instance();
-    if (!session->writeGateRefusal().isEmpty()
-        || (session->isLoggedIn() && !session->canEditScheme())) {
+    if (!saveRefusalReason().isEmpty()) {
         VFP_DEBUG << "运行界面布局保存被写操作闸或角色权限拒绝:" << fileName;
         return false;
     }

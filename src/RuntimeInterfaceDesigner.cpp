@@ -1133,6 +1133,12 @@ void RuntimeInterfaceDesigner::closeEvent(QCloseEvent *event)
     box.setDefaultButton(saveBtn);
     box.exec();
     if (box.clickedButton() == saveBtn) {
+        const QString refusal = RuntimeInterface::saveRefusalReason();
+        if (!refusal.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("保存失败"), refusal);
+            event->ignore();
+            return;
+        }
         if (!m_layout.saveToFile(defaultLayoutPath())) {
             QMessageBox::warning(this, QStringLiteral("保存失败"),
                                  QStringLiteral("运行界面布局写入失败（%1）。\n"
@@ -2836,6 +2842,11 @@ void RuntimeInterfaceDesigner::clearAll()
 
 void RuntimeInterfaceDesigner::saveLayout()
 {
+    const QString refusal = RuntimeInterface::saveRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("保存布局"), refusal);
+        return;
+    }
     QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("保存运行界面布局"), defaultLayoutPath(),
         QStringLiteral("JSON (*.json)"));
@@ -2877,6 +2888,12 @@ void RuntimeInterfaceDesigner::loadLayout()
 
 void RuntimeInterfaceDesigner::applyAndClose()
 {
+    // OP-083：写闸/角色拒绝先于写盘报明原因，设计器保持打开、修改不丢。
+    const QString refusal = RuntimeInterface::saveRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("保存失败"), refusal);
+        return;
+    }
     // P6：写盘失败不能被吞掉否则设计器已关、运行态还是旧布局且无任何提示
     if (!m_layout.saveToFile(defaultLayoutPath())) {
         QMessageBox::warning(this, QStringLiteral("保存失败"),
@@ -3421,6 +3438,11 @@ QString runtimeTemplateDir()
 
 void RuntimeInterfaceDesigner::saveAsTemplate()
 {
+    const QString refusal = RuntimeInterface::saveRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, tr("存为模板"), refusal);
+        return;
+    }
     bool ok = false;
     const QString name = QInputDialog::getText(this, tr("存为模板"), tr("模板名称："),
                                                QLineEdit::Normal, QString(), &ok).trimmed();

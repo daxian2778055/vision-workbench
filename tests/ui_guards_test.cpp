@@ -105,6 +105,7 @@ private slots:
     void structuralFileActionsAreAudited();
 void snippetImportExportAreWriteGated();
 void annotationAndTrainingMenuEntriesRequireSchemeEdit();
+void runtimeLayoutSaveRefusalCoversGateAndRole();
 void mainWindowP1ClosureGuards();       // 语言重启确认序 / 切页清理序 / dock 勾选回写（源码守卫）
 void p2CanvasEditGuards();              // Delete 删连线 / 右键进撤销 / 撤销焦点守卫（源码守卫）
 void p3ModuleEditorGuards();            // 多行/浏览按钮标脏、判断条件重算、回滚回填（源码守卫）
@@ -7621,6 +7622,78 @@ void UiGuardsTest::annotationAndTrainingMenuEntriesRequireSchemeEdit()
                          QStringLiteral("TrainingRunnerDialog dlg")).isEmpty(),
              qPrintable(gatedBefore(QStringLiteral("tr(\"训练…\")"),
                                     QStringLiteral("TrainingRunnerDialog dlg"))));
+}
+
+// OP-083/OP-061：运行界面布局保存拒绝原因单一来源（写闸优先、其次角色），
+// 设计器保存/应用/关闭前保存/存为模板都先查它，拒绝时保持打开并显示原因。
+void UiGuardsTest::runtimeLayoutSaveRefusalCoversGateAndRole()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    QVERIFY(RuntimeInterface::saveRefusalReason().isEmpty());
+
+    session->login(QStringLiteral("op-layout"), QStringLiteral("Operator"));
+    const QString roleReason = RuntimeInterface::saveRefusalReason();
+    QVERIFY2(!roleReason.isEmpty() && roleReason.contains(QStringLiteral("无方案编辑权限")),
+             qPrintable(roleReason));
+
+    session->login(QStringLiteral("eng-layout"), QStringLiteral("Engineer"));
+    QVERIFY(RuntimeInterface::saveRefusalReason().isEmpty());
+    session->setWritesBlocked(true);
+    QVERIFY(!RuntimeInterface::saveRefusalReason().isEmpty());
+
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    QTimer::singleShot(100, &dlg, []() {
+        for (QWidget *w : QApplication::topLevelWidgets()) {
+            if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                if (mb->isVisible()) {
+                    mb->accept();
+                    return;
+                }
+            }
+        }
+    });
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "applyAndClose", Qt::DirectConnection));
+    QVERIFY2(dlg.result() != QDialog::Accepted, "写闸下设计器应用/关闭不得接受");
+    session->setWritesBlocked(false);
+
+    QFile f(QStringLiteral(SRC_DIR "/src/RuntimeInterfaceDesigner.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 RuntimeInterfaceDesigner.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    const int saveLayout = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::saveLayout()"));
+    const int loadLayout = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::loadLayout()"),
+                                       saveLayout);
+    QVERIFY(saveLayout >= 0 && loadLayout > saveLayout);
+    const QString saveBody = src.mid(saveLayout, loadLayout - saveLayout);
+    const int g1 = saveBody.indexOf(QStringLiteral("saveRefusalReason()"));
+    const int d1 = saveBody.indexOf(QStringLiteral("QFileDialog::getSaveFileName"));
+    QVERIFY2(g1 >= 0 && d1 > g1, "saveLayout 必须先查保存拒绝原因再弹保存框");
+    const int closeEv = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::closeEvent"));
+    const int designRect = src.indexOf(
+        QStringLiteral("QRect RuntimeInterfaceDesigner::designerAvailableRect"), closeEv);
+    QVERIFY(closeEv >= 0 && designRect > closeEv);
+    const QString closeBody = src.mid(closeEv, designRect - closeEv);
+    const int g2 = closeBody.indexOf(QStringLiteral("saveRefusalReason()"));
+    const int s2 = closeBody.indexOf(QStringLiteral("m_layout.saveToFile"));
+    QVERIFY2(g2 >= 0 && s2 > g2, "关闭前保存必须先查保存拒绝原因");
+    const int tpl = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::saveAsTemplate()"));
+    const int afterTpl = src.indexOf(
+        QStringLiteral("void RuntimeInterfaceDesigner::configureButtonActions"), tpl);
+    QVERIFY(tpl >= 0 && afterTpl > tpl);
+    const QString tplBody = src.mid(tpl, afterTpl - tpl);
+    const int g3 = tplBody.indexOf(QStringLiteral("saveRefusalReason()"));
+    const int i3 = tplBody.indexOf(QStringLiteral("QInputDialog::getText"));
+    QVERIFY2(g3 >= 0 && i3 > g3, "存为模板必须先查保存拒绝原因再弹输入框");
+
+    if (oldUser.isEmpty())
+        session->logout();
+    else
+        session->login(oldUser, oldRole);
+    session->setWritesBlocked(oldBlocked);
 }
 
 QTEST_MAIN(UiGuardsTest)
