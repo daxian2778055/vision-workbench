@@ -9380,12 +9380,66 @@ void MainWindow::setupDockWidgets()
                 onStopExecution();
             } else if (actionId == QStringLiteral("single")) {
                 onSingleShotExecution();
-            } else if (actionId == QStringLiteral("trigger")) {
-                // 触发当前流程（软触发一次）：硬触发模式由相机触发，不受理手动触发
-                if (m_executor && m_executor->getFlowMode() != FlowMode::HardwareTrigger)
-                    onStartExecution();
-                else
+            } else if (actionId == QStringLiteral("trigger")
+                       || actionId.startsWith(QStringLiteral("trigger:"))) {
+                // 触发当前流程（软触发一次）：硬触发模式由相机触发，不受理手动触发。
+                // trigger:<流程名> 触发指定流程自己的执行器，不切换当前页签。
+                const QString prefix = QStringLiteral("trigger:");
+                const bool namedFlow = actionId.startsWith(prefix);
+                const QString requestedFlow =
+                    namedFlow ? actionId.mid(prefix.size()).trimmed() : QString();
+                if (namedFlow && requestedFlow.isEmpty()) {
+                    logMessage(tr("运行界面触发失败：trigger: 后缺少流程名"));
+                    return;
+                }
+                FlowExecutor *target = m_executor;
+                if (!requestedFlow.isEmpty()) {
+                    FlowScene *targetScene = nullptr;
+                    for (FlowScene *scene : m_flowScenes) {
+                        if (scene && scene->flowName() == requestedFlow) {
+                            targetScene = scene;
+                            break;
+                        }
+                    }
+                    if (!targetScene) {
+                        logMessage(tr("运行界面触发失败：找不到流程「%1」").arg(requestedFlow));
+                        return;
+                    }
+                    target = executorForScene(targetScene);
+                }
+                if (!target) {
+                    logMessage(tr("运行界面触发失败：流程执行器不可用"));
+                    return;
+                }
+                if (target->getFlowMode() == FlowMode::HardwareTrigger) {
                     logMessage(tr("硬触发模式由相机触发，不受理手动触发"));
+                } else if (target == m_executor) {
+                    onStartExecution();
+                } else {
+                    switch (ExecutionControlPolicy::startIntent(
+                        target->getState(), SessionManager::instance()->canRunFlow())) {
+                    case ExecutionControlPolicy::Intent::Resume:
+                        target->resumeExecution();
+                        break;
+                    case ExecutionControlPolicy::Intent::GateClosedRefuse:
+                        logMessage(tr("写闸开启期间不受理新的运行：出厂默认口令仍在使用（改密后恢复）"));
+                        break;
+                    case ExecutionControlPolicy::Intent::StartNewRun:
+                    default: {
+                        target->exitStepMode();
+                        const FlowExecutor::StartOutcome outcome = target->startExecution();
+                        if (outcome == FlowExecutor::StartOutcome::DeferredRejected) {
+                            const QString reason = target->lastStartRejectionReason();
+                            logMessage(tr("流程「%1」未启动：%2")
+                                           .arg(requestedFlow,
+                                                reason.isEmpty()
+                                                    ? tr("执行器当前不可受理新运行")
+                                                    : reason));
+                        }
+                        break;
+                    }
+                    }
+                }
             }
             logMessage(QStringLiteral("运行界面按钮触发: %1").arg(actionId));
             });

@@ -39,6 +39,7 @@
 #include "CommunicationNodeBase.h"
 #include "HalconWindow.h"
 #include "ModuleEditorDialog.h"
+#include "RuntimeInterfaceView.h"
 #include "ExecutionStatusController.h"
 #include "ProjectManager.h"
 #include "ProjectPaths.h"
@@ -143,6 +144,7 @@ private slots:
     void uiEventConsumerProfileIsOptInAndMeasuresRealWindowSlots();
     void uiEventConsumerProfileCoversExecutionErrorPath();
     void dockPanelsVisibleEvenWithHiddenSavedLayout();
+    void runtimeTriggerNamedFlowStartsTargetExecutor();
 
 private:
     // 构造函数是测试私有权限；直接在本友元测试类里 new/delete，避免 make_unique
@@ -2267,6 +2269,68 @@ void MainWindowPlanUiTest::dockPanelsVisibleEvenWithHiddenSavedLayout()
     QVERIFY2(toolAct->isChecked(), "工具箱菜单勾选必须与显示状态一致");
     QVERIFY2(imageAct->isChecked(), "图像显示菜单勾选必须与显示状态一致");
     settings.remove(QStringLiteral("ui/mainWindowState2"));
+}
+
+void MainWindowPlanUiTest::runtimeTriggerNamedFlowStartsTargetExecutor()
+{
+    QSettings().setValue(QStringLiteral("flow/planDriven"), false);
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QVERIFY(m_window->addFlowForUiSmoke());
+    QVERIFY(m_window->selectFlowForUiSmoke(1));
+    FlowExecutor *second = m_window->activeExecutorForDiagnostics();
+    QVERIFY(second);
+    const QString secondName = m_window->activeFlowNameForDiagnostics();
+    QVERIFY(!secondName.isEmpty());
+    QVERIFY(m_window->selectFlowForUiSmoke(0));
+    FlowExecutor *first = m_window->activeExecutorForDiagnostics();
+    QVERIFY(first && first != second);
+    const QString firstName = m_window->activeFlowNameForDiagnostics();
+    QVERIFY(!firstName.isEmpty() && firstName != secondName);
+    auto *view = m_window->findChild<RuntimeInterfaceView *>();
+    QVERIFY(view);
+
+    first->setFlowMode(FlowMode::SoftwareTrigger);
+    second->setFlowMode(FlowMode::SoftwareTrigger);
+    const quint64 firstBefore = first->sessionGeneration();
+    const quint64 secondBefore = second->sessionGeneration();
+
+    // 指定其他流程名：只起目标流程执行器，当前页签/执行器不受影响。
+    view->actionTriggered(QStringLiteral("trigger:") + secondName);
+    QVERIFY(second->sessionGeneration() > secondBefore);
+    QCOMPARE(first->sessionGeneration(), firstBefore);
+    QVERIFY(m_window->logTextForUiSmoke().contains(
+        QStringLiteral("运行界面按钮触发: trigger:") + secondName));
+    second->stopExecution();
+    QVERIFY(second->wait(15000));
+
+    // 指定当前流程名：沿用主窗 onStartExecution 路径。
+    const quint64 firstBeforeSelf = first->sessionGeneration();
+    view->actionTriggered(QStringLiteral("trigger:") + firstName);
+    QVERIFY(first->sessionGeneration() > firstBeforeSelf);
+    first->stopExecution();
+    QVERIFY(first->wait(15000));
+
+    // 不存在的流程名 / 空流程名：明确拒绝且不得启动任何执行器。
+    const quint64 firstBeforeMissing = first->sessionGeneration();
+    const quint64 secondBeforeMissing = second->sessionGeneration();
+    view->actionTriggered(QStringLiteral("trigger:不存在的流程"));
+    QVERIFY(m_window->logTextForUiSmoke().contains(
+        QStringLiteral("找不到流程「不存在的流程」")));
+    view->actionTriggered(QStringLiteral("trigger:"));
+    QVERIFY(m_window->logTextForUiSmoke().contains(
+        QStringLiteral("trigger: 后缺少流程名")));
+    QCOMPARE(first->sessionGeneration(), firstBeforeMissing);
+    QCOMPARE(second->sessionGeneration(), secondBeforeMissing);
+
+    // 目标流程处于硬触发模式：不受理手动触发，不推进会话。
+    second->setFlowMode(FlowMode::HardwareTrigger);
+    const quint64 secondBeforeHard = second->sessionGeneration();
+    view->actionTriggered(QStringLiteral("trigger:") + secondName);
+    QVERIFY(m_window->logTextForUiSmoke().contains(
+        QStringLiteral("硬触发模式由相机触发，不受理手动触发")));
+    QCOMPARE(second->sessionGeneration(), secondBeforeHard);
+    QCOMPARE(first->sessionGeneration(), firstBeforeMissing);
 }
 
 QTEST_MAIN(MainWindowPlanUiTest)

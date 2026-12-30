@@ -2854,6 +2854,7 @@ void ModuleEditorDialog::onClearGeometry()
         if (QWidget *panel = m_paramHost->widget())
             hn->updateParamPanel(panel);
         m_paramHookBusy = false;
+        m_paramsDirty = true;   // OP-062：清几何同样纳入确定提交/取消回滚语义
     }
     if (m_view)
         m_view->clearRoi();
@@ -2873,8 +2874,10 @@ void ModuleEditorDialog::onEditMask()
 
 void ModuleEditorDialog::onClearMask()
 {
-    if (HalconNode *hn = halconNode())
+    if (HalconNode *hn = halconNode()) {
         hn->clearEditMask();
+        m_paramsDirty = true;   // OP-062：清掩膜同样纳入确定提交/取消回滚语义
+    }
     if (m_view) {
         m_view->setMaskImage(QImage());
         m_view->setMaskEditable(false);
@@ -3018,6 +3021,7 @@ void ModuleEditorDialog::onTrainTemplate()
     if (!m_node)
         return;
     m_node->setParam(QStringLiteral("trainFromImage"), true);
+    m_paramsDirty = true;          // OP-062：训练/改参纳入确定提交与场景撤销
     emit executeRequested();       // MainWindow: executeNodeOnce（含 reload + setResultOverlay）
     refreshTemplatePreview();      // 训练后立刻刷新模板预览
     // 训练完直接给一组可用的边缘参数（阈值/特征尺度/速度尺度），省掉"画完再猜参数"
@@ -3085,6 +3089,8 @@ void ModuleEditorDialog::onSaveTemplate()
     const bool saved = ImageFileIO::write(path, crop);
     // 教学已经在这里落盘：成功就留在匹配模式，下一轮不必重教覆写；写失败才保留教学态重试
     tmplNode->setParam(QStringLiteral("trainFromImage"), !saved);
+    m_paramsDirty = true;          // OP-062：保存模板改了 templatePath/trainFromImage
+    scheduleAutoRecompute();
     refreshTemplatePreview();
     if (QWidget *panel = m_paramHost->widget())
         tmplNode->updateParamPanel(panel);
@@ -3322,6 +3328,8 @@ void ModuleEditorDialog::onTemplateSelected(int row)
         tmplNode->applyGeometryRoi(e.shape);
         tmplNode->setParam(QStringLiteral("trainFromImage"), wasTrain);
     }
+    m_paramsDirty = true;                 // OP-062：切换当前模板改了模板/几何参数
+    scheduleAutoRecompute();
     refreshTemplatePreview();
     echoGeometry();                       // 特征点/模板框按新模板刷新
     if (QWidget *panel = m_paramHost->widget())
@@ -3426,6 +3434,8 @@ void ModuleEditorDialog::onNewTemplate()
     TemplateConfigDialog dlg(tmplNode, -1, this);
     if (dlg.exec() != QDialog::Accepted)
         return;
+    m_paramsDirty = true;                 // OP-062：新建模板改模板列表
+    scheduleAutoRecompute();
     refreshTemplateList();
     refreshTemplatePreview();
     echoGeometry();
@@ -3457,6 +3467,8 @@ void ModuleEditorDialog::openTemplateConfig(bool maskMode)
     TemplateConfigDialog dlg(tmplNode, row, this, maskMode);
     if (dlg.exec() != QDialog::Accepted)
         return;
+    m_paramsDirty = true;                 // OP-062：模板配置窗改了模板条目
+    scheduleAutoRecompute();
     refreshTemplateList();
     refreshTemplatePreview();
     echoGeometry();
@@ -3478,6 +3490,8 @@ void ModuleEditorDialog::onDeleteTemplate()
     tmplNode->setTemplates({});
     tmplNode->setActiveTemplateIndex(0);
     tmplNode->setParam(QStringLiteral("templatePath"), QString());
+    m_paramsDirty = true;                 // OP-062：清空模板列表纳入确定/取消语义
+    scheduleAutoRecompute();
     refreshTemplateList();
     refreshTemplatePreview();
     echoGeometry();

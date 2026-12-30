@@ -106,6 +106,8 @@ private slots:
     void testRestoreDefaultsRefreshesDerivedViews();
     // OP-062：顶部自动预览与底部连续执行双向同步，关闭时取消挂起去抖
     void testAutoPreviewToggleSyncAndCancelsPending();
+    // OP-062：清几何/清掩膜/清模板等改动纳入确定提交与取消回滚语义
+    void testClearAndTemplateMutationsMarkDirty();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -1932,6 +1934,84 @@ void ModuleEditorTest::testAutoPreviewToggleSyncAndCancelsPending()
     autoCheck->setChecked(false);
     QTest::qWait(520);
     QCOMPARE(autoSpy.count(), 0);
+}
+
+// OP-062：清几何、清掩膜、清空模板列表都是配置改动——确定要提交/撤销，取消要回滚并触发下游重算。
+void ModuleEditorTest::testClearAndTemplateMutationsMarkDirty()
+{
+    {
+        FlowScene scene;
+        NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(100, 100),
+                                          QStringLiteral("Blob分析"));
+        QVERIFY(node);
+        auto *hn = qobject_cast<HalconNode *>(node);
+        QVERIFY(hn);
+        hn->setParam(QStringLiteral("roiRectRow"), 10);
+        hn->setParam(QStringLiteral("roiRectCol"), 20);
+        hn->setParam(QStringLiteral("roiRectWidth"), 50);
+        hn->setParam(QStringLiteral("roiRectHeight"), 40);
+        QImage originalMask(20, 20, QImage::Format_Grayscale8);
+        originalMask.fill(128);
+        hn->setEditMask(originalMask);
+        scene.clearUndoHistory();
+
+        {
+            ModuleEditorDialog dlg(node);
+            QSignalSpy recomputeSpy(&dlg, &ModuleEditorDialog::recomputeRequested);
+            QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearGeometry", Qt::DirectConnection));
+            QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearMask", Qt::DirectConnection));
+            QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 0);
+            QVERIFY(hn->editMask().isNull());
+            dlg.reject();
+            QCOMPARE(recomputeSpy.count(), 1);
+            QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 50);
+            QCOMPARE(qGray(hn->editMask().pixel(0, 0)), 128);
+            QVERIFY2(!scene.canUndo(), "取消不应留下场景撤销点");
+        }
+        {
+            ModuleEditorDialog dlg(node);
+            QSignalSpy recomputeSpy(&dlg, &ModuleEditorDialog::recomputeRequested);
+            QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearGeometry", Qt::DirectConnection));
+            QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearMask", Qt::DirectConnection));
+            dlg.accept();
+            QCOMPARE(recomputeSpy.count(), 1);
+            QVERIFY2(scene.canUndo(), "清几何/清掩膜后确定应压入一步场景撤销");
+            QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 0);
+            QVERIFY(hn->editMask().isNull());
+        }
+    }
+    {
+        OpencvTemplateMatchNode node;
+        node.init();
+        TemplateEntry e;
+        e.name = QStringLiteral("t1");
+        e.imagePath = QStringLiteral("t1.png");
+        e.shape.type = RoiType::Rect;
+        e.shape.p1 = QPointF(0, 0);
+        e.shape.p2 = QPointF(40, 40);
+        node.setTemplates({e});
+        node.setActiveTemplateIndex(0);
+        ModuleEditorDialog dlg(&node);
+        QSignalSpy recomputeSpy(&dlg, &ModuleEditorDialog::recomputeRequested);
+        QTimer::singleShot(100, []() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    if (!mb->isVisible())
+                        continue;
+                    if (auto *yes = qobject_cast<QPushButton *>(mb->button(QMessageBox::Yes)))
+                        yes->click();
+                    else
+                        mb->accept();
+                    return;
+                }
+            }
+        });
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onDeleteTemplate", Qt::DirectConnection));
+        QVERIFY(node.templates().isEmpty());
+        dlg.reject();
+        QCOMPARE(recomputeSpy.count(), 1);
+        QCOMPARE(node.templates().size(), 1);
+    }
 }
 
 QTEST_MAIN(ModuleEditorTest)
