@@ -136,6 +136,7 @@ void buttonActionsRoundTrip();
 void runtimeViewHonorsCurrentPageAndActionTable();
 void runtimeActionTableDispatchesEveryExecRow();
 void buttonActionLegacySyncClearsStaleBindKey();
+void runtimeExecActionMethodsListsNamedFlows();
 void paramSettingControlRoundTripsAndSeedsWithoutWriteBack();
 void switchControlRoundTripsAndSeedsWithoutWriteBack();
 void comboBoxRoundTripsAndSeedsWithoutWriteBack();
@@ -3565,6 +3566,37 @@ void UiGuardsTest::buttonActionLegacySyncClearsStaleBindKey()
     const int assign = body.indexOf(QStringLiteral("ctrl->actions = collected;"));
     const int sync = body.indexOf(QStringLiteral("RuntimeInterface::syncButtonLegacyAction(*ctrl)"), assign);
     QVERIFY2(assign >= 0 && sync > assign, "设计器动作表确定后必须调用旧字段同步");
+}
+
+void UiGuardsTest::runtimeExecActionMethodsListsNamedFlows()
+{
+    QCOMPARE(runtimeExecActionMethods(QStringList()),
+             QStringList({QStringLiteral("start"), QStringLiteral("stop"),
+                          QStringLiteral("single"), QStringLiteral("trigger")}));
+    const QStringList methods = runtimeExecActionMethods(
+        {QStringLiteral("流程A"), QString(), QStringLiteral(" 流程B "),
+         QStringLiteral("流程A"), QStringLiteral("流程C")});
+    QCOMPARE(methods, QStringList({QStringLiteral("start"), QStringLiteral("stop"),
+                                   QStringLiteral("single"), QStringLiteral("trigger"),
+                                   QStringLiteral("trigger:流程A"),
+                                   QStringLiteral("trigger:流程B"),
+                                   QStringLiteral("trigger:流程C")}));
+
+    QFile f(QStringLiteral(SRC_DIR "/src/RuntimeInterfaceDesigner.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 RuntimeInterfaceDesigner.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    const int begin = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::configureButtonActions()"));
+    const int end = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::applyTemplate()"), begin);
+    QVERIFY(begin >= 0 && end > begin);
+    const QString body = src.mid(begin, end - begin);
+    QVERIFY2(body.contains(QStringLiteral("runtimeExecActionMethods(")),
+             "设计器执行类方法候选必须走 runtimeExecActionMethods");
+    const int propBegin = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::onPropertyEdited()"));
+    QVERIFY(propBegin >= 0);
+    const QString propBody = src.mid(propBegin);
+    QVERIFY2(propBody.contains(QStringLiteral("!ctrl->actions.isEmpty()"))
+                 && propBody.contains(QStringLiteral("RuntimeInterface::syncButtonLegacyAction(*ctrl)")),
+             "按钮已有动作表时属性面板编辑必须由动作表同步旧字段");
 }
 
 // B3-1 参数设置控件（官方 9.3）：订阅节点 int/float 参数。

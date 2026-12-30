@@ -3487,8 +3487,8 @@ void RuntimeInterfaceDesigner::configureButtonActions()
 
     const auto methodsFor = [this](const QString &type) -> QStringList {
         if (type == QLatin1String("exec"))
-            return {QStringLiteral("start"), QStringLiteral("stop"),
-                    QStringLiteral("single"), QStringLiteral("trigger")};
+            return runtimeExecActionMethods(
+                GlobalTriggerManager::instance()->registeredFlowNames());
         if (type == QLatin1String("ui")) {
             QStringList pages;
             for (const RuntimeInterfacePage &p : m_layout.pages) pages << p.pageName;
@@ -4216,6 +4216,9 @@ void RuntimeInterfaceDesigner::onPropertyEdited()
     if (ctrl->type != RuntimeControlType::Button) {
         ctrl->bindType = m_bindTypeCombo->currentData().toString();
         ctrl->bindKey = m_bindKeyCombo->currentData().toString();
+    } else if (!ctrl->actions.isEmpty()) {
+        // 动作表存在时旧 bindKey 由首行 exec 统一派生，属性面板编辑标题/颜色等不得用隐藏下拉覆盖
+        RuntimeInterface::syncButtonLegacyAction(*ctrl);
     } else {
         ctrl->bindType = QStringLiteral("action");
         ctrl->bindKey = m_bindKeyCombo->currentData().toString();

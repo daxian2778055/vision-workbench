@@ -203,6 +203,21 @@ QString textEntryDisplayColor(const TextEntryItem &item, const QVariant &value, 
     return item.color;
 }
 
+QStringList runtimeExecActionMethods(const QStringList &flowNames)
+{
+    QStringList methods{QStringLiteral("start"), QStringLiteral("stop"),
+                        QStringLiteral("single"), QStringLiteral("trigger")};
+    for (const QString &raw : flowNames) {
+        const QString flow = raw.trimmed();
+        if (flow.isEmpty())
+            continue;
+        const QString named = QStringLiteral("trigger:") + flow;
+        if (!methods.contains(named))
+            methods << named;
+    }
+    return methods;
+}
+
 QString runtimeCellText(const QVariant &value)
 {
     switch (value.typeId()) {

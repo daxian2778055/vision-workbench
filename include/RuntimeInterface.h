@@ -248,6 +248,10 @@ struct RuntimeControl {
     }
 };
 
+/// 执行类按钮动作的方法候选（OP-063）：start/stop/single/trigger + 每个已注册流程的
+/// trigger:<流程名>（去空白、去重、保持注册顺序）；空流程名忽略。
+QStringList runtimeExecActionMethods(const QStringList &flowNames);
+
 /// 运行控件绑定值的显示文本（数值显示/OK-NG/设置变量回显共用）：
 /// 浮点保留 3 位小数；布尔显示 True/False；其余原样 toString。
 QString runtimeCellText(const QVariant &value);
