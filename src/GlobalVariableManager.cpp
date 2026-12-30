@@ -24,8 +24,23 @@ GlobalVariableManager *GlobalVariableManager::instance()
     return &inst;
 }
 
+QString GlobalVariableManager::configWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改全局变量（需要工程师或以上角色）");
+    return QString();
+}
+
 bool GlobalVariableManager::addVariable(const QString &name, VariableType type, const QVariant &value, const QString &description)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "Global variable add refused by write gate or role:" << name;
+        return false;
+    }
     QMutexLocker lock(&m_mutex);
     if (m_variables.contains(name)) {
         VFP_DEBUG << "Variable" << name << "already exists";
@@ -45,6 +60,10 @@ bool GlobalVariableManager::addVariable(const QString &name, VariableType type, 
 
 bool GlobalVariableManager::removeVariable(const QString &name)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "Global variable remove refused by write gate or role:" << name;
+        return false;
+    }
     QMutexLocker lock(&m_mutex);
     if (!m_variables.contains(name)) {
         VFP_DEBUG << "Variable" << name << "does not exist";
@@ -201,6 +220,10 @@ bool GlobalVariableManager::saveToFile(const QString &fileName) const
 
 bool GlobalVariableManager::loadFromFile(const QString &fileName)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "Global variable load refused by write gate or role:" << fileName;
+        return false;
+    }
     QFile file(fileName);
     if (!file.open(QIODevice::ReadOnly)) {
         VFP_DEBUG << "Failed to open file" << fileName << "for reading";

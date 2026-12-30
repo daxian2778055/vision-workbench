@@ -22,6 +22,32 @@ GlobalVariableDialog::GlobalVariableDialog(QWidget *parent)
     setupUI();
     setupConnections();
     updateVariableTable();
+    applyWritePermissions();
+}
+
+void GlobalVariableDialog::applyWritePermissions()
+{
+    const QString refusal = GlobalVariableManager::configWriteRefusalReason();
+    const bool writable = refusal.isEmpty();
+    for (QPushButton *b : {m_addButton, m_removeButton, m_editButton, m_saveButton, m_loadButton}) {
+        if (b)
+            b->setEnabled(writable);
+    }
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString()
+                                         : QStringLiteral("只读：%1").arg(refusal));
+    }
+}
+
+bool GlobalVariableDialog::ensureVariableWriteAllowed(const QString &action)
+{
+    const QString refusal = GlobalVariableManager::configWriteRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    QMessageBox::warning(this, QStringLiteral("权限不足"),
+                         QStringLiteral("无法%1：%2").arg(action, refusal));
+    return false;
 }
 
 GlobalVariableDialog::~GlobalVariableDialog()
@@ -45,10 +71,15 @@ void GlobalVariableDialog::setupUI()
     // 按钮布局
     QHBoxLayout *buttonLayout = new QHBoxLayout();
     m_addButton = new QPushButton("添加", this);
+    m_addButton->setObjectName(QStringLiteral("globalVarAddBtn"));
     m_removeButton = new QPushButton("删除", this);
+    m_removeButton->setObjectName(QStringLiteral("globalVarRemoveBtn"));
     m_editButton = new QPushButton("编辑", this);
+    m_editButton->setObjectName(QStringLiteral("globalVarEditBtn"));
     m_saveButton = new QPushButton("保存", this);
+    m_saveButton->setObjectName(QStringLiteral("globalVarSaveBtn"));
     m_loadButton = new QPushButton("加载", this);
+    m_loadButton->setObjectName(QStringLiteral("globalVarLoadBtn"));
 
     buttonLayout->addWidget(m_addButton);
     buttonLayout->addWidget(m_removeButton);
@@ -58,6 +89,11 @@ void GlobalVariableDialog::setupUI()
     buttonLayout->addWidget(m_loadButton);
 
     mainLayout->addLayout(buttonLayout);
+
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("globalVarReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    mainLayout->addWidget(m_readOnlyHint);
 
     // 对话框按钮
     m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -82,6 +118,8 @@ void GlobalVariableDialog::setupConnections()
 
 void GlobalVariableDialog::addVariable()
 {
+    if (!ensureVariableWriteAllowed(QStringLiteral("添加全局变量")))
+        return;
     QDialog dialog(this);
     dialog.setWindowTitle("添加全局变量");
 
@@ -216,6 +254,8 @@ void GlobalVariableDialog::addVariable()
 
 void GlobalVariableDialog::removeVariable()
 {
+    if (!ensureVariableWriteAllowed(QStringLiteral("删除全局变量")))
+        return;
     int row = m_variableTable->currentRow();
     if (row < 0) {
         QMessageBox::warning(this, "警告", "请选择要删除的变量");
@@ -231,6 +271,8 @@ void GlobalVariableDialog::removeVariable()
 
 void GlobalVariableDialog::editVariable()
 {
+    if (!ensureVariableWriteAllowed(QStringLiteral("编辑全局变量")))
+        return;
     int row = m_variableTable->currentRow();
     if (row < 0) {
         QMessageBox::warning(this, "警告", "请选择要编辑的变量");
@@ -358,6 +400,8 @@ void GlobalVariableDialog::editVariable()
 
 void GlobalVariableDialog::saveVariables()
 {
+    if (!ensureVariableWriteAllowed(QStringLiteral("保存全局变量")))
+        return;
     QString fileName = QFileDialog::getSaveFileName(this, "保存全局变量", "", "JSON Files (*.json)");
     if (!fileName.isEmpty()) {
         if (GlobalVariableManager::instance()->saveToFile(fileName)) {
@@ -370,6 +414,8 @@ void GlobalVariableDialog::saveVariables()
 
 void GlobalVariableDialog::loadVariables()
 {
+    if (!ensureVariableWriteAllowed(QStringLiteral("加载全局变量")))
+        return;
     QString fileName = QFileDialog::getOpenFileName(this, "加载全局变量", "", "JSON Files (*.json)");
     if (!fileName.isEmpty()) {
         if (GlobalVariableManager::instance()->loadFromFile(fileName)) {

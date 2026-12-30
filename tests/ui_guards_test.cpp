@@ -32,6 +32,7 @@
 #include "NodeFailureRecord.h"
 #include "RoundSummaryRecord.h"
 #include "GlobalVariableManager.h"
+#include "GlobalVariableDialog.h"
 #include "SessionManager.h"
 #include "HelpDialog.h"
 #include "HelpViewer.h"
@@ -86,6 +87,8 @@
 #include <QThread>
 #include <QMainWindow>
 #include <QApplication>
+#include <QJsonObject>
+#include <QScopeGuard>
 
 class UiGuardsTest : public QObject
 {
@@ -136,6 +139,7 @@ void buttonActionsRoundTrip();
 void runtimeViewHonorsCurrentPageAndActionTable();
 void runtimeActionTableDispatchesEveryExecRow();
 void buttonActionLegacySyncClearsStaleBindKey();
+void globalVariableMutationsRespectGateAndRole();
 void runtimeExecActionMethodsListsNamedFlows();
 void paramSettingControlRoundTripsAndSeedsWithoutWriteBack();
 void switchControlRoundTripsAndSeedsWithoutWriteBack();
@@ -3597,6 +3601,108 @@ void UiGuardsTest::runtimeExecActionMethodsListsNamedFlows()
     QVERIFY2(propBody.contains(QStringLiteral("!ctrl->actions.isEmpty()"))
                  && propBody.contains(QStringLiteral("RuntimeInterface::syncButtonLegacyAction(*ctrl)")),
              "按钮已有动作表时属性面板编辑必须由动作表同步旧字段");
+}
+
+// OP-083：全局变量定义/载入写操作与对话框在写闸/Operator 下拒绝，运行期 setVariable 不受影响。
+void UiGuardsTest::globalVariableMutationsRespectGateAndRole()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    auto *gv = GlobalVariableManager::instance();
+    const QJsonObject savedGlobals = gv->toJson();
+    const auto restoreGlobals = qScopeGuard([gv, savedGlobals]() { gv->fromJson(savedGlobals); });
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString loadPath = tmp.filePath(QStringLiteral("vars-role-gate.json"));
+    {
+        QFile f(loadPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("{\"variables\":[{\"name\":\"UT_OP083_GV_LOAD\",\"type\":0,"
+                "\"value\":9,\"description\":\"\"}]}");
+        f.close();
+    }
+    const QString keep = QStringLiteral("UT_OP083_GV_KEEP");
+    const QString name = QStringLiteral("UT_OP083_GV_NEW");
+    gv->removeVariable(keep);
+    gv->removeVariable(name);
+    QVERIFY(gv->addVariable(keep, GlobalVariableManager::IntType, 7));
+
+    session->setWritesBlocked(true);
+    QVERIFY(!GlobalVariableManager::configWriteRefusalReason().isEmpty());
+    QVERIFY2(!gv->addVariable(name, GlobalVariableManager::IntType, 1), "写闸下仍能添加全局变量");
+    QVERIFY2(!gv->removeVariable(keep), "写闸下仍能删除全局变量");
+    QVERIFY2(!gv->loadFromFile(loadPath), "写闸下仍能载入全局变量表");
+    QVERIFY(gv->variableExists(keep));
+    QCOMPARE(gv->getVariable(keep).toInt(), 7);
+    {
+        GlobalVariableDialog dlg;
+        auto *hint = dlg.findChild<QLabel *>(QStringLiteral("globalVarReadOnlyHint"));
+        auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("globalVarAddBtn"));
+        QVERIFY2(hint && addBtn, "全局变量对话框缺只读提示或添加按钮");
+        QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")),
+                 qPrintable(hint->text()));
+        QVERIFY(!addBtn->isEnabled());
+        QTimer::singleShot(100, []() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    if (mb->isVisible()) {
+                        mb->accept();
+                        return;
+                    }
+                }
+            }
+        });
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "addVariable", Qt::DirectConnection));
+        QVERIFY2(!gv->variableExists(name), "写闸下对话框槽仍能添加变量");
+    }
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-gv"), QStringLiteral("Operator"));
+    const QString roleReason = GlobalVariableManager::configWriteRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改全局变量")), qPrintable(roleReason));
+    QVERIFY2(!gv->addVariable(name, GlobalVariableManager::IntType, 1), "Operator 仍能添加全局变量");
+    QVERIFY2(!gv->removeVariable(keep), "Operator 仍能删除全局变量");
+    QVERIFY2(!gv->loadFromFile(loadPath), "Operator 仍能载入全局变量表");
+    QVERIFY(gv->variableExists(keep));
+    {
+        GlobalVariableDialog dlg;
+        auto *hint = dlg.findChild<QLabel *>(QStringLiteral("globalVarReadOnlyHint"));
+        auto *editBtn = dlg.findChild<QPushButton *>(QStringLiteral("globalVarEditBtn"));
+        QVERIFY(hint && editBtn);
+        QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("当前角色无权修改全局变量")),
+                 qPrintable(hint->text()));
+        QVERIFY(!editBtn->isEnabled());
+    }
+
+    // 运行期写值不受定义写闸限制（流程运行仍可更新全局变量）。
+    QVERIFY2(gv->setVariable(keep, 8), "Operator 会话下运行期 setVariable 不应被定义写闸拦截");
+    QCOMPARE(gv->getVariable(keep).toInt(), 8);
+
+    session->login(QStringLiteral("eng-gv"), QStringLiteral("Engineer"));
+    QVERIFY(GlobalVariableManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(gv->addVariable(name, GlobalVariableManager::IntType, 1));
+    QVERIFY(gv->removeVariable(name));
+    QVERIFY(gv->loadFromFile(loadPath));
+    QVERIFY(gv->variableExists(QStringLiteral("UT_OP083_GV_LOAD")));
+    {
+        GlobalVariableDialog dlg;
+        auto *hint = dlg.findChild<QLabel *>(QStringLiteral("globalVarReadOnlyHint"));
+        auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("globalVarAddBtn"));
+        QVERIFY(hint && addBtn);
+        QVERIFY(hint->isHidden());
+        QVERIFY(addBtn->isEnabled());
+    }
+
+    if (oldUser.isEmpty())
+        session->logout();
+    else
+        session->login(oldUser, oldRole);
+    session->setWritesBlocked(oldBlocked);
 }
 
 // B3-1 参数设置控件（官方 9.3）：订阅节点 int/float 参数。

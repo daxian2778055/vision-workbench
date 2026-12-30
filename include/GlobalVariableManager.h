@@ -28,6 +28,10 @@ public:
 
     static GlobalVariableManager *instance();
 
+    /// 全局变量定义/载入写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；
+    /// 空串 = 放行。运行期 setVariable 不受此闸限制（流程运行时写值仍可用）。
+    static QString configWriteRefusalReason();
+
     // 添加全局变量
     bool addVariable(const QString &name, VariableType type, const QVariant &value, const QString &description = "");
 

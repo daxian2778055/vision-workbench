@@ -14,6 +14,8 @@
 #include <QTextEdit>
 #include <QDialogButtonBox>
 
+class QLabel;
+
 class GlobalVariableDialog : public QDialog
 {
     Q_OBJECT
@@ -38,9 +40,12 @@ private:
     QPushButton *m_saveButton;
     QPushButton *m_loadButton;
     QDialogButtonBox *m_buttonBox;
+    QLabel *m_readOnlyHint = nullptr;
 
     void setupUI();
     void setupConnections();
+    void applyWritePermissions();
+    bool ensureVariableWriteAllowed(const QString &action);
 };
 
 #endif // GLOBALVARIABLEDIALOG_H
