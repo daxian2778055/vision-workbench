@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QImage>
+#include <QJsonObject>
 #include <QPointer>
 #include <QVector>
 #include <QMap>
@@ -12,6 +13,7 @@
 
 class NodeBase;
 class HalconNode;
+class FlowScene;
 class QLabel;
 class QScrollArea;
 class QCheckBox;
@@ -209,6 +211,8 @@ private:
     QTabWidget *m_vmTabs = nullptr;
     QMap<QString, QVariant> m_paramSnapshot;      /// 打开时的参数快照（取消回滚）
     QImage m_maskSnapshot;                        /// 打开时的编辑掩膜（取消回滚）
+    QPointer<FlowScene> m_undoScene;              /// 模块窗编辑会话所属场景（确定时压入一步撤销）
+    QJsonObject m_openSceneSnapshot;              /// 打开时的场景快照（取消丢弃，确定压栈）
     /// P3 复核：打开时存在的参数键集合——取消回滚要删掉编辑期新增的 res* 键
     QSet<QString> m_initialParamNames;
     bool m_paramsDirty = false;                   /// 本次编辑是否改过参数

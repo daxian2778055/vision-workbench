@@ -552,6 +552,13 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     // P1-10：记录打开时参数，作为「取消」的回滚基线
     snapshotParams();
     m_paramsDirty = false;
+    // OP-062：一次模块窗编辑会话 = 一步场景撤销；取消不留撤销点，确定才压打开时快照。
+    if (auto *hn = halconNode()) {
+        if (FlowScene *fs = hn->flowSceneRef()) {
+            m_undoScene = fs;
+            m_openSceneSnapshot = fs->currentSceneSnapshot();
+        }
+    }
 }
 
 void ModuleEditorDialog::done(int r)
@@ -571,13 +578,21 @@ void ModuleEditorDialog::done(int r)
         const bool dirty = m_paramsDirty;
         restoreParams();
         m_paramsDirty = false;
+        m_openSceneSnapshot = QJsonObject();
         if (dirty)
             emit recomputeRequested();   // 让下游回到快照值
     } else if (r == QDialog::Accepted) {
         const bool dirty = m_paramsDirty;
         m_paramsDirty = false;
-        if (dirty)
+        if (dirty) {
+            // OP-062：一次编辑会话 = 一步撤销；只有实际改动且场景仍在时才压栈
+            if (m_undoScene && !m_openSceneSnapshot.isEmpty()
+                && m_undoScene->currentSceneSnapshot() != m_openSceneSnapshot) {
+                m_undoScene->pushUndoSnapshot(m_openSceneSnapshot);
+            }
             emit recomputeRequested();   // 一次性提交，而不是每个控件各算一次
+        }
+        m_openSceneSnapshot = QJsonObject();
     }
     QDialog::done(r);
 }
@@ -2829,8 +2844,7 @@ void ModuleEditorDialog::onRoiEdited(const RoiShape &shape)
 
     // 检测区域的绘制/编辑已迁到主画布（ImageDisplayController::writeRoiToNode），
     // 本窗的 m_view 在模板匹配下是隐藏的，只保留模板框/几何 ROI 的拖拽写回。
-    if (FlowScene *fs = hn->flowSceneRef())
-        fs->recordUndo();
+    // OP-062：拖动期间不逐次 recordUndo（取消会留下撤销点）；打开时快照在确定时统一压栈。
     hn->applyGeometryRoi(shape);
     m_paramsDirty = true;   // OP-062：拖 ROI 也是参数改动，取消要回滚并触发下游重算
     m_view->setRoiEditable(false);

@@ -174,6 +174,7 @@ void runtimeMultiImageGridIsPure();
 void runtimeAlignRectsIsPure();
 void runtimeTableRowLimitIsBounded();
 void runtimeTableRowTextsIsPure();
+void runtimeTableAndChartLabelsArePure();
 void runtimeChartRejectsNonFiniteSamples();
 void runtimeExecActionsRouteThroughMainWindowCommands();
 void runtimeDesignerSpreadRespectsZoneOffsets();
@@ -5458,6 +5459,35 @@ void UiGuardsTest::runtimeTableRowTextsIsPure()
     QCOMPARE(texts.at(3), QString());
     QVERIFY(runtimeTableRowTexts(0, row).isEmpty());
     QVERIFY(runtimeTableRowTexts(-3, row).isEmpty());
+}
+
+void UiGuardsTest::runtimeTableAndChartLabelsArePure()
+{
+    // OP-063：表格列标题 / 图表标题 / 系列名的回退规则抽到绑定层纯函数。
+    ResultColumn a;
+    a.header = QStringLiteral("面积");
+    a.bindKey = QStringLiteral("模块1.面积");
+    ResultColumn b;
+    b.bindKey = QStringLiteral("模块2.个数");
+    const QStringList headers = runtimeTableHeaders({a, b});
+    QCOMPARE(headers, QStringList({QStringLiteral("面积"), QStringLiteral("模块2.个数")}));
+    QVERIFY(runtimeTableHeaders({}).isEmpty());
+
+    RuntimeControl c;
+    c.type = RuntimeControlType::LineChart;
+    c.title = QStringLiteral("趋势");
+    QCOMPARE(runtimeChartTitle(c), QStringLiteral("趋势"));
+    c.chartTitle = QStringLiteral("温度");
+    QCOMPARE(runtimeChartTitle(c), QStringLiteral("温度"));
+    c.title.clear();
+    c.chartTitle.clear();
+    QCOMPARE(runtimeChartTitle(c), QStringLiteral("线图阵列"));
+
+    ChartSeries s;
+    s.bindKey = QStringLiteral("模块1.分数");
+    QCOMPARE(runtimeChartSeriesLabel(s), QStringLiteral("模块1.分数"));
+    s.name = QStringLiteral("得分");
+    QCOMPARE(runtimeChartSeriesLabel(s), QStringLiteral("得分"));
 }
 
 void UiGuardsTest::runtimeChartRejectsNonFiniteSamples()

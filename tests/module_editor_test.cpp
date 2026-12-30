@@ -95,6 +95,8 @@ private slots:
     void testCancelRestoresRoiAndMaskEdits();
     // OP-083：模板配置/模块窗保存模板受写闸与角色闸保护
     void testTemplateSavesAreWriteAndRoleGated();
+    // OP-062：模块窗一次编辑会话 = 一步场景撤销；取消不留撤销点
+    void testModuleEditorSessionUndoIsSingleStep();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -1731,6 +1733,83 @@ void ModuleEditorTest::testTemplateSavesAreWriteAndRoleGated()
     saveBtn->click();
     QVERIFY2(QFileInfo::exists(outPath), "解除写闸/角色限制后保存模板图像应落盘");
     session->setWritesBlocked(false);
+}
+
+// OP-062：模块窗编辑会话的撤销模型——打开时留场景快照，确定且确有改动才压一步；
+// 取消不往场景撤销栈留半改快照；确定后撤销/重做恢复 ROI 与掩膜。
+void ModuleEditorTest::testModuleEditorSessionUndoIsSingleStep()
+{
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(100, 100),
+                                      QStringLiteral("Blob分析"));
+    QVERIFY2(node != nullptr, "无法创建 Blob 分析节点");
+    auto *hn = qobject_cast<HalconNode *>(node);
+    QVERIFY(hn);
+    hn->setParam(QStringLiteral("roiRectRow"), 10);
+    hn->setParam(QStringLiteral("roiRectCol"), 20);
+    hn->setParam(QStringLiteral("roiRectWidth"), 50);
+    hn->setParam(QStringLiteral("roiRectHeight"), 40);
+    QImage originalMask(20, 20, QImage::Format_Grayscale8);
+    originalMask.fill(128);
+    hn->setEditMask(originalMask);
+    scene.clearUndoHistory();
+    QVERIFY(!scene.canUndo());
+
+    QImage newMask(20, 20, QImage::Format_Grayscale8);
+    newMask.fill(255);
+    {
+        ModuleEditorDialog dlg(node);
+        RoiShape rect;
+        rect.type = RoiType::Rect;
+        rect.p1 = QPointF(20, 30);
+        rect.p2 = QPointF(80, 90);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onRoiEdited", Qt::DirectConnection,
+                                          Q_ARG(RoiShape, rect)));
+        auto *view = dlg.findChild<HalconWindow *>();
+        QVERIFY(view);
+        view->setMaskImage(newMask);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onMaskEdited", Qt::DirectConnection));
+        dlg.reject();
+        QVERIFY2(!scene.canUndo(), "取消不应留下场景撤销点");
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+        QCOMPARE(qGray(hn->editMask().pixel(0, 0)), 128);
+    }
+    {
+        ModuleEditorDialog dlg(node);
+        RoiShape rect;
+        rect.type = RoiType::Rect;
+        rect.p1 = QPointF(5, 6);
+        rect.p2 = QPointF(15, 16);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onRoiEdited", Qt::DirectConnection,
+                                          Q_ARG(RoiShape, rect)));
+        auto *view = dlg.findChild<HalconWindow *>();
+        QVERIFY(view);
+        view->setMaskImage(newMask);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onMaskEdited", Qt::DirectConnection));
+        dlg.accept();
+        QVERIFY2(scene.canUndo(), "确定后应压入一步场景撤销");
+        QCOMPARE(scene.undoDepth(), 1);
+    }
+    QVERIFY(scene.undo());
+    QCOMPARE(scene.nodes().size(), 1);
+    NodeBase *restored = scene.nodes().first();
+    QVERIFY(restored);
+    QCOMPARE(restored->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+    QCOMPARE(restored->getParam(QStringLiteral("roiRectCol")).toInt(), 20);
+    QCOMPARE(restored->getParam(QStringLiteral("roiRectWidth")).toInt(), 50);
+    QCOMPARE(restored->getParam(QStringLiteral("roiRectHeight")).toInt(), 40);
+    auto *rhn = qobject_cast<HalconNode *>(restored);
+    QVERIFY(rhn);
+    QCOMPARE(qGray(rhn->editMask().pixel(0, 0)), 128);
+    QVERIFY(scene.canRedo());
+    QVERIFY(scene.redo());
+    QCOMPARE(scene.nodes().size(), 1);
+    NodeBase *redone = scene.nodes().first();
+    QCOMPARE(redone->getParam(QStringLiteral("roiRectRow")).toInt(), 6);
+    QCOMPARE(redone->getParam(QStringLiteral("roiRectCol")).toInt(), 5);
+    auto *dhn = qobject_cast<HalconNode *>(redone);
+    QVERIFY(dhn);
+    QCOMPARE(qGray(dhn->editMask().pixel(0, 0)), 255);
 }
 
 QTEST_MAIN(ModuleEditorTest)

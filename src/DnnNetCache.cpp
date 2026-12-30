@@ -125,10 +125,13 @@ std::shared_ptr<DnnNetEntry> DnnNetCache::acquire(const QString &absPath, bool u
 
     result = entry;
 
-    // 同路径换文件：把旧 mtime 的条目摘掉（否则模型残留、内存随换型增长）
+    // 同路径换文件：把旧 mtime 的条目摘掉（否则模型残留、内存随换型增长）。
+    // OP-072：只摘同后端条目——键含 backend 正是为了让同路径的 CPU/OpenCL 两节点各缓存一份，
+    // 若按路径无条件摘除，两个后端会互相淘汰、每帧重载模型。
     for (QHash<QString, std::shared_ptr<DnnNetEntry>>::iterator it = table().begin();
          it != table().end();) {
-        if (it.value() && it.value()->absPath == path && it.key() != key)
+        if (it.value() && it.value()->absPath == path
+            && it.value()->backend == entry->backend && it.key() != key)
             it = table().erase(it);
         else
             ++it;

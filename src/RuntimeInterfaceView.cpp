@@ -72,7 +72,7 @@ public:
         lay->setSpacing(2);
         if (ctrl.showChartTitle) {
             auto *title = new QLabel(
-                ctrl.chartTitle.isEmpty() ? ctrl.displayTitle() : ctrl.chartTitle, this);
+                runtimeChartTitle(ctrl), this);
             title->setObjectName(QStringLiteral("RuntimeChartTitle"));
             title->setStyleSheet(QStringLiteral("color:%1; font-size:11px; font-weight:bold;"
                                                 " padding:2px 4px;")
@@ -82,7 +82,7 @@ public:
         for (int i = 0; i < ctrl.chartSeries.size(); ++i) {
             const ChartSeries &series = ctrl.chartSeries.at(i);
             auto *name = new QLabel(
-                series.name.isEmpty() ? series.bindKey : series.name, this);
+                runtimeChartSeriesLabel(series), this);
             name->setObjectName(QStringLiteral("RuntimeLineChartName%1").arg(i));
             name->setStyleSheet(QStringLiteral("color:%1; font-size:10px; padding:0 4px;")
                                     .arg(axisColor.name()));
@@ -196,7 +196,7 @@ public:
         lay->setSpacing(2);
         if (ctrl.showChartTitle) {
             auto *title = new QLabel(
-                ctrl.chartTitle.isEmpty() ? ctrl.displayTitle() : ctrl.chartTitle, this);
+                runtimeChartTitle(ctrl), this);
             title->setObjectName(QStringLiteral("RuntimeChartTitle"));
             title->setStyleSheet(QStringLiteral("color:%1; font-size:11px; font-weight:bold;"
                                                 " padding:2px 4px;")
@@ -218,7 +218,7 @@ public:
         chart->addAxis(m_axisY, Qt::AlignLeft);
         for (const ChartSeries &series : ctrl.chartSeries) {
             auto *line = new QLineSeries(chart);
-            line->setName(series.name.isEmpty() ? series.bindKey : series.name);
+            line->setName(runtimeChartSeriesLabel(series));
             QPen pen(QColor(series.color));
             pen.setWidth(2);
             line->setPen(pen);
@@ -290,7 +290,7 @@ public:
         lay->setSpacing(2);
         if (ctrl.showChartTitle) {
             auto *title = new QLabel(
-                ctrl.chartTitle.isEmpty() ? ctrl.displayTitle() : ctrl.chartTitle, this);
+                runtimeChartTitle(ctrl), this);
             title->setObjectName(QStringLiteral("RuntimeChartTitle"));
             title->setStyleSheet(QStringLiteral("color:%1; font-size:11px; font-weight:bold;"
                                                 " padding:2px 4px;")
@@ -304,7 +304,7 @@ public:
         m_pie = new QPieSeries(chart);
         for (const ChartSeries &series : ctrl.chartSeries) {
             QPieSlice *slice = m_pie->append(
-                series.name.isEmpty() ? series.bindKey : series.name, 0.0);
+                runtimeChartSeriesLabel(series), 0.0);
             slice->setColor(QColor(series.color));
             slice->setLabelVisible(true);
             slice->setLabelColor(axisColor);
@@ -1467,10 +1467,7 @@ QWidget *RuntimeInterfaceView::createTableWidget(const RuntimeControl &ctrl)
     auto *table = new QTableWidget(host);
     table->setObjectName(QStringLiteral("RuntimeResultTable"));
     table->setColumnCount(ctrl.columns.size());
-    QStringList headers;
-    for (const ResultColumn &col : ctrl.columns)
-        headers << (col.header.isEmpty() ? col.bindKey : col.header);
-    table->setHorizontalHeaderLabels(headers);
+    table->setHorizontalHeaderLabels(runtimeTableHeaders(ctrl.columns));
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     table->verticalHeader()->setVisible(false);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);

@@ -453,6 +453,25 @@ QStringList runtimeTableRowTexts(int columnCount, const QVariantMap &values)
     return texts;
 }
 
+QStringList runtimeTableHeaders(const QList<ResultColumn> &columns)
+{
+    QStringList headers;
+    headers.reserve(columns.size());
+    for (const ResultColumn &col : columns)
+        headers.append(col.header.isEmpty() ? col.bindKey : col.header);
+    return headers;
+}
+
+QString runtimeChartTitle(const RuntimeControl &ctrl)
+{
+    return ctrl.chartTitle.isEmpty() ? ctrl.displayTitle() : ctrl.chartTitle;
+}
+
+QString runtimeChartSeriesLabel(const ChartSeries &series)
+{
+    return series.name.isEmpty() ? series.bindKey : series.name;
+}
+
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)
 {
     if (name == QStringLiteral("图像显示")) { out = RuntimeControlType::ImageView; return true; }

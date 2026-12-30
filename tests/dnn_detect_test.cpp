@@ -30,6 +30,7 @@ private slots:
     void testMissingModel();
     void testNetCacheSingleFlightAndClear();
     void testNetCacheCapacityAndBorrowedRetention();
+    void testNetCacheKeepsBothBackendsForSamePath();
     void testNetCacheReloadsWhenModelFileChanges();
     void testNetCacheDoesNotCacheFailedLoad();
     void testClassNamesCacheReloadsOnSameMtimeSizeChange();
@@ -232,6 +233,37 @@ void DnnDetectTest::testNetCacheCapacityAndBorrowedRetention()
     tenth.reset();
     QVERIFY(DnnNetCache::acquire(QStringLiteral("C:/fake/cap-10.onnx"), false, &error));
     QCOMPARE(DnnNetCache::size(), 8);
+
+    DnnNetCache::setInjectionHook({});
+    DnnNetCache::clear();
+}
+
+// OP-072：同路径 CPU/OpenCL 两个后端应各缓存一份（键含 backend），
+// 不能按路径互相摘除——否则两节点每帧重载模型。
+void DnnDetectTest::testNetCacheKeepsBothBackendsForSamePath()
+{
+    int loads = 0;
+    DnnNetCache::setInjectionHook([&loads](const QString &) {
+        ++loads;
+        return cv::dnn::Net();
+    });
+    DnnNetCache::clear();
+    const QString path = QStringLiteral("C:/fake/shared-backend.onnx");
+    QString error;
+    auto cpu = DnnNetCache::acquire(path, false, &error);
+    QVERIFY2(cpu, qPrintable(error));
+    auto ocl = DnnNetCache::acquire(path, true, &error);
+    QVERIFY2(ocl, qPrintable(error));
+    QVERIFY2(cpu.get() != ocl.get(), "CPU/OpenCL 后端应各缓存一条");
+    QCOMPARE(DnnNetCache::size(), 2);
+    QCOMPARE(loads, 2);
+
+    auto cpuAgain = DnnNetCache::acquire(path, false, &error);
+    auto oclAgain = DnnNetCache::acquire(path, true, &error);
+    QVERIFY2(cpuAgain.get() == cpu.get(), "同路径同后端应命中缓存，不被另一后端摘掉");
+    QVERIFY2(oclAgain.get() == ocl.get(), "同路径同后端应命中缓存，不被另一后端摘掉");
+    QCOMPARE(loads, 2);
+    QCOMPARE(DnnNetCache::size(), 2);
 
     DnnNetCache::setInjectionHook({});
     DnnNetCache::clear();

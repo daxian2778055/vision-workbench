@@ -335,6 +335,15 @@ int runtimeTableRowLimit(int maxRows);
 /// 从当前值表取 QVariant 并套 runtimeCellText；缺列按无效值输出空串。
 QStringList runtimeTableRowTexts(int columnCount, const QVariantMap &values);
 
+/// 结果表格列标题：表头为空时回退绑定键。
+QStringList runtimeTableHeaders(const QList<ResultColumn> &columns);
+
+/// 图表标题：显式标题为空时回退控件标题（displayTitle）。
+QString runtimeChartTitle(const RuntimeControl &ctrl);
+
+/// 图表数据系列显示名：名称为空时回退绑定键。
+QString runtimeChartSeriesLabel(const ChartSeries &series);
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。
