@@ -4,6 +4,7 @@
 #include "DataObject.h"
 #include "AppLog.h"
 #include "AnnotationDialog.h"
+#include "SessionManager.h"
 #include "ProjectPaths.h"   // 179 行：文件路径参数执行侧锚定方案目录
 #include <QWidget>
 #include <QDir>
@@ -140,7 +141,8 @@ QWidget *OpencvTrainClassifierNode::createParamPanel()
                 dir = QDir::currentPath() + QStringLiteral("/annotations");
             AnnotationDialog dlg(this, dir, panel);
             dlg.exec();
-            if (m_params.value(QStringLiteral("trainDir")).toString().trimmed().isEmpty())
+            if (m_params.value(QStringLiteral("trainDir")).toString().trimmed().isEmpty()
+                && AnnotationDialog::writeRefusalReason().isEmpty())
                 setParam(QStringLiteral("trainDir"), dlg.annotationDir());
             updateParamPanel(panel);
         });

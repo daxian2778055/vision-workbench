@@ -7,7 +7,9 @@
 //   1) 标注类别名白名单——`..\..\x` 这类名字能把样本写到标注目录之外（活路径，P2 修复）；
 //   2) 导出写检查——open() 成功不代表写成功，写完必须 flush + 查状态。
 #include "AnnotationLabelRule.h"
+#include "AnnotationDialog.h"
 #include "BoxAnnotatorDialog.h"
+#include "OpencvTrainClassifierNode.h"
 #include "ModuleEditorRegistry.h"
 #include "CsvEscape.h"
 #include "YoloAnnotation.h"
@@ -208,6 +210,7 @@ void staleBindingsCoversTableColumnsAndChartSeries();
     // r15 P1-9：切图保存必须写到「上一张」
     void annotationDialogDoesNotTruncateOnOpen();
     void annotationSavesAreWriteAndRoleGated();
+    void annotationDialogWritesAreWriteAndRoleGated();
     void annotationDialogSwitchSavesToPreviousImage();
     void annotationDialogRollsBackWhenSaveFails();
     void annotationDialogClassComboDoesNotRewritePreviousImage();
@@ -664,6 +667,112 @@ void UiGuardsTest::annotationSavesAreWriteAndRoleGated()
     list->setCurrentRow(1);   // 切图保存：写闸/角色解除后恢复可用
     QCOMPARE(readAll(label0).count(QChar('\n')), 2);
     session->setWritesBlocked(false);
+}
+
+void UiGuardsTest::annotationDialogWritesAreWriteAndRoleGated()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dir = tmp.path() + QStringLiteral("/annotations");
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    QVERIFY(AnnotationDialog::writeRefusalReason().isEmpty());
+
+    session->setWritesBlocked(true);
+    QVERIFY(!AnnotationDialog::writeRefusalReason().isEmpty());
+    {
+        AnnotationDialog dlg(nullptr, dir);
+        auto *hint = dlg.findChild<QLabel *>(QStringLiteral("annotationDialogHint"));
+        QVERIFY(hint);
+        QVERIFY2(!QDir(dir).exists(), "写闸下打开标注窗不得创建标注目录");
+        QVERIFY2(hint->text().contains(QStringLiteral("只读模式")), qPrintable(hint->text()));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onDrawBox", Qt::DirectConnection));
+        QVERIFY2(hint->text().contains(QStringLiteral("标注被拒绝")), qPrintable(hint->text()));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onRoiEdited", Qt::DirectConnection,
+                                          Q_ARG(RoiShape, RoiShape())));
+        QVERIFY2(hint->text().contains(QStringLiteral("保存标注被拒绝")), qPrintable(hint->text()));
+        QVERIFY(!QDir(dir).exists());
+        QVERIFY(!QFile::exists(dir + QStringLiteral("/classes.txt")));
+    }
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-annot-dialog"), QStringLiteral("Operator"));
+    QVERIFY(!AnnotationDialog::writeRefusalReason().isEmpty());
+    {
+        AnnotationDialog dlg(nullptr, dir);
+        auto *hint = dlg.findChild<QLabel *>(QStringLiteral("annotationDialogHint"));
+        QVERIFY(hint);
+        QVERIFY(!QDir(dir).exists());
+        QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权修改标注")),
+                 qPrintable(hint->text()));
+    }
+
+    // Operator 登录下从节点参数面板打开标注窗：只读关闭后不得回写 trainDir。
+    {
+        OpencvTrainClassifierNode node;
+        node.init();
+        QWidget *panel = node.createParamPanel();
+        QVERIFY(panel);
+        QPushButton *openBtn = nullptr;
+        for (QPushButton *b : panel->findChildren<QPushButton *>()) {
+            if (b->text().contains(QStringLiteral("标注窗"))) {
+                openBtn = b;
+                break;
+            }
+        }
+        QVERIFY2(openBtn, "找不到打开标注窗按钮");
+        QTimer::singleShot(100, []() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (auto *d = qobject_cast<AnnotationDialog *>(w)) {
+                    d->reject();
+                    return;
+                }
+            }
+        });
+        openBtn->click();
+        QVERIFY2(node.getParam(QStringLiteral("trainDir")).toString().trimmed().isEmpty(),
+                 "无权限打开只读标注窗后不得回写 trainDir");
+        delete panel;
+    }
+    session->setWritesBlocked(true);
+    {
+        OpencvTrainClassifierNode node;
+        node.init();
+        QWidget *panel = node.createParamPanel();
+        QVERIFY(panel);
+        QPushButton *openBtn = nullptr;
+        for (QPushButton *b : panel->findChildren<QPushButton *>()) {
+            if (b->text().contains(QStringLiteral("标注窗"))) {
+                openBtn = b;
+                break;
+            }
+        }
+        QVERIFY(openBtn);
+        QTimer::singleShot(100, []() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (auto *d = qobject_cast<AnnotationDialog *>(w)) {
+                    d->reject();
+                    return;
+                }
+            }
+        });
+        openBtn->click();
+        QVERIFY2(node.getParam(QStringLiteral("trainDir")).toString().trimmed().isEmpty(),
+                 "写闸下只读标注窗不得回写 trainDir");
+        delete panel;
+    }
+
+    session->setWritesBlocked(false);
+    session->logout();
+    {
+        AnnotationDialog dlg(nullptr, dir);
+        auto *hint = dlg.findChild<QLabel *>(QStringLiteral("annotationDialogHint"));
+        QVERIFY(hint);
+        QVERIFY(QDir(dir).exists());
+        QVERIFY(QFile::exists(dir + QStringLiteral("/classes.txt")));
+        QVERIFY(!hint->text().contains(QStringLiteral("被拒绝")));
+    }
 }
 
 void UiGuardsTest::annotationDialogSwitchSavesToPreviousImage()

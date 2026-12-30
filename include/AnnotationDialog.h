@@ -15,6 +15,9 @@ public:
     AnnotationDialog(NodeBase *node, const QString &annotationDir, QWidget *parent = nullptr);
 
     QString annotationDir() const { return m_dir; }
+    /// 标注写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；空串 = 放行。
+    /// 对话框自身与调用方（分类器训练节点回写 trainDir）共用同一判据。
+    static QString writeRefusalReason();
 
 private slots:
     void onDrawBox();
@@ -23,6 +26,7 @@ private slots:
 
 private:
     void loadImage();
+    bool ensureWriteAllowed(const QString &action);
 
     NodeBase *m_node = nullptr;
     QString m_dir;

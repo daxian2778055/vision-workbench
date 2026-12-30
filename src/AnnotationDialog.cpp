@@ -14,6 +14,18 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include "ImageFileIO.h"
+#include "SessionManager.h"
+
+QString AnnotationDialog::writeRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改标注（需要工程师或以上角色）");
+    return QString();
+}
 
 AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir, QWidget *parent)
     : QDialog(parent)
@@ -22,7 +34,9 @@ AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir,
 {
     setWindowTitle(QStringLiteral("标注 — 框选裁块"));
     resize(960, 680);
-    QDir().mkpath(m_dir);
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        QDir().mkpath(m_dir);
 
     auto *root = new QVBoxLayout(this);
     auto *bar = new QHBoxLayout();
@@ -39,6 +53,7 @@ AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir,
     root->addLayout(bar);
 
     m_hint = new QLabel(QStringLiteral("选择或输入类别名，画框后自动裁块保存到 annotations/类别/。至少 2 类。"));
+    m_hint->setObjectName(QStringLiteral("annotationDialogHint"));
     m_hint->setStyleSheet(QStringLiteral("color:#666;"));
     root->addWidget(m_hint);
 
@@ -59,6 +74,8 @@ AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir,
 
     loadImage();
     refreshClassList();
+    if (!refusal.isEmpty())
+        m_hint->setText(QStringLiteral("只读模式：%1；标注保存被拒绝").arg(refusal));
 }
 
 void AnnotationDialog::loadImage()
@@ -73,8 +90,20 @@ void AnnotationDialog::loadImage()
         m_view->setImage(img, QStringLiteral("标注"));
 }
 
+bool AnnotationDialog::ensureWriteAllowed(const QString &action)
+{
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    if (m_hint)
+        m_hint->setText(QStringLiteral("%1被拒绝：%2（未写入标注）").arg(action, refusal));
+    return false;
+}
+
 void AnnotationDialog::onDrawBox()
 {
+    if (!ensureWriteAllowed(QStringLiteral("标注")))
+        return;
     if (m_view)
         m_view->setRoiEditable(true, RoiType::Rect);
     m_hint->setText(QStringLiteral("在图上拖拽矩形，松手即按当前类别保存裁块。"));
@@ -91,6 +120,8 @@ void AnnotationDialog::refreshClassList()
         m_classCombo->addItem(cur);
     m_classCombo->setCurrentText(cur.isEmpty() && !subs.isEmpty() ? subs.first() : cur);
 
+    if (!writeRefusalReason().isEmpty())
+        return;   // 只读/无权限时浏览类别即可，不得创建或改写 classes.txt
     QFile cls(m_dir + QStringLiteral("/classes.txt"));
     if (cls.open(QIODevice::WriteOnly | QIODevice::Text)) {
         QTextStream ts(&cls);
@@ -107,6 +138,11 @@ void AnnotationDialog::refreshClassList()
 
 void AnnotationDialog::onRoiEdited(const RoiShape &shape)
 {
+    if (!ensureWriteAllowed(QStringLiteral("保存标注"))) {
+        if (m_view)
+            m_view->setRoiEditable(false);
+        return;
+    }
     auto *hn = qobject_cast<HalconNode *>(m_node);
     if (!hn || !m_view)
         return;
