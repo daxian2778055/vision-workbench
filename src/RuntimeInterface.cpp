@@ -1479,6 +1479,18 @@ QString RuntimeInterface::saveRefusalReason()
     return QString();
 }
 
+void RuntimeInterface::syncButtonLegacyAction(RuntimeControl &ctrl)
+{
+    if (!ctrl.actions.isEmpty()
+        && ctrl.actions.first().commandType == QLatin1String("exec")) {
+        ctrl.bindType = QStringLiteral("action");
+        ctrl.bindKey = ctrl.actions.first().method;
+        return;
+    }
+    ctrl.bindType = QStringLiteral("none");
+    ctrl.bindKey.clear();
+}
+
 bool RuntimeInterface::saveToFile(const QString &fileName) const
 {
     // OP-083：运行界面布局是全局配置，保存同样过写闸与角色闸，避免绕过设计器菜单限制。

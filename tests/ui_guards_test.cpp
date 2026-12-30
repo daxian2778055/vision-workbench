@@ -132,6 +132,8 @@ void runtimeControlAppearanceRoundTripsAndStaysCompatible();
 void runtimeDesignerPaletteGroupedByOfficialSections();
 void buttonActionsRoundTrip();
 void runtimeViewHonorsCurrentPageAndActionTable();
+void runtimeActionTableDispatchesEveryExecRow();
+void buttonActionLegacySyncClearsStaleBindKey();
 void paramSettingControlRoundTripsAndSeedsWithoutWriteBack();
 void switchControlRoundTripsAndSeedsWithoutWriteBack();
 void comboBoxRoundTripsAndSeedsWithoutWriteBack();
@@ -3370,6 +3372,90 @@ void UiGuardsTest::runtimeViewHonorsCurrentPageAndActionTable()
     QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("scheme"));
     QCOMPARE(spy.at(0).at(1).toString(), QStringLiteral("save"));
     QCOMPARE(spy.at(1).at(0).toString(), QStringLiteral("reset"));
+}
+
+// 动作表多行：非 exec 行在前时，后续每一行 exec 都必须按表顺序转发给 actionTriggered。
+void UiGuardsTest::runtimeActionTableDispatchesEveryExecRow()
+{
+    RuntimeInterface layout;
+    layout.ensurePage();
+    RuntimeControl *c = layout.page(0)->addControl(RuntimeControlType::Button,
+                                                   QRect(10, 10, 120, 40));
+    QVERIFY(c);
+    c->title = QStringLiteral("多行动作");
+    RuntimeAction reset;
+    reset.commandType = QStringLiteral("reset");
+    reset.method = QStringLiteral("counter");
+    RuntimeAction execA;
+    execA.commandType = QStringLiteral("exec");
+    execA.method = QStringLiteral("trigger:流程A");
+    RuntimeAction execEmpty;
+    execEmpty.commandType = QStringLiteral("exec");
+    execEmpty.method = QString();
+    RuntimeAction execB;
+    execB.commandType = QStringLiteral("exec");
+    execB.method = QStringLiteral("trigger:流程B");
+    c->actions = {reset, execA, execEmpty, execB};
+
+    RuntimeInterfaceView view;
+    view.setInterface(layout);
+    QSignalSpy actionSpy(&view, &RuntimeInterfaceView::actionTriggered);
+    QSignalSpy tableSpy(&view, &RuntimeInterfaceView::runtimeActionTriggered);
+    QPushButton *btn = nullptr;
+    for (QPushButton *b : view.findChildren<QPushButton *>()) {
+        if (b->text() == QStringLiteral("多行动作")) {
+            btn = b;
+            break;
+        }
+    }
+    QVERIFY2(btn, "没找到运行视图里的多行动作按钮");
+    btn->click();
+    QCOMPARE(tableSpy.count(), 4);
+    QCOMPARE(actionSpy.count(), 2);
+    QCOMPARE(actionSpy.at(0).at(0).toString(), QStringLiteral("trigger:流程A"));
+    QCOMPARE(actionSpy.at(1).at(0).toString(), QStringLiteral("trigger:流程B"));
+}
+
+// 按钮动作表与旧 bindKey 同步：删光动作表或首行非 exec 时不得让旧动作复活。
+void UiGuardsTest::buttonActionLegacySyncClearsStaleBindKey()
+{
+    RuntimeControl ctrl;
+    ctrl.type = RuntimeControlType::Button;
+    ctrl.bindType = QStringLiteral("action");
+    ctrl.bindKey = QStringLiteral("start");
+    ctrl.actions.clear();
+    RuntimeInterface::syncButtonLegacyAction(ctrl);
+    QVERIFY2(ctrl.bindKey.isEmpty(), "删光动作表后旧 bindKey 必须清空");
+    QCOMPARE(ctrl.bindType, QStringLiteral("none"));
+
+    RuntimeAction exec;
+    exec.commandType = QStringLiteral("exec");
+    exec.method = QStringLiteral("trigger:流程B");
+    ctrl.actions = {exec};
+    RuntimeInterface::syncButtonLegacyAction(ctrl);
+    QCOMPARE(ctrl.bindType, QStringLiteral("action"));
+    QCOMPARE(ctrl.bindKey, QStringLiteral("trigger:流程B"));
+
+    RuntimeAction scheme;
+    scheme.commandType = QStringLiteral("scheme");
+    scheme.method = QStringLiteral("save");
+    ctrl.actions = {scheme};
+    ctrl.bindType = QStringLiteral("action");
+    ctrl.bindKey = QStringLiteral("start");
+    RuntimeInterface::syncButtonLegacyAction(ctrl);
+    QVERIFY2(ctrl.bindKey.isEmpty(), "首行非 exec 时旧 bindKey 不得残留");
+    QCOMPARE(ctrl.bindType, QStringLiteral("none"));
+
+    QFile f(QStringLiteral(SRC_DIR "/src/RuntimeInterfaceDesigner.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 RuntimeInterfaceDesigner.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    const int begin = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::configureButtonActions()"));
+    const int end = src.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::applyTemplate()"), begin);
+    QVERIFY(begin >= 0 && end > begin);
+    const QString body = src.mid(begin, end - begin);
+    const int assign = body.indexOf(QStringLiteral("ctrl->actions = collected;"));
+    const int sync = body.indexOf(QStringLiteral("RuntimeInterface::syncButtonLegacyAction(*ctrl)"), assign);
+    QVERIFY2(assign >= 0 && sync > assign, "设计器动作表确定后必须调用旧字段同步");
 }
 
 // B3-1 参数设置控件（官方 9.3）：订阅节点 int/float 参数。

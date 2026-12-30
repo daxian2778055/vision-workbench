@@ -40,6 +40,7 @@
 #include "HalconWindow.h"
 #include "ModuleEditorDialog.h"
 #include "RuntimeInterfaceView.h"
+#include "RuntimeInterface.h"
 #include "ExecutionStatusController.h"
 #include "ProjectManager.h"
 #include "ProjectPaths.h"
@@ -145,6 +146,7 @@ private slots:
     void uiEventConsumerProfileCoversExecutionErrorPath();
     void dockPanelsVisibleEvenWithHiddenSavedLayout();
     void runtimeTriggerNamedFlowStartsTargetExecutor();
+    void runtimeActionTableStartsEveryExecRowInOrder();
 
 private:
     // 构造函数是测试私有权限；直接在本友元测试类里 new/delete，避免 make_unique
@@ -2331,6 +2333,69 @@ void MainWindowPlanUiTest::runtimeTriggerNamedFlowStartsTargetExecutor()
         QStringLiteral("硬触发模式由相机触发，不受理手动触发")));
     QCOMPARE(second->sessionGeneration(), secondBeforeHard);
     QCOMPARE(first->sessionGeneration(), firstBeforeMissing);
+}
+
+void MainWindowPlanUiTest::runtimeActionTableStartsEveryExecRowInOrder()
+{
+    QSettings().setValue(QStringLiteral("flow/planDriven"), false);
+    m_window = new MainWindow(nullptr, false, true);
+    QVERIFY(m_window->loginAccepted());
+    QVERIFY(m_window->addFlowForUiSmoke());
+    QVERIFY(m_window->selectFlowForUiSmoke(1));
+    FlowExecutor *second = m_window->activeExecutorForDiagnostics();
+    QVERIFY(second);
+    const QString secondName = m_window->activeFlowNameForDiagnostics();
+    QVERIFY(!secondName.isEmpty());
+    QVERIFY(m_window->selectFlowForUiSmoke(0));
+    FlowExecutor *first = m_window->activeExecutorForDiagnostics();
+    QVERIFY(first && first != second);
+    const QString firstName = m_window->activeFlowNameForDiagnostics();
+    QVERIFY(!firstName.isEmpty() && firstName != secondName);
+    auto *view = m_window->findChild<RuntimeInterfaceView *>();
+    QVERIFY(view);
+    first->setFlowMode(FlowMode::SoftwareTrigger);
+    second->setFlowMode(FlowMode::SoftwareTrigger);
+
+    RuntimeInterface layout;
+    layout.ensurePage();
+    RuntimeControl *c = layout.page(0)->addControl(RuntimeControlType::Button,
+                                                   QRect(10, 10, 140, 40));
+    QVERIFY(c);
+    c->title = QStringLiteral("多行触发");
+    RuntimeAction reset;
+    reset.commandType = QStringLiteral("reset");
+    reset.method = QStringLiteral("counter");
+    RuntimeAction execSecond;
+    execSecond.commandType = QStringLiteral("exec");
+    execSecond.method = QStringLiteral("trigger:") + secondName;
+    RuntimeAction execFirst;
+    execFirst.commandType = QStringLiteral("exec");
+    execFirst.method = QStringLiteral("trigger:") + firstName;
+    c->actions = {reset, execSecond, execFirst};
+    view->setInterface(layout);
+    QPushButton *btn = nullptr;
+    for (QPushButton *b : view->findChildren<QPushButton *>()) {
+        if (b->text() == QStringLiteral("多行触发")) {
+            btn = b;
+            break;
+        }
+    }
+    QVERIFY2(btn, "没找到运行视图里的多行动作按钮");
+    const quint64 firstBefore = first->sessionGeneration();
+    const quint64 secondBefore = second->sessionGeneration();
+    btn->click();
+    QVERIFY2(second->sessionGeneration() > secondBefore,
+             "非 exec 行之后的第一个 exec 行必须触发");
+    QVERIFY2(first->sessionGeneration() > firstBefore,
+             "后续 exec 行必须按动作表顺序继续触发");
+    const QString log = m_window->logTextForUiSmoke();
+    const int secondLog = log.indexOf(QStringLiteral("运行界面按钮触发: trigger:") + secondName);
+    const int firstLog = log.indexOf(QStringLiteral("运行界面按钮触发: trigger:") + firstName);
+    QVERIFY2(secondLog >= 0 && firstLog > secondLog, "动作表 exec 行必须按配置顺序执行");
+    second->stopExecution();
+    QVERIFY(second->wait(15000));
+    first->stopExecution();
+    QVERIFY(first->wait(15000));
 }
 
 QTEST_MAIN(MainWindowPlanUiTest)

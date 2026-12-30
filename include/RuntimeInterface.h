@@ -509,6 +509,9 @@ public:
     /// 布局保存拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；空串 = 放行。
     /// 设计器各保存入口与 saveToFile 共用同一判据与文案，避免只弹通用“目录不可写”。
     static QString saveRefusalReason();
+    /// 按钮动作表同步旧字段（OP-063）：首行是 exec 时写回 bindType=action/bindKey=method，
+    /// 否则清空旧 bindKey 并置 bindType=none，防止删光动作表或首行非 exec 时旧动作复活。
+    static void syncButtonLegacyAction(RuntimeControl &ctrl);
     bool saveToFile(const QString &fileName) const;
     bool loadFromFile(const QString &fileName);
 

@@ -3587,11 +3587,9 @@ void RuntimeInterfaceDesigner::configureButtonActions()
 
     pushUndo();
     ctrl->actions = collected;
-    // 兼顾旧字段：第一行动作同步写回 bindKey，保证旧读取路径（actionTriggered）仍可用
-    if (!collected.isEmpty() && collected.first().commandType == QLatin1String("exec")) {
-        ctrl->bindType = QStringLiteral("action");
-        ctrl->bindKey = collected.first().method;
-    }
+    // 兼顾旧字段：有首行 exec 时同步写回 bindKey 供旧读取路径回落；
+    // 删光或首行不是 exec 时清掉旧 bindKey，避免旧动作在运行态复活。
+    RuntimeInterface::syncButtonLegacyAction(*ctrl);
     refreshPropertyPanel();
 }
 

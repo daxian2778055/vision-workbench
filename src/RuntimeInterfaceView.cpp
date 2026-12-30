@@ -869,6 +869,7 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
             .arg(pressed));
         // 官方动作表：逐行上报给 MainWindow 分发。exec 类仍发旧 actionTriggered
         // （新信号侧对 exec 直接忽略，避免起跑被执行两次）；
+        // 每一行 exec 都按动作表顺序转发，且不要求第一行必须是 exec；
         // 没有动作表时回落旧的 bindKey，保持旧方案可用。
         const QList<RuntimeAction> acts = ctrl.actions;
         const QString legacyId = ctrl.bindKey;
@@ -877,11 +878,11 @@ QWidget *RuntimeInterfaceView::createControlWidget(const RuntimeControl &ctrl)
                 emit actionTriggered(legacyId);
                 return;
             }
-            for (const RuntimeAction &a : acts)
+            for (const RuntimeAction &a : acts) {
                 emit runtimeActionTriggered(a.commandType, a.method, a.param);
-            const RuntimeAction &first = acts.first();
-            if (first.commandType == QLatin1String("exec") && !first.method.isEmpty())
-                emit actionTriggered(first.method);
+                if (a.commandType == QLatin1String("exec") && !a.method.isEmpty())
+                    emit actionTriggered(a.method);
+            }
         });
         return btn;
     }
