@@ -178,6 +178,7 @@ void runtimeAlignRectsIsPure();
 void runtimeTableRowLimitIsBounded();
 void runtimeTableRowTextsIsPure();
 void runtimeTableAndChartLabelsArePure();
+void runtimeChartHistoryModelIsPure();
 void runtimeChartRejectsNonFiniteSamples();
 void runtimeExecActionsRouteThroughMainWindowCommands();
 void runtimeDesignerSpreadRespectsZoneOffsets();
@@ -5540,6 +5541,59 @@ void UiGuardsTest::runtimeTableAndChartLabelsArePure()
     QCOMPARE(runtimeChartSeriesLabel(s), QStringLiteral("模块1.分数"));
     s.name = QStringLiteral("得分");
     QCOMPARE(runtimeChartSeriesLabel(s), QStringLiteral("得分"));
+}
+
+void UiGuardsTest::runtimeChartHistoryModelIsPure()
+{
+    // OP-063：图表历史模型抽成纯类；追加/裁剪/非有限拒绝/越界忽略/量程与纯函数同口径。
+    RuntimeChartHistory h(2);
+    QCOMPARE(h.seriesCount(), 2);
+    h.appendSample(-1, 5.0, 10);
+    h.appendSample(2, 5.0, 10);
+    QVERIFY(h.points(5).isEmpty());
+    h.appendSample(0, 1.0, 3);
+    h.appendSample(0, 2.0, 3);
+    h.appendSample(0, 3.0, 3);
+    h.appendSample(0, 4.0, 3);
+    QCOMPARE(h.points(0).size(), 3);
+    QCOMPARE(h.points(0).first().x(), 1.0);
+    QCOMPARE(h.points(0).last().y(), 4.0);
+    h.appendSample(0, qQNaN(), 3);
+    h.appendSample(0, qInf(), 3);
+    QCOMPARE(h.points(0).size(), 3);
+    QCOMPARE(h.points(0).last().y(), 4.0);
+
+    ChartSeries s;
+    s.showLimits = false;
+    const RuntimeChartRange r = h.axisRange({s}, 3);
+    const RuntimeChartRange direct = runtimeChartAxisRange({s}, h.allPoints(), 3);
+    QCOMPARE(r.yMin, direct.yMin);
+    QCOMPARE(r.yMax, direct.yMax);
+    QCOMPARE(r.xMin, direct.xMin);
+    QCOMPARE(r.xMax, direct.xMax);
+    QCOMPARE(r.yMin, 1.8);
+    QCOMPARE(r.yMax, 4.2);
+    QCOMPARE(r.xMin, 1.0);
+    QCOMPARE(r.xMax, 3.0);
+
+    // 单系列量程只看自己的历史：第二个系列从 x=0 起步不能把第一系列横轴拉回 0。
+    h.appendSample(1, 10.0, 3);
+    const RuntimeChartRange own = h.seriesAxisRange(0, s, 3);
+    QCOMPARE(own.xMin, 1.0);
+    QCOMPARE(own.xMax, 3.0);
+    QCOMPARE(own.yMin, 1.8);
+    QCOMPARE(own.yMax, 4.2);
+    const RuntimeChartRange shared = h.axisRange({s, s}, 3);
+    QCOMPARE(shared.xMin, 0.0);
+    QCOMPARE(shared.xMax, 3.0);
+
+    RuntimeChartHistory empty(0);
+    QCOMPARE(empty.seriesCount(), 0);
+    empty.appendSample(0, 1.0, 5);
+    QVERIFY(empty.points(0).isEmpty());
+    const RuntimeChartRange fallback = empty.axisRange({}, 5);
+    QCOMPARE(fallback.yMin, -10.0);
+    QCOMPARE(fallback.yMax, 110.0);
 }
 
 void UiGuardsTest::runtimeChartRejectsNonFiniteSamples()

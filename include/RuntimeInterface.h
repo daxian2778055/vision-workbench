@@ -344,6 +344,31 @@ QString runtimeChartTitle(const RuntimeControl &ctrl);
 /// 图表数据系列显示名：名称为空时回退绑定键。
 QString runtimeChartSeriesLabel(const ChartSeries &series);
 
+/// 图表数据历史模型（OP-063 绑定/渲染分离）：按系列保存最近点，
+/// 追加样本（非有限值拒绝）、按历史上限裁剪与自动量程都走上面的纯函数；
+/// 视图只负责把点集套到 QLineSeries / 坐标轴。
+class RuntimeChartHistory
+{
+public:
+    RuntimeChartHistory() = default;
+    explicit RuntimeChartHistory(int seriesCount);
+
+    int seriesCount() const { return m_points.size(); }
+    /// 给第 index 个系列追加一个有限样本并按 historyLimit（钳 1..1000）裁剪；
+    /// index 越界或非有限值忽略。
+    void appendSample(int index, double value, int historyLimit);
+    QVector<QPointF> points(int index) const;
+    const QVector<QVector<QPointF>> &allPoints() const { return m_points; }
+    /// 共享坐标轴（多数据线图）量程：series 与内部历史按索引对齐。
+    RuntimeChartRange axisRange(const QList<ChartSeries> &series, int historyLimit) const;
+    /// 单系列独立坐标轴（线图阵列）量程：只取第 index 个系列自己的历史，避免其他系列串量程。
+    RuntimeChartRange seriesAxisRange(int index, const ChartSeries &series,
+                                      int historyLimit) const;
+
+private:
+    QVector<QVector<QPointF>> m_points;
+};
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。

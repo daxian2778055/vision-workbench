@@ -14,6 +14,7 @@
 class NodeBase;
 class HalconNode;
 class FlowScene;
+class QShowEvent;
 class QLabel;
 class QScrollArea;
 class QCheckBox;
@@ -102,6 +103,8 @@ private slots:
     void onAutoRecomputeTimeout();
 
 private:
+    /// OP-061：恢复的窗口几何/显示器变化后夹回当前屏幕可用区（与主窗/统计报表同一策略）
+    void clampToAvailableScreen();
     void loadImage();
     void rebuildParamPanel();
     void refreshTemplatePreview();
@@ -158,6 +161,8 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     /// 关闭（含 完成/右上角 X）时兜底持久化
     void done(int r) override;
+    /// OP-061：显示时把恢复的几何夹回当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
     /// 调整大小/移动窗口时即时持久化（去抖）——编辑窗非模态，用户常"调完直接双击下一个"
     void resizeEvent(QResizeEvent *event) override;
     void moveEvent(QMoveEvent *event) override;

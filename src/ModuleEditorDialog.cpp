@@ -24,10 +24,14 @@
 #include "NodeResultFields.h"
 #include "RoiGeometry.h"
 #include "SessionManager.h"
+#include "WindowGeometryPolicy.h"
 
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QFormLayout>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QShowEvent>
 #include <QSplitter>
 #include <QPushButton>
 #include <QLabel>
@@ -658,6 +662,27 @@ void ModuleEditorDialog::restoreParams()
         loadJudgeConditions();
     refreshJudgePageControls();
     refreshParamHooks();
+}
+
+void ModuleEditorDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampToAvailableScreen();
+}
+
+void ModuleEditorDialog::clampToAvailableScreen()
+{
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const WindowClampResult clamp = clampWindowToAvailable(
+        scr->availableGeometry(), frameGeometry(), size());
+    if (clamp.sizeChanged)
+        resize(clamp.size);
+    if (clamp.positionChanged)
+        move(clamp.position);
 }
 
 void ModuleEditorDialog::resizeEvent(QResizeEvent *event)

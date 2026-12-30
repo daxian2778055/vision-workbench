@@ -30,6 +30,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QScopeGuard>
+#include <QScreen>
+#include <QSettings>
 #include <QTimer>
 
 #include "ModuleEditorDialog.h"
@@ -97,6 +100,8 @@ private slots:
     void testTemplateSavesAreWriteAndRoleGated();
     // OP-062：模块窗一次编辑会话 = 一步场景撤销；取消不留撤销点
     void testModuleEditorSessionUndoIsSingleStep();
+    // OP-061：恢复的越界几何夹回当前屏幕可用区
+    void testModuleEditorClampsRestoredGeometry();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -1810,6 +1815,53 @@ void ModuleEditorTest::testModuleEditorSessionUndoIsSingleStep()
     auto *dhn = qobject_cast<HalconNode *>(redone);
     QVERIFY(dhn);
     QCOMPARE(qGray(dhn->editMask().pixel(0, 0)), 255);
+}
+
+// OP-061：模块窗恢复的几何经构造期限幅放大后可能越出屏幕，showEvent 必须夹回可用区。
+void ModuleEditorTest::testModuleEditorClampsRestoredGeometry()
+{
+    const QString ini = QCoreApplication::applicationDirPath()
+                        + QStringLiteral("/module_editor.ini");
+    QFile existing(ini);
+    const bool existed = existing.exists();
+    QByteArray original;
+    if (existed && existing.open(QIODevice::ReadOnly)) {
+        original = existing.readAll();
+        existing.close();
+    }
+    const auto restoreIni = qScopeGuard([&]() {
+        if (existed) {
+            QFile w(ini);
+            if (w.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                w.write(original);
+        } else {
+            QFile::remove(ini);
+        }
+    });
+    {
+        // 右下角的小尺寸几何：Qt restoreGeometry 按旧尺寸放回后，构造函数把宽高下限放大到
+        // 420×560 会把窗口推出右下角，showEvent 夹持必须再拉回可用区。
+        QDialog dummy;
+        dummy.setGeometry(1800, 1000, 300, 300);
+        QSettings settings(ini, QSettings::IniFormat);
+        settings.setValue(QStringLiteral("editor/geometry"), dummy.saveGeometry());
+        settings.sync();
+    }
+
+    DelayNode node;
+    node.init();
+    ModuleEditorDialog dlg(&node);
+    dlg.show();
+    QTest::qWait(80);
+    QScreen *scr = dlg.screen() ? dlg.screen() : QGuiApplication::primaryScreen();
+    QVERIFY2(scr != nullptr, "找不到可用屏幕");
+    const QRect avail = scr->availableGeometry();
+    const QRect frame = dlg.frameGeometry();
+    QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+             qPrintable(QStringLiteral("模块窗未夹回可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                            .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                            .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+    dlg.reject();
 }
 
 QTEST_MAIN(ModuleEditorTest)

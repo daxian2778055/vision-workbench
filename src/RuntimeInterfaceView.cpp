@@ -58,7 +58,7 @@ class RuntimeChartPanel : public RuntimeChartBase
 {
 public:
     explicit RuntimeChartPanel(const RuntimeControl &ctrl, QWidget *parent = nullptr)
-        : RuntimeChartBase(parent), m_ctrl(ctrl)
+        : RuntimeChartBase(parent), m_ctrl(ctrl), m_history(ctrl.chartSeries.size())
     {
         setObjectName(QStringLiteral("RuntimeLineChart"));
         const QColor bg(ctrl.chartBgColor);
@@ -114,7 +114,6 @@ public:
             m_lines.append(line);
             m_axesX.append(axisX);
             m_axesY.append(axisY);
-            m_points.append(QVector<QPointF>());
             QLineSeries *upper = nullptr;
             QLineSeries *lower = nullptr;
             if (series.showLimits) {
@@ -149,14 +148,12 @@ public:
     {
         if (index < 0 || index >= m_lines.size())
             return;
-        QVector<QPointF> &pts = m_points[index];
-        pts.append(runtimeChartNextPoint(pts, value));
-        runtimeChartTrimHistory(pts, m_ctrl.chartHistoryLimit);
-        m_lines[index]->replace(pts);
+        m_history.appendSample(index, value, m_ctrl.chartHistoryLimit);
+        m_lines[index]->replace(m_history.points(index));
 
         const ChartSeries &series = m_ctrl.chartSeries.at(index);
-        const RuntimeChartRange range = runtimeChartAxisRange(
-            QList<ChartSeries>{series}, QList<QVector<QPointF>>{pts}, m_ctrl.chartHistoryLimit);
+        const RuntimeChartRange range = m_history.seriesAxisRange(index, series,
+                                                                  m_ctrl.chartHistoryLimit);
         m_axesY[index]->setRange(range.yMin, range.yMax);
         m_axesX[index]->setRange(range.xMin, range.xMax);
         if (series.showLimits && m_upper[index] && m_lower[index]) {
@@ -169,10 +166,10 @@ public:
 
 private:
     RuntimeControl m_ctrl;
+    RuntimeChartHistory m_history;
     QVector<QLineSeries *> m_lines;
     QVector<QValueAxis *> m_axesX;
     QVector<QValueAxis *> m_axesY;
-    QVector<QVector<QPointF>> m_points;
     QVector<QLineSeries *> m_upper;
     QVector<QLineSeries *> m_lower;
 };
@@ -182,7 +179,7 @@ class RuntimeMultiLinePanel : public RuntimeChartBase
 {
 public:
     explicit RuntimeMultiLinePanel(const RuntimeControl &ctrl, QWidget *parent = nullptr)
-        : RuntimeChartBase(parent), m_ctrl(ctrl)
+        : RuntimeChartBase(parent), m_ctrl(ctrl), m_history(ctrl.chartSeries.size())
     {
         setObjectName(QStringLiteral("RuntimeMultiLineChart"));
         const QColor bg(ctrl.chartBgColor);
@@ -226,7 +223,6 @@ public:
             line->attachAxis(m_axisX);
             line->attachAxis(m_axisY);
             m_lines.append(line);
-            m_points.append(QVector<QPointF>());
         }
         auto *view = new QChartView(chart, this);
         view->setObjectName(QStringLiteral("RuntimeMultiLineChartView0"));
@@ -247,10 +243,8 @@ public:
     {
         if (index < 0 || index >= m_lines.size())
             return;
-        QVector<QPointF> &pts = m_points[index];
-        pts.append(runtimeChartNextPoint(pts, value));
-        runtimeChartTrimHistory(pts, m_ctrl.chartHistoryLimit);
-        m_lines[index]->replace(pts);
+        m_history.appendSample(index, value, m_ctrl.chartHistoryLimit);
+        m_lines[index]->replace(m_history.points(index));
         updateAxes();
     }
 
@@ -258,15 +252,15 @@ private:
     /// 共享坐标轴自动量程走绑定层纯函数（与线图阵列同口径）
     void updateAxes()
     {
-        const RuntimeChartRange range = runtimeChartAxisRange(m_ctrl.chartSeries, m_points,
-                                                              m_ctrl.chartHistoryLimit);
+        const RuntimeChartRange range = m_history.axisRange(m_ctrl.chartSeries,
+                                                            m_ctrl.chartHistoryLimit);
         m_axisY->setRange(range.yMin, range.yMax);
         m_axisX->setRange(range.xMin, range.xMax);
     }
 
     RuntimeControl m_ctrl;
+    RuntimeChartHistory m_history;
     QVector<QLineSeries *> m_lines;
-    QVector<QVector<QPointF>> m_points;
     QValueAxis *m_axisX = nullptr;
     QValueAxis *m_axisY = nullptr;
 };

@@ -472,6 +472,43 @@ QString runtimeChartSeriesLabel(const ChartSeries &series)
     return series.name.isEmpty() ? series.bindKey : series.name;
 }
 
+RuntimeChartHistory::RuntimeChartHistory(int seriesCount)
+    : m_points(qMax(0, seriesCount))
+{
+}
+
+void RuntimeChartHistory::appendSample(int index, double value, int historyLimit)
+{
+    if (index < 0 || index >= m_points.size())
+        return;
+    double sample = 0.0;
+    if (!runtimeChartSample(QVariant(value), &sample))
+        return;
+    QVector<QPointF> &pts = m_points[index];
+    pts.append(runtimeChartNextPoint(pts, sample));
+    runtimeChartTrimHistory(pts, historyLimit);
+}
+
+QVector<QPointF> RuntimeChartHistory::points(int index) const
+{
+    if (index < 0 || index >= m_points.size())
+        return {};
+    return m_points.at(index);
+}
+
+RuntimeChartRange RuntimeChartHistory::axisRange(const QList<ChartSeries> &series,
+                                                 int historyLimit) const
+{
+    return runtimeChartAxisRange(series, m_points, historyLimit);
+}
+
+RuntimeChartRange RuntimeChartHistory::seriesAxisRange(int index, const ChartSeries &series,
+                                                       int historyLimit) const
+{
+    return runtimeChartAxisRange(QList<ChartSeries>{series},
+                                 QList<QVector<QPointF>>{points(index)}, historyLimit);
+}
+
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)
 {
     if (name == QStringLiteral("图像显示")) { out = RuntimeControlType::ImageView; return true; }
