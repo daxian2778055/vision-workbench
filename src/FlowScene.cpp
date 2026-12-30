@@ -242,6 +242,12 @@ void FlowScene::requestExecuteFromHere(NodeBase *node)
         emit executeFromHereRequested(node);
 }
 
+void FlowScene::requestExecuteNode(NodeBase *node)
+{
+    if (node)
+        emit executeNodeRequested(node);
+}
+
 void FlowScene::requestRecomputeFrom(NodeBase *node)
 {
     if (node)

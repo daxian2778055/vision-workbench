@@ -156,11 +156,10 @@ public:
                                                                   m_ctrl.chartHistoryLimit);
         m_axesY[index]->setRange(range.yMin, range.yMax);
         m_axesX[index]->setRange(range.xMin, range.xMax);
-        if (series.showLimits && m_upper[index] && m_lower[index]) {
-            m_upper[index]->replace(QVector<QPointF>{QPointF(range.xMin, series.upper),
-                                                     QPointF(range.xMax, series.upper)});
-            m_lower[index]->replace(QVector<QPointF>{QPointF(range.xMin, series.lower),
-                                                     QPointF(range.xMax, series.lower)});
+        if (m_upper[index] && m_lower[index]) {
+            const RuntimeChartLimitLines limits = runtimeChartLimitLines(series, range);
+            m_upper[index]->replace(limits.visible ? limits.upper : QVector<QPointF>());
+            m_lower[index]->replace(limits.visible ? limits.lower : QVector<QPointF>());
         }
     }
 

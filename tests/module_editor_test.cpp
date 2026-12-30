@@ -102,6 +102,8 @@ private slots:
     void testModuleEditorSessionUndoIsSingleStep();
     // OP-061：恢复的越界几何夹回当前屏幕可用区
     void testModuleEditorClampsRestoredGeometry();
+    // OP-062：恢复默认值后画布 ROI 等派生显示同步回填
+    void testRestoreDefaultsRefreshesDerivedViews();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -1861,6 +1863,46 @@ void ModuleEditorTest::testModuleEditorClampsRestoredGeometry()
              qPrintable(QStringLiteral("模块窗未夹回可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
                             .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
                             .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+    dlg.reject();
+}
+
+// OP-062：恢复默认值不是只改参数表——画布 ROI/结果表/条件表等派生显示也要回到默认口径。
+void ModuleEditorTest::testRestoreDefaultsRefreshesDerivedViews()
+{
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setParam(QStringLiteral("roiCenterCol"), 120.0);
+    node.setParam(QStringLiteral("roiCenterRow"), 80.0);
+    node.setParam(QStringLiteral("roiWidth"), 90);
+    node.setParam(QStringLiteral("roiHeight"), 50);
+    node.setParam(QStringLiteral("roiAngle"), 10.0);
+    node.setParam(QStringLiteral("searchRegionCol"), 15);
+    node.setParam(QStringLiteral("searchRegionRow"), 25);
+    node.setParam(QStringLiteral("searchRegionWidth"), 200);
+    node.setParam(QStringLiteral("searchRegionHeight"), 100);
+
+    ModuleEditorDialog dlg(&node);
+    HalconWindow *view = dlg.findChild<HalconWindow *>();
+    QVERIFY2(view, "模块窗缺少画布视图");
+    QCOMPARE(view->roiShape().type, RoiType::RotatedRect);
+    QCOMPARE(view->roiShape().width, 90.0);
+    QCOMPARE(view->roiShape().height, 50.0);
+
+    QPushButton *restore = nullptr;
+    for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+        if (b->text() == QStringLiteral("恢复默认值")) {
+            restore = b;
+            break;
+        }
+    }
+    QVERIFY2(restore, "模块窗缺少「恢复默认值」按钮");
+    restore->click();
+
+    QCOMPARE(node.getParam(QStringLiteral("roiWidth")).toInt(), 0);
+    QCOMPARE(node.getParam(QStringLiteral("roiHeight")).toInt(), 0);
+    QCOMPARE(node.getParam(QStringLiteral("searchRegionCol")).toInt(), 0);
+    QCOMPARE(node.getParam(QStringLiteral("searchRegionWidth")).toInt(), 0);
+    QCOMPARE(view->roiShape().type, RoiType::None);
     dlg.reject();
 }
 

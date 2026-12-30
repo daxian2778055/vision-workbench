@@ -2125,6 +2125,32 @@ void MainWindowPlanUiTest::savedProjectContextMenuRequestsExecuteOnlyRequestedSu
     QCOMPARE(successRuns.value(7712), 0);
     QCOMPARE(nodes.value(7703)->getOutputData(0)->getData().toDouble(), 9.0);
 
+    // OP-061/OP-083：右键局部执行/单算子执行同受写闸约束；解闸后单算子请求经主窗统一入口执行。
+    SessionManager *session = SessionManager::instance();
+    const bool wasBlocked = session->writesBlocked();
+    const auto restoreGate = qScopeGuard([session, wasBlocked] {
+        session->setWritesBlocked(wasBlocked);
+    });
+    nodes.value(7701)->setParam(QStringLiteral("expression"), QStringLiteral("7"));
+    session->setWritesBlocked(true);
+    const quint64 generationBeforeGate = executor->executionGeneration();
+    resetRuns();
+    QSignalSpy singleRequestSpy(loadedScene, &FlowScene::executeNodeRequested);
+    loadedScene->requestExecuteToHere(nodes.value(7703));
+    loadedScene->requestExecuteFromHere(nodes.value(7702));
+    loadedScene->requestExecuteNode(nodes.value(7701));
+    QCOMPARE(singleRequestSpy.count(), 1);
+    QCOMPARE(executor->executionGeneration(), generationBeforeGate);
+    QCOMPARE(attemptedRuns.value(7702), 0);
+    QCOMPARE(nodes.value(7701)->getOutputData(0)->getData().toDouble(), 2.0);
+    QCOMPARE(nodes.value(7703)->getOutputData(0)->getData().toDouble(), 9.0);
+
+    session->setWritesBlocked(wasBlocked);
+    loadedScene->requestExecuteNode(nodes.value(7701));
+    QCOMPARE(singleRequestSpy.count(), 2);
+    QCOMPARE(nodes.value(7701)->getOutputData(0)->getData().toDouble(), 7.0);
+    QCOMPARE(nodes.value(7703)->getOutputData(0)->getData().toDouble(), 9.0);
+
     QObject::disconnect(connection);
     QObject::disconnect(skippedConnection);
 }

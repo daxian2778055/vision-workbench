@@ -295,6 +295,15 @@ RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
                                         const QList<QVector<QPointF>> &points,
                                         int historyLimit);
 
+/// 图表上下限参考线（OP-063 渲染纯函数）：填反的上下限按 [min,max] 画，非有限上下限不画。
+struct RuntimeChartLimitLines {
+    bool visible = false;
+    QVector<QPointF> upper;
+    QVector<QPointF> lower;
+};
+RuntimeChartLimitLines runtimeChartLimitLines(const ChartSeries &series,
+                                              const RuntimeChartRange &range);
+
 /// 图表下一个历史点：首点 x=0，其后每次 x+1（横轴=执行次数）。
 QPointF runtimeChartNextPoint(const QVector<QPointF> &history, double value);
 

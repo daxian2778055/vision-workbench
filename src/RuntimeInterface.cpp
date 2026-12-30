@@ -352,6 +352,22 @@ RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
     return range;
 }
 
+RuntimeChartLimitLines runtimeChartLimitLines(const ChartSeries &series,
+                                              const RuntimeChartRange &range)
+{
+    RuntimeChartLimitLines lines;
+    if (!series.showLimits || !std::isfinite(series.lower) || !std::isfinite(series.upper))
+        return lines;
+    if (!std::isfinite(range.xMin) || !std::isfinite(range.xMax))
+        return lines;
+    const double lower = qMin(series.lower, series.upper);
+    const double upper = qMax(series.lower, series.upper);
+    lines.visible = true;
+    lines.upper = {QPointF(range.xMin, upper), QPointF(range.xMax, upper)};
+    lines.lower = {QPointF(range.xMin, lower), QPointF(range.xMax, lower)};
+    return lines;
+}
+
 QPointF runtimeChartNextPoint(const QVector<QPointF> &history, double value)
 {
     const double x = history.isEmpty() ? 0.0 : history.last().x() + 1.0;

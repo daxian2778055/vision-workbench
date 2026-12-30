@@ -3371,6 +3371,11 @@ void MainWindow::hookFlowScene(FlowScene *scene)
         recomputeDownstream(node);
     });
     connect(scene, &FlowScene::executeToHereRequested, this, [this](NodeBase *node) {
+        // 右键局部执行属新一次运行发起，与菜单/单算子/重算同判据 canRunFlow。
+        if (!SessionManager::instance()->canRunFlow()) {
+            logMessage(tr("写闸开启期间不受理「执行到此处」：出厂默认口令仍在使用（改密后恢复）"));
+            return;
+        }
         int idx = ui->flowTabs->currentIndex();
         if (idx < 0 || idx >= m_flowScenes.size())
             return;
@@ -3380,6 +3385,10 @@ void MainWindow::hookFlowScene(FlowScene *scene)
                                 [ex, node]() { ex->executeUpTo(node); });
     });
     connect(scene, &FlowScene::executeFromHereRequested, this, [this](NodeBase *node) {
+        if (!SessionManager::instance()->canRunFlow()) {
+            logMessage(tr("写闸开启期间不受理「从此处执行」：出厂默认口令仍在使用（改密后恢复）"));
+            return;
+        }
         int idx = ui->flowTabs->currentIndex();
         if (idx < 0 || idx >= m_flowScenes.size())
             return;
@@ -3388,6 +3397,7 @@ void MainWindow::hookFlowScene(FlowScene *scene)
             runWithBusyFeedback(QStringLiteral("正在从此处执行 %1…").arg(node->fullName()), false,
                                 [ex, node]() { ex->executeFrom(node); });
     });
+    connect(scene, &FlowScene::executeNodeRequested, this, &MainWindow::executeNodeOnce);
     connect(scene, &FlowScene::nodeEditRequested, this, &MainWindow::openModuleEditor);
 }
 

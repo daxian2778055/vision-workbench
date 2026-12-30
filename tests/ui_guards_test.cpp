@@ -179,8 +179,10 @@ void runtimeTableRowLimitIsBounded();
 void runtimeTableRowTextsIsPure();
 void runtimeTableAndChartLabelsArePure();
 void runtimeChartHistoryModelIsPure();
+void runtimeChartLimitLinesNormalizeAndRejectNonFinite();
 void runtimeChartRejectsNonFiniteSamples();
 void runtimeExecActionsRouteThroughMainWindowCommands();
+void contextMenuSingleExecuteRoutesThroughWindow();
 void runtimeDesignerSpreadRespectsZoneOffsets();
 void runtimeViewClearsParamSeedsOnInterfaceReload();
 void subInterfaceForwardsControlSignalsAndSeeds();
@@ -5596,6 +5598,35 @@ void UiGuardsTest::runtimeChartHistoryModelIsPure()
     QCOMPARE(fallback.yMax, 110.0);
 }
 
+void UiGuardsTest::runtimeChartLimitLinesNormalizeAndRejectNonFinite()
+{
+    RuntimeChartRange range;
+    range.xMin = 1.0;
+    range.xMax = 3.0;
+    ChartSeries s;
+    s.showLimits = true;
+    s.lower = 20.0;
+    s.upper = 10.0;
+    const RuntimeChartLimitLines reversed = runtimeChartLimitLines(s, range);
+    QVERIFY(reversed.visible);
+    QCOMPARE(reversed.upper.size(), 2);
+    QCOMPARE(reversed.upper.at(0), QPointF(1.0, 20.0));
+    QCOMPARE(reversed.upper.at(1), QPointF(3.0, 20.0));
+    QCOMPARE(reversed.lower.at(0), QPointF(1.0, 10.0));
+    QCOMPARE(reversed.lower.at(1), QPointF(3.0, 10.0));
+
+    s.lower = qQNaN();
+    const RuntimeChartLimitLines nan = runtimeChartLimitLines(s, range);
+    QVERIFY(!nan.visible);
+    QVERIFY(nan.upper.isEmpty() && nan.lower.isEmpty());
+
+    s.showLimits = false;
+    s.lower = 10.0;
+    s.upper = 20.0;
+    const RuntimeChartLimitLines hidden = runtimeChartLimitLines(s, range);
+    QVERIFY(!hidden.visible);
+}
+
 void UiGuardsTest::runtimeChartRejectsNonFiniteSamples()
 {
     // OP-063：图表只接受有限数值；NaN/Inf 不进历史，量程跳过非有限点/上下限并按 [min,max] 包络。
@@ -5631,6 +5662,43 @@ void UiGuardsTest::runtimeChartRejectsNonFiniteSamples()
     QCOMPARE(fallback.yMax, 110.0);
     QCOMPARE(fallback.xMin, 0.0);
     QCOMPARE(fallback.xMax, 9.0);
+}
+
+void UiGuardsTest::contextMenuSingleExecuteRoutesThroughWindow()
+{
+    // OP-061/OP-083：右键「仅执行此算子」不得直调 m_node->execute()（绕过写闸/忙碌/结果刷新），
+    // 必须经 FlowScene 请求到 MainWindow::executeNodeOnce；执行到此处/从此处执行同受写闸约束。
+    QFile ni(QStringLiteral(SRC_DIR "/src/NodeGraphicsItem.cpp"));
+    QVERIFY2(ni.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 NodeGraphicsItem.cpp");
+    const QString itemSrc = QString::fromUtf8(ni.readAll());
+    ni.close();
+    QVERIFY2(itemSrc.contains(QStringLiteral("scene->requestExecuteNode(m_node)")),
+             "右键单算子执行必须转发给场景请求");
+    QVERIFY2(!itemSrc.contains(QStringLiteral("m_node->execute();")),
+             "右键单算子执行不得绕过主窗直接执行节点");
+
+    QFile fs(QStringLiteral(SRC_DIR "/include/FlowScene.h"));
+    QVERIFY2(fs.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 FlowScene.h");
+    const QString sceneHead = QString::fromUtf8(fs.readAll());
+    fs.close();
+    QVERIFY2(sceneHead.contains(QStringLiteral("requestExecuteNode(NodeBase *node)"))
+             && sceneHead.contains(QStringLiteral("executeNodeRequested(NodeBase *node)")),
+             "场景缺少单算子执行请求/信号");
+
+    QFile mw(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(mw.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString mainSrc = QString::fromUtf8(mw.readAll());
+    mw.close();
+    QVERIFY2(mainSrc.contains(QStringLiteral("&FlowScene::executeNodeRequested, this, &MainWindow::executeNodeOnce")),
+             "主窗必须把单算子执行请求接到 executeNodeOnce");
+    const int toHere = mainSrc.indexOf(QStringLiteral("&FlowScene::executeToHereRequested"));
+    const int fromHere = mainSrc.indexOf(QStringLiteral("&FlowScene::executeFromHereRequested"));
+    QVERIFY(toHere >= 0 && fromHere > toHere);
+    const int nodeReq = mainSrc.indexOf(QStringLiteral("&FlowScene::executeNodeRequested"), fromHere);
+    QVERIFY(nodeReq > fromHere);
+    const QString localHandlers = mainSrc.mid(toHere, nodeReq - toHere);
+    QVERIFY2(localHandlers.count(QStringLiteral("canRunFlow()")) >= 2,
+             "执行到此处/从此处执行必须各有 canRunFlow 写闸判据");
 }
 
 void UiGuardsTest::runtimeExecActionsRouteThroughMainWindowCommands()

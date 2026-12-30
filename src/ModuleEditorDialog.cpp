@@ -1777,6 +1777,15 @@ void ModuleEditorDialog::restoreParamDefaults()
     if (panel)
         hn->updateParamPanel(panel);
     m_paramHookBusy = false;
+    // 默认值会改变模板框/搜索区域/模板列表/结果判断等派生显示：与取消回滚同口径全部回填，
+    // 否则画布还停在旧 ROI、结果表/条件表还显示改前值（用户以为默认值没生效）。
+    echoGeometry();
+    refreshTemplatePreview();
+    refreshTemplateList();
+    refreshResultTable();
+    if (m_judgeTable)
+        loadJudgeConditions();
+    refreshJudgePageControls();
     refreshParamHooks();
     m_paramsDirty = true;
     m_hintLabel->setText(QStringLiteral("已恢复 %1 个参数为默认值；点「确定」提交。").arg(restored));

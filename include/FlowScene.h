@@ -144,6 +144,8 @@ public:
     void requestNodeOutputData(NodeBase *node);
     void requestExecuteToHere(NodeBase *node);
     void requestExecuteFromHere(NodeBase *node);
+    /// 请求「仅执行此算子」（由 MainWindow 走统一单算子执行入口，含写闸/忙碌/结果刷新）
+    void requestExecuteNode(NodeBase *node);
     /// 请求「重算该算子及其下游」（由 MainWindow 作废该段缓存后重跑）
     void requestRecomputeFrom(NodeBase *node);
     void requestNodeEdit(NodeBase *node);
@@ -329,6 +331,8 @@ signals:
     void nodeOutputDataRequested(NodeBase *node);
     void executeToHereRequested(NodeBase *node);
     void executeFromHereRequested(NodeBase *node);
+    /// 请求「仅执行此算子」（右键菜单 → 主窗统一执行入口）
+    void executeNodeRequested(NodeBase *node);
     /// 请求「重算该算子及其下游」（作废该段缓存后只重跑这一段）
     void recomputeFromRequested(NodeBase *node);
     void nodeEditRequested(NodeBase *node);
