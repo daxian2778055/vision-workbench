@@ -405,10 +405,22 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
         "QToolButton:checked { background:#E76900; color:#FFFFFF; border-color:#E76900; }"));
     m_continuousBtn->setToolTip(QStringLiteral("勾选后改动即重算（自动预览）；取消则改完点「执行」或「确定」"));
     connect(m_continuousBtn, &QToolButton::toggled, this, [this](bool on) {
-        if (m_autoRecomputeCheck)
+        if (m_autoRecomputeCheck && m_autoRecomputeCheck->isChecked() != on)
             m_autoRecomputeCheck->setChecked(on);
+        if (!on && m_autoRecomputeTimer)
+            m_autoRecomputeTimer->stop();
         if (on)
             emit executeRequested();
+    });
+    // 顶部「自动预览」与底部「连续执行」是同一开关的两处入口：双向同步；
+    // 关掉时取消挂起的 400ms 去抖，避免关闭后仍弹出一次迟到的自动重算。
+    connect(m_autoRecomputeCheck, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_continuousBtn && m_continuousBtn->isChecked() != on) {
+            const QSignalBlocker block(m_continuousBtn);
+            m_continuousBtn->setChecked(on);
+        }
+        if (!on && m_autoRecomputeTimer)
+            m_autoRecomputeTimer->stop();
     });
     auto *bottomExecBtn = new QPushButton(QStringLiteral("执行"));
     bottomExecBtn->setToolTip(QStringLiteral("按当前参数执行一次本算子"));

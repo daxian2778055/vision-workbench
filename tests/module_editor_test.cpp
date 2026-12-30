@@ -104,6 +104,8 @@ private slots:
     void testModuleEditorClampsRestoredGeometry();
     // OP-062：恢复默认值后画布 ROI 等派生显示同步回填
     void testRestoreDefaultsRefreshesDerivedViews();
+    // OP-062：顶部自动预览与底部连续执行双向同步，关闭时取消挂起去抖
+    void testAutoPreviewToggleSyncAndCancelsPending();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -1904,6 +1906,32 @@ void ModuleEditorTest::testRestoreDefaultsRefreshesDerivedViews()
     QCOMPARE(node.getParam(QStringLiteral("searchRegionWidth")).toInt(), 0);
     QCOMPARE(view->roiShape().type, RoiType::None);
     dlg.reject();
+}
+
+// OP-062：自动预览与连续执行是同一开关两处入口，状态必须双向同步；关闭后不得再弹迟到预览。
+void ModuleEditorTest::testAutoPreviewToggleSyncAndCancelsPending()
+{
+    OpencvTemplateMatchNode node;
+    node.init();
+    ModuleEditorDialog dlg(&node);
+    QCheckBox *autoCheck = dlg.findChild<QCheckBox *>(QStringLiteral("autoRecomputeCheck"));
+    QToolButton *continuous = dlg.findChild<QToolButton *>(QStringLiteral("continuousRunButton"));
+    QVERIFY2(autoCheck, "模块窗缺少顶部自动预览开关");
+    QVERIFY2(continuous, "模块窗缺少底部连续执行开关");
+    QVERIFY(!autoCheck->isChecked());
+    QVERIFY(!continuous->isChecked());
+
+    autoCheck->setChecked(true);
+    QVERIFY2(continuous->isChecked(), "勾选顶部「自动预览」后底部「连续执行」应同步勾选");
+    continuous->setChecked(false);
+    QVERIFY2(!autoCheck->isChecked(), "取消底部「连续执行」后顶部「自动预览」应同步取消");
+
+    QSignalSpy autoSpy(&dlg, &ModuleEditorDialog::autoRecomputeRequested);
+    autoCheck->setChecked(true);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onParamWidgetEdited", Qt::DirectConnection));
+    autoCheck->setChecked(false);
+    QTest::qWait(520);
+    QCOMPARE(autoSpy.count(), 0);
 }
 
 QTEST_MAIN(ModuleEditorTest)

@@ -4294,20 +4294,14 @@ void MainWindow::executeNodeOnce(NodeBase *node)
         return;
     }
     const auto nodeExecutionUnlock = qScopeGuard([node] { node->executionMutex().unlock(); });
-    node->beginExecutionActivity();
-    const auto nodeActivityGuard = qScopeGuard([node] { node->endExecutionActivity(); });
 
     bool success = false;
     if (!runWithBusyFeedback(QStringLiteral("正在执行 %1…").arg(node->fullName()), false,
-                             [this, node, &success]() {
-        const int currentIndex = ui->flowTabs->currentIndex();
-        if (currentIndex >= 0 && currentIndex < m_flowScenes.size()) {
-            FlowScene *currentScene = m_flowScenes[currentIndex];
-            m_executor = executorForScene(currentScene);
-            if (m_executor)
-                m_executor->propagateData(node);
-        }
-        success = node->execute();
+                             [nodeExecutorGuard, node, &success]() {
+        // OP-062：走执行器同一 executeNode 链路（参数快照/引用解析/输出清空/节点信号），
+        // 只执行本节点、不写通用检测记录；不再直调 node->execute() 让 {模块号.字段} 引用失效。
+        if (nodeExecutorGuard)
+            success = nodeExecutorGuard->executeLocalNode(node);
     }))
         return;   // 执行中重复触发被忽略（已记日志）
     if (success) {

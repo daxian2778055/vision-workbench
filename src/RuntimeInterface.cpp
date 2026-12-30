@@ -1514,6 +1514,15 @@ QStringList RuntimeInterface::staleBindings(const QSet<QString> &globals,
                                             const QSet<QString> &nodes) const
 {
     QStringList bad;
+    const auto checkBinding = [&](const QString &bindType, const QString &bindKey) {
+        if (bindKey.isEmpty())
+            return;
+        if (bindType == QLatin1String("global") && !globals.contains(bindKey))
+            bad << QStringLiteral("global:%1").arg(bindKey);
+        else if (bindType == QLatin1String("node") && !nodes.isEmpty()
+                 && !nodes.contains(bindKey))
+            bad << QStringLiteral("node:%1").arg(bindKey);
+    };
     auto scanPage = [&](const RuntimeInterfacePage &page) {
         for (const RuntimeControl &c : page.controls) {
             // 图像显示必须绑节点；空 bindKey 在预览里只会剩空态棋盘格，不能静默放过。
@@ -1531,15 +1540,15 @@ QStringList RuntimeInterface::staleBindings(const QSet<QString> &globals,
             }
             // 文本框组合：每行可各自绑全局变量/节点输出
             if (c.type == RuntimeControlType::TextEntryCombo) {
-                for (const TextEntryItem &e : c.textEntries) {
-                    if (e.bindKey.isEmpty()) continue;
-                    if (e.bindType == QLatin1String("global") && !globals.contains(e.bindKey))
-                        bad << QStringLiteral("global:%1").arg(e.bindKey);
-                    else if (e.bindType == QLatin1String("node") && !nodes.isEmpty()
-                             && !nodes.contains(e.bindKey))
-                        bad << QStringLiteral("node:%1").arg(e.bindKey);
-                }
+                for (const TextEntryItem &e : c.textEntries)
+                    checkBinding(e.bindType, e.bindKey);
             }
+            // 结果表格列 / 图表数据源：复合绑定同样参与失效体检（此前只查控件本体，
+            // 列/系列绑到已删节点或不存在全局变量时运行视图不报红）。
+            for (const ResultColumn &col : c.columns)
+                checkBinding(col.bindType, col.bindKey);
+            for (const ChartSeries &series : c.chartSeries)
+                checkBinding(series.bindType, series.bindKey);
             if (c.bindKey.isEmpty() || c.bindType.isEmpty())
                 continue;
             if (c.bindType == QLatin1String("global") && !globals.contains(c.bindKey))

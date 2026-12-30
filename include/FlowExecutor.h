@@ -309,6 +309,10 @@ public:
     void executeUpTo(NodeBase *endNode);
     /// 执行从 startNode（含）到末端的下游链路
     void executeFrom(NodeBase *startNode);
+    /// 单算子同步执行（GUI「执行算子」/右键「仅执行此算子」）：与 executeNode 同一参数快照、
+    /// 参数引用解析、输出清空与节点信号链路，不跑上下游、不写通用检测记录；调用方须已持有
+    /// beginLocalExecution() 与节点执行锁（MainWindow::executeNodeOnce 口径）。
+    bool executeLocalNode(NodeBase *node);
 
     /// 作废 node 及其**传递下游**的缓存（输出端口 + m_nodeData + 输出变量表）。
     /// 参数改动后只重算下游时必须先调用：否则下游会读到上一轮的旧值（与 E2/P2 同类问题）。
@@ -411,7 +415,8 @@ protected:
 private:
     /// 轮末按预算释放图像输出（r19 P2-3）：每节点一帧跨轮驻留会到百 MB 级
     void releaseRoundOutputsOverBudget();
-    void executeNode(NodeBase *node, bool isLastNode = false, bool planBackend = false);
+    void executeNode(NodeBase *node, bool isLastNode = false, bool planBackend = false,
+                     bool persistResult = true);
     /// OP-033：轮首一次性冻结全部节点正式参数；节点执行期间不再回读用户配置。
     void beginRoundParameterSnapshot(const QList<NodeBase *> &nodes);
     /// 计算本轮配置版本（节点稳定模块号 + 参数原文/修订号的确定性哈希）。

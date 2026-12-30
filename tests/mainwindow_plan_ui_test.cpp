@@ -2131,24 +2131,26 @@ void MainWindowPlanUiTest::savedProjectContextMenuRequestsExecuteOnlyRequestedSu
     const auto restoreGate = qScopeGuard([session, wasBlocked] {
         session->setWritesBlocked(wasBlocked);
     });
-    nodes.value(7701)->setParam(QStringLiteral("expression"), QStringLiteral("7"));
+    nodes.value(7702)->setParam(QStringLiteral("expression"), QStringLiteral("{7701.value} + 5"));
     session->setWritesBlocked(true);
     const quint64 generationBeforeGate = executor->executionGeneration();
     resetRuns();
     QSignalSpy singleRequestSpy(loadedScene, &FlowScene::executeNodeRequested);
     loadedScene->requestExecuteToHere(nodes.value(7703));
     loadedScene->requestExecuteFromHere(nodes.value(7702));
-    loadedScene->requestExecuteNode(nodes.value(7701));
+    loadedScene->requestExecuteNode(nodes.value(7702));
     QCOMPARE(singleRequestSpy.count(), 1);
     QCOMPARE(executor->executionGeneration(), generationBeforeGate);
     QCOMPARE(attemptedRuns.value(7702), 0);
-    QCOMPARE(nodes.value(7701)->getOutputData(0)->getData().toDouble(), 2.0);
+    QCOMPARE(nodes.value(7702)->getOutputData(0)->getData().toDouble(), 3.0);
     QCOMPARE(nodes.value(7703)->getOutputData(0)->getData().toDouble(), 9.0);
 
     session->setWritesBlocked(wasBlocked);
-    loadedScene->requestExecuteNode(nodes.value(7701));
+    loadedScene->requestExecuteNode(nodes.value(7702));
     QCOMPARE(singleRequestSpy.count(), 2);
-    QCOMPARE(nodes.value(7701)->getOutputData(0)->getData().toDouble(), 7.0);
+    // 单算子执行必须解析文本引用 {7701.value}：上游最近值 2 + 5 = 7（旧直调 node->execute 会失败）。
+    QVERIFY2(nodes.value(7702)->getOutputData(0), "单算子执行后应产出输出数据");
+    QCOMPARE(nodes.value(7702)->getOutputData(0)->getData().toDouble(), 7.0);
     QCOMPARE(nodes.value(7703)->getOutputData(0)->getData().toDouble(), 9.0);
 
     QObject::disconnect(connection);

@@ -2323,7 +2323,8 @@ quint64 FlowExecutor::freezeConfigurationVersion(const QList<NodeBase *> &nodes)
     return version;
 }
 
-void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend)
+void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend,
+                               bool persistResult)
 {
     if (!node) {
         return;
@@ -2771,7 +2772,8 @@ void FlowExecutor::executeNode(NodeBase *node, bool isLastNode, bool planBackend
         // 异常出口会以为"还没落库"而补一条 NG 行——同轮同节点凭空多一条失败记录。
         if (m_lastNodeAborted)
             m_nodeRecordWritten = true;
-        if (!m_lastNodeAborted && !AppDatabase::instance()->databasePath().isEmpty()) {
+        if (persistResult && !m_lastNodeAborted
+            && !AppDatabase::instance()->databasePath().isEmpty()) {
             // \u6570\u636E\u5E93\u5DF2\u521D\u59CB\u5316
             // 报表「流程」列必须是可读且跨会话稳定的流程名：此前写的是场景指针的十进制数字
             // （reinterpret_cast<quintptr>(m_scene)），报表里显示内存地址且每次运行都不同。
@@ -4207,6 +4209,46 @@ void FlowExecutor::endLocalExecution()
     QMutexLocker locker(&m_mutex);
     if (m_localExecutionCount > 0)
         --m_localExecutionCount;
+}
+
+bool FlowExecutor::executeLocalNode(NodeBase *node)
+{
+    if (!node)
+        return false;
+    // 取场景存活快照并重建图索引：单算子可能在本轮/上次局部执行之后首次触发，
+    // 参数引用校验与 propagateData 都依赖最新的 m_nodesByModuleId / m_incoming。
+    std::shared_ptr<FlowSceneAliveBlock> blockCopy;
+    {
+        QMutexLocker sceneLock(&m_mutex);
+        blockCopy = m_aliveBlock;
+    }
+    QList<SubFlowDef> subFlowDefs;
+    FlowScene::GraphSnapshotGuard graphSnapshot = captureViaAliveBlock(blockCopy, &subFlowDefs);
+    if (!graphSnapshot.isHeld())
+        return false;
+    const QList<NodeBase *> nodes = graphSnapshot.snapshot().nodes;
+    if (!nodes.contains(node))
+        return false;
+
+    m_dispatchedNodes.clear();
+    beginRoundParameterSnapshot(nodes);
+    m_executionGeneration.fetch_add(1, std::memory_order_acq_rel);
+    {
+        QMutexLocker cacheLock(&m_graphCacheMutex);
+        applyPendingCachePurgesLocked();
+        rebuildIncomingIndex(nodes, graphSnapshot.snapshot().connections);
+        m_graphParameterRevision = parameterReferenceRevision(nodes);
+        // 只清目标节点自己的“本轮值”，上游保留最近一次有效输出供 {模块号.字段} 引用解析；
+        // 目标旧值先摘掉，引用自身或执行失败时不能沿用旧结果。
+        m_roundModuleVars.remove(node->moduleId());
+        m_roundReferenceableModules.remove(node->moduleId());
+    }
+    collectSubFlowBodies(subFlowDefs, nodes);
+
+    executeNode(node, /*isLastNode=*/true, /*planBackend=*/false, /*persistResult=*/false);
+    m_roundHadFailure = false;
+    m_roundAborted = false;
+    return m_lastNodeSuccess && !m_lastNodeAborted;
 }
 
 void FlowExecutor::executeUpTo(NodeBase *endNode)

@@ -201,6 +201,7 @@ void layoutSchemaContractRejectsFutureVersionsAndBadSubPageGraphs();
     void staleBindingsReportsUnboundImageView();
     void halconWindowEmptyHintWrapsFully();
     void staleBindingsTreatsUnknownNodeSetAsUnknown();
+void staleBindingsCoversTableColumnsAndChartSeries();
     void previewBindingCheckRecomputesOnSetInterface();
     // r15 P1-9：切图保存必须写到「上一张」
     void annotationDialogDoesNotTruncateOnOpen();
@@ -478,6 +479,57 @@ void UiGuardsTest::halconWindowEmptyHintWrapsFully()
         }
     }
     QVERIFY2(light > 80, "窄图像控件空态必须画出提示文字，不能只剩棋盘格");
+}
+
+void UiGuardsTest::staleBindingsCoversTableColumnsAndChartSeries()
+{
+    RuntimeInterface itf;
+    itf.ensurePage();
+    RuntimeControl table;
+    table.type = RuntimeControlType::ResultTable;
+    ResultColumn okCol;
+    okCol.bindType = QStringLiteral("global");
+    okCol.bindKey = QStringLiteral("g1");
+    ResultColumn badGlobal;
+    badGlobal.bindType = QStringLiteral("global");
+    badGlobal.bindKey = QStringLiteral("missingG");
+    ResultColumn badNode;
+    badNode.bindType = QStringLiteral("node");
+    badNode.bindKey = QStringLiteral("missingN");
+    ResultColumn emptyCol;
+    table.columns = {okCol, badGlobal, badNode, emptyCol};
+    itf.page(0)->controls.append(table);
+
+    RuntimeControl chart;
+    chart.type = RuntimeControlType::LineChart;
+    ChartSeries okSeries;
+    okSeries.bindType = QStringLiteral("node");
+    okSeries.bindKey = QStringLiteral("n1");
+    ChartSeries badSeriesGlobal;
+    badSeriesGlobal.bindType = QStringLiteral("global");
+    badSeriesGlobal.bindKey = QStringLiteral("missingG2");
+    ChartSeries badSeriesNode;
+    badSeriesNode.bindType = QStringLiteral("node");
+    badSeriesNode.bindKey = QStringLiteral("missingN2");
+    ChartSeries emptySeries;
+    chart.chartSeries = {okSeries, badSeriesGlobal, badSeriesNode, emptySeries};
+    itf.page(0)->controls.append(chart);
+
+    const QStringList bad = itf.staleBindings({QStringLiteral("g1")}, {QStringLiteral("n1")});
+    QVERIFY2(bad.contains(QStringLiteral("global:missingG")), qPrintable(bad.join('|')));
+    QVERIFY2(bad.contains(QStringLiteral("node:missingN")), qPrintable(bad.join('|')));
+    QVERIFY2(bad.contains(QStringLiteral("global:missingG2")), qPrintable(bad.join('|')));
+    QVERIFY2(bad.contains(QStringLiteral("node:missingN2")), qPrintable(bad.join('|')));
+    QVERIFY2(!bad.contains(QStringLiteral("global:g1")), qPrintable(bad.join('|')));
+    QVERIFY2(!bad.contains(QStringLiteral("node:n1")), qPrintable(bad.join('|')));
+    QCOMPARE(bad.size(), 4);
+
+    // 节点集为空 = 未知：只报不存在的全局变量，不误报节点绑定。
+    const QStringList unknownNodes = itf.staleBindings({QStringLiteral("g1")}, {});
+    QVERIFY2(unknownNodes.contains(QStringLiteral("global:missingG")), qPrintable(unknownNodes.join('|')));
+    QVERIFY2(unknownNodes.contains(QStringLiteral("global:missingG2")), qPrintable(unknownNodes.join('|')));
+    QVERIFY2(!unknownNodes.contains(QStringLiteral("node:missingN")), qPrintable(unknownNodes.join('|')));
+    QVERIFY2(!unknownNodes.contains(QStringLiteral("node:missingN2")), qPrintable(unknownNodes.join('|')));
 }
 
 void UiGuardsTest::staleBindingsTreatsUnknownNodeSetAsUnknown()
