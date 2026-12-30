@@ -173,6 +173,9 @@ void runtimeChartHistoryAndDisplayTextsArePure();
 void runtimeMultiImageGridIsPure();
 void runtimeAlignRectsIsPure();
 void runtimeTableRowLimitIsBounded();
+void runtimeTableRowTextsIsPure();
+void runtimeChartRejectsNonFiniteSamples();
+void runtimeExecActionsRouteThroughMainWindowCommands();
 void runtimeDesignerSpreadRespectsZoneOffsets();
 void runtimeViewClearsParamSeedsOnInterfaceReload();
 void subInterfaceForwardsControlSignalsAndSeeds();
@@ -5438,6 +5441,83 @@ void UiGuardsTest::runtimeTableRowLimitIsBounded()
     RuntimeInterfacePage back2;
     QVERIFY(back2.fromJson(page.toJson()));
     QCOMPARE(back2.controls.first().maxRows, 50);
+}
+
+void UiGuardsTest::runtimeTableRowTextsIsPure()
+{
+    // OP-063：结果表格一行的显示文本走绑定层纯函数；缺列/越界列输出空串，不建表格即可单测。
+    QVariantMap row;
+    row.insert(QStringLiteral("0"), 12.34567);
+    row.insert(QStringLiteral("1"), true);
+    row.insert(QStringLiteral("2"), QStringLiteral("OK"));
+    const QStringList texts = runtimeTableRowTexts(4, row);
+    QCOMPARE(texts.size(), 4);
+    QCOMPARE(texts.at(0), QStringLiteral("12.346"));
+    QCOMPARE(texts.at(1), QStringLiteral("True"));
+    QCOMPARE(texts.at(2), QStringLiteral("OK"));
+    QCOMPARE(texts.at(3), QString());
+    QVERIFY(runtimeTableRowTexts(0, row).isEmpty());
+    QVERIFY(runtimeTableRowTexts(-3, row).isEmpty());
+}
+
+void UiGuardsTest::runtimeChartRejectsNonFiniteSamples()
+{
+    // OP-063：图表只接受有限数值；NaN/Inf 不进历史，量程跳过非有限点/上下限并按 [min,max] 包络。
+    double v = 0.0;
+    QVERIFY(runtimeChartSample(QVariant(12.5), &v));
+    QCOMPARE(v, 12.5);
+    QVERIFY(runtimeChartSample(QVariant(true), &v));
+    QCOMPARE(v, 1.0);
+    QVERIFY(!runtimeChartSample(QVariant(qQNaN()), &v));
+    QVERIFY(!runtimeChartSample(QVariant(qInf()), &v));
+    QVERIFY(!runtimeChartSample(QVariant(-qInf()), &v));
+    QVERIFY(!runtimeChartSample(QVariant(QStringLiteral("1")), &v));
+
+    ChartSeries s;
+    s.showLimits = true;
+    s.lower = 20.0;
+    s.upper = 10.0;   // 上下限填反按 [10,20] 包络
+    const QVector<QPointF> pts{QPointF(0, qQNaN()), QPointF(1, 15),
+                               QPointF(qQNaN(), 99), QPointF(2, qInf())};
+    const RuntimeChartRange r = runtimeChartAxisRange({s}, {pts}, 10);
+    QCOMPARE(r.xMin, 1.0);
+    QCOMPARE(r.xMax, 2.0);
+    QCOMPARE(r.yMin, 9.0);
+    QCOMPARE(r.yMax, 21.0);
+
+    ChartSeries bad;
+    bad.showLimits = true;
+    bad.lower = qQNaN();
+    bad.upper = qInf();
+    const RuntimeChartRange fallback = runtimeChartAxisRange(
+        {bad}, {QVector<QPointF>{QPointF(0, qQNaN())}}, 5);
+    QCOMPARE(fallback.yMin, -10.0);
+    QCOMPARE(fallback.yMax, 110.0);
+    QCOMPARE(fallback.xMin, 0.0);
+    QCOMPARE(fallback.xMax, 9.0);
+}
+
+void UiGuardsTest::runtimeExecActionsRouteThroughMainWindowCommands()
+{
+    // OP-061：运行界面按钮的 start/stop/single 必须走主窗同一执行控制命令，
+    // 不得按模式写死直调执行器（连续模式下曾静默无反应且绕过写闸/单步/拒绝日志）。
+    QFile f(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    const int begin = src.indexOf(QStringLiteral("RuntimeInterfaceView::actionTriggered"));
+    QVERIFY2(begin >= 0, "找不到运行界面按钮动作连接");
+    const int end = src.indexOf(QStringLiteral("RuntimeInterfaceView::runtimeActionTriggered"), begin);
+    QVERIFY2(end > begin, "找不到运行界面动作表连接");
+    const QString handler = src.mid(begin, end - begin);
+    QVERIFY2(handler.contains(QStringLiteral("onStartExecution();")),
+             "开始动作必须走主窗开始命令 onStartExecution");
+    QVERIFY2(handler.contains(QStringLiteral("onStopExecution();")),
+             "停止动作必须走主窗停止命令 onStopExecution");
+    QVERIFY2(handler.contains(QStringLiteral("onSingleShotExecution();")),
+             "单次动作必须走主窗单次命令 onSingleShotExecution");
+    QVERIFY2(!handler.contains(QStringLiteral("m_executor->startExecution()"))
+             && !handler.contains(QStringLiteral("m_executor->stopExecution()")),
+             "运行界面按钮不得绕过 ExecutionControlPolicy 直接调执行器");
 }
 
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()

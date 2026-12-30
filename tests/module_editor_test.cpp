@@ -29,6 +29,8 @@
 #include <QTemporaryDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMessageBox>
+#include <QTimer>
 
 #include "ModuleEditorDialog.h"
 #include "TemplateConfigDialog.h"
@@ -41,6 +43,7 @@
 #include "OpencvPixelStatsNode.h"
 #include "DelayNode.h"
 #include "GlobalVariableManager.h"
+#include "SessionManager.h"
 #include "DataObject.h"
 #include "OpencvUtil.h"
 #include <opencv2/core.hpp>
@@ -88,6 +91,10 @@ private slots:
     void testTemplateRoiInheritAndMaskUiWritesParams();
     // OP-062：编辑期参数引用体检——无效引用定位到字段（红框 + 原因），改回有效后清除
     void testInvalidParamReferenceHintLocatedAtField();
+    // OP-062：取消回滚 ROI/掩膜改动并触发下游重算
+    void testCancelRestoresRoiAndMaskEdits();
+    // OP-083：模板配置/模块窗保存模板受写闸与角色闸保护
+    void testTemplateSavesAreWriteAndRoleGated();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -1535,6 +1542,195 @@ void ModuleEditorTest::testTemplateRoiInheritAndMaskUiWritesParams()
     QCOMPARE(node.getParam(QStringLiteral("positionCorrectMode")).toInt(), 3);
     fixCombo->setCurrentIndex(1);                   // 按信息
     QCOMPARE(node.getParam(QStringLiteral("positionCorrectMode")).toInt(), 1);
+}
+
+// OP-062：ROI 拖拽与掩膜涂抹都改节点状态，取消必须回滚到打开时快照并触发一次下游重算；
+// 确定则保留改动并提交一次重算。
+void ModuleEditorTest::testCancelRestoresRoiAndMaskEdits()
+{
+    OpencvBlobNode node;
+    node.init();
+    node.setParam(QStringLiteral("roiRectRow"), 10);
+    node.setParam(QStringLiteral("roiRectCol"), 20);
+    node.setParam(QStringLiteral("roiRectWidth"), 50);
+    node.setParam(QStringLiteral("roiRectHeight"), 40);
+    QImage originalMask(20, 20, QImage::Format_Grayscale8);
+    originalMask.fill(128);
+    node.setEditMask(originalMask);
+
+    ModuleEditorDialog dlg(&node);
+    int recompute = 0;
+    QObject::connect(&dlg, &ModuleEditorDialog::recomputeRequested, &dlg,
+                     [&recompute]() { ++recompute; }, Qt::DirectConnection);
+    auto *view = dlg.findChild<HalconWindow *>();
+    QVERIFY2(view != nullptr, "未找到模块编辑窗图像视图");
+
+    RoiShape rect;
+    rect.type = RoiType::Rect;
+    rect.p1 = QPointF(20, 30);
+    rect.p2 = QPointF(80, 90);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onRoiEdited", Qt::DirectConnection,
+                                      Q_ARG(RoiShape, rect)));
+    QCOMPARE(node.getParam(QStringLiteral("roiRectRow")).toInt(), 30);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectCol")).toInt(), 20);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectWidth")).toInt(), 60);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectHeight")).toInt(), 60);
+
+    QImage newMask(20, 20, QImage::Format_Grayscale8);
+    newMask.fill(255);
+    view->setMaskImage(newMask);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onMaskEdited", Qt::DirectConnection));
+    QCOMPARE(qGray(node.editMask().pixel(0, 0)), 255);
+
+    dlg.reject();
+    QCOMPARE(recompute, 1);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectCol")).toInt(), 20);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectWidth")).toInt(), 50);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectHeight")).toInt(), 40);
+    QCOMPARE(qGray(node.editMask().pixel(0, 0)), 128);
+    QCOMPARE(qGray(view->maskImage().pixel(0, 0)), 128);
+
+    ModuleEditorDialog dlg2(&node);
+    int recompute2 = 0;
+    QObject::connect(&dlg2, &ModuleEditorDialog::recomputeRequested, &dlg2,
+                     [&recompute2]() { ++recompute2; }, Qt::DirectConnection);
+    RoiShape rect2;
+    rect2.type = RoiType::Rect;
+    rect2.p1 = QPointF(5, 6);
+    rect2.p2 = QPointF(15, 16);
+    QVERIFY(QMetaObject::invokeMethod(&dlg2, "onRoiEdited", Qt::DirectConnection,
+                                      Q_ARG(RoiShape, rect2)));
+    dlg2.accept();
+    QCOMPARE(recompute2, 1);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectRow")).toInt(), 6);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectCol")).toInt(), 5);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectWidth")).toInt(), 10);
+    QCOMPARE(node.getParam(QStringLiteral("roiRectHeight")).toInt(), 10);
+}
+
+// OP-083：模板配置「确定」与模块窗「保存模板图像」都会写盘并改节点模板参数，必须受写闸与角色闸保护。
+void ModuleEditorTest::testTemplateSavesAreWriteAndRoleGated()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    cv::Mat tpl(100, 100, CV_8UC1, cv::Scalar(30));
+    cv::rectangle(tpl, cv::Rect(10, 10, 30, 80), cv::Scalar(220), 3);
+    cv::rectangle(tpl, cv::Rect(60, 10, 30, 80), cv::Scalar(180), 3);
+    const QString tplPath = dir.filePath(QStringLiteral("gate-tpl.png"));
+    QVERIFY(cv::imwrite(tplPath.toStdString(), tpl));
+    cv::Mat canvas(200, 300, CV_8UC1, cv::Scalar(30));
+    tpl.copyTo(canvas(cv::Rect(100, 50, 100, 100)));
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setInputImage(OpencvUtil::matToImage(canvas));
+    TemplateEntry e;
+    e.name = QStringLiteral("gate");
+    e.imagePath = tplPath;
+    RoiShape a;
+    a.type = RoiType::Rect;
+    a.p1 = QPointF(0, 0);
+    a.p2 = QPointF(50, 100);
+    RoiShape b;
+    b.type = RoiType::Rect;
+    b.p1 = QPointF(50, 0);
+    b.p2 = QPointF(100, 100);
+    e.shapes = {a, b};
+    e.shape = a;
+    node.setTemplates({e});
+    node.setActiveTemplateIndex(0);
+
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    auto clickDismissingModal = [](QPushButton *btn) {
+        QTimer::singleShot(100, btn, []() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    if (mb->isVisible()) {
+                        mb->accept();
+                        return;
+                    }
+                }
+            }
+        });
+        btn->click();
+    };
+    auto okButtonOf = [](QDialog *dlg) -> QPushButton * {
+        for (QPushButton *b : dlg->findChildren<QPushButton *>()) {
+            if (b->text() == QStringLiteral("确定"))
+                return b;
+        }
+        return nullptr;
+    };
+
+    // ① 模板配置窗：写闸下拒绝确定，模板条目不变
+    session->setWritesBlocked(true);
+    {
+        TemplateConfigDialog dlg(&node, 0);
+        auto *list = dlg.findChild<QListWidget *>(QStringLiteral("templateShapeList"));
+        QVERIFY(list && list->count() == 2);
+        list->item(0)->setCheckState(Qt::Checked);
+        QPushButton *okBtn = okButtonOf(&dlg);
+        QVERIFY2(okBtn != nullptr, "未找到模板配置窗「确定」按钮");
+        clickDismissingModal(okBtn);
+        QVERIFY2(dlg.result() != QDialog::Accepted, "写闸下模板配置不应确定关闭");
+        QVERIFY2(node.templates().first().enhancedShapes.isEmpty(),
+                 "写闸下模板配置不应改写节点模板");
+    }
+    // ② 模板配置窗：Operator 角色拒绝确定
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-gate"), QStringLiteral("Operator"));
+    {
+        TemplateConfigDialog dlg(&node, 0);
+        auto *list = dlg.findChild<QListWidget *>(QStringLiteral("templateShapeList"));
+        QVERIFY(list && list->count() == 2);
+        list->item(0)->setCheckState(Qt::Checked);
+        QPushButton *okBtn = okButtonOf(&dlg);
+        QVERIFY(okBtn != nullptr);
+        clickDismissingModal(okBtn);
+        QVERIFY2(dlg.result() != QDialog::Accepted, "Operator 不应能确定模板配置");
+        QVERIFY2(node.templates().first().enhancedShapes.isEmpty(),
+                 "Operator 不应能改写节点模板");
+    }
+    session->logout();
+    // ③ 解除限制后同一路径恢复可用
+    {
+        TemplateConfigDialog dlg(&node, 0);
+        auto *list = dlg.findChild<QListWidget *>(QStringLiteral("templateShapeList"));
+        QVERIFY(list && list->count() == 2);
+        list->item(0)->setCheckState(Qt::Checked);
+        QPushButton *okBtn = okButtonOf(&dlg);
+        QVERIFY(okBtn != nullptr);
+        okBtn->click();
+        QCOMPARE(dlg.result(), int(QDialog::Accepted));
+        QCOMPARE(node.templates().first().enhancedShapes, QVector<int>({0}));
+    }
+
+    // ④ 模块窗「保存模板图像」：写闸/Operator 下不落盘，解除后落盘
+    const QString outPath = dir.filePath(QStringLiteral("saved-gate.png"));
+    node.setParam(QStringLiteral("templatePath"), outPath);
+    ModuleEditorDialog dlg(&node);
+    QPushButton *saveBtn = nullptr;
+    for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+        if (b->text() == QStringLiteral("保存模板图像")) {
+            saveBtn = b;
+            break;
+        }
+    }
+    QVERIFY2(saveBtn != nullptr, "未找到模块窗「保存模板图像」按钮");
+    session->setWritesBlocked(true);
+    clickDismissingModal(saveBtn);
+    QVERIFY2(!QFileInfo::exists(outPath), "写闸下保存模板图像不应落盘");
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-gate"), QStringLiteral("Operator"));
+    clickDismissingModal(saveBtn);
+    QVERIFY2(!QFileInfo::exists(outPath), "Operator 不应能保存模板图像");
+    session->logout();
+    saveBtn->click();
+    QVERIFY2(QFileInfo::exists(outPath), "解除写闸/角色限制后保存模板图像应落盘");
+    session->setWritesBlocked(false);
 }
 
 QTEST_MAIN(ModuleEditorTest)

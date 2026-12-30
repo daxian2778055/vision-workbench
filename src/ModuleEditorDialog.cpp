@@ -23,6 +23,7 @@
 #include "VisionWorkbenchStyle.h"
 #include "NodeResultFields.h"
 #include "RoiGeometry.h"
+#include "SessionManager.h"
 
 #include <QHBoxLayout>
 #include <QVBoxLayout>
@@ -585,6 +586,7 @@ void ModuleEditorDialog::snapshotParams()
 {
     m_paramSnapshot.clear();
     m_initialParamNames.clear();
+    m_maskSnapshot = QImage();
     if (!m_node)
         return;
     for (const QString &name : m_node->getAllParamNames()) {
@@ -593,11 +595,13 @@ void ModuleEditorDialog::snapshotParams()
         m_paramSnapshot.insert(name, m_node->getParam(name));
         m_initialParamNames.insert(name);
     }
+    if (auto *hn = qobject_cast<HalconNode *>(m_node))
+        m_maskSnapshot = hn->editMask();
 }
 
 void ModuleEditorDialog::restoreParams()
 {
-    if (!m_node || m_paramSnapshot.isEmpty())
+    if (!m_node)
         return;
     m_paramHookBusy = true;
     if (m_autoRecomputeTimer)
@@ -620,6 +624,10 @@ void ModuleEditorDialog::restoreParams()
                 continue;
             hn->setParam(name, QVariant());
         }
+        // OP-062：掩膜不在参数快照里，取消必须一并回滚到打开时状态（含画布叠加）
+        hn->setEditMask(m_maskSnapshot);
+        if (m_view)
+            m_view->setMaskImage(m_maskSnapshot);
     }
     if (QWidget *panel = m_paramHost ? m_paramHost->widget() : nullptr)
         m_node->updateParamPanel(panel);
@@ -2824,6 +2832,7 @@ void ModuleEditorDialog::onRoiEdited(const RoiShape &shape)
     if (FlowScene *fs = hn->flowSceneRef())
         fs->recordUndo();
     hn->applyGeometryRoi(shape);
+    m_paramsDirty = true;   // OP-062：拖 ROI 也是参数改动，取消要回滚并触发下游重算
     m_view->setRoiEditable(false);
     m_view->setRoiShape(hn->geometryRoi());
     m_view->setRoiHandleEditEnabled(true);
@@ -2845,8 +2854,10 @@ void ModuleEditorDialog::onRoiEdited(const RoiShape &shape)
 
 void ModuleEditorDialog::onMaskEdited()
 {
-    if (HalconNode *hn = halconNode())
+    if (HalconNode *hn = halconNode()) {
         hn->setEditMask(m_view->maskImage());
+        m_paramsDirty = true;   // OP-062：掩膜改动纳入确定/取消语义
+    }
     scheduleAutoRecompute();   // 掩膜在执行时才参与运算，不重算就看不到效果
 }
 
@@ -2968,6 +2979,18 @@ void ModuleEditorDialog::onTrainTemplate()
 
 void ModuleEditorDialog::onSaveTemplate()
 {
+    // OP-083：模板存图会写盘并改节点模板参数，属方案结构写操作，入口先过写闸/角色闸。
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("写操作已被禁止"), refusal);
+        return;
+    }
+    if (session->isLoggedIn() && !session->canEditScheme()) {
+        QMessageBox::warning(this, QStringLiteral("提示"),
+                             QStringLiteral("当前角色无权保存模板"));
+        return;
+    }
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     HalconNode *hn = halconNode();
     if (!tmplNode || !hn)

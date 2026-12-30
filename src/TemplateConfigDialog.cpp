@@ -10,6 +10,7 @@
 #include "HalconWindow.h"
 #include "OpencvUtil.h"
 #include "ProjectPaths.h"
+#include "SessionManager.h"
 #include "VisionWorkbenchStyle.h"
 
 #include <QCheckBox>
@@ -1494,6 +1495,18 @@ bool TemplateConfigDialog::ensureSavePath(QString *path)
 
 void TemplateConfigDialog::onConfirm()
 {
+    // OP-083：模板配置确定会写模板图并改节点模板列表，属方案结构写操作，先过写闸/角色闸。
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("写操作已被禁止"), refusal);
+        return;
+    }
+    if (session->isLoggedIn() && !session->canEditScheme()) {
+        QMessageBox::warning(this, QStringLiteral("提示"),
+                             QStringLiteral("当前角色无权保存模板配置"));
+        return;
+    }
     if (!m_node) {
         reject();
         return;

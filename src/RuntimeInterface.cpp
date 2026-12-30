@@ -11,6 +11,7 @@
 #include <QPair>
 #include <QColor>
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace {
@@ -271,12 +272,13 @@ bool runtimeChartSample(const QVariant &value, double *sample)
         && typeId != QMetaType::Bool) {
         return false;
     }
-    if (sample) {
-        if (typeId == QMetaType::Bool)
-            *sample = value.toBool() ? 1.0 : 0.0;
-        else
-            *sample = value.toDouble();
-    }
+    // OP-063：NaN/Inf 不进图表历史——否则量程与 QLineSeries 会被非有限值毒化。
+    const double v = (typeId == QMetaType::Bool) ? (value.toBool() ? 1.0 : 0.0)
+                                                 : value.toDouble();
+    if (!std::isfinite(v))
+        return false;
+    if (sample)
+        *sample = v;
     return true;
 }
 
@@ -305,6 +307,7 @@ RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
                                         const QList<QVector<QPointF>> &points,
                                         int historyLimit)
 {
+    const auto finite = [](double v) { return std::isfinite(v); };
     double lo = 0.0;
     double hi = 0.0;
     bool hasY = false;
@@ -315,15 +318,20 @@ RuntimeChartRange runtimeChartAxisRange(const QList<ChartSeries> &series,
     for (int i = 0; i < count; ++i) {
         if (i < series.size() && series.at(i).showLimits) {
             const ChartSeries &s = series.at(i);
-            if (!hasY) { lo = s.lower; hi = s.upper; hasY = true; }
-            else { lo = qMin(lo, s.lower); hi = qMax(hi, s.upper); }
+            if (finite(s.lower) && finite(s.upper)) {
+                // 上下限填反按 [min,max] 包络；非有限上下限不计入，避免整段量程变 NaN。
+                const double lower = qMin(s.lower, s.upper);
+                const double upper = qMax(s.lower, s.upper);
+                if (!hasY) { lo = lower; hi = upper; hasY = true; }
+                else { lo = qMin(lo, lower); hi = qMax(hi, upper); }
+            }
         }
         if (i >= points.size()) continue;
         const QVector<QPointF> &pts = points.at(i);
-        if (pts.isEmpty()) continue;
-        if (!hasX) { x0 = pts.first().x(); x1 = pts.last().x(); hasX = true; }
-        else { x0 = qMin(x0, pts.first().x()); x1 = qMax(x1, pts.last().x()); }
         for (const QPointF &p : pts) {
+            if (!finite(p.x()) || !finite(p.y())) continue;
+            if (!hasX) { x0 = p.x(); x1 = p.x(); hasX = true; }
+            else { x0 = qMin(x0, p.x()); x1 = qMax(x1, p.x()); }
             if (!hasY) { lo = p.y(); hi = p.y(); hasY = true; }
             else { lo = qMin(lo, p.y()); hi = qMax(hi, p.y()); }
         }
@@ -433,6 +441,16 @@ QVector<QRect> runtimeAlignRects(const QVector<QRect> &rects, RuntimeAlignMode m
 int runtimeTableRowLimit(int maxRows)
 {
     return qBound(1, maxRows, 10000);
+}
+
+QStringList runtimeTableRowTexts(int columnCount, const QVariantMap &values)
+{
+    QStringList texts;
+    const int count = qMax(0, columnCount);
+    texts.reserve(count);
+    for (int c = 0; c < count; ++c)
+        texts.append(runtimeCellText(values.value(QString::number(c))));
+    return texts;
 }
 
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)

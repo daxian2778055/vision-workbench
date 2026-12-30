@@ -9351,18 +9351,20 @@ void MainWindow::setupDockWidgets()
                 logMessage(tr("写闸开启期间不受理新的运行：出厂默认口令仍在使用（改密后恢复）"));
                 return;
             }
+            // OP-061：运行界面按钮与菜单/工具条走同一执行控制命令（ExecutionControlPolicy），
+            // 不再按模式写死直调执行器——连续模式下点开始/单次曾静默无反应。
             if (actionId == QStringLiteral("start")) {
-                if (m_executor->getFlowMode() == FlowMode::SoftwareTrigger)
-                    m_executor->startExecution();
+                onStartExecution();
             } else if (actionId == QStringLiteral("stop")) {
-                m_executor->stopExecution();
+                onStopExecution();
             } else if (actionId == QStringLiteral("single")) {
-                if (m_executor->getFlowMode() == FlowMode::SoftwareTrigger)
-                    m_executor->startExecution();
+                onSingleShotExecution();
             } else if (actionId == QStringLiteral("trigger")) {
-                // 触发当前流程（软触发一次）
-                if (m_executor->getFlowMode() != FlowMode::HardwareTrigger)
-                    m_executor->startExecution();
+                // 触发当前流程（软触发一次）：硬触发模式由相机触发，不受理手动触发
+                if (m_executor && m_executor->getFlowMode() != FlowMode::HardwareTrigger)
+                    onStartExecution();
+                else
+                    logMessage(tr("硬触发模式由相机触发，不受理手动触发"));
             }
             logMessage(QStringLiteral("运行界面按钮触发: %1").arg(actionId));
             });

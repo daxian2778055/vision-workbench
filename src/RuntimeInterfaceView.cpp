@@ -1715,12 +1715,11 @@ void RuntimeInterfaceView::commitTableRows()
         if (!table) { m_tableDirty[t] = false; continue; }
 
         const int cols = ctrl.columns.size();
+        const QStringList texts = runtimeTableRowTexts(cols, m_tableCurrent[t]);
         const int row = table->rowCount();
         table->insertRow(row);
-        for (int c = 0; c < cols; ++c) {
-            const QVariant v = m_tableCurrent[t].value(QString::number(c));
-            table->setItem(row, c, new QTableWidgetItem(runtimeCellText(v)));
-        }
+        for (int c = 0; c < cols; ++c)
+            table->setItem(row, c, new QTableWidgetItem(texts.value(c)));
         m_tableDirty[t] = false;
         m_tableCurrent[t].clear();
 

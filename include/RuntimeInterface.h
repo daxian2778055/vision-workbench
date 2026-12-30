@@ -331,6 +331,10 @@ QVector<QRect> runtimeAlignRects(const QVector<QRect> &rects, RuntimeAlignMode m
 /// 加载布局与运行视图共用，避免手改布局把表格撑到无界增长。
 int runtimeTableRowLimit(int maxRows);
 
+/// 结果表格一行的显示文本（OP-063 绑定/渲染分离）：按列序号 0..columnCount-1
+/// 从当前值表取 QVariant 并套 runtimeCellText；缺列按无效值输出空串。
+QStringList runtimeTableRowTexts(int columnCount, const QVariantMap &values);
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。
