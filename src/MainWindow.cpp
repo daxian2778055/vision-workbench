@@ -222,6 +222,23 @@ static_assert(static_cast<int>(FlowMode::Continuous) == 0
                   && static_cast<int>(FlowMode::HardwareTrigger) == 2,
               "FlowMode 顺序变更必须同步：组合框顺序 / scene->flowMode 持久化取值 / flowModeSuffix");
 
+/// OP-083：系统菜单里会改数据集/训练产物/方案结构的入口统一权限闸（写闸优先，其次角色）。
+bool ensureSchemeEditAllowed(QWidget *parent)
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(parent, QObject::tr("写操作已被禁止"), refusal);
+        return false;
+    }
+    if (!session->canEditScheme()) {
+        QMessageBox::warning(parent, QObject::tr("权限不足"),
+                             QObject::tr("当前角色无权使用该功能（需要工程师或以上角色）"));
+        return false;
+    }
+    return true;
+}
+
 /// 工具库分组显示名：注册表 group 是中文键（图标/查找都依赖它），显示时按当前语言翻译。
 /// 分组名是运行时变量，lupdate 抓不到，英文词条手工登记在 apply_en_translations.py。
 static QString toolGroupDisplayName(const QString &group)
@@ -10329,6 +10346,8 @@ void MainWindow::setupSystemMenu()
         // 训练向导（2026-10-27）：数据集装配 → 训练 → 评估 → 发布，一条链走完
         connect(ui->menuSystem->addAction(tr("训练向导…")), &QAction::triggered,
                 this, [this]() {
+                    if (!ensureSchemeEditAllowed(this))
+                        return;
                     TrainingWizardDialog dlg(this, projectManager()->annotationDir());
                     // 一键发布为算子（2026-10-27）：把"插预设节点"能力注入向导；
                     // 走 addNode（有画布锁检查与状态提示），再把参数灌到刚创建的节点。
@@ -10356,6 +10375,8 @@ void MainWindow::setupSystemMenu()
         // Ultralytics / YOLOX 直接能吃，不需要再导出。
         connect(ui->menuSystem->addAction(tr("检测框标注…")), &QAction::triggered,
                 this, [this]() {
+                    if (!ensureSchemeEditAllowed(this))
+                        return;
                     BoxAnnotatorDialog dlg(projectManager()->annotationDir(), this);
                     dlg.exec();
                 });
@@ -10363,6 +10384,8 @@ void MainWindow::setupSystemMenu()
         // 环境不在本机时装不了就明说——产线机永远不需要它。
         connect(ui->menuSystem->addAction(tr("训练…")), &QAction::triggered,
                 this, [this]() {
+                    if (!ensureSchemeEditAllowed(this))
+                        return;
                     TrainingRunnerDialog dlg(this);
                     // 训练产物回填（2026-11-18）：复用训练向导同款 insertNode 范式，
                     // 把 best.onnx + classes.txt 直接灌进检测/计数节点，省去手填路径。

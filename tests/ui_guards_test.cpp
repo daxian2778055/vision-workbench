@@ -30,6 +30,7 @@
 #include "NodeFailureRecord.h"
 #include "RoundSummaryRecord.h"
 #include "GlobalVariableManager.h"
+#include "SessionManager.h"
 #include "HelpDialog.h"
 #include "HelpViewer.h"
 #include <QPointer>
@@ -103,6 +104,7 @@ private slots:
     void logoutAndSwitchUserAreAudited();
     void structuralFileActionsAreAudited();
 void snippetImportExportAreWriteGated();
+void annotationAndTrainingMenuEntriesRequireSchemeEdit();
 void mainWindowP1ClosureGuards();       // 语言重启确认序 / 切页清理序 / dock 勾选回写（源码守卫）
 void p2CanvasEditGuards();              // Delete 删连线 / 右键进撤销 / 撤销焦点守卫（源码守卫）
 void p3ModuleEditorGuards();            // 多行/浏览按钮标脏、判断条件重算、回滚回填（源码守卫）
@@ -198,6 +200,7 @@ void layoutSchemaContractRejectsFutureVersionsAndBadSubPageGraphs();
     void previewBindingCheckRecomputesOnSetInterface();
     // r15 P1-9：切图保存必须写到「上一张」
     void annotationDialogDoesNotTruncateOnOpen();
+    void annotationSavesAreWriteAndRoleGated();
     void annotationDialogSwitchSavesToPreviousImage();
     void annotationDialogRollsBackWhenSaveFails();
     void annotationDialogClassComboDoesNotRewritePreviousImage();
@@ -555,6 +558,54 @@ void UiGuardsTest::annotationDialogDoesNotTruncateOnOpen()
     BoxAnnotatorDialog dlg(tmp.path());
     // 打开数据集会把第一张载入画布（setCurrentRow(0) → onImageChanged）
     QCOMPARE(readAll(label0), before);   // 必须是逐字不变，不能变成空文件
+}
+
+// OP-083：检测框标注的画框/删除/清空/类别修改/VOC 导入导出都会写数据集文件，
+// 写闸与 Operator 角色下必须拒绝并说明原因，解除后恢复。
+void UiGuardsTest::annotationSavesAreWriteAndRoleGated()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString label0 = makeAnnotationDataSet(tmp.path());
+    const QString before = readAll(label0);
+
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    BoxAnnotatorDialog dlg(tmp.path());
+    auto *status = dlg.findChild<QLabel *>(QStringLiteral("boxAnnotatorStatus"));
+    QVERIFY2(status != nullptr, "找不到检测框标注状态栏");
+    const auto drawBox = [&dlg]() {
+        return QMetaObject::invokeMethod(&dlg, "onBoxDrawn", Qt::DirectConnection,
+                                         Q_ARG(QRectF, QRectF(8, 8, 24, 16)), Q_ARG(bool, false));
+    };
+
+    session->setWritesBlocked(true);
+    QVERIFY(drawBox());
+    QVERIFY2(status->text().contains(QStringLiteral("被拒绝")), qPrintable(status->text()));
+    QCOMPARE(readAll(label0), before);
+
+    auto *exportBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorExportVoc"));
+    QVERIFY2(exportBtn != nullptr, "找不到导出 VOC 按钮");
+    exportBtn->click();
+    QVERIFY2(status->text().contains(QStringLiteral("VOC 导出被拒绝")), qPrintable(status->text()));
+    QVERIFY2(!QDir(tmp.path() + QStringLiteral("/Annotations")).exists(),
+             "写闸下 VOC 导出不应创建 Annotations 目录");
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-annot"), QStringLiteral("Operator"));
+    QVERIFY(drawBox());
+    QVERIFY2(status->text().contains(QStringLiteral("当前角色无权修改标注")),
+             qPrintable(status->text()));
+    QCOMPARE(readAll(label0), before);
+
+    session->logout();
+    QVERIFY(drawBox());
+    QListWidget *list = imageListOf(&dlg);
+    QVERIFY2(list != nullptr, "找不到图像列表");
+    list->setCurrentRow(1);   // 切图保存：写闸/角色解除后恢复可用
+    QCOMPARE(readAll(label0).count(QChar('\n')), 2);
+    session->setWritesBlocked(false);
 }
 
 void UiGuardsTest::annotationDialogSwitchSavesToPreviousImage()
@@ -7531,6 +7582,45 @@ void UiGuardsTest::snippetImportExportAreWriteGated()
     const int importDlg = importBody.indexOf(QStringLiteral("QFileDialog::getOpenFileName"));
     QVERIFY2(importGate >= 0 && importRole > importGate && importDlg > importRole,
              "导入片段必须先过写闸/角色闸再弹打开框");
+}
+
+void UiGuardsTest::annotationAndTrainingMenuEntriesRequireSchemeEdit()
+{
+    // OP-083：系统菜单的训练向导/检测框标注/训练会写数据集、训练产物或方案结构，
+    // 入口必须过统一权限闸（写闸优先、其次 Engineer 角色），不能绕过菜单灰化直接开窗。
+    QFile f(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    const int helper = src.indexOf(QStringLiteral("bool ensureSchemeEditAllowed(QWidget *parent)"));
+    QVERIFY2(helper >= 0, "找不到 ensureSchemeEditAllowed 统一权限闸");
+    const QString helperBody = src.mid(helper, 600);
+    QVERIFY2(helperBody.contains(QStringLiteral("writeGateRefusal()"))
+             && helperBody.contains(QStringLiteral("canEditScheme()")),
+             "统一权限闸必须先查写闸再查角色");
+    const auto gatedBefore = [&src](const QString &title, const QString &dialogCtor) {
+        const int t = src.indexOf(title);
+        if (t < 0)
+            return QStringLiteral("找不到菜单项 ") + title;
+        const int d = src.indexOf(dialogCtor, t);
+        if (d < 0)
+            return QStringLiteral("找不到对话框构造 ") + dialogCtor;
+        const int g = src.indexOf(QStringLiteral("ensureSchemeEditAllowed"), t);
+        if (g < 0 || g > d)
+            return QStringLiteral("菜单项未在开窗前过权限闸：") + title;
+        return QString();
+    };
+    QVERIFY2(gatedBefore(QStringLiteral("tr(\"训练向导…\")"),
+                         QStringLiteral("TrainingWizardDialog dlg")).isEmpty(),
+             qPrintable(gatedBefore(QStringLiteral("tr(\"训练向导…\")"),
+                                    QStringLiteral("TrainingWizardDialog dlg"))));
+    QVERIFY2(gatedBefore(QStringLiteral("tr(\"检测框标注…\")"),
+                         QStringLiteral("BoxAnnotatorDialog dlg")).isEmpty(),
+             qPrintable(gatedBefore(QStringLiteral("tr(\"检测框标注…\")"),
+                                    QStringLiteral("BoxAnnotatorDialog dlg"))));
+    QVERIFY2(gatedBefore(QStringLiteral("tr(\"训练…\")"),
+                         QStringLiteral("TrainingRunnerDialog dlg")).isEmpty(),
+             qPrintable(gatedBefore(QStringLiteral("tr(\"训练…\")"),
+                                    QStringLiteral("TrainingRunnerDialog dlg"))));
 }
 
 QTEST_MAIN(UiGuardsTest)

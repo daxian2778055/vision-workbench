@@ -1,6 +1,7 @@
 #include "BoxAnnotatorDialog.h"
 #include "WindowGeometryPolicy.h"
 #include "ConfirmDestructive.h"
+#include "SessionManager.h"
 
 #include <QComboBox>
 #include <QDir>
@@ -188,6 +189,7 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QD
             m_status->setText(QStringLiteral("先选择数据集目录"));
             return;
         }
+        if (!ensureAnnotationWriteAllowed(QStringLiteral("VOC 导入"))) return;
         if (!saveCurrentImage()) return;
         int imported = 0;
         int skipped = 0;
@@ -217,6 +219,7 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QD
             m_status->setText(QStringLiteral("先选择数据集目录"));
             return;
         }
+        if (!ensureAnnotationWriteAllowed(QStringLiteral("VOC 导出"))) return;
         if (!saveCurrentImage()) return;
         int exported = 0;
         int skipped = 0;
@@ -485,6 +488,24 @@ void BoxAnnotatorDialog::loadCurrentImage()
                               : QStringLiteral("已载入 %1 个框").arg(m_boxes.size()));
 }
 
+bool BoxAnnotatorDialog::ensureAnnotationWriteAllowed(const QString &action)
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty()) {
+        if (m_status)
+            m_status->setText(QStringLiteral("%1被拒绝：%2").arg(action, refusal));
+        return false;
+    }
+    if (session->isLoggedIn() && !session->canEditScheme()) {
+        if (m_status)
+            m_status->setText(QStringLiteral("%1被拒绝：当前角色无权修改标注（需要工程师或以上角色）")
+                                  .arg(action));
+        return false;
+    }
+    return true;
+}
+
 bool BoxAnnotatorDialog::saveCurrentImage()
 {
     // 存的是"m_boxes 所属的那张"（2026-10-29 r15 P1-9）——不能读 currentRow：
@@ -492,6 +513,8 @@ bool BoxAnnotatorDialog::saveCurrentImage()
     const QString path = m_currentPath;
     if (path.isEmpty() || m_canvas == nullptr)
         return true;   // 一张都还没载入过：没有可存的，也不算失败
+    if (!ensureAnnotationWriteAllowed(QStringLiteral("标注保存")))
+        return false;
     // 只有真的动过（有图且 boxes 与磁盘一致与否不追）才写：这里简单起见每次切换都写，
     // 空标注写空文件（= 这张图没有目标），语义正确。
     if (!m_boxes.isEmpty() || QFileInfo::exists(YoloAnnotation::labelPath(path))) {
@@ -507,6 +530,8 @@ bool BoxAnnotatorDialog::saveCurrentImage()
 
 void BoxAnnotatorDialog::onBoxDrawn(const QRectF &px, bool /*shift*/)
 {
+    if (!ensureAnnotationWriteAllowed(QStringLiteral("标注编辑")))
+        return;
     const int row = m_imageList->currentRow();
     if (row < 0)
         return;
@@ -540,6 +565,8 @@ void BoxAnnotatorDialog::onClassComboChanged(int index)
                   // 还属于上一张图——落进保存会把上一张的标注写坏（P7 复核 P1）
     if (index < 0 || !m_classCombo || index >= m_classCombo->count())
         return;
+    if (!ensureAnnotationWriteAllowed(QStringLiteral("修改标注类别")))
+        return;
     const int row = m_boxList ? m_boxList->currentRow() : -1;
     const int sel = (row >= 0 && row < m_boxes.size()) ? row : m_canvas->selectedIndex();
     if (sel < 0 || sel >= m_boxes.size())
@@ -564,6 +591,8 @@ void BoxAnnotatorDialog::onClassComboChanged(int index)
 
 void BoxAnnotatorDialog::onDeleteBox()
 {
+    if (!ensureAnnotationWriteAllowed(QStringLiteral("删除标注框")))
+        return;
     int index = m_boxList ? m_boxList->currentRow() : -1;
     if (index < 0 || index >= m_boxes.size())
         index = m_canvas->selectedIndex();
@@ -588,6 +617,8 @@ void BoxAnnotatorDialog::onDeleteBox()
 
 void BoxAnnotatorDialog::onClearImage()
 {
+    if (!ensureAnnotationWriteAllowed(QStringLiteral("清空标注")))
+        return;
     const QVector<YoloBoxLabel> snapshot = m_boxes;   // 同上
     m_boxes.clear();
     m_canvas->setBoxes(m_boxes, m_classNames);

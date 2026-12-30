@@ -86,6 +86,8 @@ private:
     void loadCurrentImage();
     /// 保存当前图（2026-10-29 复核 P2-12：返回是否真的写成功——磁盘满时不能装作已存）
     bool saveCurrentImage();
+    /// OP-083：标注写入（保存/画框/删改/清空/VOC 导入导出）先过写闸与角色闸
+    bool ensureAnnotationWriteAllowed(const QString &action);
     QString currentImagePath() const;
     void refreshBoxList();
     void clampToHostOrScreen();
