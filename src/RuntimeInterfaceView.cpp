@@ -1724,8 +1724,8 @@ void RuntimeInterfaceView::commitTableRows()
         m_tableDirty[t] = false;
         m_tableCurrent[t].clear();
 
-        // 环形行数上限：超出后删最旧行
-        const int maxRows = qMax(1, ctrl.maxRows);
+        // 环形行数上限：超出后删最旧行（加载与视图同用 1..10000 上限）
+        const int maxRows = runtimeTableRowLimit(ctrl.maxRows);
         while (table->rowCount() > maxRows)
             table->removeRow(0);
         table->scrollToBottom();

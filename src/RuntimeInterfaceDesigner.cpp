@@ -2496,6 +2496,8 @@ void RuntimeInterfaceDesigner::onPageSelected(int index)
 {
     if (m_updatingPages) return;
     if (index < 0 || index >= m_layout.pages.size()) return;
+    if (index != m_layout.currentPageIndex && m_propUndoTimer)
+        m_propUndoTimer->stop();   // 切页后属性编辑另起撤销点，不合并到上一页的编辑
     m_layout.currentPageIndex = index;
     m_selected = -1;
     setCanvasPage();
@@ -3255,6 +3257,8 @@ void RuntimeInterfaceDesigner::onGeometryEditFinished()
 
 void RuntimeInterfaceDesigner::pushUndo()
 {
+    // 结构性改动/新的属性编辑起点：之前挂起的 600ms 属性合并窗口到此结束
+    if (m_propUndoTimer) m_propUndoTimer->stop();
     m_undo.push(m_layout);
     m_dirty = true;
 }
@@ -3402,6 +3406,8 @@ void RuntimeInterfaceDesigner::onAlignVSpread()
 
 void RuntimeInterfaceDesigner::onControlSelected(int index)
 {
+    if (index != m_selected && m_propUndoTimer)
+        m_propUndoTimer->stop();   // 换控件后属性编辑另起撤销点，不合并到上一个控件的编辑
     m_selected = index;
     refreshPropertyPanel();
 }

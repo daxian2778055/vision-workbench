@@ -102,6 +102,7 @@ private slots:
     void networkApisOnlyInCommunicationNodes();
     void logoutAndSwitchUserAreAudited();
     void structuralFileActionsAreAudited();
+void snippetImportExportAreWriteGated();
 void mainWindowP1ClosureGuards();       // 语言重启确认序 / 切页清理序 / dock 勾选回写（源码守卫）
 void p2CanvasEditGuards();              // Delete 删连线 / 右键进撤销 / 撤销焦点守卫（源码守卫）
 void p3ModuleEditorGuards();            // 多行/浏览按钮标脏、判断条件重算、回滚回填（源码守卫）
@@ -171,9 +172,11 @@ void runtimeChartAxisRangeIsPure();
 void runtimeChartHistoryAndDisplayTextsArePure();
 void runtimeMultiImageGridIsPure();
 void runtimeAlignRectsIsPure();
+void runtimeTableRowLimitIsBounded();
 void runtimeDesignerSpreadRespectsZoneOffsets();
 void runtimeViewClearsParamSeedsOnInterfaceReload();
 void subInterfaceForwardsControlSignalsAndSeeds();
+void designerPropertyUndoMergeBreaksOnControlSwitch();
 void runtimeIoStatusViewRendersPureDecision();
 void runtimeInterfaceUndoStackKeepsSnapshotsAndDepth();
 void windowClampPolicyKeepsWindowOnScreen();
@@ -4448,6 +4451,68 @@ void UiGuardsTest::designerPropertyEditUndoRestoresValue()
     QCOMPARE(titleOf(), edited);
 }
 
+// OP-062：600ms 属性合并窗口只针对同一控件连续编辑；换控件后必须另起撤销点，
+// 否则撤销会把上一个控件的修改一起回退。
+void UiGuardsTest::designerPropertyUndoMergeBreaksOnControlSwitch()
+{
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    QListWidget *palette = nullptr;
+    for (QListWidget *lw : dlg.findChildren<QListWidget *>()) {
+        if (lw->dragEnabled() && lw->count() >= 7) {
+            palette = lw;
+            break;
+        }
+    }
+    QVERIFY2(palette, "没找到控件库");
+    int row = -1;
+    for (int i = 0; i < palette->count(); ++i) {
+        if (palette->item(i)->data(Qt::UserRole).isValid()) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY2(row >= 0, "控件库里没有可添加的控件条目");
+    palette->setCurrentRow(row);
+    QVERIFY2(QMetaObject::invokeMethod(&dlg, "addControlAt", Qt::DirectConnection,
+                                       Q_ARG(QPoint, QPoint(120, 120))),
+             "第一次添加控件失败");
+    QVERIFY2(QMetaObject::invokeMethod(&dlg, "addControlAt", Qt::DirectConnection,
+                                       Q_ARG(QPoint, QPoint(600, 300))),
+             "第二次添加控件失败");
+    QCOMPARE(dlg.controlsForTest().size(), 2);
+    auto *titleEdit = dlg.findChild<QLineEdit *>(QStringLiteral("designerTitleEdit"));
+    QVERIFY2(titleEdit, "没找到属性面板的标题输入框");
+    auto titleOf = [&dlg](int index) {
+        const RuntimeInterface &layout = dlg.resultInterface();
+        if (layout.pages.isEmpty() || index < 0
+            || index >= layout.pages.first().controls.size())
+            return QString();
+        return layout.pages.first().controls.at(index).title;
+    };
+    const QString before0 = titleOf(0);
+    const QString before1 = titleOf(1);
+    const int depth0 = dlg.undoDepth();
+
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onControlSelected", Qt::DirectConnection,
+                                      Q_ARG(int, 0)));
+    titleEdit->setText(QStringLiteral("控件一改"));
+    QCOMPARE(titleOf(0), QStringLiteral("控件一改"));
+    QCOMPARE(dlg.undoDepth(), depth0 + 1);
+
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onControlSelected", Qt::DirectConnection,
+                                      Q_ARG(int, 1)));
+    titleEdit->setText(QStringLiteral("控件二改"));
+    QCOMPARE(titleOf(1), QStringLiteral("控件二改"));
+    QCOMPARE(dlg.undoDepth(), depth0 + 2);
+
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "undo", Qt::DirectConnection));
+    QCOMPARE(titleOf(0), QStringLiteral("控件一改"));
+    QCOMPARE(titleOf(1), before1);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "undo", Qt::DirectConnection));
+    QCOMPARE(titleOf(0), before0);
+    QCOMPARE(titleOf(1), before1);
+}
+
 // B3-2：控件库条目必须都能走「添加控件」路径。旧实现 paletteTypeOf 的上界停在
 // IoStatus，参数设置/图表等后加类型全被静默丢弃；这里点名新 4 类 + 两个旧的后加类型。
 void UiGuardsTest::designerPaletteAddsNewAndPreviouslyBlockedControls()
@@ -5348,6 +5413,31 @@ void UiGuardsTest::subInterfaceForwardsControlSignalsAndSeeds()
 
     subView->window()->close();
     QCoreApplication::processEvents();
+}
+
+void UiGuardsTest::runtimeTableRowLimitIsBounded()
+{
+    // OP-072/OP-063：结果表格最大行数钳制与设计器范围一致（1..10000），加载/运行视图共用。
+    QCOMPARE(runtimeTableRowLimit(-5), 1);
+    QCOMPARE(runtimeTableRowLimit(0), 1);
+    QCOMPARE(runtimeTableRowLimit(1), 1);
+    QCOMPARE(runtimeTableRowLimit(50), 50);
+    QCOMPARE(runtimeTableRowLimit(10000), 10000);
+    QCOMPARE(runtimeTableRowLimit(10001), 10000);
+    QCOMPARE(runtimeTableRowLimit(1000000000), 10000);
+
+    RuntimeInterfacePage page;
+    RuntimeControl *c = page.addControl(RuntimeControlType::ResultTable,
+                                        QRect(0, 0, 400, 200));
+    QVERIFY(c);
+    c->maxRows = 999999;
+    RuntimeInterfacePage back;
+    QVERIFY(back.fromJson(page.toJson()));
+    QCOMPARE(back.controls.first().maxRows, 10000);
+    c->maxRows = 50;
+    RuntimeInterfacePage back2;
+    QVERIFY(back2.fromJson(page.toJson()));
+    QCOMPARE(back2.controls.first().maxRows, 50);
 }
 
 void UiGuardsTest::windowClampPolicyKeepsWindowOnScreen()
@@ -7301,6 +7391,36 @@ void UiGuardsTest::structuralFileActionsAreAudited()
     QVERIFY2(importBody.contains(QStringLiteral("logOperation("))
                  && importBody.contains(QStringLiteral("QStringLiteral(\"导入流程片段\")")),
              "导入流程片段必须写 operation_logs 审计");
+}
+
+// OP-083：片段导出/导入直接读写方案结构/文件，入口必须先过写闸与角色闸，
+// 不能只靠编辑菜单灰化（快捷键/未来替代入口可绕过）。
+void UiGuardsTest::snippetImportExportAreWriteGated()
+{
+    QFile f(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString src = QString::fromUtf8(f.readAll());
+    auto bodyOf = [&src](const QString &signature) {
+        const int begin = src.indexOf(signature);
+        if (begin < 0)
+            return QString();
+        const int end = src.indexOf(QStringLiteral("\nvoid MainWindow::"), begin + signature.size());
+        return src.mid(begin, end > begin ? end - begin : 6000);
+    };
+    const QString exportBody = bodyOf(QStringLiteral("void MainWindow::onExportSnippet()"));
+    QVERIFY2(!exportBody.isEmpty(), "找不到 MainWindow::onExportSnippet");
+    const int exportGate = exportBody.indexOf(QStringLiteral("writeGateRefusal()"));
+    const int exportRole = exportBody.indexOf(QStringLiteral("canEditScheme()"));
+    const int exportDlg = exportBody.indexOf(QStringLiteral("QFileDialog::getSaveFileName"));
+    QVERIFY2(exportGate >= 0 && exportRole > exportGate && exportDlg > exportRole,
+             "导出片段必须先过写闸/角色闸再弹保存框");
+    const QString importBody = bodyOf(QStringLiteral("void MainWindow::onImportSnippet()"));
+    QVERIFY2(!importBody.isEmpty(), "找不到 MainWindow::onImportSnippet");
+    const int importGate = importBody.indexOf(QStringLiteral("writeGateRefusal()"));
+    const int importRole = importBody.indexOf(QStringLiteral("canEditScheme()"));
+    const int importDlg = importBody.indexOf(QStringLiteral("QFileDialog::getOpenFileName"));
+    QVERIFY2(importGate >= 0 && importRole > importGate && importDlg > importRole,
+             "导入片段必须先过写闸/角色闸再弹打开框");
 }
 
 QTEST_MAIN(UiGuardsTest)

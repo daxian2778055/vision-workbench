@@ -4872,6 +4872,15 @@ bool MainWindow::insertSnippetIntoScene(FlowScene *scene, const QJsonObject &sni
 
 void MainWindow::onExportSnippet()
 {
+    const QString refusal = SessionManager::instance()->writeGateRefusal();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, tr("写操作已被禁止"), refusal);
+        return;
+    }
+    if (!SessionManager::instance()->canEditScheme()) {
+        QMessageBox::warning(this, tr("提示"), tr("当前角色无权导出方案片段"));
+        return;
+    }
     FlowScene *scene = currentFlowScene();
     if (!scene)
         return;
@@ -5038,6 +5047,15 @@ void MainWindow::onExportEncryptedProject()
 
 void MainWindow::onImportSnippet()
 {
+    const QString refusal = SessionManager::instance()->writeGateRefusal();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, tr("写操作已被禁止"), refusal);
+        return;
+    }
+    if (!SessionManager::instance()->canEditScheme()) {
+        QMessageBox::warning(this, tr("提示"), tr("当前角色无权导入方案片段"));
+        return;
+    }
     FlowScene *scene = currentFlowScene();
     if (!scene)
         return;

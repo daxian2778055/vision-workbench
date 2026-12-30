@@ -430,6 +430,11 @@ QVector<QRect> runtimeAlignRects(const QVector<QRect> &rects, RuntimeAlignMode m
     return out;
 }
 
+int runtimeTableRowLimit(int maxRows)
+{
+    return qBound(1, maxRows, 10000);
+}
+
 bool runtimeControlTypeFromName(const QString &name, RuntimeControlType &out)
 {
     if (name == QStringLiteral("图像显示")) { out = RuntimeControlType::ImageView; return true; }
@@ -955,8 +960,7 @@ static RuntimeControl controlFromJson(const QJsonObject &o, RuntimeControlType t
             col.bindKey = co["bindKey"].toString();
             ctrl.columns.append(col);
         }
-        ctrl.maxRows = o["maxRows"].toInt(100);
-        if (ctrl.maxRows < 1) ctrl.maxRows = 1;
+        ctrl.maxRows = runtimeTableRowLimit(o["maxRows"].toInt(100));
     }
     if (ctrl.type == RuntimeControlType::LineChart
         || ctrl.type == RuntimeControlType::MultiLineChart

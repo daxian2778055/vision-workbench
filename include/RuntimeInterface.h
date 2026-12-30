@@ -327,6 +327,10 @@ enum class RuntimeAlignMode {
 /// 首尾固定、中间等距，坐标相同时保持选中顺序）；不满足条件时原样返回。
 QVector<QRect> runtimeAlignRects(const QVector<QRect> &rects, RuntimeAlignMode mode);
 
+/// 结果表格最大行数钳制（与设计器范围一致：1..10000）：
+/// 加载布局与运行视图共用，避免手改布局把表格撑到无界增长。
+int runtimeTableRowLimit(int maxRows);
+
 /// 子界面密码（2026-11-11）：布局文件里只存派生摘要，不存明文。
 /// 存储格式 "pbkdf2$<iterations>$<saltHex>$<hashHex>"；空串 = 打开不需要密码。
 /// 项目未上线，格式直接改；读入时把已存的明文就地升级为摘要，已有布局不会失效。
