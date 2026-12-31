@@ -1841,7 +1841,14 @@ void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
     {
         GlobalTriggerDialog tdlg;
         auto *triggerTable = tdlg.findChild<QTableWidget *>(QStringLiteral("globalTriggerTable"));
-        QVERIFY(triggerTable);
+        auto *addStringBtn = tdlg.findChild<QPushButton *>(QStringLiteral("globalTriggerAddStringBtn"));
+        auto *addEventBtn = tdlg.findChild<QPushButton *>(QStringLiteral("globalTriggerAddEventBtn"));
+        auto *removeTriggerBtn = tdlg.findChild<QPushButton *>(QStringLiteral("globalTriggerRemoveBtn"));
+        auto *triggerHint = tdlg.findChild<QLabel *>(QStringLiteral("globalTriggerReadOnlyHint"));
+        QVERIFY(triggerTable && addStringBtn && addEventBtn && removeTriggerBtn && triggerHint);
+        QVERIFY(!addStringBtn->isEnabled() && !addEventBtn->isEnabled() && !removeTriggerBtn->isEnabled());
+        QVERIFY2(!triggerHint->isHidden() && triggerHint->text().contains(QStringLiteral("只读")),
+                 qPrintable(triggerHint->text()));
         QString triggerId;
         for (const auto &t : gtm->allTriggers()) {
             if (t.triggerSource == strTrigger)
@@ -1857,6 +1864,13 @@ void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
         }
         QCOMPARE(gtm->allTriggers().size(), triggerCountBefore);
         QCOMPARE(gtm->flowForStringTrigger(strTrigger), QStringLiteral("FlowGuardG"));
+        session->setWritesBlocked(false);
+        QVERIFY(addStringBtn->isEnabled() && addEventBtn->isEnabled() && removeTriggerBtn->isEnabled());
+        QVERIFY(triggerHint->isHidden());
+        session->setWritesBlocked(true);
+        QVERIFY(!addStringBtn->isEnabled() && !addEventBtn->isEnabled() && !removeTriggerBtn->isEnabled());
+        QVERIFY2(!triggerHint->isHidden() && triggerHint->text().contains(QStringLiteral("只读")),
+                 qPrintable(triggerHint->text()));
     }
 
     // ---- Operator：写闸解除后角色仍拒绝 ----

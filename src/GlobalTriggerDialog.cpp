@@ -3,6 +3,7 @@
 #include "SchemeSwitchTable.h"
 #include "CommunicationManager.h"
 #include "AppLog.h"
+#include "SessionManager.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -20,7 +21,7 @@ static QString defaultTargetFlowName()
 
 bool ensureTriggerConfigWritable(QWidget *parent, const QString &action)
 {
-    const QString refusal = GlobalTriggerManager::configWriteRefusalReason();
+    const QString refusal = GlobalTriggerDialog::writeRefusalReason();
     if (refusal.isEmpty())
         return true;
     VFP_DEBUG << "全局触发配置操作被写操作闸或角色权限拒绝:" << action << refusal;
@@ -34,6 +35,27 @@ GlobalTriggerDialog::GlobalTriggerDialog(QWidget *parent)
 {
     setupUI();
     refreshTriggerTable();
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+QString GlobalTriggerDialog::writeRefusalReason()
+{
+    return GlobalTriggerManager::configWriteRefusalReason();
+}
+
+void GlobalTriggerDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    for (QPushButton *b : {m_addStringBtn, m_addEventBtn, m_removeBtn}) {
+        if (b)
+            b->setEnabled(writable);
+    }
+    m_readOnlyHint->setVisible(!writable);
+    m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
 }
 
 GlobalTriggerDialog::~GlobalTriggerDialog()
@@ -78,12 +100,19 @@ void GlobalTriggerDialog::setupUI()
 
     auto *btnLayout = new QHBoxLayout();
     m_addStringBtn = new QPushButton(QStringLiteral("\u6DFB\u52A0\u5B57\u7B26\u4E32\u89E6\u53D1"));
+    m_addStringBtn->setObjectName(QStringLiteral("globalTriggerAddStringBtn"));
     m_addEventBtn = new QPushButton(QStringLiteral("\u6DFB\u52A0\u4E8B\u4EF6\u89E6\u53D1"));
+    m_addEventBtn->setObjectName(QStringLiteral("globalTriggerAddEventBtn"));
     m_removeBtn = new QPushButton(QStringLiteral("\u5220\u9664\u89E6\u53D1"));
+    m_removeBtn->setObjectName(QStringLiteral("globalTriggerRemoveBtn"));
 
     btnLayout->addWidget(m_addStringBtn);
     btnLayout->addWidget(m_addEventBtn);
     btnLayout->addWidget(m_removeBtn);
+    m_readOnlyHint = new QLabel();
+    m_readOnlyHint->setObjectName(QStringLiteral("globalTriggerReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    btnLayout->addWidget(m_readOnlyHint);
     btnLayout->addStretch();
 
     m_closeBtn = new QPushButton(QStringLiteral("\u5173\u95ED"));

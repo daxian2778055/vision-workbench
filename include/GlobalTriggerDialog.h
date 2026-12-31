@@ -16,6 +16,9 @@ public:
     explicit GlobalTriggerDialog(QWidget *parent = nullptr);
     ~GlobalTriggerDialog() override;
 
+    /// 全局触发配置写入的拒绝理由（写闸优先，其次已登录非 Engineer）；空串表示允许
+    static QString writeRefusalReason();
+
 public slots:
     /// 外部导入/重载触发配置后刷新表（gtd 导入用）
     void refreshTriggerTable();
@@ -28,6 +31,7 @@ private slots:
 
 private:
     void setupUI();
+    void refreshWriteAccess();
 
     QTableWidget *m_triggerTable;
     QPushButton *m_addStringBtn;
@@ -35,4 +39,5 @@ private:
     QPushButton *m_removeBtn;
     QPushButton *m_closeBtn;
     QLabel *m_infoLabel;
+    QLabel *m_readOnlyHint;
 };
