@@ -9,6 +9,7 @@ class QComboBox;
 class QLineEdit;
 class QLabel;
 class QDialog;
+class QPushButton;
 class QVBoxLayout;
 
 /// VM 5.2.1 寄存器地址空间工具条（Modbus / PLC 共用）：
@@ -35,6 +36,8 @@ public:
     /// 隐藏/显示空白行；返回因此被隐藏的行数（hidden=true 时）
     int setBlankRowsHidden(bool hidden);
     bool isMaximized() const { return m_maxWindow != nullptr; }
+    /// OP-083：只读态禁用改配置的地址/清空入口；数据同步/发送测试等运行期动作保持可用
+    void setConfigWritable(bool writable);
     void setStatus(const QString &text);
     /// 发送测试地址下拉按当前表格重建（保留已选地址）
     void refreshAddressChoices();
@@ -67,6 +70,8 @@ private:
     QVBoxLayout *m_homeLayout = nullptr;
     QSpinBox *m_startSpin = nullptr;
     QSpinBox *m_countSpin = nullptr;
+    QPushButton *m_addBtn = nullptr;
+    QPushButton *m_clearBtn = nullptr;
     QComboBox *m_testAddrCombo = nullptr;
     QLineEdit *m_testValueEdit = nullptr;
     QLabel *m_statusLabel = nullptr;

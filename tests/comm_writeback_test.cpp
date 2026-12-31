@@ -11,6 +11,7 @@
 #include <QtTest>
 #include <QPushButton>
 #include <QAbstractButton>
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLineEdit>
@@ -1715,6 +1716,38 @@ void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
     QVERIFY(selectRowByName(txTable, txId));
     QVERIFY(selectRowByName(hbTable, dev));
 
+    auto *readOnlyHint = dlg.findChild<QLabel *>(QStringLiteral("commReadOnlyHint"));
+    auto *paramForm = dlg.findChild<QWidget *>(QStringLiteral("commParamForm"));
+    auto *exportGtdBtn = dlg.findChild<QPushButton *>(QStringLiteral("commGtdExport"));
+    auto *importGtdBtn = dlg.findChild<QPushButton *>(QStringLiteral("commGtdImport"));
+    auto *addDeviceBtn = dlg.findChild<QPushButton *>(QStringLiteral("commAddDevice"));
+    auto *removeDeviceBtn = dlg.findChild<QPushButton *>(QStringLiteral("commRemoveDeviceBtn"));
+    auto *configDeviceBtn = dlg.findChild<QPushButton *>(QStringLiteral("commConfigDeviceBtn"));
+    auto *readBtn = dlg.findChild<QPushButton *>(QStringLiteral("commReadBtn"));
+    auto *closeBtn = dlg.findChild<QPushButton *>(QStringLiteral("commCloseBtn"));
+    auto *addRxBtn = dlg.findChild<QPushButton *>(QStringLiteral("commAddReceiveEventBtn"));
+    auto *removeRxBtn = dlg.findChild<QPushButton *>(QStringLiteral("commRemoveReceiveEventBtn"));
+    auto *editRxBtn = dlg.findChild<QPushButton *>(QStringLiteral("commEditReceiveEventBtn"));
+    auto *addTxBtn = dlg.findChild<QPushButton *>(QStringLiteral("commAddSendEventBtn"));
+    auto *removeTxBtn = dlg.findChild<QPushButton *>(QStringLiteral("commRemoveSendEventBtn"));
+    auto *editTxBtn = dlg.findChild<QPushButton *>(QStringLiteral("commEditSendEventBtn"));
+    auto *addHbBtn = dlg.findChild<QPushButton *>(QStringLiteral("commAddHeartbeatBtn"));
+    auto *removeHbBtn = dlg.findChild<QPushButton *>(QStringLiteral("commRemoveHeartbeatBtn"));
+    auto *regSpaceAddBtn = dlg.findChild<QPushButton *>(QStringLiteral("regSpaceAdd"));
+    auto *regSpaceClearBtn = dlg.findChild<QPushButton *>(QStringLiteral("regSpaceClear"));
+    auto *regSpaceSyncBtn = dlg.findChild<QPushButton *>(QStringLiteral("regSpaceSync"));
+    auto *regSpaceTestBtn = dlg.findChild<QPushButton *>(QStringLiteral("regSpaceTestSend"));
+    QVERIFY2(readOnlyHint && paramForm && exportGtdBtn && importGtdBtn && addDeviceBtn
+                 && removeDeviceBtn && configDeviceBtn && readBtn && closeBtn && addRxBtn
+                 && removeRxBtn && editRxBtn && addTxBtn && removeTxBtn && editTxBtn
+                 && addHbBtn && removeHbBtn && regSpaceAddBtn && regSpaceClearBtn
+                 && regSpaceSyncBtn && regSpaceTestBtn,
+             "通信管理对话框缺少只读态定位控件");
+    const QList<QPushButton *> writeButtons{exportGtdBtn, importGtdBtn, addDeviceBtn,
+                                            removeDeviceBtn, configDeviceBtn, addRxBtn,
+                                            removeRxBtn, editRxBtn, addTxBtn, removeTxBtn,
+                                            editTxBtn, addHbBtn, removeHbBtn};
+
     const auto installModalCloser = [](QTimer &timer, QStringList *seen) {
         timer.setSingleShot(true);
         QObject::connect(&timer, &QTimer::timeout, [seen]() {
@@ -1758,11 +1791,28 @@ void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
 
     QVERIFY(CommunicationManager::configWriteRefusalReason().isEmpty());
     QVERIFY(GlobalTriggerManager::configWriteRefusalReason().isEmpty());
+    QVERIFY2(readOnlyHint->isHidden(), qPrintable(readOnlyHint->text()));
+    QVERIFY(paramForm->isEnabled());
+    for (QPushButton *b : writeButtons)
+        QVERIFY2(b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY(readBtn->isEnabled() && closeBtn->isEnabled());
+    QVERIFY(contentEdit->isEnabled());
+    QVERIFY(regSpaceAddBtn->isEnabled() && regSpaceClearBtn->isEnabled());
 
     // ---- 写闸 ----
     session->setWritesBlocked(true);
     QVERIFY(!CommunicationManager::configWriteRefusalReason().isEmpty());
     QVERIFY(!GlobalTriggerManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(!readOnlyHint->isHidden());
+    QVERIFY2(readOnlyHint->text().contains(QStringLiteral("只读")), qPrintable(readOnlyHint->text()));
+    for (QPushButton *b : writeButtons)
+        QVERIFY2(!b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY2(!paramForm->isEnabled(), "写闸下内联参数表单仍可编辑");
+    QVERIFY(!contentEdit->isEnabled());
+    QCOMPARE(regTable->editTriggers(), QAbstractItemView::NoEditTriggers);
+    QVERIFY(!regSpaceAddBtn->isEnabled() && !regSpaceClearBtn->isEnabled());
+    QVERIFY(regSpaceSyncBtn->isEnabled() && regSpaceTestBtn->isEnabled());
+    QVERIFY(readBtn->isEnabled() && closeBtn->isEnabled());
 
     contentEdit->setText(QStringLiteral("MUTATED_BLOCKED"));
     QCOMPARE(cm->responseConfig().value(QStringLiteral("schemeLoad")).toObject()
@@ -1867,10 +1917,25 @@ void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
         session->setWritesBlocked(false);
         QVERIFY(addStringBtn->isEnabled() && addEventBtn->isEnabled() && removeTriggerBtn->isEnabled());
         QVERIFY(triggerHint->isHidden());
+        QVERIFY(readOnlyHint->isHidden());
+        for (QPushButton *b : writeButtons)
+            QVERIFY2(b->isEnabled(), qPrintable(b->objectName()));
+        QVERIFY(paramForm->isEnabled());
+        QVERIFY(contentEdit->isEnabled());
+        QVERIFY(regTable->editTriggers() != QAbstractItemView::NoEditTriggers);
+        QVERIFY(regSpaceAddBtn->isEnabled() && regSpaceClearBtn->isEnabled());
         session->setWritesBlocked(true);
         QVERIFY(!addStringBtn->isEnabled() && !addEventBtn->isEnabled() && !removeTriggerBtn->isEnabled());
         QVERIFY2(!triggerHint->isHidden() && triggerHint->text().contains(QStringLiteral("只读")),
                  qPrintable(triggerHint->text()));
+        QVERIFY(!readOnlyHint->isHidden());
+        QVERIFY2(readOnlyHint->text().contains(QStringLiteral("只读")), qPrintable(readOnlyHint->text()));
+        for (QPushButton *b : writeButtons)
+            QVERIFY2(!b->isEnabled(), qPrintable(b->objectName()));
+        QVERIFY(!paramForm->isEnabled());
+        QVERIFY(!contentEdit->isEnabled());
+        QCOMPARE(regTable->editTriggers(), QAbstractItemView::NoEditTriggers);
+        QVERIFY(!regSpaceAddBtn->isEnabled() && !regSpaceClearBtn->isEnabled());
     }
 
     // ---- Operator：写闸解除后角色仍拒绝 ----
@@ -1881,6 +1946,15 @@ void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
     const QString triggerRole = GlobalTriggerManager::configWriteRefusalReason();
     QVERIFY2(triggerRole.contains(QStringLiteral("当前角色无权修改全局触发配置")),
              qPrintable(triggerRole));
+    QVERIFY(!readOnlyHint->isHidden());
+    QVERIFY2(readOnlyHint->text().contains(QStringLiteral("当前角色无权修改通信配置")),
+             qPrintable(readOnlyHint->text()));
+    for (QPushButton *b : writeButtons)
+        QVERIFY2(!b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY(!paramForm->isEnabled());
+    QVERIFY(!contentEdit->isEnabled());
+    QCOMPARE(regTable->editTriggers(), QAbstractItemView::NoEditTriggers);
+    QVERIFY(!regSpaceAddBtn->isEnabled() && !regSpaceClearBtn->isEnabled());
 
     contentEdit->setText(QStringLiteral("MUTATED_OPERATOR"));
     QCOMPARE(cm->responseConfig().value(QStringLiteral("schemeLoad")).toObject()
@@ -1907,6 +1981,13 @@ void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
     session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
     QVERIFY(CommunicationManager::configWriteRefusalReason().isEmpty());
     QVERIFY(GlobalTriggerManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(readOnlyHint->isHidden());
+    for (QPushButton *b : writeButtons)
+        QVERIFY2(b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY(paramForm->isEnabled());
+    QVERIFY(contentEdit->isEnabled());
+    QVERIFY(regTable->editTriggers() != QAbstractItemView::NoEditTriggers);
+    QVERIFY(regSpaceAddBtn->isEnabled() && regSpaceClearBtn->isEnabled());
     QStringList noWarn;
     QVERIFY2(renameWatched("applyDeviceRename",
                            dev, dev2, &noWarn),

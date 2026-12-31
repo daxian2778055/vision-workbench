@@ -49,6 +49,9 @@ public:
     /// 4 响应配置 / 5 心跳）。菜单四入口共用本对话框，必须按入口停到对应页。
     void setCurrentPage(int page);
 
+    /// OP-083：与 CommunicationManager::configWriteRefusalReason 同口径的只读判据。
+    static QString writeRefusalReason();
+
 protected:
     /// 无边框顶栏拖动（VM 4.4 形态：自定义深灰标题栏，没有系统标题栏可拖）
     void mousePressEvent(QMouseEvent *event) override;
@@ -107,6 +110,8 @@ private:
                                  const QJsonObject &newConfig, const QJsonObject &oldConfig,
                                  bool wasConnected);
     void setupUI();
+    /// OP-083：只读态提示 + 写控件禁用，随登录角色/写闸实时刷新
+    void refreshWriteAccess();
     /// 打开时收进屏幕/主窗可用区，避免 980×838 在 1366×768 上超出
     void clampToAvailableScreen();
     void setupDeviceTab(QStackedWidget *stack);
@@ -173,6 +178,7 @@ private:
 
     // 设备管理页右侧「通信参数」（VM 布局：左卡片列表 + 右内联可编辑参数）
     QLabel *m_paramSummary = nullptr;   // 保留：既有回归按 commParamSummary 定位，现作状态行
+    QLabel *m_readOnlyHint = nullptr;   // objectName = commReadOnlyHint
     QWidget *m_paramForm = nullptr;     // objectName = commParamForm
     QLineEdit *m_ipEdits[4] = { nullptr, nullptr, nullptr, nullptr };
     QSpinBox *m_inlinePort = nullptr;

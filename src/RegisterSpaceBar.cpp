@@ -31,13 +31,13 @@ RegisterSpaceBar::RegisterSpaceBar(QTableWidget *table, QWidget *space,
     m_countSpin->setObjectName(QStringLiteral("regSpaceCount"));
     m_countSpin->setRange(1, 1024);
     m_countSpin->setValue(8);
-    auto *addBtn = new QPushButton(QStringLiteral("\u6DFB\u52A0\u5730\u5740"), this);
-    addBtn->setObjectName(QStringLiteral("regSpaceAdd"));
+    m_addBtn = new QPushButton(QStringLiteral("\u6DFB\u52A0\u5730\u5740"), this);
+    m_addBtn->setObjectName(QStringLiteral("regSpaceAdd"));
     row->addWidget(startLabel);
     row->addWidget(m_startSpin);
     row->addWidget(countLabel);
     row->addWidget(m_countSpin);
-    row->addWidget(addBtn);
+    row->addWidget(m_addBtn);
 
     auto *syncBtn = new QPushButton(QStringLiteral("\u6570\u636E\u540C\u6B65"), this);
     syncBtn->setObjectName(QStringLiteral("regSpaceSync"));
@@ -66,9 +66,9 @@ RegisterSpaceBar::RegisterSpaceBar(QTableWidget *table, QWidget *space,
     blankBtn->setCheckable(true);
     row->addWidget(blankBtn);
 
-    auto *clearBtn = new QPushButton(QStringLiteral("\u6E05\u7A7A"), this);
-    clearBtn->setObjectName(QStringLiteral("regSpaceClear"));
-    row->addWidget(clearBtn);
+    m_clearBtn = new QPushButton(QStringLiteral("\u6E05\u7A7A"), this);
+    m_clearBtn->setObjectName(QStringLiteral("regSpaceClear"));
+    row->addWidget(m_clearBtn);
     row->addStretch();
 
     m_statusLabel = new QLabel(this);
@@ -76,7 +76,7 @@ RegisterSpaceBar::RegisterSpaceBar(QTableWidget *table, QWidget *space,
     m_statusLabel->setStyleSheet("color: gray; font-size: 11px;");
     row->addWidget(m_statusLabel);
 
-    connect(addBtn, &QPushButton::clicked, this, [this]() {
+    connect(m_addBtn, &QPushButton::clicked, this, [this]() {
         // 状态提示由 addAddressesInSpace 内部统一给出（含越界跳过数量），
         // 这里再覆盖一次会把「跳过 N 个越界地址」这条信息抹掉。
         addAddressesInSpace();
@@ -96,12 +96,20 @@ RegisterSpaceBar::RegisterSpaceBar(QTableWidget *table, QWidget *space,
         setStatus(on ? QStringLiteral("\u5DF2\u9690\u85CF %1 \u884C\u7A7A\u767D\u5730\u5740").arg(n)
                      : QStringLiteral("\u5DF2\u6062\u590D\u5168\u90E8\u5730\u5740"));
     });
-    connect(clearBtn, &QPushButton::clicked, this, [this]() {
+    connect(m_clearBtn, &QPushButton::clicked, this, [this]() {
         clearRows();
         setStatus(QStringLiteral("\u5730\u5740\u7A7A\u95F4\u5DF2\u6E05\u7A7A"));
     });
     connect(this, &RegisterSpaceBar::rowsChanged, this, &RegisterSpaceBar::refreshAddressChoices);
     refreshAddressChoices();
+}
+
+void RegisterSpaceBar::setConfigWritable(bool writable)
+{
+    if (m_startSpin) m_startSpin->setEnabled(writable);
+    if (m_countSpin) m_countSpin->setEnabled(writable);
+    if (m_addBtn) m_addBtn->setEnabled(writable);
+    if (m_clearBtn) m_clearBtn->setEnabled(writable);
 }
 
 int RegisterSpaceBar::addAddressesInSpace()

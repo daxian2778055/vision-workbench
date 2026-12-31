@@ -230,6 +230,7 @@ CommunicationManagerDialog::CommunicationManagerDialog(QWidget *parent)
 
     // 响应配置页回显：把已保存的配置灌回控件（阻断信号，避免回显本身触发覆盖写）
     loadResponseConfigToUi();
+    refreshWriteAccess();
 
     // 重命名可能来自本对话框之外（测试/脚本/其它入口）：信号驱动各表同步，
     // 设备表重建时内部会连带刷新控制器页
@@ -250,10 +251,56 @@ CommunicationManagerDialog::CommunicationManagerDialog(QWidget *parent)
             [this](const QString &, const QString &) { refreshReceiveEventTable(); });
     connect(cm, &CommunicationManager::sendEventRenamed, this,
             [this](const QString &, const QString &) { refreshSendEventTable(); });
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
 }
 
 CommunicationManagerDialog::~CommunicationManagerDialog()
 {
+}
+
+QString CommunicationManagerDialog::writeRefusalReason()
+{
+    return commDialogConfigRefusalReason();
+}
+
+void CommunicationManagerDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    for (QPushButton *b : {m_exportGtdBtn, m_importGtdBtn, m_addDeviceBtn, m_removeDeviceBtn,
+                           m_configBtn, m_addReceiveEventBtn, m_removeReceiveEventBtn,
+                           m_editReceiveEventBtn, m_addSendEventBtn, m_removeSendEventBtn,
+                           m_editSendEventBtn, m_addHeartbeatBtn, m_removeHeartbeatBtn}) {
+        if (b)
+            b->setEnabled(writable);
+    }
+    const QList<QWidget *> responseWidgets{
+        m_respSchemeEnable, m_respSchemeDevice, m_respSchemeDelay, m_respSchemeTerm,
+        m_respSchemeContent, m_respFlowEnable, m_respFlowDevice, m_respFlowTerm,
+        m_respFlowSep, m_respFlowIdle, m_respFlowBusy, m_respCameraEnable,
+        m_respCameraDevice, m_respCameraSep, m_respCameraOn, m_respCameraOff};
+    for (QWidget *w : responseWidgets) {
+        if (w)
+            w->setEnabled(writable);
+    }
+    if (m_registerTable) {
+        m_registerTable->setEditTriggers(
+            writable ? (QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed
+                        | QAbstractItemView::AnyKeyPressed)
+                     : QAbstractItemView::NoEditTriggers);
+    }
+    if (m_spaceBar)
+        m_spaceBar->setConfigWritable(writable);
+    const int selectedRow = m_deviceTable ? m_deviceTable->currentRow() : -1;
+    const bool hasDevice = selectedRow >= 0 && m_deviceTable->item(selectedRow, 0);
+    if (m_paramForm)
+        m_paramForm->setEnabled(hasDevice && writable);
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
 }
 
 void CommunicationManagerDialog::setCurrentPage(int page)
@@ -325,7 +372,7 @@ void CommunicationManagerDialog::updateParamSummary()
 
     // VM 形态：参数就在右侧内联编辑，只有选中真实通信设备时才可用。
     const bool hasDevice = (selectedRow >= 0 && m_deviceTable->item(selectedRow, 0));
-    if (m_paramForm) m_paramForm->setEnabled(hasDevice);
+    if (m_paramForm) m_paramForm->setEnabled(hasDevice && writeRefusalReason().isEmpty());
     if (!m_paramSummary) return;
 
     if (hasDevice) {
@@ -430,12 +477,13 @@ void CommunicationManagerDialog::syncInlineParamsFromSelection(const CommDeviceI
 
 void CommunicationManagerDialog::applyInlineParamChange()
 {
-    if (m_inlineLoading || !m_paramForm || !m_paramForm->isEnabled()) return;
+    if (m_inlineLoading || !m_paramForm) return;
     if (!commDialogConfigWritable()) {
         if (m_paramSummary)
             m_paramSummary->setText(tr("参数未写回：%1").arg(commDialogConfigRefusalReason()));
         return;
     }
+    if (!m_paramForm->isEnabled()) return;
     const int row = m_deviceTable ? m_deviceTable->currentRow() : -1;
     if (row < 0 || !m_deviceTable->item(row, 0)) return;
 
@@ -892,6 +940,13 @@ void CommunicationManagerDialog::setupUI()
     titleRow->addWidget(m_importGtdBtn);
     titleRow->addWidget(m_closeBtn);
     mainLayout->addWidget(m_titleBar);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("commReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral(
+        "color: #b04a4a; background: #f6e7e7; padding: 4px 12px;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    mainLayout->addWidget(m_readOnlyHint);
 
     connect(m_exportGtdBtn, &QPushButton::clicked, this, &CommunicationManagerDialog::onExportGtd);
     connect(m_importGtdBtn, &QPushButton::clicked, this, &CommunicationManagerDialog::onImportGtd);
@@ -1155,8 +1210,11 @@ void CommunicationManagerDialog::setupDeviceTab(QStackedWidget *stack)
     auto *btnLayout = new QHBoxLayout();
     btnLayout->setSpacing(4);
     m_removeDeviceBtn = new QPushButton(QStringLiteral("\u5220\u9664\u8BBE\u5907"));
+    m_removeDeviceBtn->setObjectName(QStringLiteral("commRemoveDeviceBtn"));
     m_configBtn = new QPushButton(QStringLiteral("\u914D\u7F6E"));
+    m_configBtn->setObjectName(QStringLiteral("commConfigDeviceBtn"));
     m_readBtn = new QPushButton(QStringLiteral("\u5237\u65B0\u5BC4\u5B58\u5668"));
+    m_readBtn->setObjectName(QStringLiteral("commReadBtn"));
     for (QPushButton *b : { m_removeDeviceBtn, m_configBtn, m_readBtn }) {
         b->setMaximumHeight(24);
         b->setStyleSheet(QStringLiteral(
@@ -2126,8 +2184,11 @@ void CommunicationManagerDialog::setupReceiveEventTab(QStackedWidget *stack)
 
     auto *btnLayout = new QHBoxLayout();
     m_addReceiveEventBtn = new QPushButton(QStringLiteral("\u6DFB\u52A0\u63A5\u6536\u4E8B\u4EF6"));
+    m_addReceiveEventBtn->setObjectName(QStringLiteral("commAddReceiveEventBtn"));
     m_removeReceiveEventBtn = new QPushButton(QStringLiteral("\u5220\u9664"));
+    m_removeReceiveEventBtn->setObjectName(QStringLiteral("commRemoveReceiveEventBtn"));
     m_editReceiveEventBtn = new QPushButton(QStringLiteral("\u7F16\u8F91"));
+    m_editReceiveEventBtn->setObjectName(QStringLiteral("commEditReceiveEventBtn"));
     btnLayout->addWidget(m_addReceiveEventBtn);
     btnLayout->addWidget(m_removeReceiveEventBtn);
     btnLayout->addWidget(m_editReceiveEventBtn);
@@ -2318,8 +2379,11 @@ void CommunicationManagerDialog::setupSendEventTab(QStackedWidget *stack)
 
     auto *btnLayout = new QHBoxLayout();
     m_addSendEventBtn = new QPushButton(QStringLiteral("\u6DFB\u52A0\u53D1\u9001\u4E8B\u4EF6"));
+    m_addSendEventBtn->setObjectName(QStringLiteral("commAddSendEventBtn"));
     m_removeSendEventBtn = new QPushButton(QStringLiteral("\u5220\u9664"));
+    m_removeSendEventBtn->setObjectName(QStringLiteral("commRemoveSendEventBtn"));
     m_editSendEventBtn = new QPushButton(QStringLiteral("\u7F16\u8F91"));
+    m_editSendEventBtn->setObjectName(QStringLiteral("commEditSendEventBtn"));
     btnLayout->addWidget(m_addSendEventBtn);
     btnLayout->addWidget(m_removeSendEventBtn);
     btnLayout->addWidget(m_editSendEventBtn);
@@ -2485,7 +2549,9 @@ void CommunicationManagerDialog::setupHeartbeatTab(QStackedWidget *stack)
 
     auto *btnLayout = new QHBoxLayout();
     m_addHeartbeatBtn = new QPushButton(QStringLiteral("\u6DFB\u52A0\u5FC3\u8DF3"));
+    m_addHeartbeatBtn->setObjectName(QStringLiteral("commAddHeartbeatBtn"));
     m_removeHeartbeatBtn = new QPushButton(QStringLiteral("\u5220\u9664"));
+    m_removeHeartbeatBtn->setObjectName(QStringLiteral("commRemoveHeartbeatBtn"));
     btnLayout->addWidget(m_addHeartbeatBtn);
     btnLayout->addWidget(m_removeHeartbeatBtn);
     btnLayout->addStretch();
