@@ -203,6 +203,17 @@ CommunicationManager *CommunicationManager::instance()
     return inst;
 }
 
+QString CommunicationManager::configWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改通信配置（需要工程师或以上角色）");
+    return QString();
+}
+
 CommunicationManager::CommunicationManager(QObject *parent)
     : QObject(parent)
 {
@@ -1341,9 +1352,7 @@ bool CommunicationManager::loadFromFile(const QString &path)
 bool CommunicationManager::saveToFile(const QString &path)
 {
     // OP-083：通信配置落盘受写闸与角色闸约束。
-    SessionManager *session = SessionManager::instance();
-    if (!session->writeGateRefusal().isEmpty()
-        || (session->isLoggedIn() && !session->canEditScheme())) {
+    if (!configWriteRefusalReason().isEmpty()) {
         VFP_DEBUG << "通信配置保存被写操作闸或角色权限拒绝:" << path;
         return false;
     }

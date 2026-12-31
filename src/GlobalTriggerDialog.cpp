@@ -18,6 +18,17 @@ static QString defaultTargetFlowName()
                                                                        QStringLiteral("流程 1"));
 }
 
+bool ensureTriggerConfigWritable(QWidget *parent, const QString &action)
+{
+    const QString refusal = GlobalTriggerManager::configWriteRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    VFP_DEBUG << "全局触发配置操作被写操作闸或角色权限拒绝:" << action << refusal;
+    QMessageBox::warning(parent, QStringLiteral("权限不足"),
+                         QStringLiteral("全局触发配置操作未执行：%1（%2）").arg(action, refusal));
+    return false;
+}
+
 GlobalTriggerDialog::GlobalTriggerDialog(QWidget *parent)
     : QDialog(parent)
 {
@@ -130,6 +141,8 @@ void GlobalTriggerDialog::refreshTriggerTable()
 
 void GlobalTriggerDialog::onAddStringTrigger()
 {
+    if (!ensureTriggerConfigWritable(this, QStringLiteral("添加字符串触发")))
+        return;
     bool ok = false;
     QString triggerChar = QInputDialog::getText(this,
         QStringLiteral("\u6DFB\u52A0\u5B57\u7B26\u4E32\u89E6\u53D1"),
@@ -155,6 +168,8 @@ void GlobalTriggerDialog::onAddStringTrigger()
 
 void GlobalTriggerDialog::onAddEventTrigger()
 {
+    if (!ensureTriggerConfigWritable(this, QStringLiteral("添加事件触发")))
+        return;
     bool ok = false;
     QStringList eventIds = CommunicationManager::instance()->receiveEventIds();
     if (eventIds.isEmpty()) {
@@ -193,6 +208,8 @@ void GlobalTriggerDialog::onAddEventTrigger()
 
 void GlobalTriggerDialog::onRemoveTrigger()
 {
+    if (!ensureTriggerConfigWritable(this, QStringLiteral("删除触发")))
+        return;
     int row = m_triggerTable->currentRow();
     if (row < 0) {
         QMessageBox::warning(this, QStringLiteral("\u63D0\u793A"),

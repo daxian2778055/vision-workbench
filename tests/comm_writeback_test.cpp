@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLineEdit>
+#include <QLabel>
 #include <QTableWidget>
 #include <QListWidget>
 #include <QListView>
@@ -44,6 +45,8 @@
 #include <QCoreApplication>
 #include "SessionManager.h"
 #include <QScopeGuard>
+#include <QMessageBox>
+#include <QDialog>
 
 #include "SerialCommNode.h"
 #include "DataObject.h"
@@ -55,6 +58,7 @@
 #include "FlowExecutorToken.h"
 #include "FlowScene.h"
 #include "GlobalTriggerManager.h"
+#include "GlobalTriggerDialog.h"
 #include "HeartbeatManager.h"
 #include "ModbusNode.h"
 #include "PlcCommNode.h"
@@ -163,6 +167,7 @@ private slots:
     void testConfigStoresBackUpCorruptFilesBeforeOverwrite();
     void testGlobalConfigSavesRefusedByGateAndRole();
     void testCommDialogGtdRefusedByGateAndRole();
+    void testCommDialogMutationsRefusedByGateAndRole();
     void testGlobalConfigLoadsRejectWrongSchemaWithoutDataLoss();
     void addDeviceRejectsWrongConfigTypes();
     void addDeviceRejectsInvalidRegisterSemantics();
@@ -1614,6 +1619,297 @@ void CommWritebackTest::testCommDialogGtdRefusedByGateAndRole()
     QVERIFY(cm->receiveEvent(rxId) != nullptr);
     QVERIFY(cm->sendEvent(txId) != nullptr);
     QCOMPARE(gtm->flowForStringTrigger(trigger), QStringLiteral("FlowGuardG"));
+}
+
+void CommWritebackTest::testCommDialogMutationsRefusedByGateAndRole()
+{
+    // OP-083：通信管理对话框与全局触发对话框的配置写入口在写闸或已登录 Operator 下拒绝，
+    // 不能靠菜单禁用替代入口自守；未登录/Engineer 保持可用。
+    auto *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    auto *cm = CommunicationManager::instance();
+    auto *gtm = GlobalTriggerManager::instance();
+    auto *hb = HeartbeatManager::instance();
+    const QString dev = QStringLiteral("COMM_GUARD_DEV");
+    const QString dev2 = QStringLiteral("COMM_GUARD_DEV2");
+    const QString rxId = QStringLiteral("COMM_GUARD_RX");
+    const QString txId = QStringLiteral("COMM_GUARD_TX");
+    const QString strTrigger = QStringLiteral("COMM_GUARD_TRIG");
+    const QString evtTrigger = QStringLiteral("COMM_GUARD_EVT");
+    const QString tmpTrigger = QStringLiteral("COMM_GUARD_TMP");
+    const QJsonObject savedResp = cm->responseConfig();
+    const auto cleanup = qScopeGuard([=]() {
+        session->logout();
+        session->setWritesBlocked(false);
+        cm->setResponseConfig(savedResp);
+        gtm->removeStringTrigger(strTrigger);
+        gtm->removeStringTrigger(tmpTrigger);
+        gtm->removeEventTrigger(evtTrigger);
+        hb->unregisterHeartbeat(dev);
+        hb->unregisterHeartbeat(dev2);
+        if (cm->hasDevice(dev))
+            cm->removeDevice(dev, true);
+        if (cm->hasDevice(dev2))
+            cm->removeDevice(dev2, true);
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+
+    // 清理上次失败残留（未登录/未置闸，允许清理）
+    if (cm->hasDevice(dev))
+        cm->removeDevice(dev, true);
+    if (cm->hasDevice(dev2))
+        cm->removeDevice(dev2, true);
+    gtm->removeStringTrigger(strTrigger);
+    gtm->removeStringTrigger(tmpTrigger);
+    gtm->removeEventTrigger(evtTrigger);
+    hb->unregisterHeartbeat(dev);
+    hb->unregisterHeartbeat(dev2);
+
+    QVERIFY(cm->addDevice(dev, QStringLiteral("TCP"), tcpClientConfig(1)));
+    auto *rx = new TextProtocolReceiveEvent(rxId, dev);
+    rx->setDelimiter(QStringLiteral(","));
+    QVERIFY(cm->addReceiveEvent(rx));
+    auto *tx = new TextDirectSendEvent(txId, dev);
+    QVERIFY(cm->addSendEvent(tx));
+    QVERIFY(hb->registerHeartbeat(dev, 500, QStringLiteral("HB_G_A"), QStringLiteral("HB_G_B")));
+    QVERIFY(gtm->setStringTrigger(strTrigger, QStringLiteral("FlowGuardG")));
+    QVERIFY(gtm->setEventTrigger(evtTrigger, QStringLiteral("FlowGuardE")));
+
+    QJsonObject seededResp = savedResp;
+    seededResp[QStringLiteral("schemeLoad")] = QJsonObject{
+        {QStringLiteral("content"), QStringLiteral("KEEP_RESP")}};
+    cm->setResponseConfig(seededResp);
+    const QJsonObject expectedResp = cm->responseConfig();
+
+    CommunicationManagerDialog dlg;
+    auto *contentEdit = dlg.findChild<QLineEdit *>(QStringLiteral("respSchemeLoadContent"));
+    auto *deviceTable = dlg.findChild<QTableWidget *>(QStringLiteral("deviceTable"));
+    auto *rxTable = dlg.findChild<QTableWidget *>(QStringLiteral("receiveEventTable"));
+    auto *txTable = dlg.findChild<QTableWidget *>(QStringLiteral("sendEventTable"));
+    auto *hbTable = dlg.findChild<QTableWidget *>(QStringLiteral("heartbeatTable"));
+    auto *regTable = dlg.findChild<QTableWidget *>(QStringLiteral("commRegisterTable"));
+    auto *portSpin = dlg.findChild<QSpinBox *>(QStringLiteral("commParamPort"));
+    auto *paramSummary = dlg.findChild<QLabel *>(QStringLiteral("commParamSummary"));
+    QVERIFY2(contentEdit && deviceTable && rxTable && txTable && hbTable && regTable,
+             "通信管理对话框缺少回归定位控件");
+    QVERIFY(portSpin && paramSummary);
+    const auto selectRowByName = [](QTableWidget *table, const QString &name) {
+        for (int r = 0; r < table->rowCount(); ++r) {
+            if (table->item(r, 0) && table->item(r, 0)->text() == name) {
+                table->setCurrentCell(r, 0);
+                return true;
+            }
+        }
+        return false;
+    };
+    QVERIFY(selectRowByName(deviceTable, dev));
+    QVERIFY(selectRowByName(rxTable, rxId));
+    QVERIFY(selectRowByName(txTable, txId));
+    QVERIFY(selectRowByName(hbTable, dev));
+
+    const auto installModalCloser = [](QTimer &timer, QStringList *seen) {
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [seen]() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (!w->isVisible())
+                    continue;
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    seen->append(QStringLiteral("QMessageBox"));
+                    if (auto *yes = mb->button(QMessageBox::Yes))
+                        yes->click();
+                    else if (auto *ok = mb->button(QMessageBox::Ok))
+                        ok->click();
+                    else
+                        mb->accept();
+                } else if (auto *qd = qobject_cast<QDialog *>(w)) {
+                    seen->append(QString::fromLatin1(w->metaObject()->className()));
+                    qd->reject();
+                }
+            }
+        });
+        timer.start(80);
+    };
+    const auto invokeWatched = [&](QObject *target, const char *method, QStringList *seen) {
+        QTimer timer;
+        installModalCloser(timer, seen);
+        const bool invoked = QMetaObject::invokeMethod(target, method, Qt::DirectConnection);
+        timer.stop();
+        return invoked;
+    };
+    const auto renameWatched = [&](const char *method, const QString &from, const QString &to,
+                                   QStringList *seen) {
+        QTimer timer;
+        installModalCloser(timer, seen);
+        bool ok = false;
+        const bool invoked = QMetaObject::invokeMethod(
+            &dlg, method, Qt::DirectConnection,
+            Q_RETURN_ARG(bool, ok), Q_ARG(QString, from), Q_ARG(QString, to));
+        timer.stop();
+        return invoked && ok;
+    };
+
+    QVERIFY(CommunicationManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(GlobalTriggerManager::configWriteRefusalReason().isEmpty());
+
+    // ---- 写闸 ----
+    session->setWritesBlocked(true);
+    QVERIFY(!CommunicationManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(!GlobalTriggerManager::configWriteRefusalReason().isEmpty());
+
+    contentEdit->setText(QStringLiteral("MUTATED_BLOCKED"));
+    QCOMPARE(cm->responseConfig().value(QStringLiteral("schemeLoad")).toObject()
+                 .value(QStringLiteral("content")).toString(),
+             QStringLiteral("KEEP_RESP"));
+
+    QStringList seen;
+    QVERIFY(!renameWatched("applyDeviceRename",
+                           dev, dev2, &seen));
+    QVERIFY(cm->hasDevice(dev) && !cm->hasDevice(dev2));
+    QVERIFY(!renameWatched("applyReceiveEventRename",
+                           rxId, rxId + QStringLiteral("_2"), &seen));
+    QVERIFY(cm->receiveEvent(rxId) && !cm->receiveEvent(rxId + QStringLiteral("_2")));
+    QVERIFY(!renameWatched("applySendEventRename",
+                           txId, txId + QStringLiteral("_2"), &seen));
+    QVERIFY(cm->sendEvent(txId) && !cm->sendEvent(txId + QStringLiteral("_2")));
+    QVERIFY(seen.contains(QStringLiteral("QMessageBox")));
+
+    struct SlotCase {
+        const char *method;
+        QString forbiddenDialog;
+    };
+    const QList<SlotCase> blockedSlots = {
+        {"onRemoveDevice", QString()},
+        {"onRemoveReceiveEvent", QString()},
+        {"onRemoveSendEvent", QString()},
+        {"onRemoveHeartbeat", QString()},
+        {"onAddDevice", QStringLiteral("VmDeviceCreateDialog")},
+        {"onConfigDevice", QStringLiteral("CommDeviceConfigDialog")},
+        {"onAddReceiveEvent", QStringLiteral("QInputDialog")},
+        {"onEditReceiveEvent", QStringLiteral("ReceiveEventEditDialog")},
+        {"onAddSendEvent", QStringLiteral("QInputDialog")},
+        {"onEditSendEvent", QStringLiteral("SendEventEditDialog")},
+        {"onAddHeartbeat", QStringLiteral("QInputDialog")},
+    };
+    for (const SlotCase &c : blockedSlots) {
+        seen.clear();
+        QVERIFY2(invokeWatched(&dlg, c.method, &seen), c.method);
+        QVERIFY2(seen.contains(QStringLiteral("QMessageBox")), c.method);
+        if (!c.forbiddenDialog.isEmpty())
+            QVERIFY2(!seen.contains(c.forbiddenDialog), c.method);
+    }
+    QVERIFY2(cm->hasDevice(dev), "写闸下设备被删除/改写");
+    QVERIFY2(cm->receiveEvent(rxId) != nullptr, "写闸下接收事件被删除");
+    QVERIFY2(cm->sendEvent(txId) != nullptr, "写闸下发送事件被删除");
+    bool hbStillThere = false;
+    for (const HeartbeatEntry &e : hb->entries()) {
+        if (e.deviceName == dev)
+            hbStillThere = true;
+    }
+    QVERIFY2(hbStillThere, "写闸下心跳被删除");
+
+    const int portBefore = cm->deviceInfo(dev).config.value(QStringLiteral("port")).toInt();
+    portSpin->setValue(portBefore + 1);
+    QCOMPARE(cm->deviceInfo(dev).config.value(QStringLiteral("port")).toInt(), portBefore);
+    QVERIFY2(paramSummary->text().contains(QStringLiteral("未写回")),
+             qPrintable(paramSummary->text()));
+
+    regTable->setRowCount(1);
+    regTable->setItem(0, 0, new QTableWidgetItem(QStringLiteral("100")));
+    regTable->setItem(0, 1, new QTableWidgetItem(QStringLiteral("Int16")));
+    regTable->setItem(0, 3, new QTableWidgetItem(QStringLiteral("Read")));
+    regTable->setItem(0, 5, new QTableWidgetItem(QStringLiteral("guard")));
+    regTable->setItem(0, 6, new QTableWidgetItem(QStringLiteral("启用")));
+    QVERIFY2(!cm->deviceInfo(dev).config.contains(QStringLiteral("registers")),
+             "写闸下寄存器表仍写回设备配置");
+
+    const int triggerCountBefore = gtm->allTriggers().size();
+    QVERIFY(!gtm->setStringTrigger(QStringLiteral("COMM_GUARD_NEW"), QStringLiteral("FlowX")));
+    QVERIFY(!gtm->removeStringTrigger(strTrigger));
+    QVERIFY(!gtm->setEventTrigger(QStringLiteral("COMM_GUARD_NEW_EVT"), QStringLiteral("FlowX")));
+    QVERIFY(!gtm->removeEventTrigger(evtTrigger));
+    QCOMPARE(gtm->allTriggers().size(), triggerCountBefore);
+    QCOMPARE(gtm->flowForStringTrigger(strTrigger), QStringLiteral("FlowGuardG"));
+    QCOMPARE(gtm->flowForEventTrigger(evtTrigger), QStringLiteral("FlowGuardE"));
+    {
+        GlobalTriggerDialog tdlg;
+        auto *triggerTable = tdlg.findChild<QTableWidget *>(QStringLiteral("globalTriggerTable"));
+        QVERIFY(triggerTable);
+        QString triggerId;
+        for (const auto &t : gtm->allTriggers()) {
+            if (t.triggerSource == strTrigger)
+                triggerId = t.id;
+        }
+        QVERIFY(!triggerId.isEmpty());
+        QVERIFY(selectRowByName(triggerTable, triggerId));
+        for (const char *method : {"onAddStringTrigger", "onAddEventTrigger", "onRemoveTrigger"}) {
+            seen.clear();
+            QVERIFY2(invokeWatched(&tdlg, method, &seen), method);
+            QVERIFY2(seen.contains(QStringLiteral("QMessageBox")), method);
+            QVERIFY2(!seen.contains(QStringLiteral("QInputDialog")), method);
+        }
+        QCOMPARE(gtm->allTriggers().size(), triggerCountBefore);
+        QCOMPARE(gtm->flowForStringTrigger(strTrigger), QStringLiteral("FlowGuardG"));
+    }
+
+    // ---- Operator：写闸解除后角色仍拒绝 ----
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString commRole = CommunicationManager::configWriteRefusalReason();
+    QVERIFY2(commRole.contains(QStringLiteral("当前角色无权修改通信配置")), qPrintable(commRole));
+    const QString triggerRole = GlobalTriggerManager::configWriteRefusalReason();
+    QVERIFY2(triggerRole.contains(QStringLiteral("当前角色无权修改全局触发配置")),
+             qPrintable(triggerRole));
+
+    contentEdit->setText(QStringLiteral("MUTATED_OPERATOR"));
+    QCOMPARE(cm->responseConfig().value(QStringLiteral("schemeLoad")).toObject()
+                 .value(QStringLiteral("content")).toString(),
+             QStringLiteral("KEEP_RESP"));
+    seen.clear();
+    QVERIFY(!renameWatched("applyDeviceRename",
+                           dev, dev2, &seen));
+    QVERIFY(cm->hasDevice(dev) && !cm->hasDevice(dev2));
+    seen.clear();
+    QVERIFY(invokeWatched(&dlg, "onRemoveDevice", &seen));
+    QVERIFY(seen.contains(QStringLiteral("QMessageBox")));
+    QVERIFY(cm->hasDevice(dev));
+    seen.clear();
+    QVERIFY(invokeWatched(&dlg, "onAddDevice", &seen));
+    QVERIFY(seen.contains(QStringLiteral("QMessageBox")));
+    QVERIFY(!seen.contains(QStringLiteral("VmDeviceCreateDialog")));
+    QVERIFY(!gtm->setStringTrigger(QStringLiteral("COMM_GUARD_NEW"), QStringLiteral("FlowX")));
+    QVERIFY(!gtm->removeStringTrigger(strTrigger));
+    QVERIFY(!gtm->removeEventTrigger(evtTrigger));
+    QCOMPARE(gtm->allTriggers().size(), triggerCountBefore);
+
+    // ---- Engineer：解除限制后恢复写入 ----
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(CommunicationManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(GlobalTriggerManager::configWriteRefusalReason().isEmpty());
+    QStringList noWarn;
+    QVERIFY2(renameWatched("applyDeviceRename",
+                           dev, dev2, &noWarn),
+             "工程师应允许重命名通信设备");
+    QVERIFY(noWarn.isEmpty());
+    QVERIFY(cm->hasDevice(dev2) && !cm->hasDevice(dev));
+    QVERIFY2(renameWatched("applyDeviceRename",
+                           dev2, dev, &noWarn),
+             "工程师应允许重命名通信设备回原名");
+    QVERIFY(cm->hasDevice(dev) && !cm->hasDevice(dev2));
+    dlg.applyResponseConfig();
+    QCOMPARE(cm->responseConfig().value(QStringLiteral("schemeLoad")).toObject()
+                 .value(QStringLiteral("content")).toString(),
+             QStringLiteral("MUTATED_OPERATOR"));
+    QVERIFY(gtm->setStringTrigger(tmpTrigger, QStringLiteral("FlowTmp")));
+    QCOMPARE(gtm->flowForStringTrigger(tmpTrigger), QStringLiteral("FlowTmp"));
+    QVERIFY(gtm->removeStringTrigger(tmpTrigger));
 }
 
 void CommWritebackTest::testRecipeExportFailurePreservesExistingFile()

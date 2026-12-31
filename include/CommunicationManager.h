@@ -36,6 +36,10 @@ class CommunicationManager : public QObject
 public:
     static CommunicationManager *instance();
 
+    /// 通信配置写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；
+    /// 空串 = 放行。仅用于界面/保存入口，fromJson 等方案载入路径不受此闸限制。
+    static QString configWriteRefusalReason();
+
     // ---- 设备管理 ----
     QStringList deviceNames() const;
     CommDeviceInfo deviceInfo(const QString &name) const;

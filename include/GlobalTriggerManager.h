@@ -26,6 +26,10 @@ class GlobalTriggerManager : public QObject
 public:
     static GlobalTriggerManager *instance();
 
+    /// 全局触发配置写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；
+    /// 空串 = 放行。fromJson 载入路径不受此闸限制。
+    static QString configWriteRefusalReason();
+
     /// 触发类型
     enum TriggerType {
         STRING_TRIGGER,   /// 字符串触发：匹配接收到的字符串

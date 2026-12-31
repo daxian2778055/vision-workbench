@@ -80,14 +80,27 @@ namespace {
 
 const QColor kVmOrange("#f26b21");
 
-/// OP-083：gtd 导入/导出是通信配置的替代出入口，必须与 CommunicationManager::saveToFile
-/// 同口径过写操作闸与已登录角色判据（未登录测试/首次配置路径保持可用）。
+/// OP-083：通信配置的界面写入口必须与 CommunicationManager::saveToFile 同口径过
+/// 写操作闸与已登录角色判据（未登录测试/首次配置路径保持可用）；菜单禁用不能替代入口自守。
+QString commDialogConfigRefusalReason()
+{
+    return CommunicationManager::configWriteRefusalReason();
+}
+
 bool commDialogConfigWritable()
 {
-    SessionManager *session = SessionManager::instance();
-    if (!session->writeGateRefusal().isEmpty())
-        return false;
-    return !session->isLoggedIn() || session->canEditScheme();
+    return commDialogConfigRefusalReason().isEmpty();
+}
+
+bool ensureCommDialogWritable(QWidget *parent, const QString &action)
+{
+    const QString refusal = commDialogConfigRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    VFP_DEBUG << "通信配置操作被写操作闸或角色权限拒绝:" << action << refusal;
+    QMessageBox::warning(parent, QStringLiteral("权限不足"),
+                         QStringLiteral("通信配置操作未执行：%1（%2）").arg(action, refusal));
+    return false;
 }
 
 enum class NavIconKind { Device, Receive, Send, Trigger, Response, Heartbeat };
@@ -418,6 +431,11 @@ void CommunicationManagerDialog::syncInlineParamsFromSelection(const CommDeviceI
 void CommunicationManagerDialog::applyInlineParamChange()
 {
     if (m_inlineLoading || !m_paramForm || !m_paramForm->isEnabled()) return;
+    if (!commDialogConfigWritable()) {
+        if (m_paramSummary)
+            m_paramSummary->setText(tr("参数未写回：%1").arg(commDialogConfigRefusalReason()));
+        return;
+    }
     const int row = m_deviceTable ? m_deviceTable->currentRow() : -1;
     if (row < 0 || !m_deviceTable->item(row, 0)) return;
 
@@ -514,6 +532,11 @@ void CommunicationManagerDialog::loadRegistersIntoSpace(const QJsonObject &confi
 void CommunicationManagerDialog::persistRegistersFromSpace()
 {
     if (m_loadingRegisters || !m_registerTable) return;
+    if (!commDialogConfigWritable()) {
+        if (m_paramSummary)
+            m_paramSummary->setText(tr("寄存器未写回：%1").arg(commDialogConfigRefusalReason()));
+        return;
+    }
     const int row = m_deviceTable ? m_deviceTable->currentRow() : -1;
     if (row < 0 || !m_deviceTable->item(row, 0)) return;
     const QString name = m_deviceTable->item(row, 0)->text();
@@ -642,6 +665,8 @@ void CommunicationManagerDialog::refreshAddressGrid()
 
 void CommunicationManagerDialog::onExportGtd()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("导出通信配置")))
+        return;
     const QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("导出通信配置"),
         QStringLiteral("通信配置.gtd"),
@@ -678,6 +703,8 @@ bool CommunicationManagerDialog::exportGtdTo(const QString &path)
 
 void CommunicationManagerDialog::onImportGtd()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("导入通信配置")))
+        return;
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("导入通信配置"), QString(),
         QStringLiteral("通信配置 (*.gtd);;所有文件 (*)"));
@@ -1671,6 +1698,8 @@ void CommunicationManagerDialog::onToggleConnection(int row)
 
 void CommunicationManagerDialog::onAddDevice()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("添加通信设备")))
+        return;
     // VM4.4（2026-11-13）：官方点「+」只弹一个「设备管理」窗口——
     // 协议类型 + 设备名称 + 通信参数 + 右下「创建」。旧实现是两个连续
     // QInputDialog 再按类型弹四个不同的配置窗，共三段，操作性与官方差别最大。
@@ -1693,6 +1722,8 @@ void CommunicationManagerDialog::onAddDevice()
 
 void CommunicationManagerDialog::onRemoveDevice()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("删除通信设备")))
+        return;
     int row = m_deviceTable->currentRow();
     if (row < 0) {
         QMessageBox::warning(this, QStringLiteral("\u63D0\u793A"),
@@ -1716,6 +1747,8 @@ bool CommunicationManagerDialog::rebuildDeviceWithConfig(const QString &name, co
                                                          const QJsonObject &oldConfig,
                                                          bool wasConnected)
 {
+    if (!commDialogConfigWritable())
+        return false;
     auto *cm = CommunicationManager::instance();
     if (wasConnected)
         cm->closeDevice(name);
@@ -1740,6 +1773,8 @@ bool CommunicationManagerDialog::rebuildDeviceWithConfig(const QString &name, co
 
 void CommunicationManagerDialog::onConfigDevice()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("修改通信设备配置")))
+        return;
     int row = m_deviceTable->currentRow();
     if (row < 0) {
         QMessageBox::warning(this, QStringLiteral("\u63D0\u793A"),
@@ -2021,6 +2056,10 @@ void CommunicationManagerDialog::refreshResponseDeviceCombos()
 void CommunicationManagerDialog::applyResponseConfig()
 {
     if (!m_respSchemeEnable || !m_respFlowEnable || !m_respCameraEnable) return;
+    if (!commDialogConfigWritable()) {
+        VFP_DEBUG << "通信响应配置写回被写操作闸或角色权限拒绝";
+        return;
+    }
     auto *cm = CommunicationManager::instance();
 
     QJsonObject root = cm->responseConfig();
@@ -2135,6 +2174,8 @@ void CommunicationManagerDialog::refreshReceiveEventTable()
 
 void CommunicationManagerDialog::onAddReceiveEvent()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("添加接收事件")))
+        return;
     QStringList types = {
         QStringLiteral("\u6587\u672C-\u534F\u8BAE\u89E3\u6790"),
         QStringLiteral("\u5B57\u8282\u5339\u914D-\u534F\u8BAE\u7EC4\u88C5")
@@ -2214,6 +2255,8 @@ void CommunicationManagerDialog::onAddReceiveEvent()
 
 void CommunicationManagerDialog::onRemoveReceiveEvent()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("删除接收事件")))
+        return;
     int row = m_receiveEventTable->currentRow();
     if (row < 0) return;
     QString id = m_receiveEventTable->item(row, 0)->text();
@@ -2223,6 +2266,8 @@ void CommunicationManagerDialog::onRemoveReceiveEvent()
 
 void CommunicationManagerDialog::onEditReceiveEvent()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("编辑接收事件")))
+        return;
     int row = m_receiveEventTable->currentRow();
     if (row < 0) return;
     QString id = m_receiveEventTable->item(row, 0)->text();
@@ -2323,6 +2368,8 @@ void CommunicationManagerDialog::refreshSendEventTable()
 
 void CommunicationManagerDialog::onAddSendEvent()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("添加发送事件")))
+        return;
     QStringList types = {
         QStringLiteral("\u6587\u672C-\u76F4\u63A5\u8F93\u51FA"),
         QStringLiteral("\u5B57\u8282\u7EC4\u5305")
@@ -2376,6 +2423,8 @@ void CommunicationManagerDialog::onAddSendEvent()
 
 void CommunicationManagerDialog::onRemoveSendEvent()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("删除发送事件")))
+        return;
     int row = m_sendEventTable->currentRow();
     if (row < 0) return;
     QString id = m_sendEventTable->item(row, 0)->text();
@@ -2385,6 +2434,8 @@ void CommunicationManagerDialog::onRemoveSendEvent()
 
 void CommunicationManagerDialog::onEditSendEvent()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("编辑发送事件")))
+        return;
     int row = m_sendEventTable->currentRow();
     if (row < 0) return;
     QString id = m_sendEventTable->item(row, 0)->text();
@@ -2471,6 +2522,8 @@ void CommunicationManagerDialog::refreshHeartbeatTable()
 
 void CommunicationManagerDialog::onAddHeartbeat()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("添加心跳")))
+        return;
     QStringList devices = CommunicationManager::instance()->deviceNames();
     if (devices.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("\u63D0\u793A"),
@@ -2502,6 +2555,8 @@ void CommunicationManagerDialog::onAddHeartbeat()
 
 void CommunicationManagerDialog::onRemoveHeartbeat()
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("删除心跳")))
+        return;
     int row = m_heartbeatTable->currentRow();
     if (row < 0) return;
     QString device = m_heartbeatTable->item(row, 0)->text();
@@ -2591,6 +2646,8 @@ void CommunicationManagerDialog::selectDeviceRowByName(const QString &name)
 
 bool CommunicationManagerDialog::promptAndApplyDeviceRename(const QString &oldName)
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("重命名通信设备")))
+        return false;
     bool ok = false;
     const QString newName = QInputDialog::getText(this,
         QStringLiteral("\u91CD\u547D\u540D"),
@@ -2602,6 +2659,8 @@ bool CommunicationManagerDialog::promptAndApplyDeviceRename(const QString &oldNa
 
 bool CommunicationManagerDialog::promptAndApplyReceiveEventRename(const QString &oldId)
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("重命名接收事件")))
+        return false;
     bool ok = false;
     const QString newId = QInputDialog::getText(this,
         QStringLiteral("\u91CD\u547D\u540D"),
@@ -2613,6 +2672,8 @@ bool CommunicationManagerDialog::promptAndApplyReceiveEventRename(const QString 
 
 bool CommunicationManagerDialog::promptAndApplySendEventRename(const QString &oldId)
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("重命名发送事件")))
+        return false;
     bool ok = false;
     const QString newId = QInputDialog::getText(this,
         QStringLiteral("\u91CD\u547D\u540D"),
@@ -2624,6 +2685,8 @@ bool CommunicationManagerDialog::promptAndApplySendEventRename(const QString &ol
 
 bool CommunicationManagerDialog::applyDeviceRename(const QString &oldName, const QString &newName)
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("重命名通信设备")))
+        return false;
     if (!CommunicationManager::instance()->renameDevice(oldName, newName)) {
         QMessageBox::warning(this, QStringLiteral("\u91CD\u547D\u540D"),
             QStringLiteral("\u91CD\u547D\u540D\u5931\u8D25\uFF1A\u540D\u79F0\u4E3A\u7A7A\u3001"
@@ -2635,6 +2698,8 @@ bool CommunicationManagerDialog::applyDeviceRename(const QString &oldName, const
 
 bool CommunicationManagerDialog::applyReceiveEventRename(const QString &oldId, const QString &newId)
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("重命名接收事件")))
+        return false;
     if (!CommunicationManager::instance()->renameReceiveEvent(oldId, newId)) {
         QMessageBox::warning(this, QStringLiteral("\u91CD\u547D\u540D"),
             QStringLiteral("\u91CD\u547D\u540D\u5931\u8D25\uFF1A\u540D\u79F0\u4E3A\u7A7A\u3001"
@@ -2646,6 +2711,8 @@ bool CommunicationManagerDialog::applyReceiveEventRename(const QString &oldId, c
 
 bool CommunicationManagerDialog::applySendEventRename(const QString &oldId, const QString &newId)
 {
+    if (!ensureCommDialogWritable(this, QStringLiteral("重命名发送事件")))
+        return false;
     if (!CommunicationManager::instance()->renameSendEvent(oldId, newId)) {
         QMessageBox::warning(this, QStringLiteral("\u91CD\u547D\u540D"),
             QStringLiteral("\u91CD\u547D\u540D\u5931\u8D25\uFF1A\u540D\u79F0\u4E3A\u7A7A\u3001"

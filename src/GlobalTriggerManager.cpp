@@ -5,6 +5,7 @@
 #include "CommunicationManager.h"
 #include "ReceiveEvent.h"
 #include "AppLog.h"
+#include "SessionManager.h"
 #include <QJsonDocument>
 #include <QFile>
 #include <QMutexLocker>
@@ -22,6 +23,17 @@ GlobalTriggerManager *GlobalTriggerManager::instance()
     // 该窗口即被激活：路由在别的线程解引用一个正被析构的执行器。
     static GlobalTriggerManager *inst = new GlobalTriggerManager();
     return inst;
+}
+
+QString GlobalTriggerManager::configWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改全局触发配置（需要工程师或以上角色）");
+    return QString();
 }
 
 GlobalTriggerManager::GlobalTriggerManager(QObject *parent)
@@ -44,6 +56,10 @@ GlobalTriggerManager::~GlobalTriggerManager()
 
 bool GlobalTriggerManager::setStringTrigger(const QString &triggerChar, const QString &flowName)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "String trigger write refused by write gate or role:" << triggerChar;
+        return false;
+    }
     if (triggerChar.isEmpty() || flowName.isEmpty()) return false;
 
     // AH8m：持锁 emit 会让新增的 UI 同步槽回锁同一把非递归 QMutex 自死锁。
@@ -88,6 +104,10 @@ bool GlobalTriggerManager::setStringTrigger(const QString &triggerChar, const QS
 
 bool GlobalTriggerManager::removeStringTrigger(const QString &triggerChar)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "String trigger remove refused by write gate or role:" << triggerChar;
+        return false;
+    }
     if (triggerChar.isEmpty()) return false;
 
     QString removedId;
@@ -112,6 +132,10 @@ QString GlobalTriggerManager::flowForStringTrigger(const QString &triggerChar) c
 
 bool GlobalTriggerManager::setEventTrigger(const QString &eventId, const QString &flowName)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "Event trigger write refused by write gate or role:" << eventId;
+        return false;
+    }
     if (eventId.isEmpty() || flowName.isEmpty()) return false;
 
     QString addedId;
@@ -140,6 +164,10 @@ bool GlobalTriggerManager::setEventTrigger(const QString &eventId, const QString
 
 bool GlobalTriggerManager::removeEventTrigger(const QString &eventId)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "Event trigger remove refused by write gate or role:" << eventId;
+        return false;
+    }
     if (eventId.isEmpty()) return false;
 
     QString removedId;
@@ -156,6 +184,10 @@ bool GlobalTriggerManager::removeEventTrigger(const QString &eventId)
 
 void GlobalTriggerManager::renameEventTrigger(const QString &oldEventId, const QString &newEventId)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "Event trigger rename refused by write gate or role:" << oldEventId;
+        return;
+    }
     if (oldEventId.isEmpty() || newEventId.isEmpty() || oldEventId == newEventId) return;
 
     QMutexLocker locker(&m_mutex);
