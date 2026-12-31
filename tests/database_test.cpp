@@ -29,8 +29,15 @@
 #include <QSet>
 #include <QCryptographicHash>
 #include <QScopeGuard>
+#include <QApplication>
+#include <QLabel>
+#include <QPushButton>
+#include <QTimer>
+#include <QMessageBox>
+#include <QInputDialog>
 
 #include "AppDatabase.h"
+#include "UserManagementDialog.h"
 #include "SessionManager.h"
 #include <atomic>
 #include <thread>
@@ -149,6 +156,7 @@ private slots:
     void testFailedInitializeIsFailClosedAndRecoverable();
     void testCommittedDataSurvivesWalSnapshotWithoutCleanClose();
     void testClearAlarmsRespectsWriteGateAndRole();
+    void testUserManagementDialogReadOnlyState();
 
 private:
     QTemporaryDir m_tempDir;
@@ -1997,6 +2005,98 @@ void DatabaseTest::testClearAlarmsRespectsWriteGateAndRole()
     QVERIFY(AppDatabase::clearAlarmsRefusalReason().isEmpty());
     QVERIFY2(db->clearAlarms(), "Engineer 应可清空报警历史");
     QCOMPARE(alarmCount(), 0);
+}
+
+void DatabaseTest::testUserManagementDialogReadOnlyState()
+{
+    SessionManager *sm = SessionManager::instance();
+    const QString oldUser = sm->currentUser();
+    const QString oldRole = sm->currentRole();
+    const bool oldBlocked = sm->writesBlocked();
+    const auto restoreSession = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            sm->logout();
+        else
+            sm->login(oldUser, oldRole);
+        sm->setWritesBlocked(oldBlocked);
+    });
+    sm->logout();
+    sm->setWritesBlocked(false);
+
+    UserManagementDialog dlg;
+    auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("userMgmtAddBtn"));
+    auto *removeBtn = dlg.findChild<QPushButton *>(QStringLiteral("userMgmtRemoveBtn"));
+    auto *closeBtn = dlg.findChild<QPushButton *>(QStringLiteral("userMgmtCloseBtn"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("userMgmtReadOnlyHint"));
+    QVERIFY2(addBtn && removeBtn && closeBtn && hint, "用户管理对话框缺少只读态定位控件");
+
+    QVERIFY(!UserManagementDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!addBtn->isEnabled() && !removeBtn->isEnabled());
+    QVERIFY(closeBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权管理用户")), qPrintable(hint->text()));
+
+    sm->login(QStringLiteral("admin"), QStringLiteral("Admin"));
+    QVERIFY(UserManagementDialog::writeRefusalReason().isEmpty());
+    QVERIFY(addBtn->isEnabled() && removeBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+
+    sm->setWritesBlocked(true);
+    QVERIFY(!UserManagementDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!addBtn->isEnabled() && !removeBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    QVERIFY2(hint->text().contains(QStringLiteral("出厂默认口令")), qPrintable(hint->text()));
+
+    sm->setWritesBlocked(false);
+    sm->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!addBtn->isEnabled() && !removeBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权管理用户")), qPrintable(hint->text()));
+
+    sm->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(!addBtn->isEnabled() && !removeBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权管理用户")), qPrintable(hint->text()));
+
+    sm->login(QStringLiteral("admin"), QStringLiteral("Admin"));
+    QVERIFY(addBtn->isEnabled() && removeBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+
+    sm->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QStringList seen;
+    const auto invokeWatched = [&](const char *method) {
+        seen.clear();
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&]() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (!w->isVisible())
+                    continue;
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    seen.append(QStringLiteral("QMessageBox:") + mb->text());
+                    if (auto *ok = mb->button(QMessageBox::Ok))
+                        ok->click();
+                    else
+                        mb->accept();
+                } else if (auto *qd = qobject_cast<QDialog *>(w)) {
+                    seen.append(QString::fromLatin1(w->metaObject()->className()));
+                    qd->reject();
+                }
+            }
+        });
+        timer.start(80);
+        const bool invoked = QMetaObject::invokeMethod(&dlg, method, Qt::DirectConnection);
+        timer.stop();
+        return invoked;
+    };
+    QVERIFY(invokeWatched("onAddUser"));
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("用户管理操作未执行")),
+             qPrintable(seen.join(QStringLiteral("|"))));
+    QVERIFY(invokeWatched("onRemoveUser"));
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("用户管理操作未执行")),
+             qPrintable(seen.join(QStringLiteral("|"))));
 }
 
 QTEST_MAIN(DatabaseTest)

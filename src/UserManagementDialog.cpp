@@ -17,10 +17,36 @@ UserManagementDialog::UserManagementDialog(QWidget *parent)
 {
     setupUI();
     refreshUserTable();
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
 }
 
 UserManagementDialog::~UserManagementDialog()
 {
+}
+
+QString UserManagementDialog::writeRefusalReason()
+{
+    const QString gate = SessionManager::instance()->writeGateRefusal();
+    if (!gate.isEmpty())
+        return gate;
+    if (!SessionManager::instance()->canManageUsers())
+        return QStringLiteral("当前角色无权管理用户（需要管理员角色）");
+    return QString();
+}
+
+void UserManagementDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    if (m_addButton) m_addButton->setEnabled(writable);
+    if (m_removeButton) m_removeButton->setEnabled(writable);
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
 }
 
 void UserManagementDialog::setupUI()
@@ -34,6 +60,12 @@ void UserManagementDialog::setupUI()
     auto *titleLabel = new QLabel(QStringLiteral("<b>\u7528\u6237\u7BA1\u7406</b>"));
     titleLabel->setStyleSheet("font-size: 14px;");
     mainLayout->addWidget(titleLabel);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("userMgmtReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color: #b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    mainLayout->addWidget(m_readOnlyHint);
 
     m_userTable = new QTableWidget();
     m_userTable->setColumnCount(4);
@@ -53,11 +85,14 @@ void UserManagementDialog::setupUI()
     auto *buttonLayout = new QHBoxLayout();
 
     m_addButton = new QPushButton(QStringLiteral("\u6DFB\u52A0\u7528\u6237"));
+    m_addButton->setObjectName(QStringLiteral("userMgmtAddBtn"));
     m_addButton->setMinimumHeight(30);
     m_removeButton = new QPushButton(QStringLiteral("\u5220\u9664\u7528\u6237"));
+    m_removeButton->setObjectName(QStringLiteral("userMgmtRemoveBtn"));
     m_removeButton->setMinimumHeight(30);
     m_removeButton->setStyleSheet(VisionWorkbenchStyle::buttonDangerStyle());
     m_closeButton = new QPushButton(QStringLiteral("\u5173\u95ED"));
+    m_closeButton->setObjectName(QStringLiteral("userMgmtCloseBtn"));
     m_closeButton->setMinimumHeight(30);
 
     buttonLayout->addWidget(m_addButton);
@@ -83,7 +118,8 @@ void UserManagementDialog::onAddUser()
     // 动作发生时重查权限，不能依赖打开时的菜单置灰。
     if (!SessionManager::instance()->canManageUsers()) {
         QMessageBox::warning(this, QStringLiteral("失败"),
-                             QStringLiteral("当前角色无权管理用户"));
+                             QStringLiteral("用户管理操作未执行：添加用户（%1）")
+                                 .arg(writeRefusalReason()));
         return;
     }
     bool ok = false;
@@ -128,7 +164,8 @@ void UserManagementDialog::onRemoveUser()
 {
     if (!SessionManager::instance()->canManageUsers()) {
         QMessageBox::warning(this, QStringLiteral("失败"),
-                             QStringLiteral("当前角色无权管理用户"));
+                             QStringLiteral("用户管理操作未执行：删除用户（%1）")
+                                 .arg(writeRefusalReason()));
         return;
     }
     int row = m_userTable->currentRow();
