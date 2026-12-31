@@ -239,6 +239,7 @@ void staleBindingsCoversTableColumnsAndChartSeries();
     void reportDialogShowsBusyAndPaintsChart();
     void trainingWizardDefaultsToExistingAnnotationsDir();
     void trainingWizardTrainsInChineseDirectory();
+    void trainingWizardWriteActionsRespectGateAndRole();
     void recipeDialogDefaultsToAllOrNothing();
 void recipeDialogWritesAreWriteAndRoleGated();
     void boxAnnotatorShowsEmptyHintAndClampsToHost();
@@ -7833,6 +7834,106 @@ void UiGuardsTest::trainingWizardTrainsInChineseDirectory()
                                  && classes.contains(t->item(1, 0)->text());
     }
     QVERIFY2(classNamesReadable, "混淆矩阵里的中文类别名必须可读");
+}
+
+void UiGuardsTest::trainingWizardWriteActionsRespectGateAndRole()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    const auto restore = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+    session->logout();
+    session->setWritesBlocked(false);
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dataset = tmp.filePath(QStringLiteral("数据集"));
+    TrainingWizardDialog dlg(nullptr, dataset);
+    auto *trainBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingWizardTrainBtn"));
+    auto *evalBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingWizardEvalBtn"));
+    auto *publishBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingWizardPublishBtn"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("trainingWizardReadOnlyHint"));
+    QVERIFY2(trainBtn && evalBtn && publishBtn && hint, "训练向导缺少只读态定位控件");
+
+    // 无会话单测夹具与既有训练用例：放行
+    QVERIFY(TrainingWizardDialog::writeRefusalReason().isEmpty());
+    QVERIFY(trainBtn->isEnabled() && publishBtn->isEnabled() && evalBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+    QVERIFY(QDir(dataset).exists());
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!TrainingWizardDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!trainBtn->isEnabled() && !publishBtn->isEnabled());
+    QVERIFY(evalBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权训练或发布模型")),
+             qPrintable(hint->text()));
+
+    const QString model = dataset + QStringLiteral("/model.yaml");
+    int insertCalls = 0;
+    dlg.insertNode = [&](const QString &, const QJsonObject &) {
+        ++insertCalls;
+        return true;
+    };
+    QStringList seen;
+    const auto invokeWatched = [&](const char *method) {
+        seen.clear();
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&]() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (!w->isVisible())
+                    continue;
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    seen.append(QStringLiteral("QMessageBox:") + mb->text());
+                    if (auto *ok = mb->button(QMessageBox::Ok))
+                        ok->click();
+                    else
+                        mb->accept();
+                } else if (auto *qd = qobject_cast<QDialog *>(w)) {
+                    seen.append(QString::fromLatin1(w->metaObject()->className()));
+                    qd->reject();
+                }
+            }
+        });
+        timer.start(80);
+        const bool invoked = QMetaObject::invokeMethod(&dlg, method, Qt::DirectConnection);
+        timer.stop();
+        return invoked;
+    };
+    QVERIFY(invokeWatched("onTrain"));
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("训练操作未执行")),
+             qPrintable(seen.join(QStringLiteral("|"))));
+    QVERIFY(!QFileInfo::exists(model));
+    QVERIFY(invokeWatched("onPublish"));
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("发布操作未执行")),
+             qPrintable(seen.join(QStringLiteral("|"))));
+    QCOMPARE(insertCalls, 0);
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(TrainingWizardDialog::writeRefusalReason().isEmpty());
+    QVERIFY(trainBtn->isEnabled() && publishBtn->isEnabled() && evalBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+
+    session->setWritesBlocked(true);
+    QVERIFY(!trainBtn->isEnabled() && !publishBtn->isEnabled());
+    QVERIFY(evalBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("出厂默认口令")), qPrintable(hint->text()));
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("admin"), QStringLiteral("Admin"));
+    QVERIFY(trainBtn->isEnabled() && publishBtn->isEnabled());
+    QVERIFY(hint->isHidden());
 }
 
 void UiGuardsTest::recipeDialogDefaultsToAllOrNothing()

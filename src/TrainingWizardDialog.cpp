@@ -27,6 +27,7 @@
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QVBoxLayout>
+#include "SessionManager.h"
 
 TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datasetDir)
     : QDialog(parent)
@@ -45,8 +46,10 @@ TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datas
         defaultDir = QDir(QCoreApplication::applicationDirPath())
                          .filePath(QStringLiteral("annotations"));
     }
-    // 与标注裁块同一目录。首次打开时建空目录，避免默认路径指向不存在的位置。
-    QDir().mkpath(defaultDir);
+    // 与标注裁块同一目录。首次打开时建空目录，避免默认路径指向不存在的位置；
+    // OP-083：只读态不替用户创建目录。
+    if (writeRefusalReason().isEmpty())
+        QDir().mkpath(defaultDir);
     m_dirEdit = new QLineEdit(defaultDir);
     m_dirEdit->setObjectName(QStringLiteral("trainingWizardDatasetDir"));
     dsRow->addWidget(m_dirEdit, 1);
@@ -62,6 +65,12 @@ TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datas
     connect(refreshBtn, &QPushButton::clicked, this, &TrainingWizardDialog::refreshDataset);
     dsRow->addWidget(refreshBtn);
     root->addLayout(dsRow);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("trainingWizardReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color: #b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    root->addWidget(m_readOnlyHint);
 
     // 类别统计
     m_classTable = new QTableWidget();
@@ -110,14 +119,17 @@ TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datas
     // 按钮
     auto *btns = new QHBoxLayout();
     m_trainBtn = new QPushButton(QStringLiteral("训练"));
+    m_trainBtn->setObjectName(QStringLiteral("trainingWizardTrainBtn"));
     connect(m_trainBtn, &QPushButton::clicked, this, &TrainingWizardDialog::onTrain);
     m_evalBtn = new QPushButton(QStringLiteral("评估"));
+    m_evalBtn->setObjectName(QStringLiteral("trainingWizardEvalBtn"));
     connect(m_evalBtn, &QPushButton::clicked, this, &TrainingWizardDialog::onEvaluate);
     m_progress = new QProgressBar();
     m_progress->setRange(0, 0);
     m_progress->setVisible(false);
     btns->addWidget(m_progress);
     m_cancelBtn = new QPushButton(QStringLiteral("取消"));
+    m_cancelBtn->setObjectName(QStringLiteral("trainingWizardCancelBtn"));
     m_cancelBtn->setVisible(false);
     connect(m_cancelBtn, &QPushButton::clicked, this, [this]() {
         m_cancel->store(true);
@@ -126,32 +138,10 @@ TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datas
     });
     btns->addWidget(m_cancelBtn);
     m_publishBtn = new QPushButton(QStringLiteral("发布并插入分类节点"));
-    connect(m_publishBtn, &QPushButton::clicked, this, [this]() {
-        if (!m_lastTrainOk) {
-            QMessageBox::warning(this, QStringLiteral("失败"),
-                                 QStringLiteral("本轮尚未训练成功，不能发布旧模型；请先训练"));
-            return;
-        }
-        if (!QFile::exists(modelPath())) {
-            QMessageBox::warning(this, QStringLiteral("失败"),
-                                 QStringLiteral("模型不存在，请先训练：%1").arg(modelPath()));
-            return;
-        }
-        QJsonObject params;
-        params[QStringLiteral("modelPath")] = modelPath();
-        if (insertNode) {
-            // 回调返回成败（2026-10-27 P2-3）：画布锁定时插入会失败，原先照样写"已插入"，
-            // 现场以为节点进图了——现在失败明确写红
-            if (insertNode(QStringLiteral("OpencvClassifyNode"), params)) {
-                m_log->appendPlainText(QStringLiteral("已插入分类节点并预填模型路径：%1").arg(modelPath()));
-            } else {
-                m_log->appendHtml(QStringLiteral("<span style='color:#c22'>插入失败：画布已锁定或无可用流程页——模型未进图</span>"));
-            }
-        } else {
-            m_log->appendPlainText(QStringLiteral("发布：请把模型路径填到分类节点 → %1").arg(modelPath()));
-        }
-    });
+    m_publishBtn->setObjectName(QStringLiteral("trainingWizardPublishBtn"));
+    connect(m_publishBtn, &QPushButton::clicked, this, &TrainingWizardDialog::onPublish);
     m_closeBtn = new QPushButton(QStringLiteral("关闭"));
+    m_closeBtn->setObjectName(QStringLiteral("trainingWizardCloseBtn"));
     connect(m_closeBtn, &QPushButton::clicked, this, &QDialog::accept);
     btns->addWidget(m_trainBtn);
     btns->addWidget(m_evalBtn);
@@ -185,17 +175,43 @@ TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datas
         }
     });
     refreshDataset();
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+QString TrainingWizardDialog::writeRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString gate = session->writeGateRefusal();
+    if (!gate.isEmpty())
+        return gate;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权训练或发布模型（需要工程师或以上角色）");
+    return QString();
+}
+
+void TrainingWizardDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    if (m_trainBtn) m_trainBtn->setEnabled(writable && !m_running);
+    if (m_publishBtn) m_publishBtn->setEnabled(writable && !m_running);
+    if (m_evalBtn) m_evalBtn->setEnabled(!m_running);
+    if (m_closeBtn) m_closeBtn->setEnabled(!m_running);
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
 }
 
 void TrainingWizardDialog::setRunning(bool on)
 {
     m_running = on;
-    // 四个动作按钮统一禁用（2026-10-28 P1）：原实现只开关进度条与取消键，
+    // 动作按钮统一禁用（2026-10-28 P1）：原实现只开关进度条与取消键，
     // 连点两次「训练」会起两个任务同时写同一个 model.yaml。
-    for (QPushButton *b : {m_trainBtn, m_evalBtn, m_publishBtn, m_closeBtn}) {
-        if (b)
-            b->setEnabled(!on);
-    }
+    refreshWriteAccess();
     m_cancelBtn->setVisible(on);
     m_cancelBtn->setEnabled(on);
     m_progress->setVisible(on);
@@ -289,6 +305,12 @@ void TrainingWizardDialog::refreshDataset()
 void TrainingWizardDialog::onTrain()
 {
     if (m_running) return;   // 重入守卫（2026-10-28 P1）
+    const QString refusal = writeRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("失败"),
+                             QStringLiteral("训练操作未执行：%1").arg(refusal));
+        return;
+    }
     const QString dir = datasetDir();
     if (!QDir(dir).exists()) {
         QMessageBox::warning(this, QStringLiteral("失败"), QStringLiteral("数据集目录不存在"));
@@ -353,6 +375,39 @@ void TrainingWizardDialog::onTrain()
     m_log->appendPlainText(
         QStringLiteral("提示：classes.txt 与数据集目录同级——同一目录放多个模型会共用类名表，"
                        "换模型请分目录或重新训练。"));
+}
+
+void TrainingWizardDialog::onPublish()
+{
+    const QString refusal = writeRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("失败"),
+                             QStringLiteral("发布操作未执行：%1").arg(refusal));
+        return;
+    }
+    if (!m_lastTrainOk) {
+        QMessageBox::warning(this, QStringLiteral("失败"),
+                             QStringLiteral("本轮尚未训练成功，不能发布旧模型；请先训练"));
+        return;
+    }
+    if (!QFile::exists(modelPath())) {
+        QMessageBox::warning(this, QStringLiteral("失败"),
+                             QStringLiteral("模型不存在，请先训练：%1").arg(modelPath()));
+        return;
+    }
+    QJsonObject params;
+    params[QStringLiteral("modelPath")] = modelPath();
+    if (insertNode) {
+        // 回调返回成败（2026-10-27 P2-3）：画布锁定时插入会失败，原先照样写"已插入"，
+        // 现场以为节点进图了——现在失败明确写红
+        if (insertNode(QStringLiteral("OpencvClassifyNode"), params)) {
+            m_log->appendPlainText(QStringLiteral("已插入分类节点并预填模型路径：%1").arg(modelPath()));
+        } else {
+            m_log->appendHtml(QStringLiteral("<span style='color:#c22'>插入失败：画布已锁定或无可用流程页——模型未进图</span>"));
+        }
+    } else {
+        m_log->appendPlainText(QStringLiteral("发布：请把模型路径填到分类节点 → %1").arg(modelPath()));
+    }
 }
 
 void TrainingWizardDialog::onEvaluate()

@@ -26,6 +26,9 @@ public:
     explicit TrainingWizardDialog(QWidget *parent = nullptr,
                                   const QString &datasetDir = QString());
 
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行（无会话单测夹具放行）。
+    static QString writeRefusalReason();
+
     /// 一键发布为算子（2026-10-27）：由主窗口注入"在画布插入预设节点"的能力，
     /// 对话框不直接依赖 FlowScene/MainWindow（保持可单测、低耦合）。
     std::function<bool(const QString &nodeType, const QJsonObject &params)> insertNode;
@@ -34,8 +37,10 @@ private slots:
     void refreshDataset();
     void onTrain();
     void onEvaluate();
+    void onPublish();
 
 private:
+    void refreshWriteAccess();
     QString datasetDir() const;
     QString modelPath() const;
 
@@ -79,4 +84,5 @@ private:
     QPlainTextEdit *m_log = nullptr;
     QTableWidget *m_confusion = nullptr;
     QLabel *m_summary = nullptr;
+    QLabel *m_readOnlyHint = nullptr;
 };
