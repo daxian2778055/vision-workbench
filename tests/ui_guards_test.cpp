@@ -225,6 +225,7 @@ void staleBindingsCoversTableColumnsAndChartSeries();
     void annotationDialogReadOnlyStateTracksSession();
     void annotationDialogWritesAreWriteAndRoleGated();
     void annotationDialogLiveReadOnlyStateTracksSession();
+    void moduleEditorsCloseOnWriteGate();
     void annotationDialogSwitchSavesToPreviousImage();
     void annotationDialogRollsBackWhenSaveFails();
     void annotationDialogClassComboDoesNotRewritePreviousImage();
@@ -9024,6 +9025,23 @@ void UiGuardsTest::runtimeDesignerReadOnlyStateTracksSession()
     QVERIFY(save->isEnabled());
     QVERIFY(paletteGroup->isEnabled());
     session->logout();
+}
+
+void UiGuardsTest::moduleEditorsCloseOnWriteGate()
+{
+    QFile mw(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(mw.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString main = QString::fromUtf8(mw.readAll());
+    mw.close();
+    const int p = main.indexOf(QStringLiteral("void MainWindow::applyPermissionRestrictions"));
+    QVERIFY2(p >= 0, "找不到 applyPermissionRestrictions");
+    const int q = main.indexOf(QStringLiteral("\nvoid MainWindow::"), p + 10);
+    const QString body = q < 0 ? main.mid(p) : main.mid(p, q - p);
+    const int close = body.lastIndexOf(QStringLiteral("m_editors.closeAll()"));
+    QVERIFY2(close >= 0, "权限刷新未收掉模块编辑窗");
+    const QString tail = body.mid(qMax(0, close - 260), 320);
+    QVERIFY2(tail.contains(QStringLiteral("if (!canEdit || session->writesBlocked())")),
+             "角色降级或写闸开启时都必须收掉已打开的模块编辑窗");
 }
 
 QTEST_MAIN(UiGuardsTest)

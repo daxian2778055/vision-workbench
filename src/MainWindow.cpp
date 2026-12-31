@@ -10786,8 +10786,8 @@ void MainWindow::applyPermissionRestrictions()
                 sceneEx ? !sceneEx->allowsGraphEditing() : false));
         }
     }
-    // 原 fail-open：权限降级/注销后已开模块编辑窗仍可继续改参数——收掉
-    if (!canEdit)
+    // 原 fail-open：权限降级/注销/写闸开启后已开模块编辑窗仍可继续改参数——收掉
+    if (!canEdit || session->writesBlocked())
         m_editors.closeAll();
     // 角色变化后同步只读管控（只读态优先于角色权限禁用覆盖保存）
     applyReadonlyUI();
