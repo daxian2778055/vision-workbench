@@ -34,6 +34,20 @@ bool FlowVariableDialog::ensureWriteAllowed(const QString &action)
     return false;
 }
 
+void FlowVariableDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    for (QWidget *w : {static_cast<QWidget *>(m_nameEdit), static_cast<QWidget *>(m_typeCombo),
+                       static_cast<QWidget *>(m_valueEdit), static_cast<QWidget *>(m_addButton),
+                       static_cast<QWidget *>(m_delButton)}) {
+        if (w)
+            w->setEnabled(writable);
+    }
+    m_readOnlyHint->setVisible(!writable);
+    m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+}
+
 FlowVariableDialog::FlowVariableDialog(FlowScene *scene, QWidget *parent)
     : QDialog(parent)
     , m_scene(scene)
@@ -66,16 +80,20 @@ FlowVariableDialog::FlowVariableDialog(FlowScene *scene, QWidget *parent)
     m_valueEdit = new QLineEdit();
     m_valueEdit->setObjectName(QStringLiteral("flowVarValueEdit"));
     m_valueEdit->setPlaceholderText(QStringLiteral("值"));
-    auto *addBtn = new QPushButton(QStringLiteral("添加/更新"));
-    addBtn->setObjectName(QStringLiteral("flowVarAddBtn"));
-    auto *delBtn = new QPushButton(QStringLiteral("删除所选"));
-    delBtn->setObjectName(QStringLiteral("flowVarRemoveBtn"));
+    m_addButton = new QPushButton(QStringLiteral("添加/更新"));
+    m_addButton->setObjectName(QStringLiteral("flowVarAddBtn"));
+    m_delButton = new QPushButton(QStringLiteral("删除所选"));
+    m_delButton->setObjectName(QStringLiteral("flowVarRemoveBtn"));
     addRow->addWidget(m_nameEdit);
     addRow->addWidget(m_typeCombo);
     addRow->addWidget(m_valueEdit);
-    addRow->addWidget(addBtn);
-    addRow->addWidget(delBtn);
+    addRow->addWidget(m_addButton);
+    addRow->addWidget(m_delButton);
     varLay->addLayout(addRow);
+    m_readOnlyHint = new QLabel();
+    m_readOnlyHint->setObjectName(QStringLiteral("flowVarReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    varLay->addWidget(m_readOnlyHint);
     root->addWidget(varBox);
 
     auto *fixBox = new QGroupBox(QStringLiteral("Fixture（N 点标定矩阵 + 匹配位姿）"));
@@ -98,10 +116,14 @@ FlowVariableDialog::FlowVariableDialog(FlowScene *scene, QWidget *parent)
     bottom->addWidget(ok);
     root->addLayout(bottom);
 
-    connect(addBtn, &QPushButton::clicked, this, &FlowVariableDialog::addVariable);
-    connect(delBtn, &QPushButton::clicked, this, &FlowVariableDialog::removeVariable);
+    connect(m_addButton, &QPushButton::clicked, this, &FlowVariableDialog::addVariable);
+    connect(m_delButton, &QPushButton::clicked, this, &FlowVariableDialog::removeVariable);
     connect(ok, &QPushButton::clicked, this, &QDialog::accept);
     refreshTables();
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
 }
 
 void FlowVariableDialog::refreshTables()

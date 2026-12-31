@@ -3747,7 +3747,10 @@ void UiGuardsTest::flowVariableDialogWritesAreWriteAndRoleGated()
     auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("flowVarAddBtn"));
     auto *delBtn = dlg.findChild<QPushButton *>(QStringLiteral("flowVarRemoveBtn"));
     auto *table = dlg.findChild<QTableWidget *>(QStringLiteral("flowVarTable"));
-    QVERIFY2(nameEdit && valueEdit && addBtn && delBtn && table, "流程变量对话框缺回归定位控件");
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("flowVarReadOnlyHint"));
+    QVERIFY2(nameEdit && valueEdit && addBtn && delBtn && table && hint, "流程变量对话框缺回归定位控件");
+    QVERIFY(addBtn->isEnabled() && delBtn->isEnabled() && nameEdit->isEnabled() && valueEdit->isEnabled());
+    QVERIFY(hint->isHidden());
     const QString keep = QStringLiteral("UT_OP083_FLOWVAR");
     const auto findRow = [table](const QString &name) {
         for (int r = 0; r < table->rowCount(); ++r) {
@@ -3779,17 +3782,19 @@ void UiGuardsTest::flowVariableDialogWritesAreWriteAndRoleGated()
 
     session->setWritesBlocked(true);
     QVERIFY(!FlowVariableDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!addBtn->isEnabled() && !delBtn->isEnabled() && !nameEdit->isEnabled() && !valueEdit->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
     nameEdit->setText(QStringLiteral("UT_OP083_FLOWVAR_NEW"));
     valueEdit->setText(QStringLiteral("9"));
     closeWarning();
-    addBtn->click();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addVariable", Qt::DirectConnection));
     QVERIFY2(!scene.flowVariables().contains(QStringLiteral("UT_OP083_FLOWVAR_NEW")),
              "写闸下仍能添加流程变量");
     const int keepRow = findRow(keep);
     QVERIFY(keepRow >= 0);
     table->setCurrentCell(keepRow, 0);
     closeWarning();
-    delBtn->click();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "removeVariable", Qt::DirectConnection));
     QVERIFY2(scene.flowVariables().contains(keep), "写闸下仍能删除流程变量");
     scene.setEditLocked(true);
     scene.setFlowVariable(QStringLiteral("UT_OP083_FLOWVAR_LOCKED"), 0, 1);
@@ -3802,20 +3807,25 @@ void UiGuardsTest::flowVariableDialogWritesAreWriteAndRoleGated()
     session->login(QStringLiteral("op"), QStringLiteral("Operator"));
     const QString roleReason = FlowVariableDialog::writeRefusalReason();
     QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改流程变量")), qPrintable(roleReason));
+    QVERIFY(!addBtn->isEnabled() && !delBtn->isEnabled() && !nameEdit->isEnabled() && !valueEdit->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("当前角色无权修改流程变量")),
+             qPrintable(hint->text()));
     nameEdit->setText(QStringLiteral("UT_OP083_FLOWVAR_OP"));
     valueEdit->setText(QStringLiteral("3"));
     closeWarning();
-    addBtn->click();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addVariable", Qt::DirectConnection));
     QVERIFY(!scene.flowVariables().contains(QStringLiteral("UT_OP083_FLOWVAR_OP")));
     const int keepRowOp = findRow(keep);
     QVERIFY(keepRowOp >= 0);
     table->setCurrentCell(keepRowOp, 0);
     closeWarning();
-    delBtn->click();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "removeVariable", Qt::DirectConnection));
     QVERIFY(scene.flowVariables().contains(keep));
 
     session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
     QVERIFY(FlowVariableDialog::writeRefusalReason().isEmpty());
+    QVERIFY(addBtn->isEnabled() && delBtn->isEnabled() && nameEdit->isEnabled() && valueEdit->isEnabled());
+    QVERIFY(hint->isHidden());
     nameEdit->setText(QStringLiteral("UT_OP083_FLOWVAR_ENG"));
     valueEdit->setText(QStringLiteral("4"));
     addBtn->click();

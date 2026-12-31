@@ -1,5 +1,6 @@
 #include "GlobalCameraDialog.h"
 #include "GlobalCameraManager.h"
+#include "SessionManager.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGroupBox>
@@ -17,7 +18,7 @@
 namespace {
 bool ensureCameraConfigWritable(QWidget *parent, const QString &action)
 {
-    const QString refusal = GlobalCameraManager::configWriteRefusalReason();
+    const QString refusal = GlobalCameraDialog::writeRefusalReason();
     if (refusal.isEmpty())
         return true;
     VFP_DEBUG << "相机配置操作被写操作闸或角色权限拒绝:" << action << refusal;
@@ -33,6 +34,25 @@ GlobalCameraDialog::GlobalCameraDialog(QWidget *parent) : QDialog(parent)
     setMinimumSize(900, 700);
     setupUI();
     loadCameras();
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+QString GlobalCameraDialog::writeRefusalReason()
+{
+    return GlobalCameraManager::configWriteRefusalReason();
+}
+
+void GlobalCameraDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    m_applyParamsButton->setEnabled(writable);
+    m_readOnlyHint->setVisible(!writable);
+    m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    updateCameraStatus(m_cameraListCombo->currentData().toString());
 }
 
 GlobalCameraDialog::~GlobalCameraDialog()
@@ -51,6 +71,7 @@ void GlobalCameraDialog::setupUI()
     QVBoxLayout *leftLayout = new QVBoxLayout();
     QLabel *cameraListLabel = new QLabel("选择全局相机:");
     m_cameraListCombo = new QComboBox();
+    m_cameraListCombo->setObjectName(QStringLiteral("cameraListCombo"));
     m_cameraListCombo->setMinimumWidth(150);
     
     // 填充8个全局相机
@@ -74,12 +95,19 @@ void GlobalCameraDialog::setupUI()
     // 右侧：操作按钮
     QVBoxLayout *rightLayout = new QVBoxLayout();
     m_bindButton = new QPushButton("绑定设备");
+    m_bindButton->setObjectName(QStringLiteral("cameraBindButton"));
     m_unbindButton = new QPushButton("解除绑定");
+    m_unbindButton->setObjectName(QStringLiteral("cameraUnbindButton"));
     m_refreshButton = new QPushButton("刷新设备");
+    m_refreshButton->setObjectName(QStringLiteral("cameraRefreshButton"));
     
     rightLayout->addWidget(m_bindButton);
     rightLayout->addWidget(m_unbindButton);
     rightLayout->addWidget(m_refreshButton);
+    m_readOnlyHint = new QLabel();
+    m_readOnlyHint->setObjectName(QStringLiteral("cameraConfigReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    rightLayout->addWidget(m_readOnlyHint);
     
     cameraListLayout->addLayout(leftLayout);
     cameraListLayout->addLayout(centerLayout);
@@ -127,7 +155,9 @@ void GlobalCameraDialog::setupUI()
     m_cameraStatusLabel->setStyleSheet("color: gray; font-weight: bold;");
 
     m_readParamsButton = new QPushButton("读取参数");
+    m_readParamsButton->setObjectName(QStringLiteral("cameraReadParamsButton"));
     m_applyParamsButton = new QPushButton("应用参数");
+    m_applyParamsButton->setObjectName(QStringLiteral("cameraApplyParamsButton"));
 
     paramsLayout->addRow("相机状态:", m_cameraStatusLabel);
     paramsLayout->addRow("曝光时间:", m_exposureTimeSpinBox);
@@ -397,22 +427,23 @@ void GlobalCameraDialog::refreshDeviceList()
 void GlobalCameraDialog::updateCameraStatus(const QString &cameraName)
 {
     GlobalCameraManager *manager = GlobalCameraManager::instance();
+    const bool writable = writeRefusalReason().isEmpty();
     
     if (!manager->isCameraBound(cameraName)) {
         m_cameraStatusLabel->setText("未绑定设备");
         m_cameraStatusLabel->setStyleSheet("color: gray; font-weight: bold;");
-        m_bindButton->setEnabled(true);
+        m_bindButton->setEnabled(writable);
         m_unbindButton->setEnabled(false);
     } else if (manager->isCameraOpen(cameraName)) {
         m_cameraStatusLabel->setText("已打开");
         m_cameraStatusLabel->setStyleSheet("color: green; font-weight: bold;");
         m_bindButton->setEnabled(false);
-        m_unbindButton->setEnabled(true);
+        m_unbindButton->setEnabled(writable);
     } else {
         m_cameraStatusLabel->setText("已绑定（未打开）");
         m_cameraStatusLabel->setStyleSheet("color: orange; font-weight: bold;");
-        m_bindButton->setEnabled(true);
-        m_unbindButton->setEnabled(true);
+        m_bindButton->setEnabled(writable);
+        m_unbindButton->setEnabled(writable);
     }
 }
 

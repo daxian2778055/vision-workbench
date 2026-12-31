@@ -19,6 +19,9 @@ public:
     explicit GlobalCameraDialog(QWidget *parent = nullptr);
     ~GlobalCameraDialog();
 
+    /// 相机配置写入的拒绝理由（写闸优先，其次已登录非 Engineer）；空串表示允许
+    static QString writeRefusalReason();
+
  signals:
     void logMessage(const QString &message);
 
@@ -32,6 +35,7 @@ private slots:
 
 private:
     void setupUI();
+    void refreshWriteAccess();
     void loadCameras();
     void populatePixelFormatComboBox(void *hCamera = nullptr);
     void populateTriggerModeComboBox();
@@ -48,6 +52,7 @@ private:
     QPushButton *m_readParamsButton;
     QPushButton *m_applyParamsButton;
     QLabel *m_cameraStatusLabel;
+    QLabel *m_readOnlyHint;
     
     // 相机参数控件
     QDoubleSpinBox *m_exposureTimeSpinBox;

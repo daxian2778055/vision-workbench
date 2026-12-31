@@ -7,6 +7,8 @@
 class QTableWidget;
 class QLineEdit;
 class QComboBox;
+class QPushButton;
+class QLabel;
 
 /// 当前流程的变量表 + Fixture 列表
 class FlowVariableDialog : public QDialog
@@ -26,6 +28,7 @@ private slots:
 
 private:
     bool ensureWriteAllowed(const QString &action);
+    void refreshWriteAccess();
 
     FlowScene *m_scene = nullptr;
     QTableWidget *m_varTable = nullptr;
@@ -33,4 +36,7 @@ private:
     QLineEdit *m_nameEdit = nullptr;
     QComboBox *m_typeCombo = nullptr;
     QLineEdit *m_valueEdit = nullptr;
+    QPushButton *m_addButton = nullptr;
+    QPushButton *m_delButton = nullptr;
+    QLabel *m_readOnlyHint = nullptr;
 };

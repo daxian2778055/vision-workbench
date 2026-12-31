@@ -14,6 +14,7 @@
 #include <QApplication>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QLabel>
 #include <QScopeGuard>
 #include <QTimer>
 #include <QElapsedTimer>
@@ -473,15 +474,26 @@ void GlobalCameraConsumerGateTest::configWritesRefusedByGateAndRole()
         return invoked;
     };
 
+    GlobalCameraDialog dlg;
+    auto *bindBtn = dlg.findChild<QPushButton *>(QStringLiteral("cameraBindButton"));
+    auto *unbindBtn = dlg.findChild<QPushButton *>(QStringLiteral("cameraUnbindButton"));
+    auto *applyBtn = dlg.findChild<QPushButton *>(QStringLiteral("cameraApplyParamsButton"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("cameraConfigReadOnlyHint"));
+    QVERIFY2(bindBtn && unbindBtn && applyBtn && hint, "相机配置对话框缺回归定位控件");
+    QVERIFY(bindBtn->isEnabled() && !unbindBtn->isEnabled() && applyBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+    QVERIFY(GlobalCameraDialog::writeRefusalReason().isEmpty());
+
     session->setWritesBlocked(true);
     QVERIFY(!GlobalCameraManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(!bindBtn->isEnabled() && !unbindBtn->isEnabled() && !applyBtn->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
     QVERIFY2(!m->setCameraDevice(cam2, dev), "写闸下仍能绑定相机设备");
     QVERIFY2(!m->removeCameraDevice(cam), "写闸下仍能解除相机绑定");
     QVERIFY2(!m->setCameraParams(cam, CameraParams(), 0), "写闸下仍能写入相机参数");
     QCOMPARE(m->getCamera(cam).deviceName, dev);
     QVERIFY(m->getCamera(cam2).deviceName.isEmpty());
     {
-        GlobalCameraDialog dlg;
         QString warn;
         QVERIFY(captureWarnings(&dlg, "onBindDevice", &warn));
         QVERIFY2(warn.contains(QStringLiteral("相机配置操作未执行")), qPrintable(warn));
@@ -498,12 +510,14 @@ void GlobalCameraConsumerGateTest::configWritesRefusedByGateAndRole()
     session->login(QStringLiteral("op"), QStringLiteral("Operator"));
     const QString roleReason = GlobalCameraManager::configWriteRefusalReason();
     QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改相机配置")), qPrintable(roleReason));
+    QVERIFY(!bindBtn->isEnabled() && !unbindBtn->isEnabled() && !applyBtn->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("当前角色无权修改相机配置")),
+             qPrintable(hint->text()));
     QVERIFY2(!m->setCameraDevice(cam2, dev), "Operator 仍能绑定相机设备");
     QVERIFY2(!m->removeCameraDevice(cam), "Operator 仍能解除相机绑定");
     QVERIFY2(!m->setCameraParams(cam, CameraParams(), 0), "Operator 仍能写入相机参数");
     QCOMPARE(m->getCamera(cam).deviceName, dev);
     {
-        GlobalCameraDialog dlg;
         QString warn;
         QVERIFY(captureWarnings(&dlg, "onUnbindDevice", &warn));
         QVERIFY2(warn.contains(QStringLiteral("当前角色无权修改相机配置")), qPrintable(warn));
@@ -512,6 +526,8 @@ void GlobalCameraConsumerGateTest::configWritesRefusedByGateAndRole()
 
     session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
     QVERIFY(GlobalCameraManager::configWriteRefusalReason().isEmpty());
+    QVERIFY(bindBtn->isEnabled() && !unbindBtn->isEnabled() && applyBtn->isEnabled());
+    QVERIFY(hint->isHidden());
     QVERIFY2(m->setCameraDevice(cam2, QStringLiteral("GUARD_CAMERA_DEV2")),
              "工程师应允许绑定相机设备");
     QCOMPARE(m->getCamera(cam2).deviceName, QStringLiteral("GUARD_CAMERA_DEV2"));
