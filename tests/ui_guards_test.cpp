@@ -224,6 +224,7 @@ void staleBindingsCoversTableColumnsAndChartSeries();
     void annotationSavesAreWriteAndRoleGated();
     void annotationDialogReadOnlyStateTracksSession();
     void annotationDialogWritesAreWriteAndRoleGated();
+    void annotationDialogLiveReadOnlyStateTracksSession();
     void annotationDialogSwitchSavesToPreviousImage();
     void annotationDialogRollsBackWhenSaveFails();
     void annotationDialogClassComboDoesNotRewritePreviousImage();
@@ -868,6 +869,63 @@ void UiGuardsTest::annotationDialogWritesAreWriteAndRoleGated()
         QVERIFY(QFile::exists(dir + QStringLiteral("/classes.txt")));
         QVERIFY(!hint->text().contains(QStringLiteral("被拒绝")));
     }
+}
+
+void UiGuardsTest::annotationDialogLiveReadOnlyStateTracksSession()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dir = tmp.path() + QStringLiteral("/annotations");
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+
+    AnnotationDialog dlg(nullptr, dir);
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("annotationDialogHint"));
+    auto *draw = dlg.findChild<QPushButton *>(QStringLiteral("annotationDrawBoxButton"));
+    auto *refresh = dlg.findChild<QPushButton *>(QStringLiteral("annotationRefreshButton"));
+    auto *done = dlg.findChild<QPushButton *>(QStringLiteral("annotationDoneButton"));
+    auto *combo = dlg.findChild<QComboBox *>(QStringLiteral("annotationClassCombo"));
+    QVERIFY(hint && draw && refresh && done && combo);
+    QVERIFY(QDir(dir).exists());
+    QVERIFY(!hint->text().contains(QStringLiteral("只读模式")));
+    QVERIFY(draw->isEnabled());
+    QVERIFY(refresh->isEnabled());
+    QVERIFY(done->isEnabled());
+    QVERIFY(combo->isEnabled());
+
+    session->setWritesBlocked(true);
+    QVERIFY(hint->text().contains(QStringLiteral("只读模式")));
+    QVERIFY(hint->text().contains(QStringLiteral("出厂默认口令")));
+    QVERIFY(!draw->isEnabled());
+    QVERIFY(!combo->isEnabled());
+    QVERIFY(refresh->isEnabled());
+    QVERIFY(done->isEnabled());
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-ann"), QStringLiteral("Operator"));
+    QVERIFY(hint->text().contains(QStringLiteral("当前角色无权修改标注")));
+    QVERIFY(!draw->isEnabled());
+    QVERIFY(!combo->isEnabled());
+    QVERIFY(refresh->isEnabled());
+    QVERIFY(done->isEnabled());
+
+    session->login(QStringLiteral("eng-ann"), QStringLiteral("Engineer"));
+    QVERIFY(!hint->text().contains(QStringLiteral("只读模式")));
+    QVERIFY(draw->isEnabled());
+    QVERIFY(combo->isEnabled());
+    QVERIFY(refresh->isEnabled());
+    QVERIFY(done->isEnabled());
+
+    session->setWritesBlocked(true);
+    QVERIFY(hint->text().contains(QStringLiteral("只读模式")));
+    QVERIFY(!draw->isEnabled());
+    QVERIFY(!combo->isEnabled());
+    session->setWritesBlocked(false);
+    QVERIFY(!hint->text().contains(QStringLiteral("只读模式")));
+    QVERIFY(draw->isEnabled());
+    QVERIFY(combo->isEnabled());
+    session->logout();
 }
 
 void UiGuardsTest::annotationDialogSwitchSavesToPreviousImage()

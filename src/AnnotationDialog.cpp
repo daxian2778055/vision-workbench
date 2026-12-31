@@ -41,10 +41,14 @@ AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir,
     auto *root = new QVBoxLayout(this);
     auto *bar = new QHBoxLayout();
     m_classCombo = new QComboBox();
+    m_classCombo->setObjectName(QStringLiteral("annotationClassCombo"));
     m_classCombo->setEditable(true);
     m_classCombo->setMinimumWidth(160);
     auto *drawBtn = new QPushButton(QStringLiteral("在图上画框"));
+    drawBtn->setObjectName(QStringLiteral("annotationDrawBoxButton"));
+    m_drawBtn = drawBtn;
     auto *refreshBtn = new QPushButton(QStringLiteral("刷新类别"));
+    refreshBtn->setObjectName(QStringLiteral("annotationRefreshButton"));
     bar->addWidget(new QLabel(QStringLiteral("类别:")));
     bar->addWidget(m_classCombo);
     bar->addWidget(drawBtn);
@@ -61,6 +65,7 @@ AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir,
     root->addWidget(m_view, 1);
 
     auto *done = new QPushButton(QStringLiteral("完成"));
+    done->setObjectName(QStringLiteral("annotationDoneButton"));
     auto *bottom = new QHBoxLayout();
     bottom->addStretch();
     bottom->addWidget(done);
@@ -74,8 +79,29 @@ AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir,
 
     loadImage();
     refreshClassList();
-    if (!refusal.isEmpty())
-        m_hint->setText(QStringLiteral("只读模式：%1；标注保存被拒绝").arg(refusal));
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+    refreshWriteAccess();
+}
+
+void AnnotationDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    if (m_drawBtn)
+        m_drawBtn->setEnabled(writable);
+    if (m_classCombo)
+        m_classCombo->setEnabled(writable);
+    if (!writable) {
+        if (m_view)
+            m_view->setRoiEditable(false);
+        if (m_hint)
+            m_hint->setText(QStringLiteral("只读模式：%1；标注保存被拒绝").arg(refusal));
+    } else if (m_hint && m_hint->text().contains(QStringLiteral("只读模式"))) {
+        m_hint->setText(QStringLiteral(
+            "选择或输入类别名，画框后自动裁块保存到 annotations/类别/。至少 2 类。"));
+    }
 }
 
 void AnnotationDialog::loadImage()

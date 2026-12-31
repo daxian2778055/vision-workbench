@@ -6,6 +6,7 @@
 class NodeBase;
 class QComboBox;
 class QLabel;
+class QPushButton;
 
 /// 在图上框选并按类别保存裁块到 annotations/<类名>/
 class AnnotationDialog : public QDialog
@@ -26,11 +27,13 @@ private slots:
 
 private:
     void loadImage();
+    void refreshWriteAccess();
     bool ensureWriteAllowed(const QString &action);
 
     NodeBase *m_node = nullptr;
     QString m_dir;
     HalconWindow *m_view = nullptr;
     QComboBox *m_classCombo = nullptr;
+    QPushButton *m_drawBtn = nullptr;
     QLabel *m_hint = nullptr;
 };
