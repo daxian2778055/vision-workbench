@@ -15,12 +15,18 @@ class FlowVariableDialog : public QDialog
 public:
     explicit FlowVariableDialog(FlowScene *scene, QWidget *parent = nullptr);
 
+    /// 流程变量写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；
+    /// 空串 = 放行。
+    static QString writeRefusalReason();
+
 private slots:
     void addVariable();
     void removeVariable();
     void refreshTables();
 
 private:
+    bool ensureWriteAllowed(const QString &action);
+
     FlowScene *m_scene = nullptr;
     QTableWidget *m_varTable = nullptr;
     QTableWidget *m_fixTable = nullptr;

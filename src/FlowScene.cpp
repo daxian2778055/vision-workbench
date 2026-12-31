@@ -1724,7 +1724,7 @@ SubFlowDef FlowScene::subFlowByName(const QString &name) const
 void FlowScene::setFlowVariable(const QString &name, int type, const QVariant &value,
                                const QString &description)
 {
-    if (name.trimmed().isEmpty())
+    if (isEditLocked() || name.trimmed().isEmpty())
         return;
     FlowVariable v;
     v.name = name.trimmed();
@@ -1736,6 +1736,8 @@ void FlowScene::setFlowVariable(const QString &name, int type, const QVariant &v
 
 bool FlowScene::removeFlowVariable(const QString &name)
 {
+    if (isEditLocked())
+        return false;
     return m_flowVariables.remove(name) > 0;
 }
 

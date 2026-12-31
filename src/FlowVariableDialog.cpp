@@ -1,4 +1,7 @@
 #include "FlowVariableDialog.h"
+#include "SessionManager.h"
+#include "AppLog.h"
+#include <QMessageBox>
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QPushButton>
@@ -8,6 +11,28 @@
 #include <QComboBox>
 #include <QLabel>
 #include <QGroupBox>
+
+QString FlowVariableDialog::writeRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改流程变量（需要工程师或以上角色）");
+    return QString();
+}
+
+bool FlowVariableDialog::ensureWriteAllowed(const QString &action)
+{
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    VFP_DEBUG << "流程变量写操作被写操作闸或角色权限拒绝:" << action << refusal;
+    QMessageBox::warning(this, QStringLiteral("权限不足"),
+                         QStringLiteral("流程变量操作未执行：%1（%2）").arg(action, refusal));
+    return false;
+}
 
 FlowVariableDialog::FlowVariableDialog(FlowScene *scene, QWidget *parent)
     : QDialog(parent)
@@ -21,6 +46,7 @@ FlowVariableDialog::FlowVariableDialog(FlowScene *scene, QWidget *parent)
     auto *varBox = new QGroupBox(QStringLiteral("流程变量（随本流程 .vfp 保存）"));
     auto *varLay = new QVBoxLayout(varBox);
     m_varTable = new QTableWidget();
+    m_varTable->setObjectName(QStringLiteral("flowVarTable"));
     m_varTable->setColumnCount(4);
     m_varTable->setHorizontalHeaderLabels({QStringLiteral("名称"), QStringLiteral("类型"),
                                            QStringLiteral("值"), QStringLiteral("描述")});
@@ -30,15 +56,20 @@ FlowVariableDialog::FlowVariableDialog(FlowScene *scene, QWidget *parent)
 
     auto *addRow = new QHBoxLayout();
     m_nameEdit = new QLineEdit();
+    m_nameEdit->setObjectName(QStringLiteral("flowVarNameEdit"));
     m_nameEdit->setPlaceholderText(QStringLiteral("变量名"));
     m_typeCombo = new QComboBox();
+    m_typeCombo->setObjectName(QStringLiteral("flowVarTypeCombo"));
     m_typeCombo->addItems({QStringLiteral("Int"), QStringLiteral("Bool"),
                            QStringLiteral("Float"), QStringLiteral("String")});
     m_typeCombo->setCurrentIndex(2);
     m_valueEdit = new QLineEdit();
+    m_valueEdit->setObjectName(QStringLiteral("flowVarValueEdit"));
     m_valueEdit->setPlaceholderText(QStringLiteral("值"));
     auto *addBtn = new QPushButton(QStringLiteral("添加/更新"));
+    addBtn->setObjectName(QStringLiteral("flowVarAddBtn"));
     auto *delBtn = new QPushButton(QStringLiteral("删除所选"));
+    delBtn->setObjectName(QStringLiteral("flowVarRemoveBtn"));
     addRow->addWidget(m_nameEdit);
     addRow->addWidget(m_typeCombo);
     addRow->addWidget(m_valueEdit);
@@ -107,6 +138,8 @@ void FlowVariableDialog::refreshTables()
 
 void FlowVariableDialog::addVariable()
 {
+    if (!ensureWriteAllowed(QStringLiteral("添加或更新流程变量")))
+        return;
     if (!m_scene)
         return;
     const QString name = m_nameEdit->text().trimmed();
@@ -124,6 +157,8 @@ void FlowVariableDialog::addVariable()
 
 void FlowVariableDialog::removeVariable()
 {
+    if (!ensureWriteAllowed(QStringLiteral("删除流程变量")))
+        return;
     if (!m_scene)
         return;
     const int row = m_varTable->currentRow();

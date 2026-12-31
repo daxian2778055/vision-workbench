@@ -33,6 +33,8 @@
 #include "RoundSummaryRecord.h"
 #include "GlobalVariableManager.h"
 #include "GlobalVariableDialog.h"
+#include "FlowScene.h"
+#include "FlowVariableDialog.h"
 #include "SessionManager.h"
 #include "HelpDialog.h"
 #include "HelpViewer.h"
@@ -140,6 +142,7 @@ void runtimeViewHonorsCurrentPageAndActionTable();
 void runtimeActionTableDispatchesEveryExecRow();
 void buttonActionLegacySyncClearsStaleBindKey();
 void globalVariableMutationsRespectGateAndRole();
+void flowVariableDialogWritesAreWriteAndRoleGated();
 void runtimeExecActionMethodsListsNamedFlows();
 void paramSettingControlRoundTripsAndSeedsWithoutWriteBack();
 void switchControlRoundTripsAndSeedsWithoutWriteBack();
@@ -3703,6 +3706,107 @@ void UiGuardsTest::globalVariableMutationsRespectGateAndRole()
     else
         session->login(oldUser, oldRole);
     session->setWritesBlocked(oldBlocked);
+}
+
+// OP-083：流程变量对话框与场景流程变量写在写闸/Operator 下拒绝，编辑锁同样拒绝。
+void UiGuardsTest::flowVariableDialogWritesAreWriteAndRoleGated()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto restoreSession = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+
+    FlowScene scene;
+    FlowVariableDialog dlg(&scene);
+    auto *nameEdit = dlg.findChild<QLineEdit *>(QStringLiteral("flowVarNameEdit"));
+    auto *valueEdit = dlg.findChild<QLineEdit *>(QStringLiteral("flowVarValueEdit"));
+    auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("flowVarAddBtn"));
+    auto *delBtn = dlg.findChild<QPushButton *>(QStringLiteral("flowVarRemoveBtn"));
+    auto *table = dlg.findChild<QTableWidget *>(QStringLiteral("flowVarTable"));
+    QVERIFY2(nameEdit && valueEdit && addBtn && delBtn && table, "流程变量对话框缺回归定位控件");
+    const QString keep = QStringLiteral("UT_OP083_FLOWVAR");
+    const auto findRow = [table](const QString &name) {
+        for (int r = 0; r < table->rowCount(); ++r) {
+            if (table->item(r, 0) && table->item(r, 0)->text() == name)
+                return r;
+        }
+        return -1;
+    };
+    const auto closeWarning = []() {
+        QTimer::singleShot(80, []() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    if (!mb->isVisible())
+                        continue;
+                    if (auto *ok = mb->button(QMessageBox::Ok))
+                        ok->click();
+                    else
+                        mb->accept();
+                }
+            }
+        });
+    };
+
+    QVERIFY(FlowVariableDialog::writeRefusalReason().isEmpty());
+    nameEdit->setText(keep);
+    valueEdit->setText(QStringLiteral("5"));
+    addBtn->click();
+    QVERIFY2(scene.flowVariables().contains(keep), "未登录正常路径应允许添加流程变量");
+
+    session->setWritesBlocked(true);
+    QVERIFY(!FlowVariableDialog::writeRefusalReason().isEmpty());
+    nameEdit->setText(QStringLiteral("UT_OP083_FLOWVAR_NEW"));
+    valueEdit->setText(QStringLiteral("9"));
+    closeWarning();
+    addBtn->click();
+    QVERIFY2(!scene.flowVariables().contains(QStringLiteral("UT_OP083_FLOWVAR_NEW")),
+             "写闸下仍能添加流程变量");
+    const int keepRow = findRow(keep);
+    QVERIFY(keepRow >= 0);
+    table->setCurrentCell(keepRow, 0);
+    closeWarning();
+    delBtn->click();
+    QVERIFY2(scene.flowVariables().contains(keep), "写闸下仍能删除流程变量");
+    scene.setEditLocked(true);
+    scene.setFlowVariable(QStringLiteral("UT_OP083_FLOWVAR_LOCKED"), 0, 1);
+    QVERIFY2(!scene.flowVariables().contains(QStringLiteral("UT_OP083_FLOWVAR_LOCKED")),
+             "编辑锁下场景仍能添加流程变量");
+    QVERIFY2(!scene.removeFlowVariable(keep), "编辑锁下场景仍能删除流程变量");
+    scene.setEditLocked(false);
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = FlowVariableDialog::writeRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改流程变量")), qPrintable(roleReason));
+    nameEdit->setText(QStringLiteral("UT_OP083_FLOWVAR_OP"));
+    valueEdit->setText(QStringLiteral("3"));
+    closeWarning();
+    addBtn->click();
+    QVERIFY(!scene.flowVariables().contains(QStringLiteral("UT_OP083_FLOWVAR_OP")));
+    const int keepRowOp = findRow(keep);
+    QVERIFY(keepRowOp >= 0);
+    table->setCurrentCell(keepRowOp, 0);
+    closeWarning();
+    delBtn->click();
+    QVERIFY(scene.flowVariables().contains(keep));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(FlowVariableDialog::writeRefusalReason().isEmpty());
+    nameEdit->setText(QStringLiteral("UT_OP083_FLOWVAR_ENG"));
+    valueEdit->setText(QStringLiteral("4"));
+    addBtn->click();
+    QVERIFY2(scene.flowVariables().contains(QStringLiteral("UT_OP083_FLOWVAR_ENG")),
+             "工程师应允许添加流程变量");
+    QVERIFY(scene.removeFlowVariable(QStringLiteral("UT_OP083_FLOWVAR_ENG")));
 }
 
 // B3-1 参数设置控件（官方 9.3）：订阅节点 int/float 参数。
