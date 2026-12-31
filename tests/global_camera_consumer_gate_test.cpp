@@ -9,6 +9,13 @@
 // 拆全场（关机清理）或自己是唯一消费者（自动重连）时才 force。
 // 本用例不需要真机：闸在"取句柄"之前执行，账目可直接验。
 #include "GlobalCameraManager.h"
+#include "GlobalCameraDialog.h"
+#include "SessionManager.h"
+#include <QApplication>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QScopeGuard>
+#include <QTimer>
 #include <QElapsedTimer>
 #include <QMutex>
 #include <QSet>
@@ -40,6 +47,7 @@ private slots:
     void globalFrameDispatchIsSingleOwnerAndQueuesSecondFrame();
     void unownedFramesWaitForFirstLeaseAndLastOwnerFallback();
     void closeFailureReasonDistinguishesConsumers();
+    void configWritesRefusedByGateAndRole();
 };
 
 namespace {
@@ -408,6 +416,107 @@ void GlobalCameraConsumerGateTest::closeFailureReasonDistinguishesConsumers()
     m->markCameraUnused(kCam, QStringLiteral("consumer-A"));
     QVERIFY(m->closeCamera(kCam));
     QVERIFY(m->lastCloseFailure(kCam).isEmpty());
+}
+
+void GlobalCameraConsumerGateTest::configWritesRefusedByGateAndRole()
+{
+    // OP-083：相机管理对话框/管理器配置写入口在写闸或已登录 Operator 下拒绝且不改绑定。
+    auto *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    auto *m = GlobalCameraManager::instance();
+    const QString cam = QStringLiteral("Camera7");
+    const QString cam2 = QStringLiteral("Camera8");
+    const QString dev = QStringLiteral("GUARD_CAMERA_DEV");
+    const QString oldDev = m->getCamera(cam).deviceName;
+    const QString oldDev2 = m->getCamera(cam2).deviceName;
+    const auto restore = qScopeGuard([=]() {
+        session->logout();
+        session->setWritesBlocked(false);
+        m->setCameraDevice(cam, oldDev);
+        m->setCameraDevice(cam2, oldDev2);
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+
+    m->setCameraDevice(cam, QString());
+    m->setCameraDevice(cam2, QString());
+    QVERIFY2(m->setCameraDevice(cam, dev), "未登录正常路径应允许绑定相机设备");
+    QCOMPARE(m->getCamera(cam).deviceName, dev);
+    QVERIFY(GlobalCameraManager::configWriteRefusalReason().isEmpty());
+
+    const auto captureWarnings = [](QObject *target, const char *method, QString *captured) {
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [captured]() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    if (!mb->isVisible())
+                        continue;
+                    captured->append(mb->text());
+                    if (auto *ok = mb->button(QMessageBox::Ok))
+                        ok->click();
+                    else
+                        mb->accept();
+                }
+            }
+        });
+        timer.start(80);
+        const bool invoked = QMetaObject::invokeMethod(target, method, Qt::DirectConnection);
+        timer.stop();
+        return invoked;
+    };
+
+    session->setWritesBlocked(true);
+    QVERIFY(!GlobalCameraManager::configWriteRefusalReason().isEmpty());
+    QVERIFY2(!m->setCameraDevice(cam2, dev), "写闸下仍能绑定相机设备");
+    QVERIFY2(!m->removeCameraDevice(cam), "写闸下仍能解除相机绑定");
+    QVERIFY2(!m->setCameraParams(cam, CameraParams(), 0), "写闸下仍能写入相机参数");
+    QCOMPARE(m->getCamera(cam).deviceName, dev);
+    QVERIFY(m->getCamera(cam2).deviceName.isEmpty());
+    {
+        GlobalCameraDialog dlg;
+        QString warn;
+        QVERIFY(captureWarnings(&dlg, "onBindDevice", &warn));
+        QVERIFY2(warn.contains(QStringLiteral("相机配置操作未执行")), qPrintable(warn));
+        warn.clear();
+        QVERIFY(captureWarnings(&dlg, "onUnbindDevice", &warn));
+        QVERIFY2(warn.contains(QStringLiteral("相机配置操作未执行")), qPrintable(warn));
+        QCOMPARE(m->getCamera(cam).deviceName, dev);
+        warn.clear();
+        QVERIFY(captureWarnings(&dlg, "onApplyParams", &warn));
+        QVERIFY2(warn.contains(QStringLiteral("相机配置操作未执行")), qPrintable(warn));
+    }
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = GlobalCameraManager::configWriteRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改相机配置")), qPrintable(roleReason));
+    QVERIFY2(!m->setCameraDevice(cam2, dev), "Operator 仍能绑定相机设备");
+    QVERIFY2(!m->removeCameraDevice(cam), "Operator 仍能解除相机绑定");
+    QVERIFY2(!m->setCameraParams(cam, CameraParams(), 0), "Operator 仍能写入相机参数");
+    QCOMPARE(m->getCamera(cam).deviceName, dev);
+    {
+        GlobalCameraDialog dlg;
+        QString warn;
+        QVERIFY(captureWarnings(&dlg, "onUnbindDevice", &warn));
+        QVERIFY2(warn.contains(QStringLiteral("当前角色无权修改相机配置")), qPrintable(warn));
+        QCOMPARE(m->getCamera(cam).deviceName, dev);
+    }
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(GlobalCameraManager::configWriteRefusalReason().isEmpty());
+    QVERIFY2(m->setCameraDevice(cam2, QStringLiteral("GUARD_CAMERA_DEV2")),
+             "工程师应允许绑定相机设备");
+    QCOMPARE(m->getCamera(cam2).deviceName, QStringLiteral("GUARD_CAMERA_DEV2"));
+    QVERIFY2(m->removeCameraDevice(cam2), "工程师应允许解除相机绑定");
+    QVERIFY(m->getCamera(cam2).deviceName.isEmpty());
 }
 
 QTEST_MAIN(GlobalCameraConsumerGateTest)

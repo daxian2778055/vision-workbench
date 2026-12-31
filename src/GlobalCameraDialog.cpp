@@ -14,6 +14,19 @@
 #include "MvCameraControl.h"
 #include "AppLog.h"
 
+namespace {
+bool ensureCameraConfigWritable(QWidget *parent, const QString &action)
+{
+    const QString refusal = GlobalCameraManager::configWriteRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    VFP_DEBUG << "相机配置操作被写操作闸或角色权限拒绝:" << action << refusal;
+    QMessageBox::warning(parent, QStringLiteral("权限不足"),
+                         QStringLiteral("相机配置操作未执行：%1（%2）").arg(action, refusal));
+    return false;
+}
+} // namespace
+
 GlobalCameraDialog::GlobalCameraDialog(QWidget *parent) : QDialog(parent)
 {
     setWindowTitle(QStringLiteral("MVS相机配置"));
@@ -245,6 +258,8 @@ void GlobalCameraDialog::onCameraSelectionChanged(int index)
 
 void GlobalCameraDialog::onBindDevice()
 {
+    if (!ensureCameraConfigWritable(this, QStringLiteral("绑定相机设备")))
+        return;
     QString cameraName = m_cameraListCombo->currentData().toString();
     // P5：设备下拉的显示文本被 refreshDeviceList 加了 " [当前相机]/[已被占用]" 后缀，
     // 真实设备名存在 itemData 里。用 currentText 绑定会把后缀当设备名 → 相机永远打不开。
@@ -285,6 +300,8 @@ void GlobalCameraDialog::onBindDevice()
 
 void GlobalCameraDialog::onUnbindDevice()
 {
+    if (!ensureCameraConfigWritable(this, QStringLiteral("解除相机绑定")))
+        return;
     QString cameraName = m_cameraListCombo->currentData().toString();
     
     GlobalCameraManager *manager = GlobalCameraManager::instance();
@@ -426,6 +443,8 @@ void GlobalCameraDialog::onReadParams()
 
 void GlobalCameraDialog::onApplyParams()
 {
+    if (!ensureCameraConfigWritable(this, QStringLiteral("应用相机参数")))
+        return;
     QString cameraName = m_cameraListCombo->currentData().toString();
     
     GlobalCameraManager *manager = GlobalCameraManager::instance();

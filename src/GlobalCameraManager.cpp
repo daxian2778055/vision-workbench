@@ -71,6 +71,17 @@ GlobalCameraManager *GlobalCameraManager::instance()
     return s_instance;
 }
 
+QString GlobalCameraManager::configWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改相机配置（需要工程师或以上角色）");
+    return QString();
+}
+
 GlobalCameraManager::GlobalCameraManager(QObject *parent)
     : QObject(parent)
 {
@@ -238,6 +249,10 @@ bool GlobalCameraManager::setCameraParams(const QString &cameraName, const Camer
 bool GlobalCameraManager::applyCameraParams(const QString &cameraName, const CameraParams &params,
                                            bool applyTrigger, unsigned int pixelFormatValue)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "相机参数写入被写操作闸或角色权限拒绝:" << cameraName;
+        return false;
+    }
     void* hCamera = nullptr;
     {
         QMutexLocker locker(&m_mutex);
@@ -365,6 +380,10 @@ GlobalCameraManager::Camera GlobalCameraManager::getCamera(const QString &camera
 
 bool GlobalCameraManager::setCameraDevice(const QString &cameraName, const QString &deviceName)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "相机设备绑定被写操作闸或角色权限拒绝:" << cameraName << deviceName;
+        return false;
+    }
     {
         QMutexLocker locker(&m_mutex);
         if (!m_cameras.contains(cameraName)) {
@@ -386,6 +405,10 @@ bool GlobalCameraManager::setCameraDevice(const QString &cameraName, const QStri
 
 bool GlobalCameraManager::removeCameraDevice(const QString &cameraName)
 {
+    if (!configWriteRefusalReason().isEmpty()) {
+        VFP_DEBUG << "相机设备解绑被写操作闸或角色权限拒绝:" << cameraName;
+        return false;
+    }
     {
         QMutexLocker locker(&m_mutex);
         if (!m_cameras.contains(cameraName)) {
@@ -1044,9 +1067,7 @@ void GlobalCameraManager::fromJson(const QJsonObject &json)
 bool GlobalCameraManager::saveToFile(const QString &fileName) const
 {
     // OP-083：相机注册表落盘同样受写闸与角色闸约束。
-    SessionManager *session = SessionManager::instance();
-    if (!session->writeGateRefusal().isEmpty()
-        || (session->isLoggedIn() && !session->canEditScheme())) {
+    if (!configWriteRefusalReason().isEmpty()) {
         VFP_DEBUG << "相机注册表保存被写操作闸或角色权限拒绝:" << fileName;
         return false;
     }
