@@ -52,6 +52,8 @@ QString validateConfig(const Config &cfg);
 /// 保存配置。canEditOperatorIdentity=false（非管理员）时保留原有「选择身份」值，不覆盖。
 /// 校验失败或写盘失败返回 false 并写 error。
 bool saveConfig(const Config &cfg, bool canEditOperatorIdentity, QString *error);
+/// 写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；空串 = 放行。
+QString configWriteRefusalReason();
 
 /// 方案密码保护/还原（Windows DPAPI，当前 Windows 用户）。
 /// 空串表示「未设置」：protectPassword("") 返回 true 且 out 为空；unprotectPassword("") 返回 true 且 out 为空。

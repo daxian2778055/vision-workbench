@@ -42,6 +42,7 @@ private slots:
     // 纯逻辑
     void defaultsAreAllOff();
     void saveAndLoadRoundTrip();
+    void saveConfigRefusedByGateAndRole();
     void validateRejectsInvalidConfig();
     void operatorIdentityOnlyAdminCanChange();
     void passwordProtectionRoundTrip();
@@ -230,6 +231,43 @@ void StartupSettingsTest::saveAndLoadRoundTrip()
     QCOMPARE(loaded.config.startupState, StartupSettings::StartupState::Continuous);
     QVERIFY(loaded.config.defaultRuntimeUi);
     QVERIFY(loaded.config.operatorIdentity);
+}
+
+void StartupSettingsTest::saveConfigRefusedByGateAndRole()
+{
+    // OP-083：启动关闭设置保存入口在写闸/Operator 下拒绝且不改本机配置。
+    resetStartupSettings();
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    StartupSettings::Config cfg;
+    cfg.autostartDelaySec = 12;
+    cfg.startupState = StartupSettings::StartupState::SilentOnce;
+    QString error;
+    QVERIFY2(StartupSettings::saveConfig(cfg, true, &error), qPrintable(error));
+    QVERIFY(StartupSettings::configWriteRefusalReason().isEmpty());
+
+    StartupSettings::Config blocked = cfg;
+    blocked.autostartDelaySec = 34;
+    session->setWritesBlocked(true);
+    QVERIFY(!StartupSettings::configWriteRefusalReason().isEmpty());
+    QVERIFY2(!StartupSettings::saveConfig(blocked, true, &error), "写闸下仍能保存启动关闭设置");
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(StartupSettings::loadConfig().config.autostartDelaySec, 12);
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = StartupSettings::configWriteRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改启动关闭设置")), qPrintable(roleReason));
+    QVERIFY2(!StartupSettings::saveConfig(blocked, true, &error), "Operator 仍能保存启动关闭设置");
+    QVERIFY(error.contains(QStringLiteral("当前角色无权修改启动关闭设置")));
+    QCOMPARE(StartupSettings::loadConfig().config.autostartDelaySec, 12);
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(StartupSettings::configWriteRefusalReason().isEmpty());
+    QVERIFY2(StartupSettings::saveConfig(blocked, false, &error), qPrintable(error));
+    QCOMPARE(StartupSettings::loadConfig().config.autostartDelaySec, 34);
+    session->logout();
 }
 
 void StartupSettingsTest::validateRejectsInvalidConfig()

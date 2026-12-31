@@ -18,6 +18,8 @@ public:
         bool valid() const { return error.isEmpty(); }
     };
 
+    /// 写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；空串 = 放行。
+    static QString configWriteRefusalReason();
     /// 读保留天数：缺键取默认 30；存在但非整数/越界 → 返回默认并给 error（不静默改写配置）。
     static LoadResult loadRetainDays();
     /// 保存保留天数：越界或非整数拒绝并给 error，不写配置；成功返回 true。

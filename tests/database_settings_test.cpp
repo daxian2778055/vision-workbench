@@ -21,6 +21,7 @@ private slots:
 
     void defaultIsThirtyDays();
     void saveAndLoadRoundTrip();
+    void saveRetainDaysRefusedByGateAndRole();
     void rejectsOutOfRangeValues();
     void invalidStoredValueReportsErrorWithoutRewriting();
     void settingsDialogRetainDaysControl();
@@ -78,6 +79,37 @@ void DatabaseSettingsTest::saveAndLoadRoundTrip()
     const DatabaseSettings::LoadResult r = DatabaseSettings::loadRetainDays();
     QVERIFY(r.valid());
     QCOMPARE(r.retainDays, 90);
+}
+
+void DatabaseSettingsTest::saveRetainDaysRefusedByGateAndRole()
+{
+    // OP-083：数据库保留天数保存入口在写闸/Operator 下拒绝且不改本机配置。
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    QString error;
+    QVERIFY2(DatabaseSettings::saveRetainDays(90, &error), qPrintable(error));
+    QVERIFY(DatabaseSettings::configWriteRefusalReason().isEmpty());
+
+    session->setWritesBlocked(true);
+    QVERIFY(!DatabaseSettings::configWriteRefusalReason().isEmpty());
+    QVERIFY2(!DatabaseSettings::saveRetainDays(45, &error), "写闸下仍能保存数据库保留天数");
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(QSettings().value(QStringLiteral("database/retainDays")).toInt(), 90);
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = DatabaseSettings::configWriteRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改数据库保留天数")), qPrintable(roleReason));
+    QVERIFY2(!DatabaseSettings::saveRetainDays(45, &error), "Operator 仍能保存数据库保留天数");
+    QVERIFY(error.contains(QStringLiteral("当前角色无权修改数据库保留天数")));
+    QCOMPARE(QSettings().value(QStringLiteral("database/retainDays")).toInt(), 90);
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(DatabaseSettings::configWriteRefusalReason().isEmpty());
+    QVERIFY2(DatabaseSettings::saveRetainDays(45, &error), qPrintable(error));
+    QCOMPARE(QSettings().value(QStringLiteral("database/retainDays")).toInt(), 45);
+    session->logout();
 }
 
 void DatabaseSettingsTest::rejectsOutOfRangeValues()

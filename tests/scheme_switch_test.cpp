@@ -43,6 +43,7 @@ private slots:
     void commStringValidation();
     void validateRejectsDuplicatesAndEmpty();
     void saveLoadRoundTrip();
+    void saveConfigRefusedByGateAndRole();
     void loadCorruptConfigReportsError();
     void findByCommStringCases();
 
@@ -256,6 +257,44 @@ void SchemeSwitchTest::saveLoadRoundTrip()
     QVERIFY(!SchemeSwitchTable::saveConfig(bad, &error));
     QVERIFY(!error.isEmpty());
     QCOMPARE(SchemeSwitchTable::loadConfig().entries.size(), 2);
+}
+
+void SchemeSwitchTest::saveConfigRefusedByGateAndRole()
+{
+    // OP-083：方案自动切换表保存入口在写闸/Operator 下拒绝且不改本机配置。
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    SchemeSwitchTable::Config cfg;
+    SchemeSwitchTable::Entry a;
+    a.path = QStringLiteral("C:/schemes/a.vfp");
+    a.commString = QStringLiteral("GUARDA1");
+    cfg.entries.append(a);
+    QString error;
+    QVERIFY2(SchemeSwitchTable::saveConfig(cfg, &error), qPrintable(error));
+    QVERIFY(SchemeSwitchTable::configWriteRefusalReason().isEmpty());
+
+    SchemeSwitchTable::Config blocked = cfg;
+    blocked.entries[0].commString = QStringLiteral("GUARDB2");
+    session->setWritesBlocked(true);
+    QVERIFY(!SchemeSwitchTable::configWriteRefusalReason().isEmpty());
+    QVERIFY2(!SchemeSwitchTable::saveConfig(blocked, &error), "写闸下仍能保存方案自动切换配置");
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(SchemeSwitchTable::loadConfig().entries.value(0).commString, QStringLiteral("GUARDA1"));
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = SchemeSwitchTable::configWriteRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改方案自动切换配置")), qPrintable(roleReason));
+    QVERIFY2(!SchemeSwitchTable::saveConfig(blocked, &error), "Operator 仍能保存方案自动切换配置");
+    QVERIFY(error.contains(QStringLiteral("当前角色无权修改方案自动切换配置")));
+    QCOMPARE(SchemeSwitchTable::loadConfig().entries.value(0).commString, QStringLiteral("GUARDA1"));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(SchemeSwitchTable::configWriteRefusalReason().isEmpty());
+    QVERIFY2(SchemeSwitchTable::saveConfig(blocked, &error), qPrintable(error));
+    QCOMPARE(SchemeSwitchTable::loadConfig().entries.value(0).commString, QStringLiteral("GUARDB2"));
+    session->logout();
 }
 
 void SchemeSwitchTest::loadCorruptConfigReportsError()

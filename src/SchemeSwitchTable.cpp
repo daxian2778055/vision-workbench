@@ -1,4 +1,5 @@
 #include "SchemeSwitchTable.h"
+#include "SessionManager.h"
 
 #include <QHash>
 #include <QJsonArray>
@@ -16,6 +17,17 @@ QString entryLabel(int index)
     return QStringLiteral("第 %1 条").arg(index + 1);
 }
 } // namespace
+
+QString SchemeSwitchTable::configWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改方案自动切换配置（需要工程师或以上角色）");
+    return QString();
+}
 
 bool SchemeSwitchTable::isValidCommString(const QString &text)
 {
@@ -122,6 +134,12 @@ SchemeSwitchTable::Config SchemeSwitchTable::loadConfig(QString *error)
 
 bool SchemeSwitchTable::saveConfig(const Config &cfg, QString *error)
 {
+    const QString refusal = configWriteRefusalReason();
+    if (!refusal.isEmpty()) {
+        if (error)
+            *error = refusal;
+        return false;
+    }
     if (!validate(cfg, error))
         return false;
     QJsonArray array;

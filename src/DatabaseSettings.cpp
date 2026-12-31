@@ -1,4 +1,5 @@
 #include "DatabaseSettings.h"
+#include "SessionManager.h"
 
 #include <QMetaType>
 #include <QSettings>
@@ -36,6 +37,17 @@ bool parseRetainDays(const QVariant &value, int *out)
 }
 } // namespace
 
+QString DatabaseSettings::configWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改数据库保留天数（需要工程师或以上角色）");
+    return QString();
+}
+
 bool DatabaseSettings::isValidRetainDays(int days)
 {
     return days >= kMinRetainDays && days <= kMaxRetainDays;
@@ -63,6 +75,12 @@ DatabaseSettings::LoadResult DatabaseSettings::loadRetainDays()
 
 bool DatabaseSettings::saveRetainDays(int days, QString *error)
 {
+    const QString refusal = configWriteRefusalReason();
+    if (!refusal.isEmpty()) {
+        if (error)
+            *error = refusal;
+        return false;
+    }
     if (!isValidRetainDays(days)) {
         if (error)
             *error = QStringLiteral("数据库保留天数越界（%1）：须为 %2–%3 的整数，未保存")

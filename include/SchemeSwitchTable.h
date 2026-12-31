@@ -19,6 +19,8 @@ public:
         QList<Entry> entries;
     };
 
+    /// 写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；空串 = 放行。
+    static QString configWriteRefusalReason();
     /// 通信字符串规则：非空，只允许阿拉伯数字、英文字母与汉字（不支持符号与空白）。
     static bool isValidCommString(const QString &text);
     /// 校验整表：路径非空、字符串合法且互不重复；失败时 error 给出第一条原因。

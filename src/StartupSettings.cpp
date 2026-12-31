@@ -1,4 +1,5 @@
 #include "StartupSettings.h"
+#include "SessionManager.h"
 
 #include <QDir>
 #include <QSettings>
@@ -127,10 +128,27 @@ QString validateConfig(const Config &cfg)
     return QString();
 }
 
+QString configWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改启动关闭设置（需要工程师或以上角色）");
+    return QString();
+}
+
 bool saveConfig(const Config &cfg, bool canEditOperatorIdentity, QString *error)
 {
     if (error)
         error->clear();
+    const QString refusal = configWriteRefusalReason();
+    if (!refusal.isEmpty()) {
+        if (error)
+            *error = refusal;
+        return false;
+    }
     const QString reason = validateConfig(cfg);
     if (!reason.isEmpty()) {
         if (error)
