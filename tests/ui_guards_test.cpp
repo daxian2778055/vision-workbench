@@ -3703,6 +3703,17 @@ void UiGuardsTest::globalVariableMutationsRespectGateAndRole()
         QVERIFY(hint && addBtn);
         QVERIFY(hint->isHidden());
         QVERIFY(addBtn->isEnabled());
+        session->setWritesBlocked(true);
+        QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+        QVERIFY(!addBtn->isEnabled());
+        session->setWritesBlocked(false);
+        session->login(QStringLiteral("op-live-gv"), QStringLiteral("Operator"));
+        QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("当前角色无权修改全局变量")),
+                 qPrintable(hint->text()));
+        QVERIFY(!addBtn->isEnabled());
+        session->login(QStringLiteral("eng-gv"), QStringLiteral("Engineer"));
+        QVERIFY(hint->isHidden());
+        QVERIFY(addBtn->isEnabled());
     }
 
     if (oldUser.isEmpty())
@@ -3833,8 +3844,11 @@ void UiGuardsTest::alarmHistoryClearIsWriteAndRoleGated()
     AlarmHistoryDialog dlg;
     auto *clearBtn = dlg.findChild<QPushButton *>(QStringLiteral("alarmClearButton"));
     auto *table = dlg.findChild<QTableWidget *>(QStringLiteral("alarmHistoryTable"));
-    QVERIFY2(clearBtn && table, "报警历史对话框缺回归定位控件");
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("alarmReadOnlyHint"));
+    QVERIFY2(clearBtn && table && hint, "报警历史对话框缺回归定位控件");
     QVERIFY(AlarmHistoryDialog::writeRefusalReason().isEmpty());
+    QVERIFY(clearBtn->isEnabled());
+    QVERIFY(hint->isHidden());
 
     QStringList boxes;
     QTimer modalCloser;
@@ -3860,9 +3874,11 @@ void UiGuardsTest::alarmHistoryClearIsWriteAndRoleGated()
 
     session->setWritesBlocked(true);
     QVERIFY(!AlarmHistoryDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!clearBtn->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
     boxes.clear();
     modalCloser.start();
-    clearBtn->click();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onClear", Qt::DirectConnection));
     modalCloser.stop();
     const QString gateText = boxes.join(QStringLiteral("\n"));
     QVERIFY2(gateText.contains(QStringLiteral("报警历史操作未执行：清空报警历史")), qPrintable(gateText));
@@ -3873,9 +3889,12 @@ void UiGuardsTest::alarmHistoryClearIsWriteAndRoleGated()
     session->login(QStringLiteral("op"), QStringLiteral("Operator"));
     const QString roleReason = AlarmHistoryDialog::writeRefusalReason();
     QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权清空报警历史")), qPrintable(roleReason));
+    QVERIFY(!clearBtn->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("当前角色无权清空报警历史")),
+             qPrintable(hint->text()));
     boxes.clear();
     modalCloser.start();
-    clearBtn->click();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onClear", Qt::DirectConnection));
     modalCloser.stop();
     const QString roleText = boxes.join(QStringLiteral("\n"));
     QVERIFY2(roleText.contains(QStringLiteral("报警历史操作未执行：清空报警历史")), qPrintable(roleText));
@@ -3883,6 +3902,8 @@ void UiGuardsTest::alarmHistoryClearIsWriteAndRoleGated()
 
     session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
     QVERIFY(AlarmHistoryDialog::writeRefusalReason().isEmpty());
+    QVERIFY(clearBtn->isEnabled());
+    QVERIFY(hint->isHidden());
 }
 
 // OP-083：特征库对话框在写闸/Operator 下禁用删除/清空并在槽入口拒绝，不弹确认。
@@ -3939,7 +3960,6 @@ void UiGuardsTest::featureLibraryDeletesAreWriteAndRoleGated()
 
     session->setWritesBlocked(true);
     QVERIFY(!FeatureLibraryDialog::writeRefusalReason().isEmpty());
-    QVERIFY(QMetaObject::invokeMethod(&dlg, "reload", Qt::DirectConnection));
     QVERIFY(!delBtn->isEnabled() && !clearBtn->isEnabled());
     QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
     boxes.clear();
@@ -3954,7 +3974,6 @@ void UiGuardsTest::featureLibraryDeletesAreWriteAndRoleGated()
     session->login(QStringLiteral("op"), QStringLiteral("Operator"));
     const QString roleReason = FeatureLibraryDialog::writeRefusalReason();
     QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改特征库")), qPrintable(roleReason));
-    QVERIFY(QMetaObject::invokeMethod(&dlg, "reload", Qt::DirectConnection));
     QVERIFY(!delBtn->isEnabled() && !clearBtn->isEnabled());
     QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权修改特征库")), qPrintable(hint->text()));
     boxes.clear();
@@ -3967,7 +3986,6 @@ void UiGuardsTest::featureLibraryDeletesAreWriteAndRoleGated()
 
     session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
     QVERIFY(FeatureLibraryDialog::writeRefusalReason().isEmpty());
-    QVERIFY(QMetaObject::invokeMethod(&dlg, "reload", Qt::DirectConnection));
     QVERIFY(delBtn->isEnabled() && clearBtn->isEnabled());
     QVERIFY(hint->isHidden());
 }

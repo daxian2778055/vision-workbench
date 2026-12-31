@@ -1,6 +1,7 @@
 #include "AlarmHistoryDialog.h"
 #include "AppDatabase.h"
 #include "AppLog.h"
+#include "SessionManager.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -12,7 +13,11 @@ AlarmHistoryDialog::AlarmHistoryDialog(QWidget *parent)
     : QDialog(parent)
 {
     setupUI();
+    refreshWriteAccess();
     refreshAlarms();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
 }
 
 AlarmHistoryDialog::~AlarmHistoryDialog()
@@ -33,6 +38,15 @@ bool AlarmHistoryDialog::ensureWriteAllowed(const QString &action)
     QMessageBox::warning(this, QStringLiteral("权限不足"),
                          QStringLiteral("报警历史操作未执行：%1（%2）").arg(action, refusal));
     return false;
+}
+
+void AlarmHistoryDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    m_clearButton->setEnabled(writable);
+    m_readOnlyHint->setVisible(!writable);
+    m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
 }
 
 void AlarmHistoryDialog::setupUI()
@@ -74,6 +88,11 @@ void AlarmHistoryDialog::setupUI()
     m_clearButton->setObjectName(QStringLiteral("alarmClearButton"));
     m_clearButton->setMinimumHeight(28);
     filterLayout->addWidget(m_clearButton);
+
+    m_readOnlyHint = new QLabel();
+    m_readOnlyHint->setObjectName(QStringLiteral("alarmReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    filterLayout->addWidget(m_readOnlyHint);
 
     mainLayout->addWidget(filterGroup);
 

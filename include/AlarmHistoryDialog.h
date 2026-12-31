@@ -6,6 +6,8 @@
 #include <QPushButton>
 #include <QComboBox>
 
+class QLabel;
+
 class AlarmHistoryDialog : public QDialog
 {
     Q_OBJECT
@@ -23,6 +25,7 @@ private slots:
 
 private:
     bool ensureWriteAllowed(const QString &action);
+    void refreshWriteAccess();
     void setupUI();
     void refreshAlarms();
 
@@ -31,5 +34,6 @@ private:
     QDateTimeEdit *m_toDateTime;
     QPushButton *m_queryButton;
     QPushButton *m_clearButton;
+    QLabel *m_readOnlyHint;
     QPushButton *m_closeButton;
 };

@@ -1,5 +1,6 @@
 #include "GlobalVariableDialog.h"
 #include "GlobalVariableManager.h"
+#include "SessionManager.h"
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QDebug>
@@ -23,6 +24,9 @@ GlobalVariableDialog::GlobalVariableDialog(QWidget *parent)
     setupConnections();
     updateVariableTable();
     applyWritePermissions();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { applyWritePermissions(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { applyWritePermissions(); });
 }
 
 void GlobalVariableDialog::applyWritePermissions()

@@ -3,6 +3,7 @@
 #include "AppDatabase.h"
 #include "AppLog.h"
 #include "FeatureIndex.h"
+#include "SessionManager.h"
 
 #include <QComboBox>
 #include <QHBoxLayout>
@@ -107,6 +108,9 @@ FeatureLibraryDialog::FeatureLibraryDialog(QWidget *parent) : QDialog(parent)
     root->addLayout(bottom);
 
     reload();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
 }
 
 void FeatureLibraryDialog::reload()
