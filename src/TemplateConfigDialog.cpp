@@ -242,6 +242,10 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(6, 6, 6, 6);
     root->setSpacing(4);
+    auto markWrite = [](QWidget *w) {
+        if (w)
+            w->setProperty("templateWriteControl", true);
+    };
 
     // ---- 顶栏：选择当前图像 / 选择其他图像 / 模板存图 ----
     auto *top = new QHBoxLayout();
@@ -251,7 +255,10 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     saveSwitch->setToolTip(QStringLiteral("开启后可指定模板图片保存位置；关闭则静默存到方案 templates/"));
     auto *saveFileBtn = new QPushButton(QStringLiteral("↑"));
     saveFileBtn->setFixedSize(28, 26);
+    saveFileBtn->setObjectName(QStringLiteral("templateSaveFileButton"));
     saveFileBtn->setToolTip(QStringLiteral("选择模板图片保存位置"));
+    markWrite(saveSwitch);
+    markWrite(saveFileBtn);
     top->addWidget(useCurrentBtn);
     top->addWidget(useOtherBtn);
     top->addWidget(new QLabel(QStringLiteral("模板存图")));
@@ -260,6 +267,8 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     top->addStretch();
     top->addWidget(new QLabel(QStringLiteral("全部屏蔽")));
     auto *blockSwitch = makeSwitch(this);
+    blockSwitch->setObjectName(QStringLiteral("templateBlockSwitch"));
+    markWrite(blockSwitch);
     top->addWidget(blockSwitch);
     root->addLayout(top);
 
@@ -335,7 +344,15 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
         "勾上后画/取到的形状进「屏蔽」列表：从保留区里挖掉（logo/水印/背景）。"
         "屏蔽=保留 − 屏蔽；不画保留区时默认整块保留再挖。"));
 
+    for (QPushButton *b : {shapeRectBtn, shapePolyBtn, shapeCircleBtn, shapeFreeBtn,
+                           shapeWandBtn, shapeWandPlusBtn, clearShapeBtn, delShapeBtn,
+                           copyShapeBtn, splitBtn, scissorsBtn, maskModeBtn}) {
+        markWrite(b);
+    }
+    markWrite(eraseBtn);
+    shapeRectBtn->setObjectName(QStringLiteral("templateShapeRectButton"));
     m_wandTol = new QSpinBox();
+    markWrite(m_wandTol);
     m_wandTol->setRange(1, 120);
     m_wandTol->setValue(30);
     m_wandTol->setPrefix(QStringLiteral("容差 "));
@@ -344,6 +361,8 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     auto *rotatedBtn = new QPushButton();
     makeToolButton(selectBtn, QStringLiteral("select"), QStringLiteral("选择"));
     makeToolButton(rotatedBtn, QStringLiteral("rotatedrect"), QStringLiteral("旋转矩形"));
+    markWrite(selectBtn);
+    markWrite(rotatedBtn);
 
     m_undoBtn = new QPushButton();
     m_redoBtn = new QPushButton();
@@ -404,6 +423,7 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     rightLay->addWidget(new QLabel(QStringLiteral("列表")));
     m_list = new QListWidget();
     m_list->setObjectName(QStringLiteral("templateShapeList"));
+    markWrite(m_list);
     m_list->setMinimumHeight(160);
     m_list->setToolTip(QStringLiteral(
         "保留形状行的复选框 = VM「增强匹配」（仅高精度匹配）：该掩膜区域相似度要求更严"));
@@ -433,41 +453,50 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     };
     m_scaleModeCombo = new QComboBox();
     m_scaleModeCombo->setObjectName(QStringLiteral("templateScaleModeCombo"));
+    markWrite(m_scaleModeCombo);
     m_scaleModeCombo->addItems({QStringLiteral("自动"), QStringLiteral("手动")});
     m_scaleModeCombo->setToolTip(QStringLiteral(
         "VM「尺度模式」：自动时按图像大小定速度尺度；手动时用下面的速度尺度。默认自动。"));
     makeRow(QStringLiteral("尺度模式"), m_scaleModeCombo);
     m_coarseSpin = new QSpinBox();
     m_coarseSpin->setObjectName(QStringLiteral("templateSpeedScaleSpin"));
+    markWrite(m_coarseSpin);
     m_coarseSpin->setRange(1, 20);         // VM：速度尺度 1~20（金字塔顶层降采样倍率）
     m_coarseSpin->setValue(3);
     m_coarseSpin->setEnabled(false);       // 尺度模式=自动时不可改（VM 同款）
     makeRow(QStringLiteral("速度尺度"), m_coarseSpin);
     connect(m_scaleModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int index) { m_coarseSpin->setEnabled(index == 1); });
+            [this](int) { refreshWriteAccess(); });
     m_apertureCombo = new QComboBox();
+    markWrite(m_apertureCombo);
     for (int i = 1; i <= 20; ++i)          // VM：特征尺度 1~20，1 最精细
         m_apertureCombo->addItem(QString::number(i));
     m_apertureCombo->setCurrentText(QStringLiteral("3"));
     makeRow(QStringLiteral("特征尺度"), m_apertureCombo);
     m_autoChk = new QCheckBox(QStringLiteral("自动"));
+    m_autoChk->setObjectName(QStringLiteral("templateAutoThresholdCheck"));
+    markWrite(m_autoChk);
     m_autoChk->setChecked(true);
     makeRow(QStringLiteral("阈值模式"), m_autoChk);
     m_edgeSpin = new QDoubleSpinBox();
+    m_edgeSpin->setObjectName(QStringLiteral("templateEdgeThresholdSpin"));
+    markWrite(m_edgeSpin);
     m_edgeSpin->setRange(1.0, 255.0);      // VM：对比度阈值 = 灰度差 1~255
     m_edgeSpin->setDecimals(0);
     m_edgeSpin->setValue(20.0);
     makeRow(QStringLiteral("对比度阈值"), m_edgeSpin);
     m_chainModeCombo = new QComboBox();
+    markWrite(m_chainModeCombo);
     m_chainModeCombo->addItems({QStringLiteral("自动"), QStringLiteral("手动")});
     makeRow(QStringLiteral("链长模式"), m_chainModeCombo);
     m_minChainSpin = new QSpinBox();
+    markWrite(m_minChainSpin);
     m_minChainSpin->setRange(1, 200);
     m_minChainSpin->setValue(3);
     m_minChainSpin->setEnabled(false);   // 链长模式=自动时不可改（VM 同款）
     makeRow(QStringLiteral("最小链长"), m_minChainSpin);
     connect(m_chainModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int index) { m_minChainSpin->setEnabled(index == 1); });
+            [this](int) { refreshWriteAccess(); });
     rightLay->addLayout(form);
 
     // VM「匹配中心 + 锁定」：锚点相对模板中心的偏移，结果里的「匹配点」就是它落到场景的位置
@@ -483,7 +512,12 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     m_anchorY->setValue(0.0);
     m_anchorLock = new QCheckBox(QStringLiteral("锁定"));
     m_anchorLock->setToolTip(QStringLiteral("锁定后不允许改匹配中心 X/Y（防误改）"));
+    markWrite(m_anchorX);
+    markWrite(m_anchorY);
+    markWrite(m_anchorLock);
     auto *anchorPickBtn = new QPushButton(QStringLiteral("图上取点"));
+    anchorPickBtn->setObjectName(QStringLiteral("templateAnchorPickButton"));
+    markWrite(anchorPickBtn);
     anchorPickBtn->setToolTip(QStringLiteral("点图上位置设为匹配中心（VM「选择匹配中心」）"));
     anchorRow->addWidget(new QLabel(QStringLiteral("X")));
     anchorRow->addWidget(m_anchorX);
@@ -501,6 +535,12 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     m_hint->setWordWrap(true);
     m_hint->setStyleSheet(QStringLiteral("color:#666;"));
     root->addWidget(m_hint);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("templateConfigReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    root->addWidget(m_readOnlyHint);
 
     // VM 模板配置窗底部只有「确定」；放弃编辑直接关右上角 X。
     auto *bottom = new QHBoxLayout();
@@ -508,6 +548,9 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     auto *cancelBtn = new QPushButton(QStringLiteral("取消"), this);
     cancelBtn->setVisible(false);   // 保留对象给既有调用查找，不进入 VM 布局
     auto *okBtn = new QPushButton(QStringLiteral("确定"));
+    m_okBtn = okBtn;
+    okBtn->setObjectName(QStringLiteral("templateConfigOkButton"));
+    markWrite(okBtn);
     okBtn->setDefault(true);
     bottom->addWidget(okBtn);
     root->addLayout(bottom);
@@ -691,6 +734,11 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
         if (row < 0 || row >= m_shapes.size())
             return;   // 屏蔽行没有复选框
         const bool on = item->checkState() == Qt::Checked;
+        if (!writeRefusalReason().isEmpty()) {
+            const QSignalBlocker blocker(m_list);
+            item->setCheckState(m_shapeEnhanced.value(row, false) ? Qt::Checked : Qt::Unchecked);
+            return;
+        }
         if (m_shapeEnhanced.value(row, false) == on)
             return;   // 刷新列表时的程序化设置
         pushShapeHistory();
@@ -705,19 +753,18 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     connect(m_view, &HalconWindow::roiEdited, this, &TemplateConfigDialog::onRoiEdited);
     connect(m_view, &HalconWindow::roiHandleEdited, this, [this](const RoiShape &shape) {
-        if (shape.type == RoiType::None)
+        if (shape.type == RoiType::None || !writeRefusalReason().isEmpty())
             return;
         pushShapeHistory();
         updateShapeFromHandle(shape);
     });
-    connect(m_anchorLock, &QCheckBox::toggled, this, [this](bool on) {
-        m_anchorX->setEnabled(!on);
-        m_anchorY->setEnabled(!on);
+    connect(m_anchorLock, &QCheckBox::toggled, this, [this](bool) {
+        refreshWriteAccess();
     });
     connect(m_autoChk, &QCheckBox::toggled, this, [this](bool on) {
-        m_edgeSpin->setEnabled(!on);
         if (on)
             syncAutoParamsToUi();
+        refreshWriteAccess();
     });
 
     // ---- 初值：编辑已有模板 或 用节点当前 ROI 预填 ----
@@ -787,6 +834,66 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
         m_hint->setText(QStringLiteral(
             "在图上拖出模板区域（矩形/多边形），右侧改参数；图上绿点 = 该模板参与打分的特征点。"));
     }
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+    refreshWriteAccess();
+}
+
+QString TemplateConfigDialog::writeRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权保存模板配置（需要工程师或以上角色）");
+    return QString();
+}
+
+void TemplateConfigDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    const QList<QWidget *> widgets = findChildren<QWidget *>();
+    for (QWidget *w : widgets) {
+        if (w->property("templateWriteControl").toBool())
+            w->setEnabled(writable);
+    }
+    if (m_coarseSpin)
+        m_coarseSpin->setEnabled(writable && m_scaleModeCombo
+                                && m_scaleModeCombo->currentIndex() == 1);
+    if (m_minChainSpin)
+        m_minChainSpin->setEnabled(writable && m_chainModeCombo
+                                  && m_chainModeCombo->currentIndex() == 1);
+    if (m_edgeSpin)
+        m_edgeSpin->setEnabled(writable && m_autoChk && !m_autoChk->isChecked());
+    const bool anchorEditable = writable && m_anchorLock && !m_anchorLock->isChecked();
+    if (m_anchorX)
+        m_anchorX->setEnabled(anchorEditable);
+    if (m_anchorY)
+        m_anchorY->setEnabled(anchorEditable);
+    if (auto *pick = findChild<QPushButton *>(QStringLiteral("templateAnchorPickButton")))
+        pick->setVisible(m_anchorLock && !m_anchorLock->isChecked());
+    if (m_view) {
+        if (!writable) {
+            m_wandMode = false;
+            m_cutMode = false;
+            m_eraseMode = false;
+            m_anchorPickMode = false;
+            m_view->setMaskEditable(false);
+            m_view->setRoiFreehand(false);
+            m_view->setRoiEditable(false);
+            m_view->setRoiHandleEditEnabled(false);
+        } else {
+            m_view->setRoiHandleEditEnabled(true);
+        }
+    }
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
+    updateHistoryButtons();
 }
 
 void TemplateConfigDialog::onPickOtherImage()
@@ -811,6 +918,8 @@ void TemplateConfigDialog::onPickOtherImage()
 
 void TemplateConfigDialog::onPickSavePath()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("模板存图"), m_savePath.isEmpty() ? QStringLiteral("template.png") : m_savePath,
         QStringLiteral("PNG (*.png);;BMP (*.bmp)"));
@@ -822,6 +931,8 @@ void TemplateConfigDialog::onPickSavePath()
 
 void TemplateConfigDialog::onPickRect()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     m_wandMode = false;
     m_view->setRoiFreehand(false);
     m_view->setRoiColor(QColor(0, 200, 255));
@@ -831,6 +942,8 @@ void TemplateConfigDialog::onPickRect()
 
 void TemplateConfigDialog::onPickPolygon()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     m_wandMode = false;
     m_view->setRoiFreehand(false);
     m_view->setRoiColor(QColor(0, 200, 255));
@@ -840,6 +953,8 @@ void TemplateConfigDialog::onPickPolygon()
 
 void TemplateConfigDialog::onPickCircle()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     m_wandMode = false;
     m_view->setRoiFreehand(false);
     m_view->setRoiColor(QColor(0, 200, 255));
@@ -849,6 +964,8 @@ void TemplateConfigDialog::onPickCircle()
 
 void TemplateConfigDialog::onPickFreehand()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     m_wandMode = false;
     m_view->setRoiColor(QColor(0, 200, 255));
     m_view->setRoiFreehand(true);
@@ -857,6 +974,8 @@ void TemplateConfigDialog::onPickFreehand()
 
 void TemplateConfigDialog::onPickWand()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     m_view->setRoiFreehand(false);
     m_view->setRoiEditable(false);
     m_wandMode = true;
@@ -1001,6 +1120,8 @@ QVector<RoiShape> TemplateConfigDialog::splitShape(const RoiShape &shape, const 
 
 void TemplateConfigDialog::onSplitShape()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     if (m_shapes.isEmpty())
         return;
     pushShapeHistory();
@@ -1035,6 +1156,8 @@ void TemplateConfigDialog::onSplitShape()
 
 void TemplateConfigDialog::onScissors()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     if (m_shapes.isEmpty()) {
         m_hint->setText(QStringLiteral("先画一块形状，再用剪刀沿线切开。"));
         return;
@@ -1049,6 +1172,8 @@ void TemplateConfigDialog::onScissors()
 
 void TemplateConfigDialog::onImageClicked(const QPointF &imagePos)
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     // 擦除轮廓点：图上单击擦掉该区域特征点（VM「擦除轮廓点」）
     if (m_eraseMode) {
         m_eraseMode = false;
@@ -1125,6 +1250,8 @@ void TemplateConfigDialog::onImageClicked(const QPointF &imagePos)
 
 void TemplateConfigDialog::onClearShape()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     if (!m_shapes.isEmpty() || !m_excludes.isEmpty())
         pushShapeHistory();
     m_shape = RoiShape();
@@ -1138,7 +1265,7 @@ void TemplateConfigDialog::onClearShape()
 
 void TemplateConfigDialog::onRoiEdited(const RoiShape &shape)
 {
-    if (shape.type == RoiType::None)
+    if (shape.type == RoiType::None || !writeRefusalReason().isEmpty())
         return;
     pushShapeHistory();
     // 屏蔽模式：这条形状进屏蔽列表（挖掉该区域），不进保留列表
@@ -1236,10 +1363,11 @@ void TemplateConfigDialog::applyShapeHistory(const ShapeState &state)
 
 void TemplateConfigDialog::updateHistoryButtons()
 {
+    const bool writable = writeRefusalReason().isEmpty();
     if (m_undoBtn)
-        m_undoBtn->setEnabled(!m_blockAllActive && !m_undoStates.isEmpty());
+        m_undoBtn->setEnabled(writable && !m_blockAllActive && !m_undoStates.isEmpty());
     if (m_redoBtn)
-        m_redoBtn->setEnabled(!m_blockAllActive && !m_redoStates.isEmpty());
+        m_redoBtn->setEnabled(writable && !m_blockAllActive && !m_redoStates.isEmpty());
 }
 
 void TemplateConfigDialog::updateShapeFromHandle(const RoiShape &shape)
@@ -1264,7 +1392,7 @@ void TemplateConfigDialog::updateShapeFromHandle(const RoiShape &shape)
 
 void TemplateConfigDialog::onUndo()
 {
-    if (m_blockAllActive || m_undoStates.isEmpty())
+    if (!writeRefusalReason().isEmpty() || m_blockAllActive || m_undoStates.isEmpty())
         return;
     m_redoStates.append(ShapeState{m_shapes, m_excludes, m_erases, m_shape, m_shapeEnhanced});
     applyShapeHistory(m_undoStates.takeLast());
@@ -1273,7 +1401,7 @@ void TemplateConfigDialog::onUndo()
 
 void TemplateConfigDialog::onRedo()
 {
-    if (m_blockAllActive || m_redoStates.isEmpty())
+    if (!writeRefusalReason().isEmpty() || m_blockAllActive || m_redoStates.isEmpty())
         return;
     m_undoStates.append(ShapeState{m_shapes, m_excludes, m_erases, m_shape, m_shapeEnhanced});
     applyShapeHistory(m_redoStates.takeLast());
@@ -1282,6 +1410,8 @@ void TemplateConfigDialog::onRedo()
 
 void TemplateConfigDialog::copySelectedShape()
 {
+    if (!writeRefusalReason().isEmpty())
+        return;
     const int row = m_list->currentRow();
     if (row < 0)
         return;
@@ -1496,15 +1626,9 @@ bool TemplateConfigDialog::ensureSavePath(QString *path)
 void TemplateConfigDialog::onConfirm()
 {
     // OP-083：模板配置确定会写模板图并改节点模板列表，属方案结构写操作，先过写闸/角色闸。
-    SessionManager *session = SessionManager::instance();
-    const QString refusal = session->writeGateRefusal();
+    const QString refusal = writeRefusalReason();
     if (!refusal.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("写操作已被禁止"), refusal);
-        return;
-    }
-    if (session->isLoggedIn() && !session->canEditScheme()) {
-        QMessageBox::warning(this, QStringLiteral("提示"),
-                             QStringLiteral("当前角色无权保存模板配置"));
         return;
     }
     if (!m_node) {

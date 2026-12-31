@@ -98,6 +98,8 @@ private slots:
     void testCancelRestoresRoiAndMaskEdits();
     // OP-083：模板配置/模块窗保存模板受写闸与角色闸保护
     void testTemplateSavesAreWriteAndRoleGated();
+    // OP-083：模板配置对话框只读态与实时刷新
+    void testTemplateConfigReadOnlyStateTracksSession();
     // OP-062：模块窗一次编辑会话 = 一步场景撤销；取消不留撤销点
     void testModuleEditorSessionUndoIsSingleStep();
     // OP-061：恢复的越界几何夹回当前屏幕可用区
@@ -1744,6 +1746,167 @@ void ModuleEditorTest::testTemplateSavesAreWriteAndRoleGated()
     saveBtn->click();
     QVERIFY2(QFileInfo::exists(outPath), "解除写闸/角色限制后保存模板图像应落盘");
     session->setWritesBlocked(false);
+}
+
+void ModuleEditorTest::testTemplateConfigReadOnlyStateTracksSession()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    cv::Mat tpl(100, 100, CV_8UC1, cv::Scalar(30));
+    cv::rectangle(tpl, cv::Rect(10, 10, 30, 80), cv::Scalar(220), 3);
+    cv::rectangle(tpl, cv::Rect(60, 10, 30, 80), cv::Scalar(180), 3);
+    const QString tplPath = dir.filePath(QStringLiteral("readonly-tpl.png"));
+    QVERIFY(cv::imwrite(tplPath.toStdString(), tpl));
+    cv::Mat canvas(200, 300, CV_8UC1, cv::Scalar(30));
+    tpl.copyTo(canvas(cv::Rect(100, 50, 100, 100)));
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setInputImage(OpencvUtil::matToImage(canvas));
+    TemplateEntry e;
+    e.name = QStringLiteral("readonly");
+    e.imagePath = tplPath;
+    e.autoThreshold = true;
+    e.scaleModeAuto = true;
+    e.chainModeAuto = true;
+    RoiShape a;
+    a.type = RoiType::Rect;
+    a.p1 = QPointF(0, 0);
+    a.p2 = QPointF(50, 100);
+    RoiShape b;
+    b.type = RoiType::Rect;
+    b.p1 = QPointF(50, 0);
+    b.p2 = QPointF(100, 100);
+    e.shapes = {a, b};
+    e.shape = a;
+    node.setTemplates({e});
+    node.setActiveTemplateIndex(0);
+
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+
+    TemplateConfigDialog dlg(&node, 0);
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("templateConfigReadOnlyHint"));
+    auto *ok = dlg.findChild<QPushButton *>(QStringLiteral("templateConfigOkButton"));
+    auto *rectBtn = dlg.findChild<QPushButton *>(QStringLiteral("templateShapeRectButton"));
+    auto *saveFile = dlg.findChild<QPushButton *>(QStringLiteral("templateSaveFileButton"));
+    auto *blockSwitch = dlg.findChild<QCheckBox *>(QStringLiteral("templateBlockSwitch"));
+    auto *list = dlg.findChild<QListWidget *>(QStringLiteral("templateShapeList"));
+    auto *scale = dlg.findChild<QComboBox *>(QStringLiteral("templateScaleModeCombo"));
+    auto *speed = dlg.findChild<QSpinBox *>(QStringLiteral("templateSpeedScaleSpin"));
+    auto *edge = dlg.findChild<QDoubleSpinBox *>(QStringLiteral("templateEdgeThresholdSpin"));
+    auto *autoChk = dlg.findChild<QCheckBox *>(QStringLiteral("templateAutoThresholdCheck"));
+    auto *anchorPick = dlg.findChild<QPushButton *>(QStringLiteral("templateAnchorPickButton"));
+    QVERIFY(hint && ok && rectBtn && saveFile && blockSwitch && list && scale && speed && edge
+            && autoChk && anchorPick);
+
+    // 无会话夹具放行：写控件可用，子控件按当前模式决定可用态。
+    QVERIFY(TemplateConfigDialog::writeRefusalReason().isEmpty());
+    QVERIFY(hint->isHidden());
+    QVERIFY(ok->isEnabled());
+    QVERIFY(rectBtn->isEnabled());
+    QVERIFY(saveFile->isEnabled());
+    QVERIFY(blockSwitch->isEnabled());
+    QVERIFY(list->isEnabled());
+    QVERIFY(scale->isEnabled());
+    QVERIFY(autoChk->isEnabled());
+    QVERIFY(!speed->isEnabled());
+    QVERIFY(!edge->isEnabled());
+    QVERIFY(anchorPick->isEnabled());
+
+    // 写操作闸实时生效：所有写控件禁用并显示写闸原因。
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("只读")));
+    QVERIFY(hint->text().contains(QStringLiteral("出厂默认口令")));
+    QVERIFY(!ok->isEnabled());
+    QVERIFY(!rectBtn->isEnabled());
+    QVERIFY(!saveFile->isEnabled());
+    QVERIFY(!blockSwitch->isEnabled());
+    QVERIFY(!list->isEnabled());
+    QVERIFY(!scale->isEnabled());
+    QVERIFY(!speed->isEnabled());
+    QVERIFY(!edge->isEnabled());
+    QVERIFY(!autoChk->isEnabled());
+    QVERIFY(!anchorPick->isEnabled());
+
+    // Operator：无需重建对话框即可进入只读态并给出角色原因。
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-tpl"), QStringLiteral("Operator"));
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("当前角色无权保存模板配置")));
+    QVERIFY(!TemplateConfigDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!ok->isEnabled());
+    QVERIFY(!rectBtn->isEnabled());
+    QVERIFY(!saveFile->isEnabled());
+    QVERIFY(!list->isEnabled());
+    QVERIFY(!scale->isEnabled());
+    QVERIFY(!speed->isEnabled());
+    QVERIFY(!edge->isEnabled());
+    QVERIFY(!autoChk->isEnabled());
+
+    // Engineer 可写：参数子控件按模式恢复，模式切换实时生效。
+    session->login(QStringLiteral("eng-tpl"), QStringLiteral("Engineer"));
+    QVERIFY(hint->isHidden());
+    QVERIFY(ok->isEnabled());
+    QVERIFY(rectBtn->isEnabled());
+    QVERIFY(saveFile->isEnabled());
+    QVERIFY(list->isEnabled());
+    QVERIFY(scale->isEnabled());
+    QVERIFY(autoChk->isEnabled());
+    QVERIFY(!speed->isEnabled());
+    QVERIFY(!edge->isEnabled());
+    scale->setCurrentIndex(1);
+    QVERIFY(speed->isEnabled());
+    autoChk->setChecked(false);
+    QVERIFY(edge->isEnabled());
+
+    // 切回 Operator：已启用的子控件必须禁用；列表勾选与直接槽调用都被拒绝。
+    session->login(QStringLiteral("op-tpl"), QStringLiteral("Operator"));
+    QVERIFY(!hint->isHidden());
+    QVERIFY(!ok->isEnabled());
+    QVERIFY(!list->isEnabled());
+    QVERIFY(!scale->isEnabled());
+    QVERIFY(!speed->isEnabled());
+    QVERIFY(!edge->isEnabled());
+    QVERIFY(!autoChk->isEnabled());
+    QListWidgetItem *item = list->item(0);
+    QVERIFY(item != nullptr);
+    QVERIFY(item->checkState() == Qt::Unchecked);
+    item->setCheckState(Qt::Checked);
+    QVERIFY2(item->checkState() == Qt::Unchecked, "只读态下模板列表勾选应被拒绝");
+    const int beforeCount = list->count();
+    RoiShape extra;
+    extra.type = RoiType::Rect;
+    extra.p1 = QPointF(1, 1);
+    extra.p2 = QPointF(10, 10);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onRoiEdited", Qt::DirectConnection,
+                                      Q_ARG(RoiShape, extra)));
+    QCOMPARE(list->count(), beforeCount);
+    QCOMPARE(node.templates().first().shapes.size(), 2);
+
+    // 切回 Engineer：恢复可写；写闸再次实时禁用并恢复。
+    session->login(QStringLiteral("eng-tpl"), QStringLiteral("Engineer"));
+    QVERIFY(hint->isHidden());
+    QVERIFY(ok->isEnabled());
+    QVERIFY(list->isEnabled());
+    QVERIFY(scale->isEnabled());
+    QVERIFY(speed->isEnabled());
+    QVERIFY(edge->isEnabled());
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("出厂默认口令")));
+    QVERIFY(!ok->isEnabled());
+    QVERIFY(!list->isEnabled());
+    QVERIFY(!speed->isEnabled());
+    QVERIFY(!edge->isEnabled());
+    session->setWritesBlocked(false);
+    QVERIFY(hint->isHidden());
+    QVERIFY(ok->isEnabled());
+    QVERIFY(speed->isEnabled());
+    QVERIFY(edge->isEnabled());
+    session->logout();
 }
 
 // OP-062：模块窗编辑会话的撤销模型——打开时留场景快照，确定且确有改动才压一步；

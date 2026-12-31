@@ -249,6 +249,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void helpManualOpensAtStartWithoutHorizontalScroll();
     void innerTabDialogChineseButtonsAssignsControlsAndKeepsLabelsVisible();
     void designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap();
+    void runtimeDesignerReadOnlyStateTracksSession();
     void halconWindowConvertsLargeImageInBackground();
     void halconWindowZoomUsesOriginalPixels();
 };
@@ -8873,6 +8874,98 @@ void UiGuardsTest::runtimeLayoutSaveRefusalCoversGateAndRole()
     else
         session->login(oldUser, oldRole);
     session->setWritesBlocked(oldBlocked);
+}
+
+void UiGuardsTest::runtimeDesignerReadOnlyStateTracksSession()
+{
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("runtimeDesignerReadOnlyHint"));
+    auto *save = dlg.findChild<QPushButton *>(QStringLiteral("designerSaveBtn"));
+    auto *load = dlg.findChild<QPushButton *>(QStringLiteral("designerLoadBtn"));
+    auto *apply = dlg.findChild<QPushButton *>(QStringLiteral("designerApplyBtn"));
+    auto *tplSave = dlg.findChild<QPushButton *>(QStringLiteral("designerTemplateSaveBtn"));
+    auto *tplApply = dlg.findChild<QPushButton *>(QStringLiteral("designerTemplateApplyBtn"));
+    auto *preview = dlg.findChild<QPushButton *>(QStringLiteral("designerPreviewBtn"));
+    auto *pageGroup = dlg.findChild<QWidget *>(QStringLiteral("designerPageGroup"));
+    auto *paletteGroup = dlg.findChild<QWidget *>(QStringLiteral("designerPaletteGroup"));
+    auto *canvasGroup = dlg.findChild<QWidget *>(QStringLiteral("designerCanvasGroup"));
+    auto *propGroup = dlg.findChild<QWidget *>(QStringLiteral("designerPropGroup"));
+    QVERIFY(hint && save && load && apply && tplSave && tplApply && preview);
+    QVERIFY(pageGroup && paletteGroup && canvasGroup && propGroup);
+
+    // 无会话夹具放行：写按钮与编辑区可用，预览保持可用。
+    QVERIFY(RuntimeInterfaceDesigner::writeRefusalReason().isEmpty());
+    QVERIFY(hint->isHidden());
+    QVERIFY(save->isEnabled());
+    QVERIFY(load->isEnabled());
+    QVERIFY(apply->isEnabled());
+    QVERIFY(tplSave->isEnabled());
+    QVERIFY(tplApply->isEnabled());
+    QVERIFY(preview->isEnabled());
+    QVERIFY(pageGroup->isEnabled());
+    QVERIFY(paletteGroup->isEnabled());
+    QVERIFY(canvasGroup->isEnabled());
+    QVERIFY(propGroup->isEnabled());
+
+    // 写操作闸实时生效：写按钮与编辑区禁用并显示写闸原因。
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("只读")));
+    QVERIFY(hint->text().contains(QStringLiteral("出厂默认口令")));
+    QVERIFY(!save->isEnabled());
+    QVERIFY(!load->isEnabled());
+    QVERIFY(!apply->isEnabled());
+    QVERIFY(!tplSave->isEnabled());
+    QVERIFY(!tplApply->isEnabled());
+    QVERIFY(preview->isEnabled());
+    QVERIFY(!pageGroup->isEnabled());
+    QVERIFY(!paletteGroup->isEnabled());
+    QVERIFY(!canvasGroup->isEnabled());
+    QVERIFY(!propGroup->isEnabled());
+
+    // Operator：无需重建对话框即可进入只读态并给出角色原因。
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-designer"), QStringLiteral("Operator"));
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("无方案编辑权限")));
+    QVERIFY(!RuntimeInterfaceDesigner::writeRefusalReason().isEmpty());
+    QVERIFY(!save->isEnabled());
+    QVERIFY(!load->isEnabled());
+    QVERIFY(!apply->isEnabled());
+    QVERIFY(!tplSave->isEnabled());
+    QVERIFY(!tplApply->isEnabled());
+    QVERIFY(preview->isEnabled());
+    QVERIFY(!pageGroup->isEnabled());
+    QVERIFY(!paletteGroup->isEnabled());
+    QVERIFY(!canvasGroup->isEnabled());
+    QVERIFY(!propGroup->isEnabled());
+
+    // Engineer 恢复可写；写闸再次实时禁用并恢复。
+    session->login(QStringLiteral("eng-designer"), QStringLiteral("Engineer"));
+    QVERIFY(hint->isHidden());
+    QVERIFY(save->isEnabled());
+    QVERIFY(load->isEnabled());
+    QVERIFY(apply->isEnabled());
+    QVERIFY(tplSave->isEnabled());
+    QVERIFY(tplApply->isEnabled());
+    QVERIFY(preview->isEnabled());
+    QVERIFY(pageGroup->isEnabled());
+    QVERIFY(paletteGroup->isEnabled());
+    QVERIFY(canvasGroup->isEnabled());
+    QVERIFY(propGroup->isEnabled());
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(!save->isEnabled());
+    QVERIFY(!paletteGroup->isEnabled());
+    session->setWritesBlocked(false);
+    QVERIFY(hint->isHidden());
+    QVERIFY(save->isEnabled());
+    QVERIFY(paletteGroup->isEnabled());
+    session->logout();
 }
 
 QTEST_MAIN(UiGuardsTest)

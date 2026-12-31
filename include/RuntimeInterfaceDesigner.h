@@ -34,6 +34,8 @@ public:
         const QStringList &nodeFullNames,
         QWidget *parent = nullptr);
 
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行（无会话夹具放行）。
+    static QString writeRefusalReason();
     /// 设计结果（供应用/保存）
     const RuntimeInterface &resultInterface() const { return m_layout; }
     /// 默认布局文件路径（应用目录下）
@@ -109,6 +111,7 @@ private slots:
     void applyTemplate();
 
 private:
+    void refreshWriteAccess();
     void rebuildCanvas();
     /// 按 m_layout.canvas 设画布尺寸并挂当前页（原先 8 处重复 setPage）
     void setCanvasPage();
@@ -201,6 +204,7 @@ QLabel *m_geometryLabel = nullptr;   /// 布局组只读显示尺寸/位置（�
     QFormLayout *m_dataForm = nullptr;   /// 数据源分组，用于按控件类型切行可见性
     QFormLayout *m_appearForm = nullptr; /// 外观分组，用于按类型隐藏图片/时区行
     QLabel *m_layoutHint = nullptr;      /// 布局说明，需完整换行可见
+    QLabel *m_readOnlyHint = nullptr;    ///< OP-083 只读态提示
     // 参数设置控件（官方 9.3）：订阅节点 int/float 参数
     QLineEdit *m_paramKeyEdit = nullptr;
     QDoubleSpinBox *m_paramMinSpin = nullptr;

@@ -37,6 +37,9 @@ public:
                                   QWidget *parent = nullptr,
                                   bool startInMaskMode = false);
 
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行（无会话夹具放行）。
+    static QString writeRefusalReason();
+
     /// 魔术棒取形（纯函数，便于无界面测试）：以 seed 为种子按容差泛洪，
     /// 取最大外轮廓并做多边形逼近；返回图像坐标顶点（<3 点表示失败）。
     static QVector<QPointF> wandPolygon(const cv::Mat &gray, const QPoint &seed, int tolerance);
@@ -74,6 +77,7 @@ private slots:
     void onConfirm();
 
 private:
+    void refreshWriteAccess();
     void refreshShapeList();
     void refreshFeaturePreview();
     void syncAutoParamsToUi();
@@ -109,6 +113,8 @@ private:
     QSpinBox *m_minChainSpin = nullptr;      /// VM「最小链长」
     QListWidget *m_list = nullptr;
     QLabel *m_hint = nullptr;
+    QLabel *m_readOnlyHint = nullptr;       ///< OP-083 只读态提示
+    QPushButton *m_okBtn = nullptr;         ///< OP-083 确定按钮（只读态禁用）
     QSpinBox *m_wandTol = nullptr;
     QDoubleSpinBox *m_anchorX = nullptr;
     QDoubleSpinBox *m_anchorY = nullptr;

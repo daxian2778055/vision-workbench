@@ -1,5 +1,6 @@
 #include "RuntimeInterfaceDesigner.h"
 #include "RuntimeInterfaceView.h"
+#include "SessionManager.h"
 #include "WindowGeometryPolicy.h"
 #include "GlobalVariableManager.h"
 #include "GlobalTriggerManager.h"
@@ -1250,6 +1251,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
 
     // ---- 左下：控件面板 ----
     auto *paletteGroup = new QGroupBox(QStringLiteral("控件库"), this);
+    paletteGroup->setObjectName(QStringLiteral("designerPaletteGroup"));
     m_palette = new QListWidget(paletteGroup);
     m_palette->setObjectName(QStringLiteral("designerPalette"));
     // 官方 9.3 控件区按「基础 / 布局 / 图表 / 其它」分组，组标题右侧可折叠。
@@ -1329,6 +1331,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
 
     // ---- 中间：画布 ----
     auto *canvasGroup = new QGroupBox(QStringLiteral("画布"), this);
+    canvasGroup->setObjectName(QStringLiteral("designerCanvasGroup"));
     m_canvasScroll = new QScrollArea(canvasGroup);
     m_canvasScroll->setObjectName(QStringLiteral("designerCanvasScroll"));
     m_canvas = new RuntimeDesignerCanvas(m_canvasScroll);
@@ -1558,6 +1561,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     // 手册 9.3 文字写「三大类」，以截图为准。B1 只对齐分组结构；布局组的
     // 自动填充、T/B/L/R 边距、九宫格对齐要扩展 RuntimeControl 模型，归 B2。
     auto *propGroup = new QGroupBox(QStringLiteral("基础设置"), this);
+    propGroup->setObjectName(QStringLiteral("designerPropGroup"));
     auto *propOuter = new QVBoxLayout();
     auto makeSection = [this, propOuter](const QString &name) -> QFormLayout * {
     auto *box = new QGroupBox(name, this);
@@ -2297,8 +2301,11 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
 
     // ---- 底部按钮 ----
     auto *saveBtn = new QPushButton(tr("保存布局"), this);
+    saveBtn->setObjectName(QStringLiteral("designerSaveBtn"));
     auto *previewBtn = new QPushButton(tr("预览"), this);
+    previewBtn->setObjectName(QStringLiteral("designerPreviewBtn"));
     auto *loadBtn = new QPushButton(tr("加载布局"), this);
+    loadBtn->setObjectName(QStringLiteral("designerLoadBtn"));
     auto *applyBtn = new QPushButton(tr("应用并进入运行模式"), this);
     previewBtn->setToolTip(tr("按当前布局生成运行界面预览（不改动已保存的布局）"));
     applyBtn->setObjectName(QStringLiteral("designerApplyBtn"));
@@ -2327,7 +2334,9 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
 
     // 模板（官方 9.1 工具条：应用已保存模板 / 把当前设计另存为模板）
     auto *tplSaveBtn = new QPushButton(tr("存为模板"), this);
+    tplSaveBtn->setObjectName(QStringLiteral("designerTemplateSaveBtn"));
     auto *tplApplyBtn = new QPushButton(tr("应用模板"), this);
+    tplApplyBtn->setObjectName(QStringLiteral("designerTemplateApplyBtn"));
     tplSaveBtn->setToolTip(tr("把当前设计保存到运行界面模板库（可复用）"));
     tplApplyBtn->setToolTip(tr("从模板库加载一套已保存的运行界面"));
     connect(tplSaveBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::saveAsTemplate);
@@ -2356,6 +2365,12 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(8);
     root->addLayout(mainLay, 1);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("runtimeDesignerReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    root->addWidget(m_readOnlyHint);
     root->addLayout(btnRow);
 
     // ---- 信号 ----
@@ -2408,6 +2423,35 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
             this, [this](int) { onPropertyEdited(); });
 
     onControlSelected(-1);
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+    refreshWriteAccess();
+}
+
+QString RuntimeInterfaceDesigner::writeRefusalReason()
+{
+    return RuntimeInterface::saveRefusalReason();
+}
+
+void RuntimeInterfaceDesigner::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    for (const char *name : {"designerSaveBtn", "designerLoadBtn", "designerApplyBtn",
+                             "designerTemplateSaveBtn", "designerTemplateApplyBtn"}) {
+        if (auto *b = findChild<QPushButton *>(QString::fromLatin1(name)))
+            b->setEnabled(writable);
+    }
+    for (const char *name : {"designerPageGroup", "designerPaletteGroup",
+                             "designerCanvasGroup", "designerPropGroup"}) {
+        if (auto *w = findChild<QWidget *>(QString::fromLatin1(name)))
+            w->setEnabled(writable);
+    }
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
 }
 
 RuntimeInterfacePage *RuntimeInterfaceDesigner::effectivePage()
@@ -2431,7 +2475,7 @@ void RuntimeInterfaceDesigner::updateSubEditUi()
             QStringLiteral("正在编辑子界面：%1（先「返回主界面」再关闭设计器）")
                 .arg(p ? p->pageName : m_editingSubPageId));
     }
-    if (m_pageGroup) m_pageGroup->setEnabled(!editing);
+    if (m_pageGroup) m_pageGroup->setEnabled(!editing && writeRefusalReason().isEmpty());
 }
 
 RuntimeControl *RuntimeInterfaceDesigner::selectedControl()
