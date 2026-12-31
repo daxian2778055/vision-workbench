@@ -706,9 +706,23 @@ QList<AlarmRecord> AppDatabase::queryAlarms(const QDateTime &from, const QDateTi
     return records;
 }
 
+QString AppDatabase::clearAlarmsRefusalReason()
+{
+    SessionManager *sm = SessionManager::instance();
+    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty())
+        return refusal;
+    if (sm->isLoggedIn() && !sm->canEditScheme())
+        return QStringLiteral("当前角色无权清空报警历史（需要工程师或以上角色）");
+    return QString();
+}
+
 bool AppDatabase::clearAlarms()
 {
     WriteLock locker(&s_writeMutex);
+    if (const QString refusal = clearAlarmsRefusalReason(); !refusal.isEmpty()) {
+        VFP_DEBUG << "报警历史清空被权限判据拒绝:" << refusal;
+        return false;
+    }
     const QSqlDatabase db = threadDatabase();
     if (!db.isOpen()) {
         noteFailure(QStringLiteral("clearAlarms"), db, QStringLiteral("数据库未打开"));
@@ -1418,17 +1432,21 @@ int AppDatabase::purgeOldRecords(int retainDays, bool *complete)
     return total;
 }
 
+QString AppDatabase::featureSampleWriteRefusalReason()
+{
+    SessionManager *sm = SessionManager::instance();
+    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty())
+        return refusal;
+    if (sm->isLoggedIn() && !sm->canEditScheme())
+        return QStringLiteral("当前角色无权修改特征库（需要工程师或以上角色）");
+    return QString();
+}
+
 bool AppDatabase::saveFeatureSample(const FeatureSample &sample)
 {
     WriteLock locker(&s_writeMutex);
-    SessionManager *sm = SessionManager::instance();
-    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty()) {
-        VFP_DEBUG << "特征样本保存被写操作闸拒绝:" << sample.name << refusal;
-        return false;
-    }
-    // OP-083 同族：特征库落库是配置产物写入，已登录 Operator 角色必须拒绝（无会话的单测夹具放行）。
-    if (sm->isLoggedIn() && !sm->canEditScheme()) {
-        VFP_DEBUG << "特征样本保存被角色判据拒绝（需 Engineer 以上）:" << sample.name;
+    if (const QString refusal = featureSampleWriteRefusalReason(); !refusal.isEmpty()) {
+        VFP_DEBUG << "特征样本保存被写操作闸或角色判据拒绝:" << sample.name << refusal;
         return false;
     }
     const QSqlDatabase db = threadDatabase();
@@ -1531,13 +1549,8 @@ QList<FeatureSample> AppDatabase::loadFeatureSamplesMeta(const QString &detector
 bool AppDatabase::deleteFeatureSample(int id)
 {
     WriteLock locker(&s_writeMutex);
-    SessionManager *sm = SessionManager::instance();
-    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty()) {
-        VFP_DEBUG << "特征样本删除被写操作闸拒绝:" << id << refusal;
-        return false;
-    }
-    if (sm->isLoggedIn() && !sm->canEditScheme()) {
-        VFP_DEBUG << "特征样本删除被角色判据拒绝（需 Engineer 以上）:" << id;
+    if (const QString refusal = featureSampleWriteRefusalReason(); !refusal.isEmpty()) {
+        VFP_DEBUG << "特征样本删除被写操作闸或角色判据拒绝:" << id << refusal;
         return false;
     }
     const QSqlDatabase db = threadDatabase();
@@ -1554,13 +1567,8 @@ bool AppDatabase::deleteFeatureSample(int id)
 bool AppDatabase::clearFeatureSamples()
 {
     WriteLock locker(&s_writeMutex);
-    SessionManager *sm = SessionManager::instance();
-    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty()) {
-        VFP_DEBUG << "特征库清空被写操作闸拒绝:" << refusal;
-        return false;
-    }
-    if (sm->isLoggedIn() && !sm->canEditScheme()) {
-        VFP_DEBUG << "特征库清空被角色判据拒绝（需 Engineer 以上）";
+    if (const QString refusal = featureSampleWriteRefusalReason(); !refusal.isEmpty()) {
+        VFP_DEBUG << "特征库清空被写操作闸或角色判据拒绝:" << refusal;
         return false;
     }
     const QSqlDatabase db = threadDatabase();

@@ -1,5 +1,6 @@
 #include "AlarmHistoryDialog.h"
 #include "AppDatabase.h"
+#include "AppLog.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -16,6 +17,22 @@ AlarmHistoryDialog::AlarmHistoryDialog(QWidget *parent)
 
 AlarmHistoryDialog::~AlarmHistoryDialog()
 {
+}
+
+QString AlarmHistoryDialog::writeRefusalReason()
+{
+    return AppDatabase::clearAlarmsRefusalReason();
+}
+
+bool AlarmHistoryDialog::ensureWriteAllowed(const QString &action)
+{
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    VFP_DEBUG << "报警历史操作被写操作闸或角色权限拒绝:" << action << refusal;
+    QMessageBox::warning(this, QStringLiteral("权限不足"),
+                         QStringLiteral("报警历史操作未执行：%1（%2）").arg(action, refusal));
+    return false;
 }
 
 void AlarmHistoryDialog::setupUI()
@@ -37,20 +54,24 @@ void AlarmHistoryDialog::setupUI()
     filterLayout->addWidget(new QLabel(QStringLiteral("\u4ECE:")));
     m_fromDateTime = new QDateTimeEdit(QDateTime::currentDateTime().addDays(-1));
     m_fromDateTime->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    m_fromDateTime->setObjectName(QStringLiteral("alarmFromDateTime"));
     m_fromDateTime->setCalendarPopup(true);
     filterLayout->addWidget(m_fromDateTime);
 
     filterLayout->addWidget(new QLabel(QStringLiteral("\u5230:")));
     m_toDateTime = new QDateTimeEdit(QDateTime::currentDateTime());
     m_toDateTime->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    m_toDateTime->setObjectName(QStringLiteral("alarmToDateTime"));
     m_toDateTime->setCalendarPopup(true);
     filterLayout->addWidget(m_toDateTime);
 
     m_queryButton = new QPushButton(QStringLiteral("\u67E5\u8BE2"));
+    m_queryButton->setObjectName(QStringLiteral("alarmQueryButton"));
     m_queryButton->setMinimumHeight(28);
     filterLayout->addWidget(m_queryButton);
 
     m_clearButton = new QPushButton(QStringLiteral("\u6E05\u7A7A\u5386\u53F2"));
+    m_clearButton->setObjectName(QStringLiteral("alarmClearButton"));
     m_clearButton->setMinimumHeight(28);
     filterLayout->addWidget(m_clearButton);
 
@@ -58,6 +79,7 @@ void AlarmHistoryDialog::setupUI()
 
     // Alarm table
     m_alarmTable = new QTableWidget();
+    m_alarmTable->setObjectName(QStringLiteral("alarmHistoryTable"));
     m_alarmTable->setColumnCount(5);
     m_alarmTable->setHorizontalHeaderLabels({
         QStringLiteral("ID"),
@@ -74,6 +96,7 @@ void AlarmHistoryDialog::setupUI()
 
     auto *buttonLayout = new QHBoxLayout();
     m_closeButton = new QPushButton(QStringLiteral("\u5173\u95ED"));
+    m_closeButton->setObjectName(QStringLiteral("alarmCloseButton"));
     m_closeButton->setMinimumHeight(30);
     buttonLayout->addStretch();
     buttonLayout->addWidget(m_closeButton);
@@ -91,13 +114,18 @@ void AlarmHistoryDialog::onQuery()
 
 void AlarmHistoryDialog::onClear()
 {
+    if (!ensureWriteAllowed(QStringLiteral("清空报警历史")))
+        return;
     if (QMessageBox::question(this, QStringLiteral("\u786E\u8BA4"),
                               QStringLiteral("\u786E\u5B9A\u8981\u6E05\u7A7A\u62A5\u8B66\u5386\u53F2\u5417\uFF1F"))
         == QMessageBox::Yes) {
         // P8：此前只清表格 UI、不删数据库，刷新/重开后全部报警又回来——假清空
         if (!AppDatabase::instance()->clearAlarms()) {
-            QMessageBox::warning(this, QStringLiteral("\u5931\u8D25"),
-                                 QStringLiteral("\u6E05\u7A7A\u62A5\u8B66\u6570\u636E\u5E93\u5931\u8D25"));
+            const QString refusal = writeRefusalReason();
+            QMessageBox::warning(this, QStringLiteral("失败"),
+                                 refusal.isEmpty()
+                                     ? QStringLiteral("清空报警数据库失败")
+                                     : QStringLiteral("清空报警数据库失败：%1").arg(refusal));
             return;
         }
         m_alarmTable->setRowCount(0);

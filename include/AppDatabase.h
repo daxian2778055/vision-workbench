@@ -68,6 +68,8 @@ public:
     bool addAlarms(const QList<AlarmRecord> &alarms);
     QList<AlarmRecord> queryAlarms(const QDateTime &from, const QDateTime &to,
                                    int limit = 500) const;
+    /// 清空报警历史的拒绝理由（写闸优先，其次已登录非 Engineer）；空串表示允许
+    static QString clearAlarmsRefusalReason();
     /// 清空全部报警记录（P8：报警历史"清空"必须真删库，否则重开又全部回来）
     bool clearAlarms();
 
@@ -116,6 +118,8 @@ public:
     QList<UserRecord> queryUsers() const;
 
     /// 特征库（2026-10-27）：图库索引的持久化出入口，与其它表同一把锁/同一套线程连接。
+    /// 特征库写入/删除/清空的拒绝理由（写闸优先，其次已登录非 Engineer）；空串表示允许
+    static QString featureSampleWriteRefusalReason();
     bool saveFeatureSample(const FeatureSample &sample);
     QList<FeatureSample> loadFeatureSamples(const QString &detector) const;
     /// 不带图像 BLOB 的元数据查询（检索/按名查找用，2026-10-27 P3-4）

@@ -31,6 +31,7 @@
 #include <QScopeGuard>
 
 #include "AppDatabase.h"
+#include "SessionManager.h"
 #include <atomic>
 #include <thread>
 #include "SchemeCrypto.h"
@@ -147,6 +148,7 @@ private slots:
     void purgeReportsIncompleteWhenOneTableFails();
     void testFailedInitializeIsFailClosedAndRecoverable();
     void testCommittedDataSurvivesWalSnapshotWithoutCleanClose();
+    void testClearAlarmsRespectsWriteGateAndRole();
 
 private:
     QTemporaryDir m_tempDir;
@@ -1951,6 +1953,50 @@ void DatabaseTest::testCommittedDataSurvivesWalSnapshotWithoutCleanClose()
 
     // 还原测试套件的共享库，后续用例不受影响。
     QVERIFY(db->initialize(srcPath));
+}
+
+void DatabaseTest::testClearAlarmsRespectsWriteGateAndRole()
+{
+    AppDatabase *db = AppDatabase::instance();
+    SessionManager *sm = SessionManager::instance();
+    const QString oldUser = sm->currentUser();
+    const QString oldRole = sm->currentRole();
+    const bool oldBlocked = sm->writesBlocked();
+    const auto restoreSession = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            sm->logout();
+        else
+            sm->login(oldUser, oldRole);
+        sm->setWritesBlocked(oldBlocked);
+    });
+    sm->logout();
+    sm->setWritesBlocked(false);
+
+    QVERIFY2(db->addAlarm(QStringLiteral("UT_OP083_ALARM"), QStringLiteral("Warning"),
+                          QStringLiteral("alarm gate keep")) > 0,
+             "报警夹具写入失败");
+    const QDateTime now = QDateTime::currentDateTime();
+    const auto alarmCount = [&]() {
+        return db->queryAlarms(now.addDays(-1), now.addDays(1), 100).size();
+    };
+    QVERIFY(alarmCount() >= 1);
+
+    sm->setWritesBlocked(true);
+    QVERIFY2(!AppDatabase::clearAlarmsRefusalReason().isEmpty(), "写闸下缺少拒绝理由");
+    QVERIFY2(!db->clearAlarms(), "写闸下仍能清空报警历史");
+    QVERIFY2(alarmCount() >= 1, "写闸下拒绝后原报警不得丢失");
+
+    sm->setWritesBlocked(false);
+    sm->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = AppDatabase::clearAlarmsRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权清空报警历史")), qPrintable(roleReason));
+    QVERIFY2(!db->clearAlarms(), "Operator 不得清空报警历史");
+    QVERIFY2(alarmCount() >= 1, "Operator 拒绝后原报警不得丢失");
+
+    sm->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(AppDatabase::clearAlarmsRefusalReason().isEmpty());
+    QVERIFY2(db->clearAlarms(), "Engineer 应可清空报警历史");
+    QCOMPARE(alarmCount(), 0);
 }
 
 QTEST_MAIN(DatabaseTest)

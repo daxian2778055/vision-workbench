@@ -35,6 +35,8 @@
 #include "GlobalVariableDialog.h"
 #include "FlowScene.h"
 #include "FlowVariableDialog.h"
+#include "AlarmHistoryDialog.h"
+#include "FeatureLibraryDialog.h"
 #include "SessionManager.h"
 #include "HelpDialog.h"
 #include "HelpViewer.h"
@@ -143,6 +145,8 @@ void runtimeActionTableDispatchesEveryExecRow();
 void buttonActionLegacySyncClearsStaleBindKey();
 void globalVariableMutationsRespectGateAndRole();
 void flowVariableDialogWritesAreWriteAndRoleGated();
+void alarmHistoryClearIsWriteAndRoleGated();
+void featureLibraryDeletesAreWriteAndRoleGated();
 void runtimeExecActionMethodsListsNamedFlows();
 void paramSettingControlRoundTripsAndSeedsWithoutWriteBack();
 void switchControlRoundTripsAndSeedsWithoutWriteBack();
@@ -3807,6 +3811,165 @@ void UiGuardsTest::flowVariableDialogWritesAreWriteAndRoleGated()
     QVERIFY2(scene.flowVariables().contains(QStringLiteral("UT_OP083_FLOWVAR_ENG")),
              "工程师应允许添加流程变量");
     QVERIFY(scene.removeFlowVariable(QStringLiteral("UT_OP083_FLOWVAR_ENG")));
+}
+
+// OP-083：报警历史清空在写闸/Operator 下在确认框前拒绝，不弹确认、不删库。
+void UiGuardsTest::alarmHistoryClearIsWriteAndRoleGated()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto restoreSession = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+
+    AlarmHistoryDialog dlg;
+    auto *clearBtn = dlg.findChild<QPushButton *>(QStringLiteral("alarmClearButton"));
+    auto *table = dlg.findChild<QTableWidget *>(QStringLiteral("alarmHistoryTable"));
+    QVERIFY2(clearBtn && table, "报警历史对话框缺回归定位控件");
+    QVERIFY(AlarmHistoryDialog::writeRefusalReason().isEmpty());
+
+    QStringList boxes;
+    QTimer modalCloser;
+    modalCloser.setInterval(20);
+    QObject::connect(&modalCloser, &QTimer::timeout, [&]() {
+        for (QWidget *w : QApplication::topLevelWidgets()) {
+            auto *mb = qobject_cast<QMessageBox *>(w);
+            if (!mb || !mb->isVisible())
+                continue;
+            boxes << mb->windowTitle() + QStringLiteral("|") + mb->text();
+            if (mb->icon() == QMessageBox::Question) {
+                if (auto *no = mb->button(QMessageBox::No))
+                    no->click();
+                else
+                    mb->reject();
+            } else if (auto *ok = mb->button(QMessageBox::Ok)) {
+                ok->click();
+            } else {
+                mb->accept();
+            }
+        }
+    });
+
+    session->setWritesBlocked(true);
+    QVERIFY(!AlarmHistoryDialog::writeRefusalReason().isEmpty());
+    boxes.clear();
+    modalCloser.start();
+    clearBtn->click();
+    modalCloser.stop();
+    const QString gateText = boxes.join(QStringLiteral("\n"));
+    QVERIFY2(gateText.contains(QStringLiteral("报警历史操作未执行：清空报警历史")), qPrintable(gateText));
+    QVERIFY2(!gateText.contains(QStringLiteral("确定要清空报警历史吗")), qPrintable(gateText));
+    QCOMPARE(table->rowCount(), 0);
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = AlarmHistoryDialog::writeRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权清空报警历史")), qPrintable(roleReason));
+    boxes.clear();
+    modalCloser.start();
+    clearBtn->click();
+    modalCloser.stop();
+    const QString roleText = boxes.join(QStringLiteral("\n"));
+    QVERIFY2(roleText.contains(QStringLiteral("报警历史操作未执行：清空报警历史")), qPrintable(roleText));
+    QVERIFY2(!roleText.contains(QStringLiteral("确定要清空报警历史吗")), qPrintable(roleText));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(AlarmHistoryDialog::writeRefusalReason().isEmpty());
+}
+
+// OP-083：特征库对话框在写闸/Operator 下禁用删除/清空并在槽入口拒绝，不弹确认。
+void UiGuardsTest::featureLibraryDeletesAreWriteAndRoleGated()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto restoreSession = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+
+    FeatureLibraryDialog dlg;
+    auto *delBtn = dlg.findChild<QPushButton *>(QStringLiteral("featureLibDeleteBtn"));
+    auto *clearBtn = dlg.findChild<QPushButton *>(QStringLiteral("featureLibClearBtn"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("featureLibReadOnlyHint"));
+    QVERIFY2(delBtn && clearBtn && hint, "特征库对话框缺回归定位控件");
+    QVERIFY(FeatureLibraryDialog::writeRefusalReason().isEmpty());
+    QVERIFY(delBtn->isEnabled() && clearBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+
+    QStringList boxes;
+    QTimer modalCloser;
+    modalCloser.setInterval(20);
+    QObject::connect(&modalCloser, &QTimer::timeout, [&]() {
+        for (QWidget *w : QApplication::topLevelWidgets()) {
+            auto *mb = qobject_cast<QMessageBox *>(w);
+            if (!mb || !mb->isVisible())
+                continue;
+            boxes << mb->windowTitle() + QStringLiteral("|") + mb->text();
+            QAbstractButton *noBtn = nullptr;
+            for (QAbstractButton *btn : mb->buttons()) {
+                if (mb->buttonRole(btn) == QMessageBox::NoRole) {
+                    noBtn = btn;
+                    break;
+                }
+            }
+            if (noBtn) {
+                noBtn->click();
+            } else if (auto *ok = mb->button(QMessageBox::Ok)) {
+                ok->click();
+            } else {
+                mb->accept();
+            }
+        }
+    });
+
+    session->setWritesBlocked(true);
+    QVERIFY(!FeatureLibraryDialog::writeRefusalReason().isEmpty());
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "reload", Qt::DirectConnection));
+    QVERIFY(!delBtn->isEnabled() && !clearBtn->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    boxes.clear();
+    modalCloser.start();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onDeleteSelected", Qt::DirectConnection));
+    modalCloser.stop();
+    const QString gateText = boxes.join(QStringLiteral("\n"));
+    QVERIFY2(gateText.contains(QStringLiteral("特征库操作未执行：删除所选样本")), qPrintable(gateText));
+    QVERIFY2(!gateText.contains(QStringLiteral("确定要删除样本")), qPrintable(gateText));
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = FeatureLibraryDialog::writeRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改特征库")), qPrintable(roleReason));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "reload", Qt::DirectConnection));
+    QVERIFY(!delBtn->isEnabled() && !clearBtn->isEnabled());
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权修改特征库")), qPrintable(hint->text()));
+    boxes.clear();
+    modalCloser.start();
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearAll", Qt::DirectConnection));
+    modalCloser.stop();
+    const QString roleText = boxes.join(QStringLiteral("\n"));
+    QVERIFY2(roleText.contains(QStringLiteral("特征库操作未执行：清空特征库")), qPrintable(roleText));
+    QVERIFY2(!roleText.contains(QStringLiteral("确定要清空整个特征库吗")), qPrintable(roleText));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(FeatureLibraryDialog::writeRefusalReason().isEmpty());
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "reload", Qt::DirectConnection));
+    QVERIFY(delBtn->isEnabled() && clearBtn->isEnabled());
+    QVERIFY(hint->isHidden());
 }
 
 // B3-1 参数设置控件（官方 9.3）：订阅节点 int/float 参数。

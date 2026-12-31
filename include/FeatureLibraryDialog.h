@@ -15,6 +15,9 @@ class FeatureLibraryDialog : public QDialog
 public:
     explicit FeatureLibraryDialog(QWidget *parent = nullptr);
 
+    /// 特征库删除/清空的拒绝理由（写闸优先，其次已登录非 Engineer）；空串表示允许
+    static QString writeRefusalReason();
+
 private slots:
     void reload();
     void onDeleteSelected();
@@ -22,12 +25,15 @@ private slots:
     void onSelectionChanged();
 
 private:
+    bool ensureWriteAllowed(const QString &action);
+    void refreshWriteAccess();
     void fillTable();
 
     QComboBox *m_detectorFilter = nullptr;
     QTableWidget *m_table = nullptr;
     QLabel *m_preview = nullptr;
     QLabel *m_summary = nullptr;
+    QLabel *m_readOnlyHint = nullptr;
     QPushButton *m_deleteBtn = nullptr;
     QPushButton *m_clearBtn = nullptr;
 };

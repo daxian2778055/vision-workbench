@@ -261,12 +261,26 @@ void FeatureIndexTest::featureSampleWritesRequireEditRole()
     QVERIFY(s.isValid());
 
     SessionManager *sm = SessionManager::instance();
+    sm->logout();
+    sm->setWritesBlocked(false);
+    QVERIFY(AppDatabase::featureSampleWriteRefusalReason().isEmpty());
+
+    sm->setWritesBlocked(true);
+    QVERIFY2(!AppDatabase::featureSampleWriteRefusalReason().isEmpty(), "写闸下缺少拒绝理由");
+    QVERIFY2(!AppDatabase::instance()->saveFeatureSample(s), "写闸下仍能写入特征库");
+    QVERIFY2(!AppDatabase::instance()->deleteFeatureSample(1), "写闸下仍能删除特征样本");
+    QVERIFY2(!AppDatabase::instance()->clearFeatureSamples(), "写闸下仍能清空特征库");
+    sm->setWritesBlocked(false);
+
     sm->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = AppDatabase::featureSampleWriteRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改特征库")), qPrintable(roleReason));
     QVERIFY2(!AppDatabase::instance()->saveFeatureSample(s), "Operator 不得写入特征库");
     QVERIFY2(!AppDatabase::instance()->deleteFeatureSample(1), "Operator 不得删除特征样本");
     QVERIFY2(!AppDatabase::instance()->clearFeatureSamples(), "Operator 不得清空特征库");
 
     sm->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(AppDatabase::featureSampleWriteRefusalReason().isEmpty());
     QVERIFY2(AppDatabase::instance()->saveFeatureSample(s), "Engineer 应可写入特征库");
     QVERIFY2(AppDatabase::instance()->clearFeatureSamples(), "Engineer 应可清空特征库");
     sm->logout();

@@ -1,6 +1,7 @@
 #include "FeatureLibraryDialog.h"
 
 #include "AppDatabase.h"
+#include "AppLog.h"
 #include "FeatureIndex.h"
 
 #include <QComboBox>
@@ -13,6 +14,32 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 
+QString FeatureLibraryDialog::writeRefusalReason()
+{
+    return AppDatabase::featureSampleWriteRefusalReason();
+}
+
+bool FeatureLibraryDialog::ensureWriteAllowed(const QString &action)
+{
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    VFP_DEBUG << "特征库操作被写操作闸或角色权限拒绝:" << action << refusal;
+    QMessageBox::warning(this, QStringLiteral("权限不足"),
+                         QStringLiteral("特征库操作未执行：%1（%2）").arg(action, refusal));
+    return false;
+}
+
+void FeatureLibraryDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    m_deleteBtn->setEnabled(writable);
+    m_clearBtn->setEnabled(writable);
+    m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    m_readOnlyHint->setVisible(!writable);
+}
+
 FeatureLibraryDialog::FeatureLibraryDialog(QWidget *parent) : QDialog(parent)
 {
     setWindowTitle(QStringLiteral("特征库管理"));
@@ -23,16 +50,23 @@ FeatureLibraryDialog::FeatureLibraryDialog(QWidget *parent) : QDialog(parent)
     auto *top = new QHBoxLayout();
     top->addWidget(new QLabel(QStringLiteral("检测器：")));
     m_detectorFilter = new QComboBox();
+    m_detectorFilter->setObjectName(QStringLiteral("featureLibDetectorFilter"));
     m_detectorFilter->addItems({QStringLiteral("全部"), QStringLiteral("ORB"), QStringLiteral("SIFT")});
     connect(m_detectorFilter, &QComboBox::currentTextChanged, this, &FeatureLibraryDialog::fillTable);
     top->addWidget(m_detectorFilter);
     top->addStretch();
+    m_readOnlyHint = new QLabel();
+    m_readOnlyHint->setObjectName(QStringLiteral("featureLibReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#c00;"));
+    top->addWidget(m_readOnlyHint);
     m_summary = new QLabel();
+    m_summary->setObjectName(QStringLiteral("featureLibSummary"));
     top->addWidget(m_summary);
     root->addLayout(top);
 
     auto *mid = new QHBoxLayout();
     m_table = new QTableWidget();
+    m_table->setObjectName(QStringLiteral("featureLibTable"));
     m_table->setColumnCount(5);
     m_table->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("样本名"),
                                         QStringLiteral("检测器"), QStringLiteral("特征点"),
@@ -54,12 +88,16 @@ FeatureLibraryDialog::FeatureLibraryDialog(QWidget *parent) : QDialog(parent)
 
     auto *bottom = new QHBoxLayout();
     m_deleteBtn = new QPushButton(QStringLiteral("删除所选"));
+    m_deleteBtn->setObjectName(QStringLiteral("featureLibDeleteBtn"));
     connect(m_deleteBtn, &QPushButton::clicked, this, &FeatureLibraryDialog::onDeleteSelected);
     m_clearBtn = new QPushButton(QStringLiteral("清空特征库"));
+    m_clearBtn->setObjectName(QStringLiteral("featureLibClearBtn"));
     connect(m_clearBtn, &QPushButton::clicked, this, &FeatureLibraryDialog::onClearAll);
     auto *refreshBtn = new QPushButton(QStringLiteral("刷新"));
+    refreshBtn->setObjectName(QStringLiteral("featureLibRefreshBtn"));
     connect(refreshBtn, &QPushButton::clicked, this, &FeatureLibraryDialog::reload);
     auto *closeBtn = new QPushButton(QStringLiteral("关闭"));
+    closeBtn->setObjectName(QStringLiteral("featureLibCloseBtn"));
     connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
     bottom->addWidget(m_deleteBtn);
     bottom->addWidget(m_clearBtn);
@@ -73,6 +111,7 @@ FeatureLibraryDialog::FeatureLibraryDialog(QWidget *parent) : QDialog(parent)
 
 void FeatureLibraryDialog::reload()
 {
+    refreshWriteAccess();
     fillTable();
 }
 
@@ -128,6 +167,8 @@ void FeatureLibraryDialog::onSelectionChanged()
 
 void FeatureLibraryDialog::onDeleteSelected()
 {
+    if (!ensureWriteAllowed(QStringLiteral("删除所选样本")))
+        return;
     const int row = m_table->currentRow();
     if (row < 0)
         return;
@@ -153,6 +194,8 @@ void FeatureLibraryDialog::onDeleteSelected()
 
 void FeatureLibraryDialog::onClearAll()
 {
+    if (!ensureWriteAllowed(QStringLiteral("清空特征库")))
+        return;
     QMessageBox box(this);
     box.setIcon(QMessageBox::Warning);
     box.setWindowTitle(QStringLiteral("确认"));
