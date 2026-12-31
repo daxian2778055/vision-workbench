@@ -34,14 +34,23 @@ RecipeManager::~RecipeManager()
     saveToStorage();
 }
 
+QString RecipeManager::configWriteRefusalReason()
+{
+    SessionManager *sm = SessionManager::instance();
+    if (const QString refusal = sm->writeGateRefusal(); !refusal.isEmpty())
+        return refusal;
+    if (sm->isLoggedIn() && !sm->canEditScheme())
+        return QStringLiteral("当前角色无权修改配方（需要工程师或以上角色）");
+    return QString();
+}
+
 namespace {
 
 /// 配方库写入/导入的 fail-closed 判据：写闸开着一律拒绝；已登录会话需 Engineer 以上。
 /// 无会话（单测夹具）放行，不改变既有纯逻辑用例。
 bool recipeWriteAllowed()
 {
-    SessionManager *sm = SessionManager::instance();
-    return sm->writeGateRefusal().isEmpty() && (!sm->isLoggedIn() || sm->canEditScheme());
+    return RecipeManager::configWriteRefusalReason().isEmpty();
 }
 
 /// 仅测试用：非空时覆盖存储路径（见头文件说明）。

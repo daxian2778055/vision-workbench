@@ -1,6 +1,8 @@
 #include "RecipeDialog.h"
 #include "ConfirmDestructive.h"
 #include "RecipeManager.h"
+#include "SessionManager.h"
+#include "AppLog.h"
 #include "FlowScene.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -15,6 +17,38 @@ RecipeDialog::RecipeDialog(QWidget *parent)
 {
     setupUI();
     refreshRecipeList();
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+QString RecipeDialog::writeRefusalReason()
+{
+    return RecipeManager::configWriteRefusalReason();
+}
+
+bool RecipeDialog::ensureWriteAllowed(const QString &action)
+{
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    VFP_DEBUG << "配方操作被写操作闸或角色权限拒绝:" << action << refusal;
+    QMessageBox::warning(this, QStringLiteral("权限不足"),
+                         QStringLiteral("配方操作未执行：%1（%2）").arg(action, refusal));
+    return false;
+}
+
+void RecipeDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    for (QPushButton *b : {m_newButton, m_loadButton, m_deleteButton, m_exportButton, m_importButton}) {
+        if (b)
+            b->setEnabled(writable);
+    }
+    m_readOnlyHint->setVisible(!writable);
+    m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
 }
 
 RecipeDialog::~RecipeDialog()
@@ -53,11 +87,17 @@ void RecipeDialog::setupUI()
     auto *buttonLayout = new QHBoxLayout();
 
     m_newButton = new QPushButton(QStringLiteral("\u65B0\u5EFA\u914D\u65B9"));
+    m_newButton->setObjectName(QStringLiteral("recipeNewBtn"));
     m_loadButton = new QPushButton(QStringLiteral("\u52A0\u8F7D\u914D\u65B9"));
+    m_loadButton->setObjectName(QStringLiteral("recipeLoadBtn"));
     m_deleteButton = new QPushButton(QStringLiteral("\u5220\u9664\u914D\u65B9"));
+    m_deleteButton->setObjectName(QStringLiteral("recipeDeleteBtn"));
     m_exportButton = new QPushButton(QStringLiteral("\u5BFC\u51FA"));
+    m_exportButton->setObjectName(QStringLiteral("recipeExportBtn"));
     m_importButton = new QPushButton(QStringLiteral("\u5BFC\u5165"));
+    m_importButton->setObjectName(QStringLiteral("recipeImportBtn"));
     m_closeButton = new QPushButton(QStringLiteral("\u5173\u95ED"));
+    m_closeButton->setObjectName(QStringLiteral("recipeCloseBtn"));
 
     buttonLayout->addWidget(m_newButton);
     buttonLayout->addWidget(m_loadButton);
@@ -67,6 +107,10 @@ void RecipeDialog::setupUI()
     buttonLayout->addWidget(m_importButton);
     buttonLayout->addWidget(m_closeButton);
     mainLayout->addLayout(buttonLayout);
+    m_readOnlyHint = new QLabel();
+    m_readOnlyHint->setObjectName(QStringLiteral("recipeReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#b04a4a;"));
+    mainLayout->addWidget(m_readOnlyHint);
 
     connect(m_newButton, &QPushButton::clicked, this, &RecipeDialog::onNewRecipe);
     connect(m_loadButton, &QPushButton::clicked, this, &RecipeDialog::onLoadRecipe);
@@ -84,6 +128,8 @@ void RecipeDialog::setFlowScene(FlowScene *scene)
 
 void RecipeDialog::onNewRecipe()
 {
+    if (!ensureWriteAllowed(QStringLiteral("新建配方")))
+        return;
     bool ok = false;
     QString name = QInputDialog::getText(this,
         QStringLiteral("\u65B0\u5EFA\u914D\u65B9"),
@@ -122,6 +168,8 @@ void RecipeDialog::onNewRecipe()
 
 void RecipeDialog::onLoadRecipe()
 {
+    if (!ensureWriteAllowed(QStringLiteral("加载配方")))
+        return;
     auto *item = m_recipeList->currentItem();
     if (!item) {
         QMessageBox::warning(this, QStringLiteral("\u63D0\u793A"), QStringLiteral("\u8BF7\u9009\u62E9\u8981\u52A0\u8F7D\u7684\u914D\u65B9"));
@@ -186,6 +234,8 @@ void RecipeDialog::onLoadRecipe()
 
 void RecipeDialog::onDeleteRecipe()
 {
+    if (!ensureWriteAllowed(QStringLiteral("删除配方")))
+        return;
     auto *item = m_recipeList->currentItem();
     if (!item) {
         QMessageBox::warning(this, QStringLiteral("\u63D0\u793A"), QStringLiteral("\u8BF7\u9009\u62E9\u8981\u5220\u9664\u7684\u914D\u65B9"));
@@ -201,6 +251,8 @@ void RecipeDialog::onDeleteRecipe()
 
 void RecipeDialog::onExportRecipe()
 {
+    if (!ensureWriteAllowed(QStringLiteral("导出配方")))
+        return;
     auto *item = m_recipeList->currentItem();
     if (!item) {
         QMessageBox::warning(this, QStringLiteral("\u63D0\u793A"), QStringLiteral("\u8BF7\u9009\u62E9\u8981\u5BFC\u51FA\u7684\u914D\u65B9"));
@@ -222,6 +274,8 @@ void RecipeDialog::onExportRecipe()
 
 void RecipeDialog::onImportRecipe()
 {
+    if (!ensureWriteAllowed(QStringLiteral("导入配方")))
+        return;
     QString filePath = QFileDialog::getOpenFileName(this,
         QStringLiteral("\u5BFC\u5165\u914D\u65B9"),
         QString(),

@@ -240,6 +240,7 @@ void staleBindingsCoversTableColumnsAndChartSeries();
     void trainingWizardDefaultsToExistingAnnotationsDir();
     void trainingWizardTrainsInChineseDirectory();
     void recipeDialogDefaultsToAllOrNothing();
+void recipeDialogWritesAreWriteAndRoleGated();
     void boxAnnotatorShowsEmptyHintAndClampsToHost();
     void trainingRunnerClampsToHost();
     void helpManualOpensAtStartWithoutHorizontalScroll();
@@ -3997,6 +3998,86 @@ void UiGuardsTest::featureLibraryDeletesAreWriteAndRoleGated()
     session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
     QVERIFY(FeatureLibraryDialog::writeRefusalReason().isEmpty());
     QVERIFY(delBtn->isEnabled() && clearBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+}
+
+// OP-083：配方对话框在写闸/Operator 下禁用写按钮并显示只读原因，槽入口在输入/文件框前拒绝。
+void UiGuardsTest::recipeDialogWritesAreWriteAndRoleGated()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto restoreSession = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+
+    RecipeDialog dlg;
+    auto *newBtn = dlg.findChild<QPushButton *>(QStringLiteral("recipeNewBtn"));
+    auto *loadBtn = dlg.findChild<QPushButton *>(QStringLiteral("recipeLoadBtn"));
+    auto *delBtn = dlg.findChild<QPushButton *>(QStringLiteral("recipeDeleteBtn"));
+    auto *exportBtn = dlg.findChild<QPushButton *>(QStringLiteral("recipeExportBtn"));
+    auto *importBtn = dlg.findChild<QPushButton *>(QStringLiteral("recipeImportBtn"));
+    auto *closeBtn = dlg.findChild<QPushButton *>(QStringLiteral("recipeCloseBtn"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("recipeReadOnlyHint"));
+    QVERIFY2(newBtn && loadBtn && delBtn && exportBtn && importBtn && closeBtn && hint,
+             "配方对话框缺回归定位控件");
+    QVERIFY(newBtn->isEnabled() && loadBtn->isEnabled() && delBtn->isEnabled()
+            && exportBtn->isEnabled() && importBtn->isEnabled() && closeBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+    QVERIFY(RecipeDialog::writeRefusalReason().isEmpty());
+
+    QStringList boxes;
+    QTimer modalCloser;
+    modalCloser.setInterval(20);
+    QObject::connect(&modalCloser, &QTimer::timeout, [&]() {
+        for (QWidget *w : QApplication::topLevelWidgets()) {
+            auto *mb = qobject_cast<QMessageBox *>(w);
+            if (!mb || !mb->isVisible())
+                continue;
+            boxes << mb->windowTitle() + QStringLiteral("|") + mb->text();
+            if (auto *ok = mb->button(QMessageBox::Ok))
+                ok->click();
+            else
+                mb->accept();
+        }
+    });
+
+    session->setWritesBlocked(true);
+    QVERIFY(!RecipeDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!newBtn->isEnabled() && !loadBtn->isEnabled() && !delBtn->isEnabled()
+            && !exportBtn->isEnabled() && !importBtn->isEnabled());
+    QVERIFY(closeBtn->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    for (const char *slot : {"onDeleteRecipe", "onLoadRecipe", "onExportRecipe"}) {
+        boxes.clear();
+        modalCloser.start();
+        QVERIFY(QMetaObject::invokeMethod(&dlg, slot, Qt::DirectConnection));
+        modalCloser.stop();
+        const QString text = boxes.join(QStringLiteral("\n"));
+        QVERIFY2(text.contains(QStringLiteral("配方操作未执行：")), qPrintable(text));
+        QVERIFY2(!text.contains(QStringLiteral("请选择")), qPrintable(text));
+    }
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    const QString roleReason = RecipeDialog::writeRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色无权修改配方")), qPrintable(roleReason));
+    QVERIFY(!newBtn->isEnabled() && !loadBtn->isEnabled() && !delBtn->isEnabled()
+            && !exportBtn->isEnabled() && !importBtn->isEnabled());
+    QVERIFY2(!hint->isHidden() && hint->text().contains(QStringLiteral("当前角色无权修改配方")),
+             qPrintable(hint->text()));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(RecipeDialog::writeRefusalReason().isEmpty());
+    QVERIFY(newBtn->isEnabled() && loadBtn->isEnabled() && delBtn->isEnabled()
+            && exportBtn->isEnabled() && importBtn->isEnabled());
     QVERIFY(hint->isHidden());
 }
 

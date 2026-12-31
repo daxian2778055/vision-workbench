@@ -25,6 +25,9 @@ class RecipeManager : public QObject
 public:
     static RecipeManager *instance();
 
+    /// 配方写入/删除/加载/导入导出的拒绝理由（写闸优先，其次已登录非 Engineer）；空串表示允许
+    static QString configWriteRefusalReason();
+
     /// Save the current flow scene as a recipe
     bool saveRecipe(const QString &name, const QString &description, FlowScene *scene);
     
