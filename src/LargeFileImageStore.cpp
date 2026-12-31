@@ -425,15 +425,24 @@ LargeFileImageStore::Settings LargeFileImageStore::settings() const
     return m_settings;
 }
 
+QString LargeFileImageStore::settingsWriteRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    if (!session->writeGateRefusal().isEmpty())
+        return session->writeGateRefusal();
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改大文件存图设置（需要工程师或以上角色）");
+    return QString();
+}
+
 bool LargeFileImageStore::setSettings(const Settings &settings, QString *error)
 {
     // OP-083：采集落盘配置属于工程配置，写操作闸/只读角色下拒绝（启动时读配置不走本入口）。
     // VM 4.4 对标：运行开关归操作员，采集/存图配置归工程配置。
-    SessionManager *session = SessionManager::instance();
-    if (!session->writeGateRefusal().isEmpty()
-        || (session->isLoggedIn() && !session->canEditScheme())) {
+    const QString refusal = settingsWriteRefusalReason();
+    if (!refusal.isEmpty()) {
         if (error)
-            *error = QStringLiteral("当前为只读/写保护状态或无方案编辑权限，禁止修改大文件存图设置");
+            *error = refusal;
         return false;
     }
     std::unique_lock<std::mutex> lock(m_mutex);

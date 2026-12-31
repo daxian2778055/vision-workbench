@@ -1,5 +1,6 @@
 #include "LargeFileStoreDialog.h"
 #include "LargeFileImageStore.h"
+#include "SessionManager.h"
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
@@ -31,17 +32,21 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
 
     auto *form = new QFormLayout();
     m_enabledCheck = new QCheckBox(QStringLiteral("启用大文件存图"), this);
+    m_enabledCheck->setObjectName(QStringLiteral("largeFileStoreEnabled"));
     form->addRow(QString(), m_enabledCheck);
 
     auto *dirRow = new QHBoxLayout();
     m_dirEdit = new QLineEdit(this);
+    m_dirEdit->setObjectName(QStringLiteral("largeFileStoreDir"));
     m_dirEdit->setPlaceholderText(QStringLiteral("选择 .dat 保存目录"));
     m_browseBtn = new QPushButton(QStringLiteral("浏览…"), this);
+    m_browseBtn->setObjectName(QStringLiteral("largeFileStoreBrowse"));
     dirRow->addWidget(m_dirEdit, 1);
     dirRow->addWidget(m_browseBtn);
     form->addRow(QStringLiteral("大文件路径"), dirRow);
 
     m_batchSpin = new QSpinBox(this);
+    m_batchSpin->setObjectName(QStringLiteral("largeFileStoreBatch"));
     m_batchSpin->setRange(1, 10000);
     m_batchSpin->setValue(100);
     m_batchSpin->setSuffix(QStringLiteral(" 张/批"));
@@ -55,6 +60,12 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
     note->setWordWrap(true);
     note->setStyleSheet(QStringLiteral("color:#8f9aa8;"));
     layout->addWidget(note);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("largeFileStoreReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color: #b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    layout->addWidget(m_readOnlyHint);
 
     auto *pendingRow = new QHBoxLayout();
     m_pendingLabel = new QLabel(this);
@@ -78,8 +89,11 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
     m_extractBtn = new QPushButton(QStringLiteral("解包选中批次…"), this);
     m_extractBtn->setEnabled(false);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close, this);
-    if (QPushButton *applyBtn = buttons->button(QDialogButtonBox::Apply))
-        applyBtn->setText(QStringLiteral("应用"));
+    m_applyBtn = buttons->button(QDialogButtonBox::Apply);
+    if (m_applyBtn) {
+        m_applyBtn->setObjectName(QStringLiteral("largeFileStoreApply"));
+        m_applyBtn->setText(QStringLiteral("应用"));
+    }
     if (QPushButton *closeBtn = buttons->button(QDialogButtonBox::Close))
         closeBtn->setText(QStringLiteral("关闭"));
     bottom->addWidget(refreshBtn);
@@ -89,9 +103,10 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
     layout->addLayout(bottom);
 
     connect(m_enabledCheck, &QCheckBox::toggled, this, [this](bool on) {
-        m_dirEdit->setEnabled(on);
-        m_browseBtn->setEnabled(on);
-        m_batchSpin->setEnabled(on);
+        const bool writable = writeRefusalReason().isEmpty();
+        m_dirEdit->setEnabled(on && writable);
+        m_browseBtn->setEnabled(on && writable);
+        m_batchSpin->setEnabled(on && writable);
     });
     connect(m_browseBtn, &QPushButton::clicked, this, [this]() {
         const QString dir = QFileDialog::getExistingDirectory(
@@ -119,9 +134,8 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     // Apply 按钮不触发 accepted/rejected，单独接
-    if (QPushButton *applyBtn = buttons->button(QDialogButtonBox::Apply)) {
-        connect(applyBtn, &QPushButton::clicked, this, &LargeFileStoreDialog::applySettings);
-    }
+    if (m_applyBtn)
+        connect(m_applyBtn, &QPushButton::clicked, this, &LargeFileStoreDialog::applySettings);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, [this]() {
         m_extractBtn->setEnabled(m_table->currentRow() >= 0);
     });
@@ -132,6 +146,31 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
     loadSettingsToUi();
     refreshPendingLabel();
     refreshBatchList();
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+QString LargeFileStoreDialog::writeRefusalReason()
+{
+    return LargeFileImageStore::settingsWriteRefusalReason();
+}
+
+void LargeFileStoreDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    const bool on = m_enabledCheck && m_enabledCheck->isChecked();
+    if (m_enabledCheck) m_enabledCheck->setEnabled(writable);
+    if (m_dirEdit) m_dirEdit->setEnabled(writable && on);
+    if (m_browseBtn) m_browseBtn->setEnabled(writable && on);
+    if (m_batchSpin) m_batchSpin->setEnabled(writable && on);
+    if (m_applyBtn) m_applyBtn->setEnabled(writable);
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
 }
 
 void LargeFileStoreDialog::loadSettingsToUi()
@@ -147,6 +186,12 @@ void LargeFileStoreDialog::loadSettingsToUi()
 
 void LargeFileStoreDialog::applySettings()
 {
+    const QString refusal = writeRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("采集策略"),
+                             QStringLiteral("大文件存图设置未写回：%1").arg(refusal));
+        return;
+    }
     LargeFileImageStore::Settings s;
     s.enabled = m_enabledCheck->isChecked();
     s.directory = m_dirEdit->text().trimmed();

@@ -17,9 +17,15 @@ class LargeFileStoreDialog : public QDialog
 public:
     explicit LargeFileStoreDialog(QWidget *parent = nullptr);
 
-private:
-    void loadSettingsToUi();
+    /// OP-083：与 LargeFileImageStore::settingsWriteRefusalReason 同口径。
+    static QString writeRefusalReason();
+
+private slots:
     void applySettings();
+
+private:
+    void refreshWriteAccess();
+    void loadSettingsToUi();
     void refreshBatchList();
     void refreshPendingLabel();
     void extractSelected();
@@ -28,6 +34,8 @@ private:
     QLineEdit *m_dirEdit = nullptr;
     QPushButton *m_browseBtn = nullptr;
     QSpinBox *m_batchSpin = nullptr;
+    QPushButton *m_applyBtn = nullptr;
+    QLabel *m_readOnlyHint = nullptr;
     QLabel *m_pendingLabel = nullptr;
     QTableWidget *m_table = nullptr;
     QPushButton *m_extractBtn = nullptr;

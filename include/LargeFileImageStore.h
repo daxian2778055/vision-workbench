@@ -36,6 +36,8 @@ public:
     static LargeFileImageStore *instance();
 
     Settings settings() const;
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行。界面与写入口共用同一判据。
+    static QString settingsWriteRefusalReason();
     /// 写设置；路径/批量/开关变化前先把未满批次及后台队列同步落盘（避免旧目录数据写进新目录）。
     /// 返回 false 时设置未生效，原因写入 error。
     bool setSettings(const Settings &settings, QString *error = nullptr);

@@ -8,6 +8,15 @@
 #include <QFile>
 #include <QScopeGuard>
 #include <QThread>
+#include <QApplication>
+#include <QCheckBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTimer>
+#include <QMessageBox>
+#include <QDialog>
 #include <atomic>
 
 #ifdef Q_OS_WIN
@@ -18,6 +27,7 @@
 #endif
 
 #include "LargeFileImageStore.h"
+#include "LargeFileStoreDialog.h"
 #include "SessionManager.h"
 
 #include <opencv2/imgcodecs.hpp>
@@ -45,6 +55,7 @@ private slots:
     void batchFileSkipsExistingNameCollision();    // OP-072：同秒同名批次已存在时跳过占用序号
     void batchFileRetriesWhenTargetAppearsBeforeRename(); // OP-072：改名瞬间被并发占名时换序号重试
     void settingsRefusedWhenWritesBlocked();      // OP-083：写闸下不得改采集落盘配置
+    void dialogReadOnlyStateTracksSession();      // OP-083：采集策略对话框只读态与实时刷新
     void append5mpDoesNotCompressOnCallerThread(); // OP-071/072：采集侧只写原始像素
     void appendDoesNotBlockOnBackgroundWrite();   // P1：append 不等待后台磁盘写
     void multipleQueuedBatchesPreserveOrder();   // 后台 FIFO 顺序
@@ -796,6 +807,121 @@ void LargeFileStoreTest::settingsRefusedWhenWritesBlocked()
     session->setWritesBlocked(false);
     QVERIFY2(store->setSettings(changed, &error), qPrintable(error));
     QCOMPARE(store->settings().batchSize, changed.batchSize);
+}
+
+void LargeFileStoreTest::dialogReadOnlyStateTracksSession()
+{
+    auto *store = LargeFileImageStore::instance();
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    const LargeFileImageStore::Settings before = store->settings();
+    const auto restore = qScopeGuard([&]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+        QString why;
+        store->setSettings(before, &why);
+    });
+    session->logout();
+    session->setWritesBlocked(false);
+
+    LargeFileImageStore::Settings base = before;
+    base.enabled = false;
+    base.batchSize = qBound(1, base.batchSize, 10000);
+    QString error;
+    QVERIFY2(store->setSettings(base, &error), qPrintable(error));
+
+    LargeFileStoreDialog dlg;
+    auto *enabledCheck = dlg.findChild<QCheckBox *>(QStringLiteral("largeFileStoreEnabled"));
+    auto *dirEdit = dlg.findChild<QLineEdit *>(QStringLiteral("largeFileStoreDir"));
+    auto *browseBtn = dlg.findChild<QPushButton *>(QStringLiteral("largeFileStoreBrowse"));
+    auto *batchSpin = dlg.findChild<QSpinBox *>(QStringLiteral("largeFileStoreBatch"));
+    auto *applyBtn = dlg.findChild<QPushButton *>(QStringLiteral("largeFileStoreApply"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("largeFileStoreReadOnlyHint"));
+    QVERIFY2(enabledCheck && dirEdit && browseBtn && batchSpin && applyBtn && hint,
+             "采集策略对话框缺少只读态定位控件");
+
+    // 无会话/未置写闸时与 setSettings 同口径放行（单测夹具路径），但开关未启用时路径控件仍禁用
+    QVERIFY(LargeFileStoreDialog::writeRefusalReason().isEmpty());
+    QVERIFY(enabledCheck->isEnabled() && applyBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+    QVERIFY(!dirEdit->isEnabled() && !browseBtn->isEnabled() && !batchSpin->isEnabled());
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!LargeFileStoreDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!enabledCheck->isEnabled() && !dirEdit->isEnabled() && !browseBtn->isEnabled()
+            && !batchSpin->isEnabled() && !applyBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权修改大文件存图设置")),
+             qPrintable(hint->text()));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(LargeFileStoreDialog::writeRefusalReason().isEmpty());
+    QVERIFY(enabledCheck->isEnabled() && applyBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+    QVERIFY(!dirEdit->isEnabled() && !browseBtn->isEnabled() && !batchSpin->isEnabled());
+    enabledCheck->setChecked(true);
+    QVERIFY(dirEdit->isEnabled() && browseBtn->isEnabled() && batchSpin->isEnabled());
+
+    session->setWritesBlocked(true);
+    QVERIFY(!enabledCheck->isEnabled() && !dirEdit->isEnabled() && !browseBtn->isEnabled()
+            && !batchSpin->isEnabled() && !applyBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    QVERIFY2(hint->text().contains(QStringLiteral("出厂默认口令")), qPrintable(hint->text()));
+
+    session->setWritesBlocked(false);
+    QVERIFY(LargeFileStoreDialog::writeRefusalReason().isEmpty());
+    QVERIFY(enabledCheck->isEnabled() && applyBtn->isEnabled());
+    QVERIFY(dirEdit->isEnabled() && browseBtn->isEnabled() && batchSpin->isEnabled());
+    QVERIFY(hint->isHidden());
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!LargeFileStoreDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!enabledCheck->isEnabled() && !applyBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权修改大文件存图设置")),
+             qPrintable(hint->text()));
+
+    const LargeFileImageStore::Settings snapshot = store->settings();
+    batchSpin->setValue(snapshot.batchSize == 10000 ? 9999 : snapshot.batchSize + 1);
+    QStringList seen;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, [&]() {
+        for (QWidget *w : QApplication::topLevelWidgets()) {
+            if (!w->isVisible())
+                continue;
+            if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                seen.append(QStringLiteral("QMessageBox:") + mb->text());
+                if (auto *ok = mb->button(QMessageBox::Ok))
+                    ok->click();
+                else
+                    mb->accept();
+            } else if (auto *qd = qobject_cast<QDialog *>(w)) {
+                seen.append(QString::fromLatin1(w->metaObject()->className()));
+                qd->reject();
+            }
+        }
+    });
+    timer.start(80);
+    const bool invoked = QMetaObject::invokeMethod(&dlg, "applySettings", Qt::DirectConnection);
+    timer.stop();
+    QVERIFY(invoked);
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("大文件存图设置未写回")),
+             qPrintable(seen.join(QStringLiteral("|"))));
+    QCOMPARE(store->settings().batchSize, snapshot.batchSize);
+
+    session->login(QStringLiteral("admin"), QStringLiteral("Admin"));
+    QVERIFY(LargeFileStoreDialog::writeRefusalReason().isEmpty());
+    QVERIFY(enabledCheck->isEnabled() && applyBtn->isEnabled());
+    QVERIFY(dirEdit->isEnabled() && browseBtn->isEnabled() && batchSpin->isEnabled());
+    QVERIFY(hint->isHidden());
 }
 
 // OP-071/072：采集侧 append 只克隆原始像素，不得在调用线程做 PNG 压缩
