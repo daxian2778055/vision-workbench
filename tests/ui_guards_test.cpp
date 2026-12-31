@@ -240,6 +240,7 @@ void staleBindingsCoversTableColumnsAndChartSeries();
     void trainingWizardDefaultsToExistingAnnotationsDir();
     void trainingWizardTrainsInChineseDirectory();
     void trainingWizardWriteActionsRespectGateAndRole();
+    void trainingRunnerWriteActionsRespectGateAndRole();
     void recipeDialogDefaultsToAllOrNothing();
 void recipeDialogWritesAreWriteAndRoleGated();
     void boxAnnotatorShowsEmptyHintAndClampsToHost();
@@ -7933,6 +7934,121 @@ void UiGuardsTest::trainingWizardWriteActionsRespectGateAndRole()
     session->setWritesBlocked(false);
     session->login(QStringLiteral("admin"), QStringLiteral("Admin"));
     QVERIFY(trainBtn->isEnabled() && publishBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+}
+
+void UiGuardsTest::trainingRunnerWriteActionsRespectGateAndRole()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    const auto restore = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+    session->logout();
+    session->setWritesBlocked(false);
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QVERIFY(QDir(tmp.path()).mkpath(QStringLiteral("runs")));
+    QFile fake(tmp.filePath(QStringLiteral("runs/best.onnx")));
+    QVERIFY(fake.open(QIODevice::WriteOnly));
+    QVERIFY(fake.write("x") == 1);
+    fake.close();
+
+    TrainingRunnerDialog dlg;
+    auto *startBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingRunnerStartBtn"));
+    auto *probeBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingRunnerProbeBtn"));
+    auto *detectBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingRunnerDetectBtn"));
+    auto *countBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingRunnerCountBtn"));
+    auto *rescanBtn = dlg.findChild<QPushButton *>(QStringLiteral("trainingRunnerRescanBtn"));
+    auto *yoloxDir = dlg.findChild<QLineEdit *>(QStringLiteral("trainingRunnerYoloxDir"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("trainingRunnerReadOnlyHint"));
+    QVERIFY2(startBtn && probeBtn && detectBtn && countBtn && rescanBtn && yoloxDir && hint,
+             "训练运行对话框缺少只读态定位控件");
+
+    QVERIFY(TrainingRunnerDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!startBtn->isEnabled());
+    QVERIFY(!detectBtn->isEnabled() && !countBtn->isEnabled());
+    QVERIFY(probeBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!TrainingRunnerDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!startBtn->isEnabled() && !detectBtn->isEnabled() && !countBtn->isEnabled());
+    QVERIFY(probeBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权运行外部训练或回填模型")),
+             qPrintable(hint->text()));
+
+    yoloxDir->setText(tmp.path());
+    rescanBtn->click();
+    QVERIFY(!detectBtn->isEnabled() && !countBtn->isEnabled());
+
+    int applyCalls = 0;
+    QObject::connect(&dlg, &TrainingRunnerDialog::applyModelRequested,
+                     [&](const QString &, const QString &, const QString &) { ++applyCalls; });
+    QStringList seen;
+    const auto invokeWatched = [&](const char *method) {
+        seen.clear();
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&]() {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                if (!w->isVisible())
+                    continue;
+                if (auto *mb = qobject_cast<QMessageBox *>(w)) {
+                    seen.append(QStringLiteral("QMessageBox:") + mb->text());
+                    if (auto *ok = mb->button(QMessageBox::Ok))
+                        ok->click();
+                    else
+                        mb->accept();
+                } else if (auto *qd = qobject_cast<QDialog *>(w)) {
+                    seen.append(QString::fromLatin1(w->metaObject()->className()));
+                    qd->reject();
+                }
+            }
+        });
+        timer.start(80);
+        const bool invoked = QMetaObject::invokeMethod(&dlg, method, Qt::DirectConnection);
+        timer.stop();
+        return invoked;
+    };
+    QVERIFY(invokeWatched("onApplyDetect"));
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("节点插入未执行")),
+             qPrintable(seen.join(QStringLiteral("|"))));
+    QCOMPARE(applyCalls, 0);
+    QVERIFY(invokeWatched("onApplyCounting"));
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("节点插入未执行")),
+             qPrintable(seen.join(QStringLiteral("|"))));
+    QCOMPARE(applyCalls, 0);
+    QVERIFY(invokeWatched("onStart"));
+    QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("外部训练未启动")),
+             qPrintable(seen.join(QStringLiteral("|"))));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(TrainingRunnerDialog::writeRefusalReason().isEmpty());
+    QVERIFY(hint->isHidden());
+    QVERIFY(probeBtn->isEnabled());
+    rescanBtn->click();
+    QVERIFY(detectBtn->isEnabled() && countBtn->isEnabled());
+
+    session->setWritesBlocked(true);
+    QVERIFY(!detectBtn->isEnabled() && !countBtn->isEnabled());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("出厂默认口令")), qPrintable(hint->text()));
+    session->setWritesBlocked(false);
+    QVERIFY(detectBtn->isEnabled() && countBtn->isEnabled());
+    QVERIFY(hint->isHidden());
+
+    session->login(QStringLiteral("admin"), QStringLiteral("Admin"));
+    QVERIFY(TrainingRunnerDialog::writeRefusalReason().isEmpty());
     QVERIFY(hint->isHidden());
 }
 

@@ -24,6 +24,9 @@ class TrainingRunnerDialog : public QDialog
 public:
     explicit TrainingRunnerDialog(QWidget *parent = nullptr);
 
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行（无会话单测夹具放行）。
+    static QString writeRefusalReason();
+
 protected:
     /// 训练中关窗不得静默杀进程（2026-10-28 复核 P3）：跑了几小时的训练
     /// 会被顺手关窗带走——与训练向导同一策略：请求取消 + 拒绝关闭。
@@ -52,6 +55,7 @@ signals:
                              const QString &classesPath);
 
 private:
+    void refreshWriteAccess();
     QString buildProgram() const;
     QStringList buildArgs() const;
     QString buildExportCommand() const;
@@ -83,6 +87,7 @@ private:
     QPushButton *m_probeBtn = nullptr;
     QPlainTextEdit *m_exportPreview = nullptr;   /// 导出 ONNX 命令（只读，可复制）
     QLabel *m_artifactLabel = nullptr;           /// 训练产物路径摘要
+    QLabel *m_readOnlyHint = nullptr;            /// OP-083 只读态提示
     QPushButton *m_detectBtn = nullptr;          /// 插入 ONNX目标检测 并回填
     QPushButton *m_countBtn = nullptr;           /// 插入 流水线计数 并回填
     QString m_lastOnnx;                          /// 最近一次发现/手工选择的 ONNX

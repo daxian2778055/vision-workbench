@@ -1,5 +1,6 @@
 #include "TrainingRunnerDialog.h"
 #include "WindowGeometryPolicy.h"
+#include "SessionManager.h"
 
 #include <QtConcurrent>
 
@@ -52,6 +53,7 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     connect(browsePy, &QPushButton::clicked, this, &TrainingRunnerDialog::onBrowsePython);
     envRow->addWidget(browsePy);
     m_probeBtn = new QPushButton(QStringLiteral("检测环境"));
+    m_probeBtn->setObjectName(QStringLiteral("trainingRunnerProbeBtn"));
     connect(m_probeBtn, &QPushButton::clicked, this, &TrainingRunnerDialog::onProbeEnv);
     envRow->addWidget(m_probeBtn);
     root->addLayout(envRow);
@@ -59,6 +61,12 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     m_envLabel = new QLabel(QStringLiteral("未检测：点「检测环境」确认训练环境是否就绪"));
     m_envLabel->setWordWrap(true);
     root->addWidget(m_envLabel);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("trainingRunnerReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color: #b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    root->addWidget(m_readOnlyHint);
 
     // ── 训练参数 ──
     auto *form = new QFormLayout();
@@ -76,6 +84,7 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
 
     auto *yoloxRow = new QHBoxLayout();
     m_yoloxDir = new QLineEdit();
+    m_yoloxDir->setObjectName(QStringLiteral("trainingRunnerYoloxDir"));
     m_yoloxDir->setPlaceholderText(QStringLiteral("YOLOX 源码目录（训练时作为工作目录）"));
     yoloxRow->addWidget(m_yoloxDir, 1);
     auto *browseY = new QPushButton(QStringLiteral("浏览…"));
@@ -161,6 +170,7 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     artifactHead->addWidget(m_artifactLabel, 1);
     // P7：在训练机上手动执行导出命令后，用户需要能重新扫描产物而不必重训或手工选文件
     auto *rescanBtn = new QPushButton(QStringLiteral("重新扫描"));
+    rescanBtn->setObjectName(QStringLiteral("trainingRunnerRescanBtn"));
     connect(rescanBtn, &QPushButton::clicked, this, [this]() {
         refreshArtifacts();
         appendLog(m_lastOnnx.isEmpty()
@@ -174,7 +184,9 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     root->addLayout(artifactHead);
     auto *applyRow = new QHBoxLayout();
     m_detectBtn = new QPushButton(QStringLiteral("插入 ONNX目标检测"));
+    m_detectBtn->setObjectName(QStringLiteral("trainingRunnerDetectBtn"));
     m_countBtn = new QPushButton(QStringLiteral("插入 流水线计数"));
+    m_countBtn->setObjectName(QStringLiteral("trainingRunnerCountBtn"));
     connect(m_detectBtn, &QPushButton::clicked, this, &TrainingRunnerDialog::onApplyDetect);
     connect(m_countBtn, &QPushButton::clicked, this, &TrainingRunnerDialog::onApplyCounting);
     applyRow->addWidget(m_detectBtn);
@@ -185,11 +197,14 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     // ── 按钮 ──
     auto *btns = new QHBoxLayout();
     m_startBtn = new QPushButton(QStringLiteral("开始训练"));
+    m_startBtn->setObjectName(QStringLiteral("trainingRunnerStartBtn"));
     connect(m_startBtn, &QPushButton::clicked, this, &TrainingRunnerDialog::onStart);
     m_cancelBtn = new QPushButton(QStringLiteral("取消训练"));
+    m_cancelBtn->setObjectName(QStringLiteral("trainingRunnerCancelBtn"));
     m_cancelBtn->setEnabled(false);
     connect(m_cancelBtn, &QPushButton::clicked, this, &TrainingRunnerDialog::onCancel);
     auto *closeBtn = new QPushButton(QStringLiteral("关闭"));
+    closeBtn->setObjectName(QStringLiteral("trainingRunnerCloseBtn"));
     // 走 close()（经 closeEvent 守卫），不要连 QDialog::accept（2026-10-29 P2-3）：
     // accept() 不经过 closeEvent/reject，训练中点「关闭」会直接硬杀、没有收尾机会。
     connect(closeBtn, &QPushButton::clicked, this, &QWidget::close);
@@ -263,6 +278,35 @@ TrainingRunnerDialog::TrainingRunnerDialog(QWidget *parent) : QDialog(parent)
     // 无产物前不允许回填（构造期不扫描目录，避免大目录拖慢开窗）
     m_detectBtn->setEnabled(false);
     m_countBtn->setEnabled(false);
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+QString TrainingRunnerDialog::writeRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString gate = session->writeGateRefusal();
+    if (!gate.isEmpty())
+        return gate;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权运行外部训练或回填模型（需要工程师或以上角色）");
+    return QString();
+}
+
+void TrainingRunnerDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    const bool running = m_runner && m_runner->running();
+    if (m_startBtn) m_startBtn->setEnabled(writable && !running && m_envOk);
+    if (m_detectBtn) m_detectBtn->setEnabled(writable && !m_lastOnnx.isEmpty());
+    if (m_countBtn) m_countBtn->setEnabled(writable && !m_lastOnnx.isEmpty());
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
 }
 
 void TrainingRunnerDialog::showEvent(QShowEvent *e)
@@ -395,7 +439,8 @@ void TrainingRunnerDialog::onProbeEnv()
             if (m_probeBtn)
                 m_probeBtn->setEnabled(true);
             setRunning(m_runner && m_runner->running());
-            saveSettings();
+            if (writeRefusalReason().isEmpty())
+                saveSettings();
         });
     }
     m_probeWatcher->setFuture(
@@ -406,6 +451,12 @@ void TrainingRunnerDialog::onStart()
 {
     if (m_runner->running())
         return;
+    const QString refusal = writeRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("训练"),
+                             QStringLiteral("外部训练未启动：%1").arg(refusal));
+        return;
+    }
     if (!m_envOk) {
         // 环境还没确认（2026-10-29 复核 P3-1）：先起一次后台探测，别把界面冻在这里。
         onProbeEnv();
@@ -437,7 +488,7 @@ void TrainingRunnerDialog::onCancel()
 
 void TrainingRunnerDialog::setRunning(bool on)
 {
-    m_startBtn->setEnabled(!on && m_envOk);
+    m_startBtn->setEnabled(!on && m_envOk && writeRefusalReason().isEmpty());
     m_cancelBtn->setEnabled(on);
     m_probeBtn->setEnabled(!on);
 }
@@ -642,8 +693,9 @@ void TrainingRunnerDialog::refreshArtifacts()
     m_lastOnnx = discovered;
     m_lastClasses = resolveClasses(m_lastOnnx);
     const bool ready = !m_lastOnnx.isEmpty();
-    m_detectBtn->setEnabled(ready);
-    m_countBtn->setEnabled(ready);
+    const bool writable = writeRefusalReason().isEmpty();
+    m_detectBtn->setEnabled(ready && writable);
+    m_countBtn->setEnabled(ready && writable);
     if (!ready) {
         m_artifactLabel->setText(QStringLiteral("尚未发现 ONNX（训练只产出权重，需先导出）"));
         return;
@@ -664,8 +716,9 @@ void TrainingRunnerDialog::onChooseOnnx()
     m_lastOnnx = QDir::toNativeSeparators(path);
     m_lastClasses = resolveClasses(m_lastOnnx);
     m_onnxManuallyChosen = true;
-    m_detectBtn->setEnabled(true);
-    m_countBtn->setEnabled(true);
+    const bool writable = writeRefusalReason().isEmpty();
+    m_detectBtn->setEnabled(writable);
+    m_countBtn->setEnabled(writable);
     m_artifactLabel->setText(m_lastOnnx
         + (m_lastClasses.isEmpty()
                ? QStringLiteral("\n未找到 classes.txt（类别将显示为数字）")
@@ -681,6 +734,12 @@ void TrainingRunnerDialog::onCopyExportCommand()
 
 void TrainingRunnerDialog::onApplyDetect()
 {
+    const QString refusal = writeRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("训练"),
+                             QStringLiteral("节点插入未执行：%1").arg(refusal));
+        return;
+    }
     if (m_lastOnnx.isEmpty())
         return;
     emit applyModelRequested(QStringLiteral("DnnDetectNode"), m_lastOnnx, m_lastClasses);
@@ -689,6 +748,12 @@ void TrainingRunnerDialog::onApplyDetect()
 
 void TrainingRunnerDialog::onApplyCounting()
 {
+    const QString refusal = writeRefusalReason();
+    if (!refusal.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("训练"),
+                             QStringLiteral("节点插入未执行：%1").arg(refusal));
+        return;
+    }
     if (m_lastOnnx.isEmpty())
         return;
     emit applyModelRequested(QStringLiteral("ObjectCountingNode"), m_lastOnnx, m_lastClasses);
