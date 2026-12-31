@@ -177,62 +177,29 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QD
     m_dirLabel = new QLabel(dir.isEmpty() ? QStringLiteral("（未选择数据集目录）") : dir);
     dirRow->addWidget(m_dirLabel, 1);
     auto *chooseBtn = new QPushButton(QStringLiteral("选择数据集目录…"));
+    chooseBtn->setObjectName(QStringLiteral("annotatorChooseDirBtn"));
     connect(chooseBtn, &QPushButton::clicked, this, &BoxAnnotatorDialog::onChooseDir);
     dirRow->addWidget(chooseBtn);
 
     // 官方标注工具普遍能吐/吃 Pascal VOC；导入导出都落在 <目录>/Annotations（2026-11-09）
-    auto *importVocBtn = new QPushButton(QStringLiteral("导入 VOC"));
-    importVocBtn->setObjectName(QStringLiteral("annotatorImportVoc"));
-    importVocBtn->setToolTip(QStringLiteral("把 <目录>/Annotations/*.xml 导入为同名 YOLO txt"));
-    connect(importVocBtn, &QPushButton::clicked, this, [this]() {
-        if (m_dir.isEmpty()) {
-            m_status->setText(QStringLiteral("先选择数据集目录"));
-            return;
-        }
-        if (!ensureAnnotationWriteAllowed(QStringLiteral("VOC 导入"))) return;
-        if (!saveCurrentImage()) return;
-        int imported = 0;
-        int skipped = 0;
-        QStringList added;
-        QString error;
-        if (!YoloAnnotation::importVoc(m_dir, &imported, &skipped, &added, &error)) {
-            m_status->setText(error);
-            return;
-        }
-        QString msg = QStringLiteral("VOC 导入：成功 %1 张，跳过 %2 张")
-                          .arg(imported).arg(skipped);
-        if (!added.isEmpty())
-            msg += QStringLiteral("；新增类别：%1").arg(added.join(QStringLiteral(",")));
-        // P10 校验批：importVoc 返回 true 但 error 非空 = 部分失败（classes.txt 没写进去），必须显示
-        if (!error.isEmpty())
-            msg += QStringLiteral("；警告：%1").arg(error);
-        m_status->setText(msg);
-        if (imported > 0) reloadImages();
-    });
-    dirRow->addWidget(importVocBtn);
+    m_importVocBtn = new QPushButton(QStringLiteral("导入 VOC"));
+    m_importVocBtn->setObjectName(QStringLiteral("annotatorImportVoc"));
+    m_importVocBtn->setToolTip(QStringLiteral("把 <目录>/Annotations/*.xml 导入为同名 YOLO txt"));
+    connect(m_importVocBtn, &QPushButton::clicked, this, &BoxAnnotatorDialog::onImportVoc);
+    dirRow->addWidget(m_importVocBtn);
 
-    auto *exportVocBtn = new QPushButton(QStringLiteral("导出 VOC"));
-    exportVocBtn->setObjectName(QStringLiteral("annotatorExportVoc"));
-    exportVocBtn->setToolTip(QStringLiteral("把当前 YOLO txt 导出为 <目录>/Annotations/*.xml"));
-    connect(exportVocBtn, &QPushButton::clicked, this, [this]() {
-        if (m_dir.isEmpty()) {
-            m_status->setText(QStringLiteral("先选择数据集目录"));
-            return;
-        }
-        if (!ensureAnnotationWriteAllowed(QStringLiteral("VOC 导出"))) return;
-        if (!saveCurrentImage()) return;
-        int exported = 0;
-        int skipped = 0;
-        QString error;
-        if (!YoloAnnotation::exportVoc(m_dir, &exported, &skipped, &error)) {
-            m_status->setText(error);
-            return;
-        }
-        m_status->setText(QStringLiteral("VOC 导出：成功 %1 张，跳过 %2 张（无标注/读图失败）")
-                              .arg(exported).arg(skipped));
-    });
-    dirRow->addWidget(exportVocBtn);
+    m_exportVocBtn = new QPushButton(QStringLiteral("导出 VOC"));
+    m_exportVocBtn->setObjectName(QStringLiteral("annotatorExportVoc"));
+    m_exportVocBtn->setToolTip(QStringLiteral("把当前 YOLO txt 导出为 <目录>/Annotations/*.xml"));
+    connect(m_exportVocBtn, &QPushButton::clicked, this, &BoxAnnotatorDialog::onExportVoc);
+    dirRow->addWidget(m_exportVocBtn);
     root->addLayout(dirRow);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("boxAnnotatorReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color: #b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    root->addWidget(m_readOnlyHint);
 
     auto *split = new QSplitter(Qt::Horizontal);
     m_imageList = new QListWidget();
@@ -249,6 +216,7 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QD
     auto *rightLayout = new QVBoxLayout(right);
     rightLayout->addWidget(new QLabel(QStringLiteral("类别")));
     m_classCombo = new QComboBox();
+    m_classCombo->setObjectName(QStringLiteral("annotatorClassCombo"));
     // P7：选中已有框后切类别直接改该框（此前下拉完全没连接，只能删了重画）
     connect(m_classCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &BoxAnnotatorDialog::onClassComboChanged);
@@ -258,12 +226,15 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QD
     connect(m_boxList, &QListWidget::currentRowChanged, this, &BoxAnnotatorDialog::onBoxSelected);
     rightLayout->addWidget(m_boxList, 1);
     m_deleteBtn = new QPushButton(QStringLiteral("删除所选框"));
+    m_deleteBtn->setObjectName(QStringLiteral("annotatorDeleteBtn"));
     connect(m_deleteBtn, &QPushButton::clicked, this, &BoxAnnotatorDialog::onDeleteBox);
     rightLayout->addWidget(m_deleteBtn);
-    auto *saveBtn = new QPushButton(QStringLiteral("保存本图"));
-    connect(saveBtn, &QPushButton::clicked, this, &BoxAnnotatorDialog::saveCurrentImage);
-    rightLayout->addWidget(saveBtn);
+    m_saveBtn = new QPushButton(QStringLiteral("保存本图"));
+    m_saveBtn->setObjectName(QStringLiteral("annotatorSaveBtn"));
+    connect(m_saveBtn, &QPushButton::clicked, this, &BoxAnnotatorDialog::saveCurrentImage);
+    rightLayout->addWidget(m_saveBtn);
     m_clearBtn = new QPushButton(QStringLiteral("清空本图"));
+    m_clearBtn->setObjectName(QStringLiteral("annotatorClearBtn"));
     // P7：确认放在"用户点按钮"这一层，不放进 onClearImage 槽——测试/程序化调用
     // 该槽（如保存失败回滚用例）不应被无头环境的模态框阻塞。
     connect(m_clearBtn, &QPushButton::clicked, this, [this]() {
@@ -291,12 +262,90 @@ BoxAnnotatorDialog::BoxAnnotatorDialog(const QString &dir, QWidget *parent) : QD
 
     if (!dir.isEmpty()) {
         m_dir = dir;
-        QDir().mkpath(m_dir);
+        if (writeRefusalReason().isEmpty())
+            QDir().mkpath(m_dir);
         m_dirLabel->setText(m_dir);
         reloadImages();
     } else {
         updateEmptyState();
     }
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+QString BoxAnnotatorDialog::writeRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString gate = session->writeGateRefusal();
+    if (!gate.isEmpty())
+        return gate;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改标注框（需要工程师或以上角色）");
+    return QString();
+}
+
+void BoxAnnotatorDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    for (QPushButton *b : {m_importVocBtn, m_exportVocBtn, m_deleteBtn, m_saveBtn, m_clearBtn}) {
+        if (b)
+            b->setEnabled(writable);
+    }
+    if (m_classCombo)
+        m_classCombo->setEnabled(writable);
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
+}
+
+void BoxAnnotatorDialog::onImportVoc()
+{
+    if (m_dir.isEmpty()) {
+        m_status->setText(QStringLiteral("先选择数据集目录"));
+        return;
+    }
+    if (!ensureAnnotationWriteAllowed(QStringLiteral("VOC 导入"))) return;
+    if (!saveCurrentImage()) return;
+    int imported = 0;
+    int skipped = 0;
+    QStringList added;
+    QString error;
+    if (!YoloAnnotation::importVoc(m_dir, &imported, &skipped, &added, &error)) {
+        m_status->setText(error);
+        return;
+    }
+    QString msg = QStringLiteral("VOC 导入：成功 %1 张，跳过 %2 张")
+                      .arg(imported).arg(skipped);
+    if (!added.isEmpty())
+        msg += QStringLiteral("；新增类别：%1").arg(added.join(QStringLiteral(",")));
+    // P10 校验批：importVoc 返回 true 但 error 非空 = 部分失败（classes.txt 没写进去），必须显示
+    if (!error.isEmpty())
+        msg += QStringLiteral("；警告：%1").arg(error);
+    m_status->setText(msg);
+    if (imported > 0) reloadImages();
+}
+
+void BoxAnnotatorDialog::onExportVoc()
+{
+    if (m_dir.isEmpty()) {
+        m_status->setText(QStringLiteral("先选择数据集目录"));
+        return;
+    }
+    if (!ensureAnnotationWriteAllowed(QStringLiteral("VOC 导出"))) return;
+    if (!saveCurrentImage()) return;
+    int exported = 0;
+    int skipped = 0;
+    QString error;
+    if (!YoloAnnotation::exportVoc(m_dir, &exported, &skipped, &error)) {
+        m_status->setText(error);
+        return;
+    }
+    m_status->setText(QStringLiteral("VOC 导出：成功 %1 张，跳过 %2 张（无标注/读图失败）")
+                          .arg(exported).arg(skipped));
 }
 
 void BoxAnnotatorDialog::showEvent(QShowEvent *e)
@@ -354,8 +403,8 @@ void BoxAnnotatorDialog::onChooseDir()
     const QString d = QFileDialog::getExistingDirectory(this, QStringLiteral("选择数据集目录"));
     if (d.isEmpty())
         return;
-    if (!saveCurrentImage())
-        return;   // 存不上就别换目录（2026-10-29 r15 P2-12：换目录会丢掉当前框）
+    if (writeRefusalReason().isEmpty() && !saveCurrentImage())
+        return;   // 存不上就别换目录（2026-10-29 r15 P2-12：换目录会丢掉当前框）；只读态仅浏览不写盘
     m_dir = d;
     m_dirLabel->setText(d);
     reloadImages();
@@ -441,7 +490,8 @@ void BoxAnnotatorDialog::onImageChanged(int row)
     if (m_loading)
         return;
     // 切换即存；存不上就**不换图**（P2-12）。注意保存目标由 m_currentPath 决定（P1-9）。
-    if (!saveCurrentImage()) {
+    // 只读态只允许浏览图片，不尝试写盘（否则写闸下无法翻看其它图片）。
+    if (writeRefusalReason().isEmpty() && !saveCurrentImage()) {
         m_loading = true;
         if (m_lastRow >= 0 && m_lastRow < m_imageList->count())
             m_imageList->setCurrentRow(m_lastRow);
@@ -490,17 +540,10 @@ void BoxAnnotatorDialog::loadCurrentImage()
 
 bool BoxAnnotatorDialog::ensureAnnotationWriteAllowed(const QString &action)
 {
-    SessionManager *session = SessionManager::instance();
-    const QString refusal = session->writeGateRefusal();
+    const QString refusal = writeRefusalReason();
     if (!refusal.isEmpty()) {
         if (m_status)
             m_status->setText(QStringLiteral("%1被拒绝：%2").arg(action, refusal));
-        return false;
-    }
-    if (session->isLoggedIn() && !session->canEditScheme()) {
-        if (m_status)
-            m_status->setText(QStringLiteral("%1被拒绝：当前角色无权修改标注（需要工程师或以上角色）")
-                                  .arg(action));
         return false;
     }
     return true;

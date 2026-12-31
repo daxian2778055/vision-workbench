@@ -222,6 +222,7 @@ void staleBindingsCoversTableColumnsAndChartSeries();
     // r15 P1-9：切图保存必须写到「上一张」
     void annotationDialogDoesNotTruncateOnOpen();
     void annotationSavesAreWriteAndRoleGated();
+    void annotationDialogReadOnlyStateTracksSession();
     void annotationDialogWritesAreWriteAndRoleGated();
     void annotationDialogSwitchSavesToPreviousImage();
     void annotationDialogRollsBackWhenSaveFails();
@@ -663,7 +664,8 @@ void UiGuardsTest::annotationSavesAreWriteAndRoleGated()
 
     auto *exportBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorExportVoc"));
     QVERIFY2(exportBtn != nullptr, "找不到导出 VOC 按钮");
-    exportBtn->click();
+    QVERIFY2(!exportBtn->isEnabled(), "写闸下 VOC 导出按钮应禁用");
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onExportVoc", Qt::DirectConnection));
     QVERIFY2(status->text().contains(QStringLiteral("VOC 导出被拒绝")), qPrintable(status->text()));
     QVERIFY2(!QDir(tmp.path() + QStringLiteral("/Annotations")).exists(),
              "写闸下 VOC 导出不应创建 Annotations 目录");
@@ -676,12 +678,89 @@ void UiGuardsTest::annotationSavesAreWriteAndRoleGated()
     QCOMPARE(readAll(label0), before);
 
     session->logout();
+    QVERIFY2(exportBtn->isEnabled(), "解除写闸/角色后 VOC 导出按钮应恢复可用");
     QVERIFY(drawBox());
     QListWidget *list = imageListOf(&dlg);
     QVERIFY2(list != nullptr, "找不到图像列表");
     list->setCurrentRow(1);   // 切图保存：写闸/角色解除后恢复可用
     QCOMPARE(readAll(label0).count(QChar('\n')), 2);
     session->setWritesBlocked(false);
+}
+
+void UiGuardsTest::annotationDialogReadOnlyStateTracksSession()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString label0 = makeAnnotationDataSet(tmp.path());
+    const QString before = readAll(label0);
+
+    SessionManager *session = SessionManager::instance();
+    const QString oldUser = session->currentUser();
+    const QString oldRole = session->currentRole();
+    const bool oldBlocked = session->writesBlocked();
+    const auto restore = qScopeGuard([=]() {
+        if (oldUser.isEmpty())
+            session->logout();
+        else
+            session->login(oldUser, oldRole);
+        session->setWritesBlocked(oldBlocked);
+    });
+    session->logout();
+    session->setWritesBlocked(false);
+
+    BoxAnnotatorDialog dlg(tmp.path());
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("boxAnnotatorReadOnlyHint"));
+    auto *importBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorImportVoc"));
+    auto *exportBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorExportVoc"));
+    auto *saveBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorSaveBtn"));
+    auto *deleteBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorDeleteBtn"));
+    auto *clearBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorClearBtn"));
+    auto *chooseBtn = dlg.findChild<QPushButton *>(QStringLiteral("annotatorChooseDirBtn"));
+    auto *classCombo = dlg.findChild<QComboBox *>(QStringLiteral("annotatorClassCombo"));
+    QListWidget *list = imageListOf(&dlg);
+    QVERIFY2(hint && importBtn && exportBtn && saveBtn && deleteBtn && clearBtn && chooseBtn
+                 && classCombo && list,
+             "检测框标注对话框缺少只读态定位控件");
+    QVERIFY(list->count() >= 2);
+
+    QVERIFY(BoxAnnotatorDialog::writeRefusalReason().isEmpty());
+    QVERIFY(hint->isHidden());
+    for (QPushButton *b : {importBtn, exportBtn, saveBtn, deleteBtn, clearBtn})
+        QVERIFY2(b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY(chooseBtn->isEnabled() && classCombo->isEnabled());
+
+    session->setWritesBlocked(true);
+    QVERIFY(!BoxAnnotatorDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("只读")), qPrintable(hint->text()));
+    QVERIFY2(hint->text().contains(QStringLiteral("出厂默认口令")), qPrintable(hint->text()));
+    for (QPushButton *b : {importBtn, exportBtn, saveBtn, deleteBtn, clearBtn})
+        QVERIFY2(!b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY(chooseBtn->isEnabled());
+    QVERIFY(!classCombo->isEnabled());
+
+    // 只读态可翻看其它图片，不得写回当前图标注
+    list->setCurrentRow(1);
+    QCOMPARE(list->currentRow(), 1);
+    QCOMPARE(readAll(label0), before);
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!BoxAnnotatorDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!hint->isHidden());
+    QVERIFY2(hint->text().contains(QStringLiteral("当前角色无权修改标注框")),
+             qPrintable(hint->text()));
+    for (QPushButton *b : {importBtn, exportBtn, saveBtn, deleteBtn, clearBtn})
+        QVERIFY2(!b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY(chooseBtn->isEnabled());
+    QCOMPARE(readAll(label0), before);
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(BoxAnnotatorDialog::writeRefusalReason().isEmpty());
+    QVERIFY(hint->isHidden());
+    for (QPushButton *b : {importBtn, exportBtn, saveBtn, deleteBtn, clearBtn})
+        QVERIFY2(b->isEnabled(), qPrintable(b->objectName()));
+    QVERIFY(classCombo->isEnabled());
 }
 
 void UiGuardsTest::annotationDialogWritesAreWriteAndRoleGated()

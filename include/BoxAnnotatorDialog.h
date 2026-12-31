@@ -66,6 +66,9 @@ public:
     explicit BoxAnnotatorDialog(QWidget *parent = nullptr);
     BoxAnnotatorDialog(const QString &dir, QWidget *parent = nullptr);
 
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行（无会话单测夹具放行）。
+    static QString writeRefusalReason();
+
 protected:
     /// 关窗/拒绝前必须保存：标完一张就关是最常见用法（2026-10-28 P2-1）
     void closeEvent(QCloseEvent *e) override;
@@ -80,8 +83,11 @@ private slots:
     void onClassComboChanged(int index);   ///< P7：选中已有框时切类别，直接改该框类别
     void onDeleteBox();
     void onClearImage();
+    void onImportVoc();
+    void onExportVoc();
 
 private:
+    void refreshWriteAccess();
     Q_INVOKABLE void reloadImages();   ///< 元对象可调用：行为腿需模拟「换目录重建列表」的时序
     void loadCurrentImage();
     /// 保存当前图（2026-10-29 复核 P2-12：返回是否真的写成功——磁盘满时不能装作已存）
@@ -104,6 +110,10 @@ private:
     QListWidget *m_boxList = nullptr;
     QComboBox *m_classCombo = nullptr;
     QLabel *m_status = nullptr;
+    QLabel *m_readOnlyHint = nullptr;
+    QPushButton *m_importVocBtn = nullptr;
+    QPushButton *m_exportVocBtn = nullptr;
+    QPushButton *m_saveBtn = nullptr;
     QPushButton *m_deleteBtn = nullptr;
     QPushButton *m_clearBtn = nullptr;
     bool m_loading = false;
