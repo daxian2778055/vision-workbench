@@ -2,6 +2,8 @@
 #include <QtTest>
 #include <QCheckBox>
 #include <QDir>
+#include <QDoubleSpinBox>
+#include <QLabel>
 #include <QScopeGuard>
 #include <QSettings>
 #include <QSpinBox>
@@ -29,6 +31,7 @@ private slots:
     void textMentionsCounts();
     void configRoundTripAndGate();
     void statisticsDialogControls();
+    void statisticsDialogReadOnlyStateTracksSession();
 
 private:
     QTemporaryDir m_settingsDir;
@@ -303,6 +306,129 @@ void ConsecutiveNgTest::statisticsDialogControls()
     QVERIFY(ReportAutoExport::consecutiveNgEnabled());
     QCOMPARE(ReportAutoExport::consecutiveNgThreshold(), 7);
     QVERIFY(ReportAutoExport::consecutiveNgStop());
+    session->logout();
+}
+
+void ConsecutiveNgTest::statisticsDialogReadOnlyStateTracksSession()
+{
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+
+    StatisticsReportDialog dialog;
+    auto *hint = dialog.findChild<QLabel *>(QStringLiteral("statisticsReportReadOnlyHint"));
+    auto *target = dialog.findChild<QDoubleSpinBox *>(QStringLiteral("reportTargetSpin"));
+    auto *autoCheck = dialog.findChild<QCheckBox *>(QStringLiteral("reportAutoExportCheck"));
+    auto *interval = dialog.findChild<QSpinBox *>(QStringLiteral("reportAutoExportInterval"));
+    auto *ngCheck = dialog.findChild<QCheckBox *>(QStringLiteral("consecutiveNgCheck"));
+    auto *ngSpin = dialog.findChild<QSpinBox *>(QStringLiteral("consecutiveNgSpin"));
+    auto *ngStop = dialog.findChild<QCheckBox *>(QStringLiteral("consecutiveNgStopCheck"));
+    QVERIFY(hint && target && autoCheck && interval && ngCheck && ngSpin && ngStop);
+
+    // 无会话夹具放行：可写，子控件按已保存开关决定是否启用。
+    QVERIFY(StatisticsReportDialog::writeRefusalReason().isEmpty());
+    QVERIFY(hint->isHidden());
+    QVERIFY(target->isEnabled());
+    QVERIFY(autoCheck->isEnabled());
+    QVERIFY(!interval->isEnabled());
+    QVERIFY(ngCheck->isEnabled());
+    QVERIFY(!ngSpin->isEnabled());
+    QVERIFY(!ngStop->isEnabled());
+
+    // 写操作闸实时生效：控件全禁用，提示写闸原因。
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("只读")));
+    QVERIFY(hint->text().contains(QStringLiteral("出厂默认口令")));
+    QVERIFY(!target->isEnabled());
+    QVERIFY(!autoCheck->isEnabled());
+    QVERIFY(!interval->isEnabled());
+    QVERIFY(!ngCheck->isEnabled());
+    QVERIFY(!ngSpin->isEnabled());
+    QVERIFY(!ngStop->isEnabled());
+
+    // 切到 Operator：无需重建对话框即可进入只读态，且配置写入口给出角色原因。
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("当前角色无权修改报表配置")));
+    QCOMPARE(StatisticsReportDialog::writeRefusalReason(), ReportAutoExport::configWriteRefusalReason());
+    QVERIFY(!StatisticsReportDialog::writeRefusalReason().isEmpty());
+    QVERIFY(!target->isEnabled());
+    QVERIFY(!autoCheck->isEnabled());
+    QVERIFY(!interval->isEnabled());
+    QVERIFY(!ngCheck->isEnabled());
+    QVERIFY(!ngSpin->isEnabled());
+    QVERIFY(!ngStop->isEnabled());
+
+    // Engineer 可写：打开自动导出与连续 NG 后，子控件随开关启用并持久化。
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(hint->isHidden());
+    QVERIFY(target->isEnabled());
+    QVERIFY(autoCheck->isEnabled());
+    QVERIFY(ngCheck->isEnabled());
+    QVERIFY(!interval->isEnabled());
+    autoCheck->setChecked(true);
+    QVERIFY(interval->isEnabled());
+    interval->setValue(17);
+    ngCheck->setChecked(true);
+    QVERIFY(ngSpin->isEnabled());
+    QVERIFY(ngStop->isEnabled());
+    ngSpin->setValue(7);
+    ngStop->setChecked(true);
+    QVERIFY(ReportAutoExport::loadConfig().enabled);
+    QCOMPARE(ReportAutoExport::loadConfig().intervalMinutes, 17);
+    QVERIFY(ReportAutoExport::consecutiveNgEnabled());
+    QCOMPARE(ReportAutoExport::consecutiveNgThreshold(), 7);
+    QVERIFY(ReportAutoExport::consecutiveNgStop());
+
+    // 切回 Operator：已启用的子控件也必须禁用；程序化写入被拒绝并回滚，回滚后不得重新启用。
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY(!hint->isHidden());
+    QVERIFY(!interval->isEnabled());
+    QVERIFY(!ngSpin->isEnabled());
+    QVERIFY(!ngStop->isEnabled());
+    interval->setValue(23);
+    QCOMPARE(interval->value(), 17);
+    QCOMPARE(ReportAutoExport::loadConfig().intervalMinutes, 17);
+    QVERIFY(!interval->isEnabled());
+    autoCheck->setChecked(false);
+    QVERIFY(autoCheck->isChecked());
+    QVERIFY(!interval->isEnabled());
+    ngSpin->setValue(9);
+    QCOMPARE(ngSpin->value(), 7);
+    QVERIFY(!ngSpin->isEnabled());
+    ngStop->setChecked(false);
+    QVERIFY(ngStop->isChecked());
+    QVERIFY(!ngStop->isEnabled());
+    ngCheck->setChecked(false);
+    QVERIFY(ngCheck->isChecked());
+    QVERIFY(!ngSpin->isEnabled());
+    QVERIFY(!ngStop->isEnabled());
+    QVERIFY(ReportAutoExport::consecutiveNgEnabled());
+    QCOMPARE(ReportAutoExport::consecutiveNgThreshold(), 7);
+    QVERIFY(ReportAutoExport::consecutiveNgStop());
+
+    // 切回 Engineer 恢复可写与子控件可用态。
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY(hint->isHidden());
+    QVERIFY(autoCheck->isEnabled());
+    QVERIFY(interval->isEnabled());
+    QVERIFY(ngCheck->isEnabled());
+    QVERIFY(ngSpin->isEnabled());
+    QVERIFY(ngStop->isEnabled());
+
+    // 写操作闸在已登录会话上同样优先并实时刷新。
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("出厂默认口令")));
+    QVERIFY(!target->isEnabled());
+    QVERIFY(!interval->isEnabled());
+    QVERIFY(!ngSpin->isEnabled());
+    session->setWritesBlocked(false);
+    QVERIFY(hint->isHidden());
+    QVERIFY(interval->isEnabled());
+    QVERIFY(ngSpin->isEnabled());
     session->logout();
 }
 

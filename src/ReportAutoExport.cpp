@@ -44,12 +44,19 @@ bool ReportAutoExport::Config::isValid() const
     return intervalMinutes >= 1 && rangeHours >= 1 && keepFiles >= 1 && (csv || html);
 }
 
-bool ReportAutoExport::configWritable()
+QString ReportAutoExport::configWriteRefusalReason()
 {
     SessionManager *session = SessionManager::instance();
     if (!session->writeGateRefusal().isEmpty())
-        return false;
-    return !session->isLoggedIn() || session->canEditScheme();
+        return session->writeGateRefusal();
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改报表配置（需要工程师或以上角色）");
+    return QString();
+}
+
+bool ReportAutoExport::configWritable()
+{
+    return configWriteRefusalReason().isEmpty();
 }
 
 ReportAutoExport::Config ReportAutoExport::loadConfig(QSettings *settings)

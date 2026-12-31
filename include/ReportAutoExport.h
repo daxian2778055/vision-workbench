@@ -39,6 +39,8 @@ public:
         bool isValid() const;
     };
 
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行（无会话测试/首次配置路径放行）。
+    static QString configWriteRefusalReason();
     /// 配置写入权限：写操作闸开启或已登录 Operator/Viewer 时拒绝（未登录测试/首次配置路径放行）。
     /// 报表定时导出与运行期良率报警共用这一道判据，避免从对话框等替代入口绕过权限。
     static bool configWritable();

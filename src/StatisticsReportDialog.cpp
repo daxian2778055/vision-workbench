@@ -33,6 +33,7 @@
 #include <QScopeGuard>
 
 #include "ReportAutoExport.h"
+#include "SessionManager.h"
 #include "WindowGeometryPolicy.h"
 
 #include <QtCharts/QChart>
@@ -110,6 +111,7 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     top->addSpacing(12);
     top->addWidget(new QLabel(QStringLiteral("良率目标(%):"), this));
     m_targetSpin = new QDoubleSpinBox(this);
+    m_targetSpin->setObjectName(QStringLiteral("reportTargetSpin"));
     m_targetSpin->setRange(0.0, 100.0);
     m_targetSpin->setDecimals(1);
     m_targetSpin->setSingleStep(0.5);
@@ -134,6 +136,12 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     m_hintLabel->setStyleSheet(QStringLiteral("color:#a60"));
     m_hintLabel->setWordWrap(true);
     root->addWidget(m_hintLabel);
+    m_readOnlyHint = new QLabel(this);
+    m_readOnlyHint->setObjectName(QStringLiteral("statisticsReportReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color: #b04a4a;"));
+    m_readOnlyHint->setWordWrap(true);
+    m_readOnlyHint->setVisible(false);
+    root->addWidget(m_readOnlyHint);
 
     // ── 图表 ×3 ──
     // 标题随粒度变化（"按小时/按天"），故用成员指针在 updateCharts 里更新
@@ -173,12 +181,14 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
     auto *autoRow = new QHBoxLayout();
     const ReportAutoExport::Config autoCfg = ReportAutoExport::loadConfig();
     m_autoExportCheck = new QCheckBox(QStringLiteral("定时导出"), this);
+    m_autoExportCheck->setObjectName(QStringLiteral("reportAutoExportCheck"));
     m_autoExportCheck->setChecked(autoCfg.enabled);
     m_autoExportCheck->setToolTip(QStringLiteral("按间隔自动把统计报表写成 CSV/HTML 到指定目录（默认关闭）。\n"
                                                  "目录里只保留最近若干份，避免无人值守机把磁盘写满。"));
     autoRow->addWidget(m_autoExportCheck);
     autoRow->addWidget(new QLabel(QStringLiteral("间隔(分钟):"), this));
     m_autoExportInterval = new QSpinBox(this);
+    m_autoExportInterval->setObjectName(QStringLiteral("reportAutoExportInterval"));
     m_autoExportInterval->setRange(1, 100000);
     m_autoExportInterval->setValue(autoCfg.intervalMinutes);
     m_autoExportInterval->setEnabled(autoCfg.enabled);
@@ -247,19 +257,38 @@ StatisticsReportDialog::StatisticsReportDialog(QWidget *parent)
 
     // OP-083：写操作闸或已登录 Operator/Viewer 下，定时导出与良率目标属系统配置写入，控件置灰；
     // 运行时写入口仍在 ReportAutoExport 再判一次，防止绕过 UI。
-    if (!ReportAutoExport::configWritable()) {
-        m_targetSpin->setEnabled(false);
-        m_autoExportCheck->setEnabled(false);
-        m_autoExportInterval->setEnabled(false);
-        m_consecutiveNgCheck->setEnabled(false);
-        m_consecutiveNgSpin->setEnabled(false);
-        m_consecutiveNgStopCheck->setEnabled(false);
-    }
+    refreshWriteAccess();
+    SessionManager *session = SessionManager::instance();
+    connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
+    connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
 
     // 构造期同步 reload 会卡住约数秒，窗口尚未显示，用户看不到「正在统计」。
     // 首次取数改到 showEvent 之后，先把忙态画出来。
     if (m_hintLabel)
         m_hintLabel->setText(VmSharedText::reportBusyHint());
+}
+
+QString StatisticsReportDialog::writeRefusalReason()
+{
+    return ReportAutoExport::configWriteRefusalReason();
+}
+
+void StatisticsReportDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    const bool autoOn = m_autoExportCheck && m_autoExportCheck->isChecked();
+    const bool ngOn = m_consecutiveNgCheck && m_consecutiveNgCheck->isChecked();
+    if (m_targetSpin) m_targetSpin->setEnabled(writable);
+    if (m_autoExportCheck) m_autoExportCheck->setEnabled(writable);
+    if (m_autoExportInterval) m_autoExportInterval->setEnabled(writable && autoOn);
+    if (m_consecutiveNgCheck) m_consecutiveNgCheck->setEnabled(writable);
+    if (m_consecutiveNgSpin) m_consecutiveNgSpin->setEnabled(writable && ngOn);
+    if (m_consecutiveNgStopCheck) m_consecutiveNgStopCheck->setEnabled(writable && ngOn);
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(!writable);
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
 }
 
 QDateTime StatisticsReportDialog::rangeStart() const
@@ -389,8 +418,8 @@ void StatisticsReportDialog::saveAutoExportSettings()
         if (m_autoExportInterval) {
             const QSignalBlocker blocker(m_autoExportInterval);
             m_autoExportInterval->setValue(current.intervalMinutes);
-            m_autoExportInterval->setEnabled(current.enabled);
         }
+        refreshWriteAccess();
     };
     if (!ReportAutoExport::configWritable()) {
         revertToStored();
@@ -409,8 +438,7 @@ void StatisticsReportDialog::saveAutoExportSettings()
         return;
     }
 
-    if (m_autoExportInterval)
-        m_autoExportInterval->setEnabled(cfg.enabled);
+    refreshWriteAccess();
     if (m_autoExportDirLabel)
         m_autoExportDirLabel->setText(QStringLiteral("目录：%1").arg(cfg.effectiveDir()));
     // 运行期每分钟重新读配置（见 MainWindow::reportAutoExportTick），故这里改完**无需重启**
@@ -427,13 +455,12 @@ void StatisticsReportDialog::saveConsecutiveNgSettings()
         if (m_consecutiveNgSpin) {
             const QSignalBlocker blocker(m_consecutiveNgSpin);
             m_consecutiveNgSpin->setValue(ReportAutoExport::consecutiveNgThreshold());
-            m_consecutiveNgSpin->setEnabled(enabled);
         }
         if (m_consecutiveNgStopCheck) {
             const QSignalBlocker blocker(m_consecutiveNgStopCheck);
             m_consecutiveNgStopCheck->setChecked(ReportAutoExport::consecutiveNgStop());
-            m_consecutiveNgStopCheck->setEnabled(enabled);
         }
+        refreshWriteAccess();
     };
     if (!ReportAutoExport::configWritable()) {
         revertToStored();
@@ -446,10 +473,7 @@ void StatisticsReportDialog::saveConsecutiveNgSettings()
         revertToStored();
         return;
     }
-    if (m_consecutiveNgSpin)
-        m_consecutiveNgSpin->setEnabled(enabled);
-    if (m_consecutiveNgStopCheck)
-        m_consecutiveNgStopCheck->setEnabled(enabled);
+    refreshWriteAccess();
 }
 
 void StatisticsReportDialog::exportScheduledNow()

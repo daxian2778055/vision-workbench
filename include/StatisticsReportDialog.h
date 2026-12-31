@@ -32,6 +32,9 @@ class StatisticsReportDialog : public QDialog
 public:
     explicit StatisticsReportDialog(QWidget *parent = nullptr);
 
+    /// OP-083：与 ReportAutoExport::configWriteRefusalReason 同口径。
+    static QString writeRefusalReason();
+
 protected:
     void showEvent(QShowEvent *event) override;
 
@@ -45,6 +48,7 @@ private slots:
     void saveConsecutiveNgSettings(); ///< WS-10：连续 NG 报警设置变更后写入配置
 
 private:
+    void refreshWriteAccess();
     void updateCharts();
     /// 把窗口收进当前屏幕可用区，避免底栏导出/关闭落到任务栏下面
     void clampToAvailableScreen();
@@ -64,6 +68,7 @@ private:
     QDoubleSpinBox *m_targetSpin = nullptr;
     QLabel *m_kpiLabel = nullptr;
     QLabel *m_hintLabel = nullptr;
+    QLabel *m_readOnlyHint = nullptr;       ///< OP-083 只读态提示
     QLabel *m_trendTitle = nullptr;         ///< 趋势图标题（随粒度变化）
     QLabel *m_yieldTitle = nullptr;
     QCheckBox *m_autoExportCheck = nullptr; ///< 定时导出开关
