@@ -6753,6 +6753,21 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
     const int scriptDlgExec = scriptPolicySrc.indexOf(QStringLiteral("dlg.exec()"), scriptDlgClamp);
     QVERIFY2(scriptDlgResize >= 0 && scriptDlgClamp > scriptDlgResize && scriptDlgExec > scriptDlgClamp,
              "脚本执行确认对话框必须在设定尺寸后、exec 前收进屏幕可用区");
+    const QString mainSrc = readSrc("src/MainWindow.cpp");
+    QVERIFY2(mainSrc.count(QStringLiteral("clampDialogToAvailableScreen(")) >= 10,
+             "MainWindow 内联/设置对话框必须统一调用共享收屏 helper");
+    const int softwareBegin = mainSrc.indexOf(QStringLiteral("void MainWindow::openSoftwareSettings()"));
+    const int softwareClamp =
+        mainSrc.indexOf(QStringLiteral("clampDialogToAvailableScreen(dialog)"), softwareBegin);
+    const int softwareExec = mainSrc.indexOf(QStringLiteral("dialog->exec()"), softwareBegin);
+    QVERIFY2(softwareBegin >= 0 && softwareClamp > softwareBegin && softwareExec > softwareClamp,
+             "软件设置对话框必须在 exec 前收屏");
+    const int schemeBegin = mainSrc.indexOf(QStringLiteral("void MainWindow::openSchemeSettings()"));
+    const int schemeClamp =
+        mainSrc.indexOf(QStringLiteral("clampDialogToAvailableScreen(dialog)"), schemeBegin);
+    const int schemeExec = mainSrc.indexOf(QStringLiteral("dialog->exec()"), schemeBegin);
+    QVERIFY2(schemeBegin >= 0 && schemeClamp > schemeBegin && schemeExec > schemeClamp,
+             "方案设置对话框必须在 exec 前收屏");
     const QString statsSrc = readSrc("src/StatisticsReportDialog.cpp");
     QVERIFY2(statsSrc.contains(QStringLiteral("clampWindowToAvailable("))
              && !statsSrc.contains(QStringLiteral("avail.width() - 24"))

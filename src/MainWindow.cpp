@@ -5019,6 +5019,7 @@ void MainWindow::onExportEncryptedProject()
     form->addRow(box);
     connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    clampDialogToAvailableScreen(&dlg);
 
     if (dlg.exec() != QDialog::Accepted)
         return;
@@ -7188,6 +7189,7 @@ void MainWindow::openComprehensiveConfig()
     buttonBox->button(QDialogButtonBox::Close)->setText(tr("关闭"));
     connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     root->addWidget(buttonBox);
+    clampDialogToAvailableScreen(&dialog);
 
     dialog.exec();
 }
@@ -7613,6 +7615,7 @@ QDialog *MainWindow::createSoftwareSettingsDialog()
 void MainWindow::openSoftwareSettings()
 {
     QDialog *dialog = createSoftwareSettingsDialog();
+    clampDialogToAvailableScreen(dialog);
     dialog->exec();
     delete dialog;
 }
@@ -7671,6 +7674,7 @@ void MainWindow::onSchemeSwitchRequested(const QString &commString, const QStrin
 void MainWindow::openSchemeSettings()
 {
     QDialog *dialog = createSchemeSettingsDialog();
+    clampDialogToAvailableScreen(dialog);
     dialog->exec();
     delete dialog;
 }
@@ -8168,6 +8172,7 @@ void MainWindow::openCalibrationBoardDialog()
     });
 
     refresh();   // 打开即显示默认参数（11×8、10 mm、300 DPI）的预览
+    clampDialogToAvailableScreen(&dialog);
     dialog.exec();
 }
 
@@ -8277,6 +8282,7 @@ void MainWindow::openExceptionInfoDialog()
                 logMessage(tr("异常信息已导出：%1").arg(QDir::toNativeSeparators(path)));
             });
 
+    clampDialogToAvailableScreen(&dialog);
     dialog.exec();
 }
 
@@ -10869,6 +10875,7 @@ void MainWindow::onChangeAdminPassword()
     layout->addWidget(info);
     layout->addLayout(form);
     layout->addWidget(buttons);
+    clampDialogToAvailableScreen(&dlg);
 
     if (dlg.exec() != QDialog::Accepted) {
         logMessage(tr("已取消修改管理员口令"));
@@ -10951,6 +10958,7 @@ void MainWindow::enforceFactoryPasswordPolicy()
         layout->addWidget(info);
         layout->addLayout(form);
         layout->addWidget(buttons);
+        clampDialogToAvailableScreen(&dlg);
 
         if (dlg.exec() != QDialog::Accepted) {
             // 173 行拍板（P0 余量：取消改密后会话仍在）：放弃即退登——闸保持，会话不留。
@@ -11337,6 +11345,7 @@ void MainWindow::showCrosshairSettings()
     root->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    clampDialogToAvailableScreen(&dialog);
 
     if (dialog.exec() != QDialog::Accepted)
         return;
@@ -11587,6 +11596,7 @@ void MainWindow::onQueryRoundByIdentity()
         dlg.setTextValue(initial);
         dlg.setOkButtonText(tr("确定"));
         dlg.setCancelButtonText(tr("取消"));
+        clampDialogToAvailableScreen(&dlg);
         const bool accepted = dlg.exec() == QDialog::Accepted;
         if (ok)
             *ok = accepted;
