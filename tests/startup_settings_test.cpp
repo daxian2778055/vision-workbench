@@ -48,6 +48,7 @@ private slots:
     void passwordProtectionRoundTrip();
     void autostartCommandAndArgs();
     void autostartRegistryWriteReadRemove();
+    void autostartRegistryRefusedByGateAndRole();
     void resolveAutoLoadPathCases();
     void planStartupCases();
     void shouldSkipLoginAsOperatorCases();
@@ -394,6 +395,37 @@ void StartupSettingsTest::autostartRegistryWriteReadRemove()
     // 缺可执行文件路径：拒绝并给原因
     QVERIFY(!StartupSettings::applyAutostartRegistry(true, QString(), 0, &error));
     QVERIFY(!error.isEmpty());
+}
+
+void StartupSettingsTest::autostartRegistryRefusedByGateAndRole()
+{
+    resetStartupSettings();
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    QString error;
+    QVERIFY2(StartupSettings::applyAutostartRegistry(
+                 true, QStringLiteral("C:/Apps/VisionFlowPlatform.exe"), 12, &error),
+             qPrintable(error));
+    QVERIFY(StartupSettings::readAutostartRegistry().contains(QStringLiteral("--delay=12")));
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!StartupSettings::applyAutostartRegistry(false, QString(), 0, &error),
+             "写闸下仍能改写开机自启动注册表");
+    QVERIFY2(error.contains(QStringLiteral("出厂默认口令")), qPrintable(error));
+    QVERIFY(StartupSettings::readAutostartRegistry().contains(QStringLiteral("--delay=12")));
+    session->setWritesBlocked(false);
+
+    session->login(QStringLiteral("op"), QStringLiteral("Operator"));
+    QVERIFY2(!StartupSettings::applyAutostartRegistry(false, QString(), 0, &error),
+             "Operator 仍能改写开机自启动注册表");
+    QVERIFY2(error.contains(QStringLiteral("当前角色无权修改启动关闭设置")), qPrintable(error));
+    QVERIFY(StartupSettings::readAutostartRegistry().contains(QStringLiteral("--delay=12")));
+
+    session->login(QStringLiteral("eng"), QStringLiteral("Engineer"));
+    QVERIFY2(StartupSettings::applyAutostartRegistry(false, QString(), 0, &error), qPrintable(error));
+    QVERIFY(StartupSettings::readAutostartRegistry().isEmpty());
+    session->logout();
 }
 
 void StartupSettingsTest::resolveAutoLoadPathCases()

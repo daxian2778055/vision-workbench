@@ -279,6 +279,12 @@ bool applyAutostartRegistry(bool enabled, const QString &exePath, int delaySec, 
 {
     if (error)
         error->clear();
+    const QString refusal = configWriteRefusalReason();
+    if (!refusal.isEmpty()) {
+        if (error)
+            *error = refusal;
+        return false;
+    }
     if (enabled && exePath.trimmed().isEmpty()) {
         if (error)
             *error = QStringLiteral("开机自启动缺少可执行文件路径");
