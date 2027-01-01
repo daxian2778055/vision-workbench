@@ -2014,8 +2014,10 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
 
     // 写参数不触发自动重算（这些是显示配置，不是算法参数）
     auto writeParam = [this](const QString &key, const QVariant &value) {
-        if (!m_node || !ensureWriteAllowed(QStringLiteral("修改结果显示配置")))
+        if (!m_node || !ensureWriteAllowed(QStringLiteral("修改结果显示配置"))) {
+            refreshJudgePageControls();
             return;
+        }
         m_paramHookBusy = true;
         // 显示配置不参与算法，走 setParam 跳过节点内的延迟预览
         if (auto *hn = qobject_cast<HalconNode *>(m_node))
@@ -2044,6 +2046,7 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
     auto *modeRow = new QHBoxLayout();
     modeRow->addWidget(new QLabel(QStringLiteral("判断方式:")));
     m_judgeModeCombo = new QComboBox();
+    m_judgeModeCombo->setObjectName(QStringLiteral("resultJudgeModeCombo"));
     m_judgeModeCombo->addItem(QStringLiteral("全部条件满足 (AND)"));
     m_judgeModeCombo->addItem(QStringLiteral("任一条件满足 (OR)"));
     m_judgeModeCombo->setCurrentIndex(intParam(QStringLiteral("resJudgeMode"), 0) == 1 ? 1 : 0);
@@ -2217,6 +2220,7 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
     auto *imageGroup = new QGroupBox(QStringLiteral("图像显示"));
     auto *imageLay = new QVBoxLayout(imageGroup);
     m_showResultImageCheck = new QCheckBox(QStringLiteral("显示结果图像"));
+    m_showResultImageCheck->setObjectName(QStringLiteral("resultShowImageCheck"));
     m_showResultImageCheck->setChecked(boolParam(QStringLiteral("resShowImage"), true));
     imageLay->addWidget(m_showResultImageCheck);
 
@@ -2273,6 +2277,7 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
     auto *textGroup = new QGroupBox(QStringLiteral("文本显示"));
     auto *textLay = new QVBoxLayout(textGroup);
     m_showResultTextCheck = new QCheckBox(QStringLiteral("显示结果文本"));
+    m_showResultTextCheck->setObjectName(QStringLiteral("resultShowTextCheck"));
     m_showResultTextCheck->setChecked(boolParam(QStringLiteral("resShowText"), true));
     textLay->addWidget(m_showResultTextCheck);
 

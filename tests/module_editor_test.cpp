@@ -125,6 +125,8 @@ private slots:
     void testTemplateListRefusalRollsBackSelectionAndCheck();
     // OP-062/OP-083：ROI 开关/单选项/位置修正下拉拒绝时回滚界面状态
     void testRoiControlsRefusalRollBack();
+    // OP-062/OP-083：结果显示/判断控件拒绝时回滚界面状态
+    void testResultControlsRefusalRollBack();
     // OP-083：画布拾取写回受写闸/角色保护
     void testCanvasWriteBackRefusedByGateAndRole();
     // OP-061：模板配置窗显示时收进屏幕可用区
@@ -2655,6 +2657,70 @@ void ModuleEditorTest::testRoiControlsRefusalRollBack()
     session->setWritesBlocked(false);
     mask->setChecked(true);
     QVERIFY(node.getParam(QStringLiteral("outputMask")).toBool());
+    dlg.reject();
+}
+
+void ModuleEditorTest::testResultControlsRefusalRollBack()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setParam(QStringLiteral("resJudgeMode"), 0);
+    node.setParam(QStringLiteral("resShowImage"), false);
+    node.setParam(QStringLiteral("resShowText"), true);
+    node.setParam(QStringLiteral("resJudgeNumEnable"), false);
+    node.setParam(QStringLiteral("resTextPosition"), 0);
+    node.setParam(QStringLiteral("resTextPosX"), -1.0);
+
+    ModuleEditorDialog dlg(&node);
+    auto *showImage = dlg.findChild<QCheckBox *>(QStringLiteral("resultShowImageCheck"));
+    auto *showText = dlg.findChild<QCheckBox *>(QStringLiteral("resultShowTextCheck"));
+    auto *judgeMode = dlg.findChild<QComboBox *>(QStringLiteral("resultJudgeModeCombo"));
+    auto *judgeTable = dlg.findChild<QTableWidget *>(QStringLiteral("templateJudgeTable"));
+    auto *judgeEnable = judgeTable ? judgeTable->findChild<QCheckBox *>(
+                                         QStringLiteral("judgeEnable_Num"))
+                                   : nullptr;
+    auto *posCombo = dlg.findChild<QComboBox *>(QStringLiteral("resultTextPosCombo"));
+    auto *posX = dlg.findChild<QDoubleSpinBox *>(QStringLiteral("resultTextPosXSpin"));
+    QVERIFY2(showImage && showText && judgeMode && judgeEnable && posCombo && posX,
+             "模块窗结果显示/判断控件缺少定位");
+
+    session->setWritesBlocked(true);
+    showImage->blockSignals(false);
+    showImage->setChecked(true);
+    QVERIFY(!node.getParam(QStringLiteral("resShowImage")).toBool());
+    QVERIFY2(!showImage->isChecked(), "写闸拒绝后显示结果图像开关必须回弹");
+    showText->blockSignals(false);
+    showText->setChecked(false);
+    QVERIFY(node.getParam(QStringLiteral("resShowText")).toBool());
+    QVERIFY2(showText->isChecked(), "写闸拒绝后显示结果文本开关必须回弹");
+    judgeMode->blockSignals(false);
+    judgeMode->setCurrentIndex(1);
+    QCOMPARE(node.getParam(QStringLiteral("resJudgeMode")).toInt(), 0);
+    QCOMPARE(judgeMode->currentIndex(), 0);
+    judgeEnable->blockSignals(false);
+    judgeEnable->setChecked(true);
+    QVERIFY(!node.getParam(QStringLiteral("resJudgeNumEnable")).toBool());
+    QVERIFY2(!judgeEnable->isChecked(), "写闸拒绝后模板判断启用勾选必须回弹");
+    posCombo->blockSignals(false);
+    posCombo->setCurrentIndex(2);
+    QCOMPARE(node.getParam(QStringLiteral("resTextPosition")).toInt(), 0);
+    QCOMPARE(posCombo->currentIndex(), 0);
+    posX->blockSignals(false);
+    posX->setValue(50.0);
+    QCOMPARE(node.getParam(QStringLiteral("resTextPosX")).toDouble(), -1.0);
+    QCOMPARE(posX->value(), -1.0);
+
+    session->setWritesBlocked(false);
+    showImage->setChecked(true);
+    QVERIFY(node.getParam(QStringLiteral("resShowImage")).toBool());
     dlg.reject();
 }
 
