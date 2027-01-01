@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QTableWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -17,6 +18,10 @@ class CommMonitorDialog : public QDialog
     Q_OBJECT
 public:
     explicit CommMonitorDialog(QWidget *parent = nullptr);
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onDataReceived(const QString &deviceName, const QByteArray &data);

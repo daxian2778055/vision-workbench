@@ -1,4 +1,6 @@
 #include "OperationLogDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "AppDatabase.h"
 #include "AppLog.h"
 #include "CsvEscape.h"
@@ -22,6 +24,12 @@ OperationLogDialog::OperationLogDialog(QWidget *parent)
 
 OperationLogDialog::~OperationLogDialog()
 {
+}
+
+void OperationLogDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void OperationLogDialog::setupUI()

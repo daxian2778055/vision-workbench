@@ -1,4 +1,6 @@
 #include "GlobalTriggerDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "GlobalTriggerManager.h"
 #include "SchemeSwitchTable.h"
 #include "CommunicationManager.h"
@@ -44,6 +46,12 @@ GlobalTriggerDialog::GlobalTriggerDialog(QWidget *parent)
 QString GlobalTriggerDialog::writeRefusalReason()
 {
     return GlobalTriggerManager::configWriteRefusalReason();
+}
+
+void GlobalTriggerDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void GlobalTriggerDialog::refreshWriteAccess()

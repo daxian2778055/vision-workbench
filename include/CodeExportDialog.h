@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QComboBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -17,6 +18,10 @@ public:
     explicit CodeExportDialog(const QList<FlowScene *> &flows,
                               QWidget *parent = nullptr);
     ~CodeExportDialog() override;
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onFlowChanged(int index);

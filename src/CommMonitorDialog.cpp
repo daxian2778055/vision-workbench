@@ -1,4 +1,6 @@
 #include "CommMonitorDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "CommunicationManager.h"
 #include "CommunicationNodeBase.h"
 #include "AppLog.h"
@@ -57,6 +59,12 @@ CommMonitorDialog::CommMonitorDialog(QWidget *parent)
     m_refreshThrottle->setSingleShot(true);
     m_refreshThrottle->setInterval(200);
     connect(m_refreshThrottle, &QTimer::timeout, this, &CommMonitorDialog::flushRefresh);
+}
+
+void CommMonitorDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void CommMonitorDialog::flushRefresh()

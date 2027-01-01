@@ -1,4 +1,6 @@
 #include "PlcConfigDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "PlcCommNode.h"
 #include "ModbusNode.h"  // ModbusRegisterItem
 #include "RegisterSpaceBar.h"
@@ -28,6 +30,12 @@ PlcConfigDialog::PlcConfigDialog(const QString &title,
     setupUI();
     connectToNodeLiveUpdates();
     refreshToggleSwitch();
+}
+
+void PlcConfigDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void PlcConfigDialog::setupUI()

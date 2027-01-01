@@ -55,7 +55,7 @@ WindowClampResult clampWindowToAvailable(const QRect &available, const QRect &fr
 
 void clampDialogToAvailableScreen(QDialog *dialog)
 {
-    if (!dialog)
+    if (!dialog || dialog->isFullScreen() || dialog->isMaximized())
         return;
     QScreen *scr = dialog->screen();
     if (!scr)

@@ -1,4 +1,6 @@
 #include "FinsConfigDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -73,6 +75,12 @@ FinsConfigDialog::FinsConfigDialog(const QString &deviceType, const QJsonObject 
     setWindowModality(Qt::WindowModal);
     setupUI();
     setConfig(initial);
+}
+
+void FinsConfigDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void FinsConfigDialog::setupUI()

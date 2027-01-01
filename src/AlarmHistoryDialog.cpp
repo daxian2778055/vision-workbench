@@ -1,4 +1,6 @@
 #include "AlarmHistoryDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "AppDatabase.h"
 #include "AppLog.h"
 #include "SessionManager.h"
@@ -38,6 +40,12 @@ bool AlarmHistoryDialog::ensureWriteAllowed(const QString &action)
     QMessageBox::warning(this, QStringLiteral("权限不足"),
                          QStringLiteral("报警历史操作未执行：%1（%2）").arg(action, refusal));
     return false;
+}
+
+void AlarmHistoryDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void AlarmHistoryDialog::refreshWriteAccess()

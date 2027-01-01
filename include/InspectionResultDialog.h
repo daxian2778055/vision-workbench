@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QTableWidget>
 #include <QDateTimeEdit>
 #include <QPushButton>
@@ -13,6 +14,10 @@ class InspectionResultDialog : public QDialog
 public:
     explicit InspectionResultDialog(QWidget *parent = nullptr);
     ~InspectionResultDialog();
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onQuery();

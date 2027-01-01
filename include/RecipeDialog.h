@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QListWidget>
 #include <QPushButton>
 #include <QLineEdit>
@@ -29,6 +30,10 @@ public:
 signals:
     void recipeSelected(const QString &name);
     void recipeSaved(const QString &name);
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onNewRecipe();

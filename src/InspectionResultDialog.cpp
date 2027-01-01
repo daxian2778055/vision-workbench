@@ -1,4 +1,6 @@
 #include "InspectionResultDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "AppDatabase.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -24,6 +26,12 @@ InspectionResultDialog::InspectionResultDialog(QWidget *parent)
 
 InspectionResultDialog::~InspectionResultDialog()
 {
+}
+
+void InspectionResultDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void InspectionResultDialog::setupUI()

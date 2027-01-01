@@ -6733,7 +6733,13 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
     for (const char *rel : { "src/HelpDialog.cpp", "src/ReportDialog.cpp",
                              "src/FeatureLibraryDialog.cpp", "src/FlowVariableDialog.cpp",
                              "src/LargeFileStoreDialog.cpp", "src/CalibrationWizardDialog.cpp",
-                             "src/ParameterSearchDialog.cpp" }) {
+                             "src/ParameterSearchDialog.cpp", "src/AlarmHistoryDialog.cpp",
+                             "src/InspectionResultDialog.cpp", "src/OperationLogDialog.cpp",
+                             "src/CodeExportDialog.cpp", "src/RecipeDialog.cpp",
+                             "src/GlobalVariableDialog.cpp", "src/GlobalTriggerDialog.cpp",
+                             "src/CommMonitorDialog.cpp", "src/CommDeviceConfigDialog.cpp",
+                             "src/ModbusConfigDialog.cpp", "src/PlcConfigDialog.cpp",
+                             "src/FinsConfigDialog.cpp", "src/GlobalCameraDialog.cpp" }) {
         const QString src = readSrc(rel);
         QVERIFY2(src.contains(QStringLiteral("clampDialogToAvailableScreen(this)")),
                  qPrintable(QStringLiteral("%1 必须调用共享对话框夹持 helper").arg(QString::fromLatin1(rel))));
@@ -8549,6 +8555,18 @@ void UiGuardsTest::dialogsClampToAvailableScreen()
                                 .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
                                 .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
         dlg.accept();
+    }
+    {
+        RecipeDialog dlg;
+        dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("配方库必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.reject();
     }
     {
         QTemporaryDir tmp;

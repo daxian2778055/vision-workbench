@@ -1,4 +1,6 @@
 #include "GlobalVariableDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "GlobalVariableManager.h"
 #include "SessionManager.h"
 #include <QFileDialog>
@@ -27,6 +29,12 @@ GlobalVariableDialog::GlobalVariableDialog(QWidget *parent)
     SessionManager *session = SessionManager::instance();
     connect(session, &SessionManager::sessionChanged, this, [this]() { applyWritePermissions(); });
     connect(session, &SessionManager::writesLockChanged, this, [this]() { applyWritePermissions(); });
+}
+
+void GlobalVariableDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void GlobalVariableDialog::applyWritePermissions()

@@ -1,4 +1,6 @@
 #include "ModbusConfigDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "ModbusNode.h"
 #include "RegisterSpaceBar.h"
 #include <QVBoxLayout>
@@ -30,6 +32,12 @@ ModbusConfigDialog::ModbusConfigDialog(const QString &title,
     connectToNodeLiveUpdates();
     refreshRoleUi();
     refreshToggleSwitch();
+}
+
+void ModbusConfigDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void ModbusConfigDialog::setupUI()

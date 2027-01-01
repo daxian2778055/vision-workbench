@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QComboBox>
 #include <QLineEdit>
 #include <QCheckBox>
@@ -26,6 +27,10 @@ public:
 
     /// 更新指定寄存器的显示值
     void updateRegisterValue(int address, double value, const QString &displayText);
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onAddRegister();

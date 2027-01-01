@@ -1,4 +1,6 @@
 #include "CommDeviceConfigDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -43,6 +45,12 @@ CommDeviceConfigDialog::CommDeviceConfigDialog(const QString &type, const QJsonO
     connect(box, &QDialogButtonBox::accepted, this, &CommDeviceConfigDialog::onAccept);
     connect(box, &QDialogButtonBox::rejected, this, &QDialog::reject);
     root->addWidget(box);
+}
+
+void CommDeviceConfigDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void CommDeviceConfigDialog::buildTcpForm(const QJsonObject &initial)

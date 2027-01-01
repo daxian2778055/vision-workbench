@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QTableWidget>
 #include <QPushButton>
 #include <QComboBox>
@@ -22,6 +23,10 @@ public:
 public slots:
     /// 外部导入/重载触发配置后刷新表（gtd 导入用）
     void refreshTriggerTable();
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onAddStringTrigger();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QJsonObject>
 
 class QComboBox;
@@ -22,6 +23,10 @@ public:
 
     /// 确定后的配置（可直接交给 CommunicationManager::addDevice / 节点 setParam）
     QJsonObject config() const { return m_config; }
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onAccept();

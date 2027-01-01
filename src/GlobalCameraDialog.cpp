@@ -1,4 +1,6 @@
 #include "GlobalCameraDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "GlobalCameraManager.h"
 #include "SessionManager.h"
 #include <QVBoxLayout>
@@ -43,6 +45,12 @@ GlobalCameraDialog::GlobalCameraDialog(QWidget *parent) : QDialog(parent)
 QString GlobalCameraDialog::writeRefusalReason()
 {
     return GlobalCameraManager::configWriteRefusalReason();
+}
+
+void GlobalCameraDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void GlobalCameraDialog::refreshWriteAccess()

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QJsonObject>
 
 class QCheckBox;
@@ -28,6 +29,10 @@ public:
 
     /// 按工厂期望的键回读；地址控件缺失的行整行跳过（不产出半截寄存器项）。
     QJsonObject config() const;
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onAccept();

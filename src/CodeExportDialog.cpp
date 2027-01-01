@@ -1,4 +1,6 @@
 #include "CodeExportDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "FlowScene.h"
 #include "NodeBase.h"
 #include "Port.h"
@@ -27,6 +29,12 @@ CodeExportDialog::CodeExportDialog(const QList<FlowScene *> &flows, QWidget *par
 
 CodeExportDialog::~CodeExportDialog()
 {
+}
+
+void CodeExportDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void CodeExportDialog::setupUI()

@@ -1,4 +1,6 @@
 #include "RecipeDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include "ConfirmDestructive.h"
 #include "RecipeManager.h"
 #include "SessionManager.h"
@@ -37,6 +39,12 @@ bool RecipeDialog::ensureWriteAllowed(const QString &action)
     QMessageBox::warning(this, QStringLiteral("权限不足"),
                          QStringLiteral("配方操作未执行：%1（%2）").arg(action, refusal));
     return false;
+}
+
+void RecipeDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void RecipeDialog::refreshWriteAccess()

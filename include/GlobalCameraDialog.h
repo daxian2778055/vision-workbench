@@ -2,6 +2,7 @@
 #define GLOBALCAMERADIALOG_H
 
 #include <QDialog>
+#include <QShowEvent>
 #include <QTableWidget>
 #include <QPushButton>
 #include <QLineEdit>
@@ -24,6 +25,10 @@ public:
 
  signals:
     void logMessage(const QString &message);
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onCameraSelectionChanged(int index);
