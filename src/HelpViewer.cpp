@@ -1,4 +1,5 @@
 #include "HelpViewer.h"
+#include "WindowGeometryPolicy.h"
 #include "NodeBase.h"
 #include "HalconNode.h"
 #include "NodeRegistry.h"
@@ -12,6 +13,7 @@
 #include <QTextBrowser>
 #include <QTextCursor>
 #include <QDialogButtonBox>
+#include <QShowEvent>
 
 // 静态帮助文档内容缓存
 HelpViewer::HelpViewer(QWidget *parent)
@@ -87,6 +89,12 @@ HelpViewer::HelpViewer(QWidget *parent)
             m_textBrowser->find(text);
         }
     });
+}
+
+void HelpViewer::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void HelpViewer::showHelpForNode(NodeBase *node)

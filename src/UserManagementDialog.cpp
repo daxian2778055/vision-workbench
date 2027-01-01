@@ -1,4 +1,5 @@
 #include "UserManagementDialog.h"
+#include "WindowGeometryPolicy.h"
 #include "ConfirmDestructive.h"
 #include "AppDatabase.h"
 #include "AppLog.h"
@@ -110,6 +111,7 @@ void UserManagementDialog::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
     VisionWorkbenchStyle::applyDarkTitleBar(this);
+    clampDialogToAvailableScreen(this);
 }
 
 void UserManagementDialog::onAddUser()

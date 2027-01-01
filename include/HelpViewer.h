@@ -10,6 +10,7 @@
 #include <QStringList>
 
 class NodeBase;
+class QShowEvent;
 
 /// 算子帮助文档查看器
 class HelpViewer : public QDialog
@@ -30,6 +31,9 @@ public:
     static QString emptyListEntry();
     /// 枚举参数当前值的显示文本：越界索引显式标注，避免把坏值显示成某个合法枚举项
     static QString enumValueText(const QStringList &values, int index);
+
+protected:
+    void showEvent(QShowEvent *event) override;
 
 private:
     /// 加载帮助文档
