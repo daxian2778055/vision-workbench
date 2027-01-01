@@ -577,6 +577,18 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     }
 }
 
+ModuleEditorDialog::~ModuleEditorDialog()
+{
+    if (m_autoRecomputeTimer)
+        m_autoRecomputeTimer->stop();
+    if (m_geoSaveTimer)
+        m_geoSaveTimer->stop();
+    if (m_paramsDirty && m_node) {
+        restoreParams();
+        m_paramsDirty = false;
+    }
+}
+
 void ModuleEditorDialog::done(int r)
 {
     // 窗口几何的兜底保存（平时调整大小/移动即已即时落盘）

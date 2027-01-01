@@ -39,6 +39,7 @@ class ModuleEditorDialog : public QDialog
     Q_OBJECT
 public:
     explicit ModuleEditorDialog(NodeBase *node, QWidget *parent = nullptr);
+    ~ModuleEditorDialog() override;
 
     NodeBase *node() const { return m_node; }
     void reloadFromNode();

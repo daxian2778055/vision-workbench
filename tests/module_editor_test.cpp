@@ -110,6 +110,8 @@ private slots:
     void testAutoPreviewToggleSyncAndCancelsPending();
     // OP-062：清几何/清掩膜/清模板等改动纳入确定提交与取消回滚语义
     void testClearAndTemplateMutationsMarkDirty();
+    // OP-062/OP-083：析构销毁未提交的模块窗同样回滚参数（权限收窗不留半改状态）
+    void testDestructorRestoresUncommittedEdits();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -2175,6 +2177,39 @@ void ModuleEditorTest::testClearAndTemplateMutationsMarkDirty()
         QCOMPARE(recomputeSpy.count(), 1);
         QCOMPARE(node.templates().size(), 1);
     }
+}
+
+void ModuleEditorTest::testDestructorRestoresUncommittedEdits()
+{
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(100, 100),
+                                      QStringLiteral("Blob分析"));
+    QVERIFY2(node != nullptr, "无法创建 Blob 分析节点");
+    auto *hn = qobject_cast<HalconNode *>(node);
+    QVERIFY(hn);
+    hn->setParam(QStringLiteral("roiRectRow"), 10);
+    hn->setParam(QStringLiteral("roiRectCol"), 20);
+    hn->setParam(QStringLiteral("roiRectWidth"), 50);
+    hn->setParam(QStringLiteral("roiRectHeight"), 40);
+
+    {
+        ModuleEditorDialog dlg(node);
+        RoiShape rect;
+        rect.type = RoiType::Rect;
+        rect.p1 = QPointF(20, 30);
+        rect.p2 = QPointF(80, 90);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onRoiEdited", Qt::DirectConnection,
+                                          Q_ARG(RoiShape, rect)));
+        // 编辑期参数实时写节点；未点确定/取消就被销毁（如权限收窗 delete）时必须回滚。
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 30);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectCol")).toInt(), 20);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 60);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectHeight")).toInt(), 60);
+    }
+    QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+    QCOMPARE(node->getParam(QStringLiteral("roiRectCol")).toInt(), 20);
+    QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 50);
+    QCOMPARE(node->getParam(QStringLiteral("roiRectHeight")).toInt(), 40);
 }
 
 QTEST_MAIN(ModuleEditorTest)
