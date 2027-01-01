@@ -3485,11 +3485,18 @@ void ModuleEditorDialog::refreshTemplateList()
 
 void ModuleEditorDialog::onTemplateSelected(int row)
 {
-    if (!ensureWriteAllowed(QStringLiteral("切换模板")))
-        return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode || row < 0)
         return;
+    if (!ensureWriteAllowed(QStringLiteral("切换模板"))) {
+        if (m_templateList) {
+            const QSignalBlocker blocker(m_templateList);
+            const int active = tmplNode->activeTemplateIndex();
+            m_templateList->setCurrentRow(
+                active >= 0 && active < m_templateList->count() ? active : -1);
+        }
+        return;
+    }
     const QVector<TemplateEntry> entries = tmplNode->templates();
     if (row >= entries.size())
         return;
@@ -3522,7 +3529,7 @@ void ModuleEditorDialog::onTemplateSelected(int row)
 
 void ModuleEditorDialog::onTemplateItemChanged(QListWidgetItem *item)
 {
-    if (!item || !m_templateList || !ensureWriteAllowed(QStringLiteral("修改模板启用状态")))
+    if (!item || !m_templateList)
         return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode)
@@ -3531,6 +3538,11 @@ void ModuleEditorDialog::onTemplateItemChanged(QListWidgetItem *item)
     QVector<TemplateEntry> entries = tmplNode->templates();
     if (row < 0 || row >= entries.size())
         return;
+    if (!ensureWriteAllowed(QStringLiteral("修改模板启用状态"))) {
+        const QSignalBlocker blocker(m_templateList);
+        item->setCheckState(entries.at(row).enabled ? Qt::Checked : Qt::Unchecked);
+        return;
+    }
     const bool enabled = item->checkState() == Qt::Checked;
     if (entries.at(row).enabled == enabled)
         return;   // 刷新列表时程序化设置勾选状态，不算用户操作

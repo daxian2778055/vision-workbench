@@ -121,6 +121,8 @@ private slots:
     void testModuleEditorReadOnlyStateTracksSession();
     // OP-062/OP-083：启用开关受写闸并纳入取消/析构回滚
     void testEnabledToggleIsGatedAndRolledBack();
+    // OP-062/OP-083：模板列表拒绝时回滚选中行与勾选状态
+    void testTemplateListRefusalRollsBackSelectionAndCheck();
     // OP-083：画布拾取写回受写闸/角色保护
     void testCanvasWriteBackRefusedByGateAndRole();
     // OP-061：模板配置窗显示时收进屏幕可用区
@@ -2543,6 +2545,62 @@ void ModuleEditorTest::testEnabledToggleIsGatedAndRolledBack()
     QVERIFY2(!node->isEnabled(), "确定提交后禁用状态应保留");
     node->setEnabled(true);
     session->logout();
+}
+
+void ModuleEditorTest::testTemplateListRefusalRollsBackSelectionAndCheck()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    TemplateEntry e1;
+    e1.name = QStringLiteral("rollback-a");
+    e1.enabled = true;
+    TemplateEntry e2;
+    e2.name = QStringLiteral("rollback-b");
+    e2.enabled = true;
+    node.setTemplates({e1, e2});
+    node.setActiveTemplateIndex(0);
+
+    ModuleEditorDialog dlg(&node);
+    auto *list = dlg.findChild<QListWidget *>(QStringLiteral("templateList"));
+    QVERIFY2(list && list->count() == 2, "模块窗模板列表未生成");
+    QCOMPARE(list->currentRow(), 0);
+    QCOMPARE(list->item(1)->checkState(), Qt::Checked);
+
+    session->setWritesBlocked(true);
+    {
+        const QSignalBlocker blocker(list);
+        list->setCurrentRow(1);
+        list->item(1)->setCheckState(Qt::Unchecked);
+    }
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onTemplateSelected", Qt::DirectConnection,
+                                      Q_ARG(int, 1)));
+    QCOMPARE(node.activeTemplateIndex(), 0);
+    QCOMPARE(list->currentRow(), 0);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onTemplateItemChanged", Qt::DirectConnection,
+                                      Q_ARG(QListWidgetItem *, list->item(1))));
+    QVERIFY(node.templates().at(1).enabled);
+    QCOMPARE(list->item(1)->checkState(), Qt::Checked);
+
+    session->setWritesBlocked(false);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onTemplateSelected", Qt::DirectConnection,
+                                      Q_ARG(int, 1)));
+    QCOMPARE(node.activeTemplateIndex(), 1);
+    {
+        const QSignalBlocker blocker(list);
+        list->item(1)->setCheckState(Qt::Unchecked);
+    }
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onTemplateItemChanged", Qt::DirectConnection,
+                                      Q_ARG(QListWidgetItem *, list->item(1))));
+    QVERIFY(!node.templates().at(1).enabled);
+    dlg.reject();
 }
 
 void ModuleEditorTest::testCanvasWriteBackRefusedByGateAndRole()
