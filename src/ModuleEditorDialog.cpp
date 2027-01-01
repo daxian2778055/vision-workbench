@@ -60,6 +60,7 @@
 #include <QMenu>
 #include <QApplication>
 #include <QEvent>
+#include <functional>
 #include <QSettings>
 #include <QScreen>
 #include <QPainter>
@@ -1414,9 +1415,13 @@ void ModuleEditorDialog::rebuildVmTabs()
         roiForm->setVerticalSpacing(4);
         roiForm->setHorizontalSpacing(6);
         roiForm->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
-        auto write = [this](const QString &key, const QVariant &value) {
-            if (!m_node || !ensureWriteAllowed(QStringLiteral("修改区域参数")))
+        auto write = [this](const QString &key, const QVariant &value,
+                            const std::function<void()> &rollback = {}) {
+            if (!m_node || !ensureWriteAllowed(QStringLiteral("修改区域参数"))) {
+                if (rollback)
+                    rollback();
                 return;
+            }
             m_node->setParam(key, value);
             m_paramsDirty = true;
             scheduleAutoRecompute();
@@ -1431,11 +1436,21 @@ void ModuleEditorDialog::rebuildVmTabs()
             "QCheckBox::indicator:checked { background:#E76900; }"));
         roiForm->addRow(QStringLiteral("输出掩膜"), maskSwitch);
         connect(maskSwitch, &QCheckBox::toggled, this,
-                [write](bool on) { write(QStringLiteral("outputMask"), on); });
+                [this, write, maskSwitch](bool on) {
+                    write(QStringLiteral("outputMask"), on, [this, maskSwitch]() {
+                        if (!m_node)
+                            return;
+                        const QSignalBlocker blocker(maskSwitch);
+                        maskSwitch->setChecked(
+                            m_node->getParam(QStringLiteral("outputMask")).toBool());
+                    });
+                });
 
         // ROI区域类型（VM 单选）
         auto *typeShape = new QRadioButton(QStringLiteral("图形类型"), roiBox);
+        typeShape->setObjectName(QStringLiteral("roiTypeShapeRadio"));
         auto *typeImage = new QRadioButton(QStringLiteral("图像类型"), roiBox);
+        typeImage->setObjectName(QStringLiteral("roiTypeImageRadio"));
         const int roiType = m_node->getParam(QStringLiteral("roiType")).toInt();
         (roiType == 1 ? typeImage : typeShape)->setChecked(true);
         auto *typeRow = new QWidget(roiBox);
@@ -1445,13 +1460,21 @@ void ModuleEditorDialog::rebuildVmTabs()
         typeLay->addWidget(typeImage);
         typeLay->addStretch();
         roiForm->addRow(QStringLiteral("ROI区域类型"), typeRow);
-        connect(typeShape, &QRadioButton::toggled, this, [write](bool on) {
+        auto restoreRoiType = [this, typeShape, typeImage]() {
+            if (!m_node)
+                return;
+            const int type = m_node->getParam(QStringLiteral("roiType")).toInt();
+            const QSignalBlocker blockerShape(typeShape);
+            const QSignalBlocker blockerImage(typeImage);
+            (type == 1 ? typeImage : typeShape)->setChecked(true);
+        };
+        connect(typeShape, &QRadioButton::toggled, this, [write, restoreRoiType](bool on) {
             if (on)
-                write(QStringLiteral("roiType"), 0);
+                write(QStringLiteral("roiType"), 0, restoreRoiType);
         });
-        connect(typeImage, &QRadioButton::toggled, this, [write](bool on) {
+        connect(typeImage, &QRadioButton::toggled, this, [write, restoreRoiType](bool on) {
             if (on)
-                write(QStringLiteral("roiType"), 1);
+                write(QStringLiteral("roiType"), 1, restoreRoiType);
         });
 
         // ROI创建（VM 单选）
@@ -1579,13 +1602,21 @@ void ModuleEditorDialog::rebuildVmTabs()
         maskLay->addWidget(maskInherit);
         maskLay->addStretch();
         roiForm->addRow(QStringLiteral("屏蔽区创建"), maskRow);
-        connect(maskDraw, &QRadioButton::toggled, this, [write](bool on) {
+        auto restoreMaskSource = [this, maskDraw, maskInherit]() {
+            if (!m_node)
+                return;
+            const int source = m_node->getParam(QStringLiteral("maskSource")).toInt();
+            const QSignalBlocker blockerDraw(maskDraw);
+            const QSignalBlocker blockerInherit(maskInherit);
+            (source == 1 ? maskInherit : maskDraw)->setChecked(true);
+        };
+        connect(maskDraw, &QRadioButton::toggled, this, [write, restoreMaskSource](bool on) {
             if (on)
-                write(QStringLiteral("maskSource"), 0);
+                write(QStringLiteral("maskSource"), 0, restoreMaskSource);
         });
-        connect(maskInherit, &QRadioButton::toggled, this, [write](bool on) {
+        connect(maskInherit, &QRadioButton::toggled, this, [write, restoreMaskSource](bool on) {
             if (on)
-                write(QStringLiteral("maskSource"), 1);
+                write(QStringLiteral("maskSource"), 1, restoreMaskSource);
         });
 
         auto *maskBtnRow = new QWidget(roiBox);
@@ -1628,8 +1659,17 @@ void ModuleEditorDialog::rebuildVmTabs()
             "按信息=订阅 Fixture 位姿；按点=订阅运行点参数；"
             "按坐标=手填；基准点取模板 ROI 中心/角度"));
         roiForm->addRow(QStringLiteral("位置修正"), fixCombo);
+        auto restoreFixMode = [this, fixCombo]() {
+            if (!m_node)
+                return;
+            const QSignalBlocker blocker(fixCombo);
+            fixCombo->setCurrentIndex(qBound(
+                0, m_node->getParam(QStringLiteral("positionCorrectMode")).toInt(), 3));
+        };
         connect(fixCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-                [write](int index) { write(QStringLiteral("positionCorrectMode"), index); });
+                [write, restoreFixMode](int index) {
+                    write(QStringLiteral("positionCorrectMode"), index, restoreFixMode);
+                });
 
         const int insertAt = basicLay->indexOf(roiAutoBox);
         basicLay->insertWidget(insertAt >= 0 ? insertAt : 0, roiBox);

@@ -123,6 +123,8 @@ private slots:
     void testEnabledToggleIsGatedAndRolledBack();
     // OP-062/OP-083：模板列表拒绝时回滚选中行与勾选状态
     void testTemplateListRefusalRollsBackSelectionAndCheck();
+    // OP-062/OP-083：ROI 开关/单选项/位置修正下拉拒绝时回滚界面状态
+    void testRoiControlsRefusalRollBack();
     // OP-083：画布拾取写回受写闸/角色保护
     void testCanvasWriteBackRefusedByGateAndRole();
     // OP-061：模板配置窗显示时收进屏幕可用区
@@ -2600,6 +2602,59 @@ void ModuleEditorTest::testTemplateListRefusalRollsBackSelectionAndCheck()
     QVERIFY(QMetaObject::invokeMethod(&dlg, "onTemplateItemChanged", Qt::DirectConnection,
                                       Q_ARG(QListWidgetItem *, list->item(1))));
     QVERIFY(!node.templates().at(1).enabled);
+    dlg.reject();
+}
+
+void ModuleEditorTest::testRoiControlsRefusalRollBack()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setParam(QStringLiteral("outputMask"), false);
+    node.setParam(QStringLiteral("roiType"), 0);
+    node.setParam(QStringLiteral("maskSource"), 0);
+    node.setParam(QStringLiteral("positionCorrectMode"), 0);
+
+    ModuleEditorDialog dlg(&node);
+    auto *mask = dlg.findChild<QCheckBox *>(QStringLiteral("outputMaskSwitch"));
+    auto *typeShape = dlg.findChild<QRadioButton *>(QStringLiteral("roiTypeShapeRadio"));
+    auto *typeImage = dlg.findChild<QRadioButton *>(QStringLiteral("roiTypeImageRadio"));
+    auto *maskDraw = dlg.findChild<QRadioButton *>(QStringLiteral("maskDrawRadio"));
+    auto *maskInherit = dlg.findChild<QRadioButton *>(QStringLiteral("maskInheritRadio"));
+    auto *fix = dlg.findChild<QComboBox *>(QStringLiteral("positionCorrectCombo"));
+    QVERIFY2(mask && typeShape && typeImage && maskDraw && maskInherit && fix,
+             "模块窗 ROI 区域控件缺少定位");
+
+    session->setWritesBlocked(true);
+    mask->blockSignals(false);
+    mask->setChecked(true);
+    QVERIFY(!node.getParam(QStringLiteral("outputMask")).toBool());
+    QVERIFY2(!mask->isChecked(), "写闸拒绝后输出掩膜开关必须回弹");
+    typeImage->blockSignals(false);
+    typeImage->setChecked(true);
+    QCOMPARE(node.getParam(QStringLiteral("roiType")).toInt(), 0);
+    QVERIFY2(typeShape->isChecked() && !typeImage->isChecked(),
+             "写闸拒绝后 ROI 区域类型单选必须回滚");
+    maskInherit->blockSignals(false);
+    maskInherit->setChecked(true);
+    QCOMPARE(node.getParam(QStringLiteral("maskSource")).toInt(), 0);
+    QVERIFY2(maskDraw->isChecked() && !maskInherit->isChecked(),
+             "写闸拒绝后屏蔽区创建单选必须回滚");
+    fix->blockSignals(false);
+    fix->setCurrentIndex(2);
+    QCOMPARE(node.getParam(QStringLiteral("positionCorrectMode")).toInt(), 0);
+    QCOMPARE(fix->currentIndex(), 0);
+
+    session->setWritesBlocked(false);
+    mask->setChecked(true);
+    QVERIFY(node.getParam(QStringLiteral("outputMask")).toBool());
     dlg.reject();
 }
 
