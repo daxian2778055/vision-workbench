@@ -114,6 +114,8 @@ private slots:
     void testDestructorRestoresUncommittedEdits();
     // OP-083：写闸/角色拒绝模块窗确定提交并回滚未提交改动
     void testAcceptRefusedByGateAndRole();
+    // OP-083：写闸/角色拒绝模块窗直接写槽（ROI/掩膜/清几何/训练/模板操作）
+    void testDirectMutationSlotsRefusedByGateAndRole();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -2254,12 +2256,13 @@ void ModuleEditorTest::testAcceptRefusedByGateAndRole()
     }
     session->setWritesBlocked(false);
 
-    // Operator：确定提交被拒绝并回滚。
-    session->login(QStringLiteral("op-mod"), QStringLiteral("Operator"));
+    // Operator：先在可写夹具改参数，再切 Operator；确定提交被拒绝并回滚。
+    session->logout();
     {
         ModuleEditorDialog dlg(node);
         QVERIFY(dirtyRoi(&dlg));
         QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 30);
+        session->login(QStringLiteral("op-mod"), QStringLiteral("Operator"));
         dlg.accept();
         QVERIFY2(dlg.result() != QDialog::Accepted, "Operator 不应能确定模块窗");
         QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
@@ -2277,6 +2280,96 @@ void ModuleEditorTest::testAcceptRefusedByGateAndRole()
         QCOMPARE(node->getParam(QStringLiteral("roiRectCol")).toInt(), 20);
         QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 60);
         QCOMPARE(node->getParam(QStringLiteral("roiRectHeight")).toInt(), 60);
+    }
+    session->logout();
+}
+
+void ModuleEditorTest::testDirectMutationSlotsRefusedByGateAndRole()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(100, 100),
+                                      QStringLiteral("Blob分析"));
+    QVERIFY2(node != nullptr, "无法创建 Blob 分析节点");
+    auto *hn = qobject_cast<HalconNode *>(node);
+    QVERIFY(hn);
+    hn->setParam(QStringLiteral("roiRectRow"), 10);
+    hn->setParam(QStringLiteral("roiRectCol"), 20);
+    hn->setParam(QStringLiteral("roiRectWidth"), 50);
+    hn->setParam(QStringLiteral("roiRectHeight"), 40);
+    QImage mask(20, 20, QImage::Format_Grayscale8);
+    mask.fill(128);
+    hn->setEditMask(mask);
+
+    auto dirtyRoi = [](ModuleEditorDialog *dlg) {
+        RoiShape rect;
+        rect.type = RoiType::Rect;
+        rect.p1 = QPointF(20, 30);
+        rect.p2 = QPointF(80, 90);
+        return QMetaObject::invokeMethod(dlg, "onRoiEdited", Qt::DirectConnection,
+                                         Q_ARG(RoiShape, rect));
+    };
+
+    {
+        ModuleEditorDialog dlg(node);
+        QSignalSpy execSpy(&dlg, &ModuleEditorDialog::executeRequested);
+        session->setWritesBlocked(true);
+        QVERIFY(dirtyRoi(&dlg));
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearGeometry", Qt::DirectConnection));
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearMask", Qt::DirectConnection));
+        QCOMPARE(qGray(hn->editMask().pixel(0, 0)), 128);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onMaskEdited", Qt::DirectConnection));
+        QCOMPARE(qGray(hn->editMask().pixel(0, 0)), 128);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onTrainTemplate", Qt::DirectConnection));
+        QCOMPARE(execSpy.count(), 0);
+
+        session->setWritesBlocked(false);
+        session->login(QStringLiteral("op-mod-slots"), QStringLiteral("Operator"));
+        QVERIFY(dirtyRoi(&dlg));
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onTrainTemplate", Qt::DirectConnection));
+        QCOMPARE(execSpy.count(), 0);
+
+        session->login(QStringLiteral("eng-mod-slots"), QStringLiteral("Engineer"));
+        QVERIFY(dirtyRoi(&dlg));
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 30);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onTrainTemplate", Qt::DirectConnection));
+        QCOMPARE(execSpy.count(), 1);
+    }
+
+    // 模板操作直接槽：写闸/Operator 下不得改模板列表或当前模板。
+    OpencvTemplateMatchNode tmplNode;
+    tmplNode.init();
+    TemplateEntry e1;
+    e1.name = QStringLiteral("slot-a");
+    TemplateEntry e2;
+    e2.name = QStringLiteral("slot-b");
+    tmplNode.setTemplates({e1, e2});
+    tmplNode.setActiveTemplateIndex(0);
+    {
+        ModuleEditorDialog dlg(&tmplNode);
+        session->logout();
+        session->setWritesBlocked(true);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onDeleteTemplate", Qt::DirectConnection));
+        QCOMPARE(tmplNode.templates().size(), 2);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onMoveTemplateDown", Qt::DirectConnection));
+        QCOMPARE(tmplNode.templates().first().name, QStringLiteral("slot-a"));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onTemplateSelected", Qt::DirectConnection,
+                                          Q_ARG(int, 1)));
+        QCOMPARE(tmplNode.activeTemplateIndex(), 0);
+
+        session->setWritesBlocked(false);
+        session->login(QStringLiteral("op-mod-slots"), QStringLiteral("Operator"));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onDeleteTemplate", Qt::DirectConnection));
+        QCOMPARE(tmplNode.templates().size(), 2);
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onTemplateSelected", Qt::DirectConnection,
+                                          Q_ARG(int, 1)));
+        QCOMPARE(tmplNode.activeTemplateIndex(), 0);
     }
     session->logout();
 }

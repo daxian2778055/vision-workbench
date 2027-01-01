@@ -153,6 +153,7 @@ public:
     bool isJudgeTableEditing() const;
     /// 面板内容变化（含节点重建控件）后重新挂钩；由 rebuildParamPanel()/reloadFromNode() 调用
     void refreshParamHooks();
+    bool ensureWriteAllowed(const QString &action);
     /// 变量引用菜单的数据源（每次展开菜单时调用，保证列表是当前值）
     void setVariableReferenceProvider(std::function<QStringList()> provider);
     /// 重建变量引用菜单（菜单展开前/流程变化后调用）

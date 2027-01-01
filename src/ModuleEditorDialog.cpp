@@ -588,6 +588,16 @@ QString ModuleEditorDialog::writeRefusalReason()
     return QString();
 }
 
+bool ModuleEditorDialog::ensureWriteAllowed(const QString &action)
+{
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    if (m_hintLabel)
+        m_hintLabel->setText(QStringLiteral("%1未执行：%2").arg(action, refusal));
+    return false;
+}
+
 ModuleEditorDialog::~ModuleEditorDialog()
 {
     if (m_autoRecomputeTimer)
@@ -1807,6 +1817,8 @@ void ModuleEditorDialog::buildParamSubscriptionGroup(QVBoxLayout *runLay)
 
 void ModuleEditorDialog::restoreParamDefaults()
 {
+    if (!ensureWriteAllowed(QStringLiteral("恢复默认值")))
+        return;
     HalconNode *hn = halconNode();
     if (!hn)
         return;
@@ -1849,7 +1861,7 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
 
     // 写参数不触发自动重算（这些是显示配置，不是算法参数）
     auto writeParam = [this](const QString &key, const QVariant &value) {
-        if (!m_node)
+        if (!m_node || !ensureWriteAllowed(QStringLiteral("修改结果显示配置")))
             return;
         m_paramHookBusy = true;
         // 显示配置不参与算法，走 setParam 跳过节点内的延迟预览
@@ -2882,6 +2894,8 @@ void ModuleEditorDialog::onDrawSearchPolygon()
 
 void ModuleEditorDialog::onClearGeometry()
 {
+    if (!ensureWriteAllowed(QStringLiteral("清除几何")))
+        return;
     if (HalconNode *hn = halconNode()) {
         hn->applyGeometryRoi(RoiShape());
         m_paramHookBusy = true;
@@ -2908,6 +2922,8 @@ void ModuleEditorDialog::onEditMask()
 
 void ModuleEditorDialog::onClearMask()
 {
+    if (!ensureWriteAllowed(QStringLiteral("清除掩膜")))
+        return;
     if (HalconNode *hn = halconNode()) {
         hn->clearEditMask();
         m_paramsDirty = true;   // OP-062：清掩膜同样纳入确定提交/取消回滚语义
@@ -2921,6 +2937,8 @@ void ModuleEditorDialog::onClearMask()
 
 void ModuleEditorDialog::onRoiEdited(const RoiShape &shape)
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改几何")))
+        return;
     HalconNode *hn = halconNode();
     if (!hn)
         return;
@@ -2951,6 +2969,8 @@ void ModuleEditorDialog::onRoiEdited(const RoiShape &shape)
 
 void ModuleEditorDialog::onMaskEdited()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改掩膜")))
+        return;
     if (HalconNode *hn = halconNode()) {
         hn->setEditMask(m_view->maskImage());
         m_paramsDirty = true;   // OP-062：掩膜改动纳入确定/取消语义
@@ -3052,6 +3072,8 @@ void ModuleEditorDialog::onEvaluateTemplate()
 
 void ModuleEditorDialog::onTrainTemplate()
 {
+    if (!ensureWriteAllowed(QStringLiteral("训练模板")))
+        return;
     if (!m_node)
         return;
     m_node->setParam(QStringLiteral("trainFromImage"), true);
@@ -3334,6 +3356,8 @@ void ModuleEditorDialog::refreshTemplateList()
 
 void ModuleEditorDialog::onTemplateSelected(int row)
 {
+    if (!ensureWriteAllowed(QStringLiteral("切换模板")))
+        return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode || row < 0)
         return;
@@ -3369,7 +3393,7 @@ void ModuleEditorDialog::onTemplateSelected(int row)
 
 void ModuleEditorDialog::onTemplateItemChanged(QListWidgetItem *item)
 {
-    if (!item || !m_templateList)
+    if (!item || !m_templateList || !ensureWriteAllowed(QStringLiteral("修改模板启用状态")))
         return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode)
@@ -3418,6 +3442,8 @@ void ModuleEditorDialog::onMoveTemplateDown()
 
 void ModuleEditorDialog::moveCurrentTemplate(int delta)
 {
+    if (!ensureWriteAllowed(QStringLiteral("调整模板顺序")))
+        return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode || !m_templateList)
         return;
@@ -3456,6 +3482,8 @@ void ModuleEditorDialog::moveCurrentTemplate(int delta)
 
 void ModuleEditorDialog::onNewTemplate()
 {
+    if (!ensureWriteAllowed(QStringLiteral("新建模板")))
+        return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode)
         return;
@@ -3484,6 +3512,8 @@ void ModuleEditorDialog::onEditTemplateMask()
 
 void ModuleEditorDialog::openTemplateConfig(bool maskMode)
 {
+    if (!ensureWriteAllowed(QStringLiteral("编辑模板")))
+        return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode || !m_templateList)
         return;
@@ -3508,6 +3538,8 @@ void ModuleEditorDialog::openTemplateConfig(bool maskMode)
 
 void ModuleEditorDialog::onDeleteTemplate()
 {
+    if (!ensureWriteAllowed(QStringLiteral("删除模板")))
+        return;
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
     if (!tmplNode || tmplNode->templates().isEmpty())
         return;
