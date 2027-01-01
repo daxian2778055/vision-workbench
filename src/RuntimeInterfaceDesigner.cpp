@@ -3137,8 +3137,10 @@ void RuntimeInterfaceDesigner::onLightCondDel()
 void RuntimeInterfaceDesigner::onLightCondChanged(int row, int column)
 {
     if (m_updatingProps) return;   // 刷新播种期间不写回
-    if (!ensureWriteAllowed(QStringLiteral("修改条件信号灯条件")))
+    if (!ensureWriteAllowed(QStringLiteral("修改条件信号灯条件"))) {
+        QTimer::singleShot(0, this, [this]() { refreshPropertyPanel(); });
         return;
+    }
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::ConditionalLight || !m_lightCondTable) return;
     if (row < 0 || row >= ctrl->lightConditions.size()) return;

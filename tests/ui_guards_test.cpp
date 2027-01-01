@@ -259,6 +259,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap();
     void runtimeDesignerReadOnlyStateTracksSession();
     void runtimeDesignerWriteSlotsRefusedByGateAndRole();
+    void runtimeDesignerConditionTableRefusalRollsBack();
     void scriptConfirmationMenuUsesSharedPolicyGate();
     void dialogsClampToAvailableScreen();
     void halconWindowConvertsLargeImageInBackground();
@@ -9322,6 +9323,58 @@ void UiGuardsTest::runtimeDesignerWriteSlotsRefusedByGateAndRole()
         QVERIFY2(code.mid(brace, 300).contains(QStringLiteral("ensureWriteAllowed")), qPrintable(fn));
     }
     session->logout();
+}
+
+void UiGuardsTest::runtimeDesignerConditionTableRefusalRollsBack()
+{
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    QListWidget *palette = nullptr;
+    for (QListWidget *lw : dlg.findChildren<QListWidget *>()) {
+        if (lw->dragEnabled() && lw->count() >= 7) {
+            palette = lw;
+            break;
+        }
+    }
+    QVERIFY2(palette, "没找到控件库");
+    int row = -1;
+    for (int i = 0; i < palette->count(); ++i) {
+        if (palette->item(i)->data(Qt::UserRole).isValid()
+            && palette->item(i)->text() == QStringLiteral("条件信号灯")) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY(row >= 0);
+    palette->setCurrentRow(row);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addCurrentPaletteControl", Qt::DirectConnection));
+    auto *table = dlg.findChild<QTableWidget *>(QStringLiteral("designerLightCondTable"));
+    QVERIFY2(table && table->rowCount() >= 1, "条件信号灯属性表缺失");
+    QVERIFY2(table->item(0, 3), "条件信号灯文本列缺失");
+    const QString original = table->item(0, 3)->text();
+    QVERIFY(!original.isEmpty());
+
+    session->setWritesBlocked(true);
+    table->blockSignals(false);
+    table->item(0, 3)->setText(QStringLiteral("写闸拒绝"));
+    QCoreApplication::processEvents();
+    const auto &controls = dlg.resultInterface().pages.first().controls;
+    QVERIFY(!controls.isEmpty());
+    QCOMPARE(controls.first().lightConditions.at(0).text, original);
+    QVERIFY2(table->item(0, 3), "拒绝回滚后条件信号灯文本列缺失");
+    QCOMPARE(table->item(0, 3)->text(), original);
+
+    session->setWritesBlocked(false);
+    table->item(0, 3)->setText(QStringLiteral("解闸写入"));
+    QCOMPARE(dlg.resultInterface().pages.first().controls.first().lightConditions.at(0).text,
+             QStringLiteral("解闸写入"));
 }
 
 void UiGuardsTest::scriptConfirmationMenuUsesSharedPolicyGate()
