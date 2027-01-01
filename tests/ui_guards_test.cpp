@@ -6746,6 +6746,13 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
         QVERIFY2(src.contains(QStringLiteral("clampDialogToAvailableScreen(this)")),
                  qPrintable(QStringLiteral("%1 必须调用共享对话框夹持 helper").arg(QString::fromLatin1(rel))));
     }
+    const QString scriptPolicySrc = readSrc("src/ScriptSecurityPolicy.cpp");
+    const int scriptDlgResize = scriptPolicySrc.indexOf(QStringLiteral("dlg.resize(720, 480)"));
+    const int scriptDlgClamp =
+        scriptPolicySrc.indexOf(QStringLiteral("clampDialogToAvailableScreen(&dlg)"));
+    const int scriptDlgExec = scriptPolicySrc.indexOf(QStringLiteral("dlg.exec()"), scriptDlgClamp);
+    QVERIFY2(scriptDlgResize >= 0 && scriptDlgClamp > scriptDlgResize && scriptDlgExec > scriptDlgClamp,
+             "脚本执行确认对话框必须在设定尺寸后、exec 前收进屏幕可用区");
     const QString statsSrc = readSrc("src/StatisticsReportDialog.cpp");
     QVERIFY2(statsSrc.contains(QStringLiteral("clampWindowToAvailable("))
              && !statsSrc.contains(QStringLiteral("avail.width() - 24"))

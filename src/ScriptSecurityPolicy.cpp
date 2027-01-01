@@ -1,5 +1,6 @@
 #include "ScriptSecurityPolicy.h"
 #include "SessionManager.h"
+#include "WindowGeometryPolicy.h"
 
 #include <QSettings>
 #include <QStandardPaths>
@@ -246,6 +247,7 @@ bool showScriptConfirmationOnGuiThread(const QString &language, const QString &s
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     layout->addWidget(buttons);
+    clampDialogToAvailableScreen(&dlg);
 
     return dlg.exec() == QDialog::Accepted;
 }
