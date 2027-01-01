@@ -4282,8 +4282,10 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
 void RuntimeInterfaceDesigner::onPropertyEdited()
 {
     if (m_updatingProps) return;
-    if (!ensureWriteAllowed(QStringLiteral("修改控件属性")))
+    if (!ensureWriteAllowed(QStringLiteral("修改控件属性"))) {
+        QTimer::singleShot(0, this, [this]() { refreshPropertyPanel(); });
         return;
+    }
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl) return;
 

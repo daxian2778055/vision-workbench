@@ -9280,8 +9280,11 @@ void UiGuardsTest::runtimeDesignerWriteSlotsRefusedByGateAndRole()
     QCOMPARE(dlg.controlsForTest().at(1).geometry, g1);
     QCOMPARE(dlg.undoDepth(), depth0);
 
+    titleEdit->blockSignals(false);
     titleEdit->setText(QStringLiteral("只读绕过"));
+    QCoreApplication::processEvents();
     QCOMPARE(dlg.controlsForTest().at(0).title, originalTitle);
+    QVERIFY2(titleEdit->text() == originalTitle, "写闸拒绝后属性编辑框必须回弹");
 
     session->setWritesBlocked(false);
     session->login(QStringLiteral("op-designer-write"), QStringLiteral("Operator"));
@@ -9291,8 +9294,11 @@ void UiGuardsTest::runtimeDesignerWriteSlotsRefusedByGateAndRole()
     QVERIFY(QMetaObject::invokeMethod(&dlg, "duplicateSelected", Qt::DirectConnection));
     QCOMPARE(dlg.controlsForTest().size(), 2);
     QCOMPARE(dlg.controlsForTest().at(0).geometry, g0);
+    titleEdit->blockSignals(false);
     titleEdit->setText(QStringLiteral("角色绕过"));
+    QCoreApplication::processEvents();
     QCOMPARE(dlg.controlsForTest().at(0).title, originalTitle);
+    QVERIFY2(titleEdit->text() == originalTitle, "角色拒绝后属性编辑框必须回弹");
 
     session->login(QStringLiteral("eng-designer-write"), QStringLiteral("Engineer"));
     QVERIFY(hint->isHidden());
