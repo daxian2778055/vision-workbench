@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QList>
+#include <QPointer>
 #include <QPoint>
 #include <QShowEvent>
 #include "RuntimeInterface.h"
@@ -112,6 +113,7 @@ private slots:
 
 private:
     void refreshWriteAccess();
+    bool ensureWriteAllowed(const QString &action);
     void rebuildCanvas();
     /// 按 m_layout.canvas 设画布尺寸并挂当前页（原先 8 处重复 setPage）
     void setCanvasPage();
@@ -205,6 +207,7 @@ QLabel *m_geometryLabel = nullptr;   /// 布局组只读显示尺寸/位置（�
     QFormLayout *m_appearForm = nullptr; /// 外观分组，用于按类型隐藏图片/时区行
     QLabel *m_layoutHint = nullptr;      /// 布局说明，需完整换行可见
     QLabel *m_readOnlyHint = nullptr;    ///< OP-083 只读态提示
+    QList<QPointer<QWidget>> m_readOnlyBlockedWidgets; ///< 只读态下被阻断信号的属性控件
     // 参数设置控件（官方 9.3）：订阅节点 int/float 参数
     QLineEdit *m_paramKeyEdit = nullptr;
     QDoubleSpinBox *m_paramMinSpin = nullptr;

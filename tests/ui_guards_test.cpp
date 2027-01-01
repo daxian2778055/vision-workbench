@@ -254,6 +254,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void innerTabDialogChineseButtonsAssignsControlsAndKeepsLabelsVisible();
     void designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap();
     void runtimeDesignerReadOnlyStateTracksSession();
+    void runtimeDesignerWriteSlotsRefusedByGateAndRole();
     void dialogsClampToAvailableScreen();
     void halconWindowConvertsLargeImageInBackground();
     void halconWindowZoomUsesOriginalPixels();
@@ -9110,6 +9111,101 @@ void UiGuardsTest::runtimeDesignerReadOnlyStateTracksSession()
     QVERIFY(hint->isHidden());
     QVERIFY(save->isEnabled());
     QVERIFY(paletteGroup->isEnabled());
+    session->logout();
+}
+
+void UiGuardsTest::runtimeDesignerWriteSlotsRefusedByGateAndRole()
+{
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    auto *canvas = dlg.findChild<RuntimeDesignerCanvas *>();
+    auto *palette = dlg.findChild<QListWidget *>(QStringLiteral("designerPalette"));
+    auto *titleEdit = dlg.findChild<QLineEdit *>(QStringLiteral("designerTitleEdit"));
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("runtimeDesignerReadOnlyHint"));
+    QVERIFY(canvas && palette && titleEdit && hint);
+
+    int row = -1;
+    for (int i = 0; i < palette->count(); ++i) {
+        if (palette->item(i)->data(Qt::UserRole).isValid()) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY(row >= 0);
+    palette->setCurrentRow(row);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addControlAt", Qt::DirectConnection,
+                                      Q_ARG(QPoint, QPoint(30, 30))));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addControlAt", Qt::DirectConnection,
+                                      Q_ARG(QPoint, QPoint(300, 200))));
+    QCOMPARE(dlg.controlsForTest().size(), 2);
+
+    canvas->selectIndex(0);
+    canvas->selectIndex(1, true);
+    const QList<RuntimeControl> before = dlg.controlsForTest();
+    const QRect g0 = before.at(0).geometry;
+    const QRect g1 = before.at(1).geometry;
+    QVERIFY2(g0.left() != g1.left(), "两个控件初始 left 必须不同");
+    const QString originalTitle = before.at(0).title;
+    const int depth0 = dlg.undoDepth();
+    QVERIFY2(!titleEdit->signalsBlocked(), "可写态属性控件不应阻断信号");
+
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(titleEdit->signalsBlocked());
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addControlAt", Qt::DirectConnection,
+                                      Q_ARG(QPoint, QPoint(500, 300))));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "duplicateSelected", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "deleteSelected", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "clearAll", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onAlignLeft", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "undo", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "redo", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addPage", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onPageSelected", Qt::DirectConnection,
+                                      Q_ARG(int, 0)));
+    QCOMPARE(dlg.controlsForTest().size(), 2);
+    QCOMPARE(dlg.controlsForTest().at(0).geometry, g0);
+    QCOMPARE(dlg.controlsForTest().at(1).geometry, g1);
+    QCOMPARE(dlg.undoDepth(), depth0);
+
+    titleEdit->setText(QStringLiteral("只读绕过"));
+    QCOMPARE(dlg.controlsForTest().at(0).title, originalTitle);
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-designer-write"), QStringLiteral("Operator"));
+    QVERIFY(!hint->isHidden());
+    QVERIFY(titleEdit->signalsBlocked());
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "deleteSelected", Qt::DirectConnection));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "duplicateSelected", Qt::DirectConnection));
+    QCOMPARE(dlg.controlsForTest().size(), 2);
+    QCOMPARE(dlg.controlsForTest().at(0).geometry, g0);
+    titleEdit->setText(QStringLiteral("角色绕过"));
+    QCOMPARE(dlg.controlsForTest().at(0).title, originalTitle);
+
+    session->login(QStringLiteral("eng-designer-write"), QStringLiteral("Engineer"));
+    QVERIFY(hint->isHidden());
+    QVERIFY(!titleEdit->signalsBlocked());
+    canvas->selectIndex(0);
+    titleEdit->setText(QStringLiteral("恢复标题"));
+    QCOMPARE(dlg.controlsForTest().at(0).title, QStringLiteral("恢复标题"));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "deleteSelected", Qt::DirectConnection));
+    QCOMPARE(dlg.controlsForTest().size(), 1);
+
+    QFile src(QStringLiteral(SRC_DIR "/src/RuntimeInterfaceDesigner.cpp"));
+    QVERIFY2(src.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 RuntimeInterfaceDesigner.cpp");
+    const QString code = QString::fromUtf8(src.readAll());
+    for (const QString &fn : {QStringLiteral("loadLayout"), QStringLiteral("applyTemplate"),
+                              QStringLiteral("configureButtonActions")}) {
+        const int p = code.indexOf(QStringLiteral("void RuntimeInterfaceDesigner::") + fn
+                                   + QStringLiteral("()"));
+        QVERIFY2(p >= 0, qPrintable(fn));
+        const int brace = code.indexOf(QLatin1Char('{'), p);
+        QVERIFY2(brace > p, qPrintable(fn));
+        QVERIFY2(code.mid(brace, 300).contains(QStringLiteral("ensureWriteAllowed")), qPrintable(fn));
+    }
     session->logout();
 }
 

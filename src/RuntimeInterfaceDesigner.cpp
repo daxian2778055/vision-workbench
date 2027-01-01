@@ -236,6 +236,8 @@ void RuntimeInterfaceDesigner::refreshCanvasConfigControls()
 
 void RuntimeInterfaceDesigner::applyCanvasSize()
 {
+    if (!ensureWriteAllowed(QStringLiteral("调整画布尺寸")))
+        return;
     if (!m_canvasWidthSpin || !m_canvasHeightSpin) return;
     const int newW = m_canvasWidthSpin->value();
     const int newH = m_canvasHeightSpin->value();
@@ -257,6 +259,8 @@ void RuntimeInterfaceDesigner::applyCanvasSize()
 void RuntimeInterfaceDesigner::onBarThicknessChanged()
 {
     if (m_updatingCanvasConfig) return;
+    if (!ensureWriteAllowed(QStringLiteral("修改固定栏厚度")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg) return;
     const int top = m_barTopSpin ? m_barTopSpin->value() : pg->topBarHeight;
@@ -2434,6 +2438,19 @@ QString RuntimeInterfaceDesigner::writeRefusalReason()
     return RuntimeInterface::saveRefusalReason();
 }
 
+bool RuntimeInterfaceDesigner::ensureWriteAllowed(const QString &action)
+{
+    Q_UNUSED(action);
+    const QString refusal = writeRefusalReason();
+    if (refusal.isEmpty())
+        return true;
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setVisible(true);
+        m_readOnlyHint->setText(QStringLiteral("只读：%1").arg(refusal));
+    }
+    return false;
+}
+
 void RuntimeInterfaceDesigner::refreshWriteAccess()
 {
     const QString refusal = writeRefusalReason();
@@ -2451,6 +2468,22 @@ void RuntimeInterfaceDesigner::refreshWriteAccess()
     if (m_readOnlyHint) {
         m_readOnlyHint->setVisible(!writable);
         m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+    }
+    if (!writable) {
+        if (QWidget *propGroup = findChild<QWidget *>(QStringLiteral("designerPropGroup"))) {
+            for (QWidget *w : propGroup->findChildren<QWidget *>()) {
+                if (!w || w->signalsBlocked())
+                    continue;
+                w->blockSignals(true);
+                m_readOnlyBlockedWidgets.append(w);
+            }
+        }
+    } else {
+        for (const QPointer<QWidget> &w : m_readOnlyBlockedWidgets) {
+            if (w)
+                w->blockSignals(false);
+        }
+        m_readOnlyBlockedWidgets.clear();
     }
 }
 
@@ -2499,6 +2532,8 @@ void RuntimeInterfaceDesigner::refreshPageList()
 
 void RuntimeInterfaceDesigner::addPage()
 {
+    if (!ensureWriteAllowed(QStringLiteral("新增页面")))
+        return;
     pushUndo();
     m_layout.currentPageIndex = m_layout.addPage();
     refreshPageList();
@@ -2509,6 +2544,8 @@ void RuntimeInterfaceDesigner::addPage()
 
 void RuntimeInterfaceDesigner::removePage()
 {
+    if (!ensureWriteAllowed(QStringLiteral("删除页面")))
+        return;
     if (m_layout.pages.size() <= 1) {
         QMessageBox::information(this, QStringLiteral("删除页"),
                                  QStringLiteral("至少保留一页"));
@@ -2528,6 +2565,8 @@ void RuntimeInterfaceDesigner::removePage()
 
 void RuntimeInterfaceDesigner::renamePage()
 {
+    if (!ensureWriteAllowed(QStringLiteral("重命名页面")))
+        return;
     RuntimeInterfacePage *pg = m_layout.currentPage();
     if (!pg) return;
     bool ok = false;
@@ -2544,6 +2583,8 @@ void RuntimeInterfaceDesigner::renamePage()
 
 void RuntimeInterfaceDesigner::onPageSelected(int index)
 {
+    if (!ensureWriteAllowed(QStringLiteral("切换页面")))
+        return;
     if (m_updatingPages) return;
     if (index < 0 || index >= m_layout.pages.size()) return;
     if (index != m_layout.currentPageIndex && m_propUndoTimer)
@@ -2562,6 +2603,8 @@ void RuntimeInterfaceDesigner::addCurrentPaletteControl()
 
 void RuntimeInterfaceDesigner::enableInnerTabs()
 {
+    if (!ensureWriteAllowed(QStringLiteral("设置页内 Tab")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg) return;
     const QString current = pg->innerTabNames.isEmpty()
@@ -2604,6 +2647,8 @@ void RuntimeInterfaceDesigner::enableInnerTabs()
 
 void RuntimeInterfaceDesigner::onControlContextMenu(int index, const QPoint &globalPos)
 {
+    if (!ensureWriteAllowed(QStringLiteral("编辑控件菜单")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg || index < 0 || index >= pg->controls.size()) return;
     m_selected = index;   // 右键即选中，避免菜单作用到上一个控件
@@ -2646,6 +2691,8 @@ void RuntimeInterfaceDesigner::addControlAt(const QPoint &pos)
 
 void RuntimeInterfaceDesigner::addControlByRow(int row, const QPoint &dropPos)
 {
+    if (!ensureWriteAllowed(QStringLiteral("添加控件")))
+        return;
     // 控件库有组标题（不可选、UserRole 为空），类型不能按行号推断
     RuntimeControlType type;
     if (!paletteTypeOf(m_palette ? m_palette->item(row) : nullptr, &type))
@@ -2830,6 +2877,8 @@ QApplication::clipboard()->setMimeData(mime);
 
 void RuntimeInterfaceDesigner::pasteControl()
 {
+    if (!ensureWriteAllowed(QStringLiteral("粘贴控件")))
+        return;
 if (FocusGuard::isTextEditingWidget(QApplication::focusWidget())) return;
 const QMimeData *mime = QApplication::clipboard()->mimeData();
 if (!mime || !mime->hasFormat(QLatin1String(kControlMime))) return;
@@ -2849,6 +2898,8 @@ m_canvas->selectIndex(effectivePage()->controls.size() - 1);
 
 void RuntimeInterfaceDesigner::deleteSelected()
 {
+    if (!ensureWriteAllowed(QStringLiteral("删除控件")))
+        return;
     if (m_selected < 0) return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg || m_selected >= pg->controls.size()) return;
@@ -2865,6 +2916,8 @@ void RuntimeInterfaceDesigner::deleteSelected()
 
 void RuntimeInterfaceDesigner::clearAll()
 {
+    if (!ensureWriteAllowed(QStringLiteral("清空当前页")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg || pg->controls.isEmpty()) return;
     if (QMessageBox::question(this, QStringLiteral("清空本页"),
@@ -2907,6 +2960,8 @@ void RuntimeInterfaceDesigner::saveLayout()
 
 void RuntimeInterfaceDesigner::loadLayout()
 {
+    if (!ensureWriteAllowed(QStringLiteral("加载运行界面布局")))
+        return;
     QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("加载运行界面布局"), defaultLayoutPath(),
         QStringLiteral("JSON (*.json)"));
@@ -2952,6 +3007,8 @@ void RuntimeInterfaceDesigner::applyAndClose()
 
 void RuntimeInterfaceDesigner::onColumnAdd()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改结果表格列")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::ResultTable) return;
     const QString src = m_columnSource->currentText().trimmed();
@@ -2979,6 +3036,8 @@ void RuntimeInterfaceDesigner::onColumnAdd()
 
 void RuntimeInterfaceDesigner::onColumnDel()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改结果表格列")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::ResultTable) return;
     const int row = m_columnList->currentRow();
@@ -2991,6 +3050,8 @@ void RuntimeInterfaceDesigner::onColumnDel()
 
 void RuntimeInterfaceDesigner::onChartSeriesAdd()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改图表数据系列")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || !m_chartSource) return;
     if (ctrl->type != RuntimeControlType::LineChart
@@ -3024,6 +3085,8 @@ void RuntimeInterfaceDesigner::onChartSeriesAdd()
 
 void RuntimeInterfaceDesigner::onChartSeriesDel()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改图表数据系列")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || !m_chartSeriesList) return;
     if (ctrl->type != RuntimeControlType::LineChart
@@ -3040,6 +3103,8 @@ void RuntimeInterfaceDesigner::onChartSeriesDel()
 // 条件信号灯：条件列表的增删改。写回前先入撤销栈（与属性编辑共用 600ms 合并窗口）。
 void RuntimeInterfaceDesigner::onLightCondAdd()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改条件信号灯条件")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::ConditionalLight) return;
     pushUndo();
@@ -3055,6 +3120,8 @@ void RuntimeInterfaceDesigner::onLightCondAdd()
 
 void RuntimeInterfaceDesigner::onLightCondDel()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改条件信号灯条件")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::ConditionalLight || !m_lightCondTable) return;
     const int row = m_lightCondTable->currentRow();
@@ -3068,6 +3135,8 @@ void RuntimeInterfaceDesigner::onLightCondDel()
 void RuntimeInterfaceDesigner::onLightCondChanged(int row, int column)
 {
     if (m_updatingProps) return;   // 刷新播种期间不写回
+    if (!ensureWriteAllowed(QStringLiteral("修改条件信号灯条件")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::ConditionalLight || !m_lightCondTable) return;
     if (row < 0 || row >= ctrl->lightConditions.size()) return;
@@ -3202,6 +3271,8 @@ void RuntimeInterfaceDesigner::refreshTextEntryCondTable()
 void RuntimeInterfaceDesigner::onTextEntryCondChanged(int row, int column)
 {
     if (m_updatingProps) return;
+    if (!ensureWriteAllowed(QStringLiteral("修改文本条件")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::TextEntryCombo || !m_textEntryCondTable)
         return;
@@ -3236,6 +3307,8 @@ void RuntimeInterfaceDesigner::onTextEntryCondChanged(int row, int column)
 
 void RuntimeInterfaceDesigner::duplicateSelected()
 {
+    if (!ensureWriteAllowed(QStringLiteral("复制控件")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl) return;
     RuntimeControl copy = *ctrl;
@@ -3248,6 +3321,8 @@ void RuntimeInterfaceDesigner::duplicateSelected()
 
 void RuntimeInterfaceDesigner::raiseSelected()
 {
+    if (!ensureWriteAllowed(QStringLiteral("调整控件层级")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg || m_selected < 0 || m_selected >= pg->controls.size() - 1) return;
     pushUndo();
@@ -3259,6 +3334,8 @@ void RuntimeInterfaceDesigner::raiseSelected()
 
 void RuntimeInterfaceDesigner::lowerSelected()
 {
+    if (!ensureWriteAllowed(QStringLiteral("调整控件层级")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg || m_selected <= 0 || m_selected >= pg->controls.size()) return;
     pushUndo();
@@ -3271,6 +3348,8 @@ void RuntimeInterfaceDesigner::lowerSelected()
 // 官方工具条 4 档中的顶层 / 底层：把选中控件直接移到列表首尾
 void RuntimeInterfaceDesigner::raiseToTop()
 {
+    if (!ensureWriteAllowed(QStringLiteral("调整控件层级")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg || m_selected < 0 || m_selected >= pg->controls.size() - 1) return;
     pushUndo();
@@ -3282,6 +3361,8 @@ void RuntimeInterfaceDesigner::raiseToTop()
 
 void RuntimeInterfaceDesigner::lowerToBottom()
 {
+    if (!ensureWriteAllowed(QStringLiteral("调整控件层级")))
+        return;
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg || m_selected <= 0 || m_selected >= pg->controls.size()) return;
     pushUndo();
@@ -3297,6 +3378,8 @@ void RuntimeInterfaceDesigner::lowerToBottom()
 // 这样拖动 / 右下角缩放 / 方向键微调都进同一个撤销栈，一次手势一枚撤销点。
 void RuntimeInterfaceDesigner::onGeometryEditStarted()
 {
+    if (!ensureWriteAllowed(QStringLiteral("编辑控件几何")))
+        return;
     if (m_geometryEditActive) return;   // 手势嵌套（多选同步移动等）只记最外层
     m_geometryUndoBefore = m_layout;    // QList/结构体值语义拷贝
     // QList 是写时复制：上面这行仍与 m_layout 共享同一块页存储。拖动时的几何写回会
@@ -3308,6 +3391,10 @@ void RuntimeInterfaceDesigner::onGeometryEditStarted()
 
 void RuntimeInterfaceDesigner::onGeometryEditFinished()
 {
+    if (!ensureWriteAllowed(QStringLiteral("编辑控件几何"))) {
+        m_geometryEditActive = false;
+        return;
+    }
     if (!m_geometryEditActive) return;
     m_geometryEditActive = false;
     if (m_geometryUndoBefore.toJson() == m_layout.toJson())
@@ -3332,6 +3419,8 @@ QList<RuntimeControl> RuntimeInterfaceDesigner::controlsForTest() const
 
 void RuntimeInterfaceDesigner::markPropertyEdit()
 {
+    if (!ensureWriteAllowed(QStringLiteral("修改控件属性")))
+        return;
     // 与 onPropertyEdited 同款 600ms 合并：拖数字框/连点下拉只留一个撤销点。
     // 注意必须在**字段被改写之前**调用，否则快照里已是新值，撤销等于没撤。
     if (m_propUndoTimer && !m_propUndoTimer->isActive()) {
@@ -3351,6 +3440,8 @@ void RuntimeInterfaceDesigner::afterRestore()
 
 void RuntimeInterfaceDesigner::undo()
 {
+    if (!ensureWriteAllowed(QStringLiteral("撤销布局编辑")))
+        return;
     if (!m_undo.canUndo()) return;
     // 挂起中的 600ms 属性合并窗口若在撤销后再触发，会把刚恢复的状态又压成
     // 一枚"改前快照"，导致撤销栈错乱（2026-11-10 审核）。
@@ -3361,6 +3452,8 @@ void RuntimeInterfaceDesigner::undo()
 
 void RuntimeInterfaceDesigner::redo()
 {
+    if (!ensureWriteAllowed(QStringLiteral("重做布局编辑")))
+        return;
     if (!m_undo.canRedo()) return;
     if (m_propUndoTimer) m_propUndoTimer->stop();
     if (!m_undo.redo(m_layout)) return;
@@ -3371,6 +3464,8 @@ void RuntimeInterfaceDesigner::redo()
 
 void RuntimeInterfaceDesigner::duplicatePage()
 {
+    if (!ensureWriteAllowed(QStringLiteral("复制页面")))
+        return;
     RuntimeInterfacePage *src = m_layout.currentPage();
     if (!src) return;
     pushUndo();
@@ -3386,6 +3481,8 @@ void RuntimeInterfaceDesigner::duplicatePage()
 
 void RuntimeInterfaceDesigner::movePage(int delta)
 {
+    if (!ensureWriteAllowed(QStringLiteral("调整页面顺序")))
+        return;
     const int n = m_layout.pages.size();
     const int target = m_layout.currentPageIndex + delta;
     if (n <= 1 || target < 0 || target >= n) return;
@@ -3411,6 +3508,8 @@ void RuntimeInterfaceDesigner::movePageDown()
 // 少于 2 个选中时 alignSelected 本身什么都不做，这里也别白压一枚空快照。
 void RuntimeInterfaceDesigner::onAlignLeft()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignLeft);
@@ -3418,6 +3517,8 @@ void RuntimeInterfaceDesigner::onAlignLeft()
 
 void RuntimeInterfaceDesigner::onAlignHCenter()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignHCenter);
@@ -3425,6 +3526,8 @@ void RuntimeInterfaceDesigner::onAlignHCenter()
 
 void RuntimeInterfaceDesigner::onAlignRight()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignRight);
@@ -3432,6 +3535,8 @@ void RuntimeInterfaceDesigner::onAlignRight()
 
 void RuntimeInterfaceDesigner::onAlignTop()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignTop);
@@ -3439,6 +3544,8 @@ void RuntimeInterfaceDesigner::onAlignTop()
 
 void RuntimeInterfaceDesigner::onAlignVCenter()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignVCenter);
@@ -3446,6 +3553,8 @@ void RuntimeInterfaceDesigner::onAlignVCenter()
 
 void RuntimeInterfaceDesigner::onAlignBottom()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignBottom);
@@ -3453,6 +3562,8 @@ void RuntimeInterfaceDesigner::onAlignBottom()
 
 void RuntimeInterfaceDesigner::onAlignHSpread()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignHSpread);
@@ -3460,6 +3571,8 @@ void RuntimeInterfaceDesigner::onAlignHSpread()
 
 void RuntimeInterfaceDesigner::onAlignVSpread()
 {
+    if (!ensureWriteAllowed(QStringLiteral("批量对齐控件")))
+        return;
     if (m_canvas->selectedSet().size() < 2) return;
     pushUndo();
     m_canvas->alignSelected(RuntimeDesignerCanvas::AlignVSpread);
@@ -3512,6 +3625,8 @@ void RuntimeInterfaceDesigner::saveAsTemplate()
 // 预填现有能力（执行类沿用 start/stop/single/trigger），也允许手填。
 void RuntimeInterfaceDesigner::configureButtonActions()
 {
+    if (!ensureWriteAllowed(QStringLiteral("配置按钮动作")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::Button) return;
 
@@ -3639,6 +3754,8 @@ void RuntimeInterfaceDesigner::configureButtonActions()
 
 void RuntimeInterfaceDesigner::applyTemplate()
 {
+    if (!ensureWriteAllowed(QStringLiteral("应用运行界面模板")))
+        return;
     QDir dir(runtimeTemplateDir());
     const QStringList files =
         dir.entryList(QStringList{QStringLiteral("*.json")}, QDir::Files, QDir::Name);
@@ -4162,6 +4279,8 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
 void RuntimeInterfaceDesigner::onPropertyEdited()
 {
     if (m_updatingProps) return;
+    if (!ensureWriteAllowed(QStringLiteral("修改控件属性")))
+        return;
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl) return;
 
