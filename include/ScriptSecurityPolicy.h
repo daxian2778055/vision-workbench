@@ -32,7 +32,10 @@ public:
     static ScriptSecurityPolicy &instance();
 
     void load();
-    void save();
+    bool save();
+    /// OP-083：脚本安全策略是全局配置（持久化到 QSettings），写闸开启或已登录非 Engineer
+    /// 时拒绝修改。返回空串表示允许。
+    static QString configWriteRefusalReason();
 
     bool isEnabled() const { return m_enabled; }
     void setEnabled(bool v) { m_enabled = v; }

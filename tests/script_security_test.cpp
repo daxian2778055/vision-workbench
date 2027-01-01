@@ -67,6 +67,7 @@ private slots:
     void approvalFailsClosedWhenGuiThreadBlocked();
     void maxExecutionMsClamped();           // 非法超时值不得让两条执行路径语义相反
     void policyPanelRefusedUnderWritesBlockedAndOperator();  // OP-083：全局安全策略面板过写闸/角色闸
+    void configWriteRefusalAndSaveRequireEditRole();  // OP-083：策略保存 API 与菜单开关共用判据
 };
 
 void ScriptSecurityPolicyTest::initTestCase()
@@ -586,6 +587,71 @@ void ScriptSecurityPolicyTest::policyPanelRefusedUnderWritesBlockedAndOperator()
         QVERIFY(operatorChk);
         QVERIFY2(!operatorChk->isEnabled(), "Operator 登录下策略控件未禁用");
     }
+}
+
+void ScriptSecurityPolicyTest::configWriteRefusalAndSaveRequireEditRole()
+{
+    SessionManager *sm = SessionManager::instance();
+    sm->logout();
+    sm->setWritesBlocked(false);
+    ScriptSecurityPolicy &p = ScriptSecurityPolicy::instance();
+    const bool confirmBefore = p.requireConfirmation();
+    const int timeoutBefore = p.maxExecutionMs();
+    const auto cleanup = qScopeGuard([&]() {
+        sm->logout();
+        sm->setWritesBlocked(false);
+        p.setRequireConfirmation(confirmBefore);
+        p.setMaxExecutionMs(timeoutBefore);
+        p.save();
+    });
+    const auto persistedTimeout = []() {
+        QSettings s;
+        s.beginGroup(QStringLiteral("scriptSecurity"));
+        const int v = s.value(QStringLiteral("maxExecutionMs"), -1).toInt();
+        s.endGroup();
+        return v;
+    };
+    const auto persistedConfirm = []() {
+        QSettings s;
+        s.beginGroup(QStringLiteral("scriptSecurity"));
+        const bool v = s.value(QStringLiteral("requireConfirmation"), false).toBool();
+        s.endGroup();
+        return v;
+    };
+
+    QVERIFY(ScriptSecurityPolicy::configWriteRefusalReason().isEmpty());
+    sm->login(QStringLiteral("eng-script-policy"), QStringLiteral("Engineer"));
+    QVERIFY(ScriptSecurityPolicy::configWriteRefusalReason().isEmpty());
+    QVERIFY(p.save());
+    QCOMPARE(persistedTimeout(), timeoutBefore);
+    QCOMPARE(persistedConfirm(), confirmBefore);
+
+    sm->setWritesBlocked(true);
+    const QString gateReason = ScriptSecurityPolicy::configWriteRefusalReason();
+    QVERIFY2(gateReason.contains(QStringLiteral("出厂默认口令")), qPrintable(gateReason));
+    const int deniedTimeout = timeoutBefore == 12345 ? 12346 : 12345;
+    p.setMaxExecutionMs(deniedTimeout);
+    QVERIFY2(!p.save(), "写闸下策略保存必须拒绝");
+    QCOMPARE(persistedTimeout(), timeoutBefore);
+    p.setMaxExecutionMs(timeoutBefore);
+
+    sm->setWritesBlocked(false);
+    sm->login(QStringLiteral("op-script-policy"), QStringLiteral("Operator"));
+    const QString roleReason = ScriptSecurityPolicy::configWriteRefusalReason();
+    QVERIFY2(roleReason.contains(QStringLiteral("当前角色")), qPrintable(roleReason));
+    p.setRequireConfirmation(!confirmBefore);
+    QVERIFY2(!p.save(), "Operator 下策略保存必须拒绝");
+    QCOMPARE(persistedConfirm(), confirmBefore);
+    p.setRequireConfirmation(confirmBefore);
+
+    sm->login(QStringLiteral("eng-script-policy-2"), QStringLiteral("Engineer"));
+    QVERIFY(ScriptSecurityPolicy::configWriteRefusalReason().isEmpty());
+    const int target = timeoutBefore == 4321 ? 4322 : 4321;
+    p.setMaxExecutionMs(target);
+    QVERIFY2(p.save(), "Engineer 下策略保存应放行");
+    QCOMPARE(persistedTimeout(), target);
+    p.setMaxExecutionMs(timeoutBefore);
+    QVERIFY(p.save());
 }
 
 QTEST_MAIN(ScriptSecurityPolicyTest)

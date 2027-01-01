@@ -255,6 +255,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap();
     void runtimeDesignerReadOnlyStateTracksSession();
     void runtimeDesignerWriteSlotsRefusedByGateAndRole();
+    void scriptConfirmationMenuUsesSharedPolicyGate();
     void dialogsClampToAvailableScreen();
     void halconWindowConvertsLargeImageInBackground();
     void halconWindowZoomUsesOriginalPixels();
@@ -9207,6 +9208,31 @@ void UiGuardsTest::runtimeDesignerWriteSlotsRefusedByGateAndRole()
         QVERIFY2(code.mid(brace, 300).contains(QStringLiteral("ensureWriteAllowed")), qPrintable(fn));
     }
     session->logout();
+}
+
+void UiGuardsTest::scriptConfirmationMenuUsesSharedPolicyGate()
+{
+    QFile mw(QStringLiteral(SRC_DIR "/src/MainWindow.cpp"));
+    QVERIFY2(mw.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 MainWindow.cpp");
+    const QString main = QString::fromUtf8(mw.readAll());
+    mw.close();
+    const int p = main.indexOf(QStringLiteral("m_menuRouter.direct(m_confirmScriptAct"));
+    QVERIFY2(p >= 0, "找不到脚本执行前确认菜单");
+    const int refusal = main.indexOf(QStringLiteral("ScriptSecurityPolicy::configWriteRefusalReason()"), p);
+    const int setReq = main.indexOf(QStringLiteral("p.setRequireConfirmation(!turningOff)"), p);
+    const int save = main.indexOf(QStringLiteral("p.save()"), p);
+    QVERIFY2(refusal > p, "菜单写入口缺少共享写闸/角色判据");
+    QVERIFY2(setReq > refusal && save > setReq, "共享判据必须位于修改策略与保存之前");
+    const int rollback = main.indexOf(QStringLiteral("m_confirmScriptAct->setChecked(turningOff)"), refusal);
+    QVERIFY2(rollback > refusal && rollback < setReq, "拒绝时必须回滚菜单勾选状态");
+
+    QFile sn(QStringLiteral(SRC_DIR "/src/ScriptNode.cpp"));
+    QVERIFY2(sn.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 ScriptNode.cpp");
+    const QString scriptNode = QString::fromUtf8(sn.readAll());
+    QVERIFY2(scriptNode.contains(QStringLiteral("ScriptSecurityPolicy::configWriteRefusalReason()")),
+             "脚本节点参数面板未使用共享写闸/角色判据");
+    QVERIFY2(!scriptNode.contains(QStringLiteral("QString scriptPolicyRefusal()")),
+             "脚本节点不应保留本地重复判据");
 }
 
 void UiGuardsTest::moduleEditorsCloseOnWriteGate()

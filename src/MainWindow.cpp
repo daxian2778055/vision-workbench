@@ -10540,6 +10540,15 @@ void MainWindow::setupSystemMenu()
         m_menuRouter.direct(m_confirmScriptAct, this, [this]() {
             ScriptSecurityPolicy &p = ScriptSecurityPolicy::instance();
             const bool turningOff = !m_confirmScriptAct->isChecked();
+            const QString refusal = ScriptSecurityPolicy::configWriteRefusalReason();
+            if (!refusal.isEmpty()) {
+                const QSignalBlocker blocker(m_confirmScriptAct);
+                m_confirmScriptAct->setChecked(turningOff);
+                const QString denied = tr("脚本执行前确认开关未修改：%1").arg(refusal);
+                logMessage(denied);
+                ui->statusBar->showMessage(denied, 8000);
+                return;
+            }
             if (turningOff) {
                 QMessageBox box(this);
                 box.setIcon(QMessageBox::Warning);
@@ -10558,7 +10567,15 @@ void MainWindow::setupSystemMenu()
                 }
             }
             p.setRequireConfirmation(!turningOff);
-            p.save();   // 立即落 QSettings，下次启动保持一致
+            if (!p.save()) {   // 立即落 QSettings，下次启动保持一致
+                p.setRequireConfirmation(turningOff);
+                const QSignalBlocker blocker(m_confirmScriptAct);
+                m_confirmScriptAct->setChecked(turningOff);
+                const QString failed = tr("脚本执行前确认开关未写入：设置保存失败");
+                logMessage(failed);
+                ui->statusBar->showMessage(failed, 8000);
+                return;
+            }
             const QString msg = turningOff
                 ? tr("脚本执行前确认：已关闭——脚本将以当前用户权限直接执行")
                 : tr("脚本执行前确认：已开启（同一脚本每次启动后首次执行前确认一次）");

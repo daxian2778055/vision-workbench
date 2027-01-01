@@ -1,4 +1,5 @@
 #include "ScriptSecurityPolicy.h"
+#include "SessionManager.h"
 
 #include <QSettings>
 #include <QStandardPaths>
@@ -99,8 +100,21 @@ void ScriptSecurityPolicy::load()
     settings.endGroup();
 }
 
-void ScriptSecurityPolicy::save()
+QString ScriptSecurityPolicy::configWriteRefusalReason()
 {
+    SessionManager *session = SessionManager::instance();
+    const QString gate = session->writeGateRefusal();
+    if (!gate.isEmpty())
+        return gate;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("脚本安全策略属于全局配置，当前角色无编辑权限");
+    return QString();
+}
+
+bool ScriptSecurityPolicy::save()
+{
+    if (!configWriteRefusalReason().isEmpty())
+        return false;
     QSettings settings;
     settings.beginGroup(QStringLiteral("scriptSecurity"));
     settings.setValue(QStringLiteral("enabled"), m_enabled);
@@ -120,6 +134,8 @@ void ScriptSecurityPolicy::save()
     settings.setValue(QStringLiteral("interpreterPathPython"), m_pythonPath);
     settings.setValue(QStringLiteral("interpreterPathLua"), m_luaPath);
     settings.endGroup();
+    settings.sync();
+    return settings.status() == QSettings::NoError;
 }
 
 QString ScriptSecurityPolicy::interpreterPath(const QString &language) const
