@@ -112,6 +112,8 @@ private slots:
     void testClearAndTemplateMutationsMarkDirty();
     // OP-062/OP-083：析构销毁未提交的模块窗同样回滚参数（权限收窗不留半改状态）
     void testDestructorRestoresUncommittedEdits();
+    // OP-083：写闸/角色拒绝模块窗确定提交并回滚未提交改动
+    void testAcceptRefusedByGateAndRole();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -2210,6 +2212,73 @@ void ModuleEditorTest::testDestructorRestoresUncommittedEdits()
     QCOMPARE(node->getParam(QStringLiteral("roiRectCol")).toInt(), 20);
     QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 50);
     QCOMPARE(node->getParam(QStringLiteral("roiRectHeight")).toInt(), 40);
+}
+
+void ModuleEditorTest::testAcceptRefusedByGateAndRole()
+{
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(100, 100),
+                                      QStringLiteral("Blob分析"));
+    QVERIFY2(node != nullptr, "无法创建 Blob 分析节点");
+    auto *hn = qobject_cast<HalconNode *>(node);
+    QVERIFY(hn);
+    hn->setParam(QStringLiteral("roiRectRow"), 10);
+    hn->setParam(QStringLiteral("roiRectCol"), 20);
+    hn->setParam(QStringLiteral("roiRectWidth"), 50);
+    hn->setParam(QStringLiteral("roiRectHeight"), 40);
+
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    auto dirtyRoi = [](ModuleEditorDialog *dlg) {
+        RoiShape rect;
+        rect.type = RoiType::Rect;
+        rect.p1 = QPointF(20, 30);
+        rect.p2 = QPointF(80, 90);
+        return QMetaObject::invokeMethod(dlg, "onRoiEdited", Qt::DirectConnection,
+                                         Q_ARG(RoiShape, rect));
+    };
+
+    // 写闸开启：确定提交被拒绝，未提交 ROI 回滚。
+    {
+        ModuleEditorDialog dlg(node);
+        QVERIFY(dirtyRoi(&dlg));
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 30);
+        session->setWritesBlocked(true);
+        dlg.accept();
+        QVERIFY2(dlg.result() != QDialog::Accepted, "写闸下模块窗不应确定关闭");
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectCol")).toInt(), 20);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 50);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectHeight")).toInt(), 40);
+    }
+    session->setWritesBlocked(false);
+
+    // Operator：确定提交被拒绝并回滚。
+    session->login(QStringLiteral("op-mod"), QStringLiteral("Operator"));
+    {
+        ModuleEditorDialog dlg(node);
+        QVERIFY(dirtyRoi(&dlg));
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 30);
+        dlg.accept();
+        QVERIFY2(dlg.result() != QDialog::Accepted, "Operator 不应能确定模块窗");
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 10);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 50);
+    }
+
+    // Engineer：恢复可确定提交。
+    session->login(QStringLiteral("eng-mod"), QStringLiteral("Engineer"));
+    {
+        ModuleEditorDialog dlg(node);
+        QVERIFY(dirtyRoi(&dlg));
+        dlg.accept();
+        QCOMPARE(dlg.result(), int(QDialog::Accepted));
+        QCOMPARE(node->getParam(QStringLiteral("roiRectRow")).toInt(), 30);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectCol")).toInt(), 20);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectWidth")).toInt(), 60);
+        QCOMPARE(node->getParam(QStringLiteral("roiRectHeight")).toInt(), 60);
+    }
+    session->logout();
 }
 
 QTEST_MAIN(ModuleEditorTest)

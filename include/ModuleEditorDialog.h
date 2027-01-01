@@ -42,6 +42,8 @@ public:
     ~ModuleEditorDialog() override;
 
     NodeBase *node() const { return m_node; }
+    /// OP-083：写闸优先、已登录非 Engineer 拒绝；空串放行（无会话夹具放行）。
+    static QString writeRefusalReason();
     void reloadFromNode();
     /// 执行后在编辑窗叠加测量结果（旋转框等）
     void setResultOverlay(const QVector<OverlayShape> &shapes);

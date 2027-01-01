@@ -577,6 +577,17 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     }
 }
 
+QString ModuleEditorDialog::writeRefusalReason()
+{
+    SessionManager *session = SessionManager::instance();
+    const QString refusal = session->writeGateRefusal();
+    if (!refusal.isEmpty())
+        return refusal;
+    if (session->isLoggedIn() && !session->canEditScheme())
+        return QStringLiteral("当前角色无权修改模块配置（需要工程师或以上角色）");
+    return QString();
+}
+
 ModuleEditorDialog::~ModuleEditorDialog()
 {
     if (m_autoRecomputeTimer)
@@ -610,6 +621,17 @@ void ModuleEditorDialog::done(int r)
         if (dirty)
             emit recomputeRequested();   // 让下游回到快照值
     } else if (r == QDialog::Accepted) {
+        const QString refusal = writeRefusalReason();
+        if (!refusal.isEmpty()) {
+            // OP-083：写闸/角色拒绝确定提交，按取消语义回滚并保持拒绝结果。
+            restoreParams();
+            m_paramsDirty = false;
+            m_openSceneSnapshot = QJsonObject();
+            if (m_hintLabel)
+                m_hintLabel->setText(QStringLiteral("确定未执行：%1").arg(refusal));
+            QDialog::done(QDialog::Rejected);
+            return;
+        }
         const bool dirty = m_paramsDirty;
         m_paramsDirty = false;
         if (dirty) {
@@ -3056,15 +3078,9 @@ void ModuleEditorDialog::onTrainTemplate()
 void ModuleEditorDialog::onSaveTemplate()
 {
     // OP-083：模板存图会写盘并改节点模板参数，属方案结构写操作，入口先过写闸/角色闸。
-    SessionManager *session = SessionManager::instance();
-    const QString refusal = session->writeGateRefusal();
+    const QString refusal = writeRefusalReason();
     if (!refusal.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("写操作已被禁止"), refusal);
-        return;
-    }
-    if (session->isLoggedIn() && !session->canEditScheme()) {
-        QMessageBox::warning(this, QStringLiteral("提示"),
-                             QStringLiteral("当前角色无权保存模板"));
         return;
     }
     auto *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
