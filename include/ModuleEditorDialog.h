@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QVector>
+#include <QList>
 #include <QMap>
 #include <QSet>
 #include <QVariant>
@@ -154,6 +155,8 @@ public:
     /// 面板内容变化（含节点重建控件）后重新挂钩；由 rebuildParamPanel()/reloadFromNode() 调用
     void refreshParamHooks();
     bool ensureWriteAllowed(const QString &action);
+    /// OP-083：按当前会话/写闸刷新模块窗只读态（禁用写控件并显示只读原因）
+    void refreshWriteAccess();
     /// 变量引用菜单的数据源（每次展开菜单时调用，保证列表是当前值）
     void setVariableReferenceProvider(std::function<QStringList()> provider);
     /// 重建变量引用菜单（菜单展开前/流程变化后调用）
@@ -196,6 +199,10 @@ private:
     QPushButton *m_tmplDownBtn = nullptr;          /// 模板排序：下移
     QPushButton *m_tmplDelBtn = nullptr;
     QCheckBox *m_autoRecomputeCheck = nullptr;   /// 「自动重算」开关
+    QCheckBox *m_enabledCheck = nullptr;         /// 「启用此模块」开关（纳入回滚与写闸）
+    QLabel *m_readOnlyHint = nullptr;            /// 只读态原因提示（无权限时显示）
+    QList<QPointer<QWidget>> m_readOnlyBlockedWidgets; /// 只读态下被阻断信号的参数控件
+    bool m_enabledSnapshot = true;               /// 打开时的启用状态（取消/析构回滚）
     QTimer *m_autoRecomputeTimer = nullptr;      /// 去抖定时器
     bool m_paramHookBusy = false;
     /// 「形状」下拉当前选择：true=旋转矩形，false=矩形（决定 ROI 绘制落在主画布画什么）

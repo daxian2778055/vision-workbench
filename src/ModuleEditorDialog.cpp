@@ -1,5 +1,10 @@
 #include <QLineEdit>
 #include <QDoubleSpinBox>
+#include <QAbstractButton>
+#include <QAbstractSpinBox>
+#include <QPlainTextEdit>
+#include <QTextEdit>
+#include <QSlider>
 #include "TemplateSearchBudget.h"
 #include "ModuleEditorDialog.h"
 #include "DprIcon.h"
@@ -262,6 +267,11 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     topBar->setContentsMargins(0, 0, 0, 0);
     topBar->addWidget(m_helpBtn);
     topBar->addWidget(m_varRefButton);
+    m_readOnlyHint = new QLabel();
+    m_readOnlyHint->setObjectName(QStringLiteral("moduleEditorReadOnlyHint"));
+    m_readOnlyHint->setStyleSheet(QStringLiteral("color:#C0392B;"));
+    m_readOnlyHint->setVisible(false);
+    topBar->addWidget(m_readOnlyHint);
     topBar->addStretch();
     root->addLayout(topBar);
 
@@ -296,6 +306,7 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     auto *tmplBtns = new QHBoxLayout();
     m_tmplNewBtn = new QPushButton(QStringLiteral("创建"));
     m_tmplLoadBtn = new QPushButton(QStringLiteral("载入"));
+    m_tmplLoadBtn->setObjectName(QStringLiteral("templateLoadButton"));
     m_tmplEditBtn = new QPushButton(QStringLiteral("编辑模板"));
     m_tmplUpBtn = new QPushButton(QStringLiteral("上移"));
     m_tmplDownBtn = new QPushButton(QStringLiteral("下移"));
@@ -332,6 +343,7 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     rightLay->addWidget(m_resultTable);
 
     m_paramHost = new QScrollArea();
+    m_paramHost->setObjectName(QStringLiteral("moduleEditorParamHost"));
     m_paramHost->setWidgetResizable(true);
     // 参数区只允许纵向滚动：横向滚动条强制关闭（参数被横向裁切/来回滚看的体验根因）
     m_paramHost->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -387,6 +399,7 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     bottom->addWidget(maskBrushSpin);
     // P2-8：左下角「恢复默认值」（VM 运行参数页左下角口径；只对声明式参数算子可见）
     m_restoreDefaultsBtn = new QPushButton(QStringLiteral("恢复默认值"));
+    m_restoreDefaultsBtn->setObjectName(QStringLiteral("moduleEditorRestoreDefaultsButton"));
     m_restoreDefaultsBtn->setToolTip(QStringLiteral("把本算子的全部参数恢复为出厂默认值；点「确定」后才提交"));
     bottom->addWidget(m_restoreDefaultsBtn);
     bottom->addWidget(m_hintLabel, 1);
@@ -428,6 +441,7 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     m_cancelBtn = new QPushButton(QStringLiteral("取消"), this);
     m_cancelBtn->setToolTip(QStringLiteral("放弃本次修改并回滚到打开时的参数"));
     m_okBtn = new QPushButton(QStringLiteral("确定"));
+    m_okBtn->setObjectName(QStringLiteral("moduleEditorOkButton"));
     m_okBtn->setDefault(true);
     m_okBtn->setToolTip(QStringLiteral("提交本次修改并重算本算子及其下游"));
     bottom->addWidget(m_continuousBtn);
@@ -503,6 +517,8 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
     connect(m_targetSearchBtn, &QToolButton::clicked, this, &ModuleEditorDialog::onEditTargetSearch);
     connect(m_tmplNewBtn, &QPushButton::clicked, this, &ModuleEditorDialog::onNewTemplate);
     connect(m_tmplLoadBtn, &QPushButton::clicked, this, [this]() {
+        if (!ensureWriteAllowed(QStringLiteral("载入模板")))
+            return;
         OpencvTemplateMatchNode *tmplNode = qobject_cast<OpencvTemplateMatchNode *>(m_node);
         if (!tmplNode)
             return;
@@ -575,6 +591,13 @@ ModuleEditorDialog::ModuleEditorDialog(NodeBase *node, QWidget *parent)
             m_openSceneSnapshot = fs->currentSceneSnapshot();
         }
     }
+    if (SessionManager *session = SessionManager::instance()) {
+        connect(session, &SessionManager::sessionChanged, this,
+                [this](const QString &, const QString &) { refreshWriteAccess(); });
+        connect(session, &SessionManager::writesLockChanged, this,
+                [this](bool) { refreshWriteAccess(); });
+    }
+    refreshWriteAccess();
 }
 
 QString ModuleEditorDialog::writeRefusalReason()
@@ -596,6 +619,58 @@ bool ModuleEditorDialog::ensureWriteAllowed(const QString &action)
     if (m_hintLabel)
         m_hintLabel->setText(QStringLiteral("%1未执行：%2").arg(action, refusal));
     return false;
+}
+
+void ModuleEditorDialog::refreshWriteAccess()
+{
+    const QString refusal = writeRefusalReason();
+    const bool writable = refusal.isEmpty();
+    if (m_readOnlyHint) {
+        m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
+        m_readOnlyHint->setVisible(!writable);
+    }
+    if (m_paramHost)
+        m_paramHost->setEnabled(writable);
+    if (m_restoreDefaultsBtn)
+        m_restoreDefaultsBtn->setEnabled(writable);
+    if (m_okBtn)
+        m_okBtn->setEnabled(writable);
+    if (m_varRefButton)
+        m_varRefButton->setEnabled(writable);
+    if (m_templateList)
+        m_templateList->setEnabled(writable);
+    for (QPushButton *b : { m_tmplNewBtn, m_tmplLoadBtn, m_tmplEditBtn, m_tmplUpBtn,
+                            m_tmplDownBtn, m_tmplDelBtn, m_trainTmplBtn }) {
+        if (b)
+            b->setEnabled(writable);
+    }
+    if (!writable) {
+        if (m_paramHost) {
+            for (QWidget *w : m_paramHost->findChildren<QWidget *>()) {
+                if (!w || w->signalsBlocked())
+                    continue;
+                if (!qobject_cast<QAbstractButton *>(w)
+                    && !qobject_cast<QAbstractSpinBox *>(w)
+                    && !qobject_cast<QComboBox *>(w)
+                    && !qobject_cast<QLineEdit *>(w)
+                    && !qobject_cast<QPlainTextEdit *>(w)
+                    && !qobject_cast<QTextEdit *>(w)
+                    && !qobject_cast<QTableWidget *>(w)
+                    && !qobject_cast<QListWidget *>(w)
+                    && !qobject_cast<QSlider *>(w)) {
+                    continue;
+                }
+                w->blockSignals(true);
+                m_readOnlyBlockedWidgets.append(w);
+            }
+        }
+    } else {
+        for (const QPointer<QWidget> &w : m_readOnlyBlockedWidgets) {
+            if (w)
+                w->blockSignals(false);
+        }
+        m_readOnlyBlockedWidgets.clear();
+    }
 }
 
 ModuleEditorDialog::~ModuleEditorDialog()
@@ -672,6 +747,7 @@ void ModuleEditorDialog::snapshotParams()
     }
     if (auto *hn = qobject_cast<HalconNode *>(m_node))
         m_maskSnapshot = hn->editMask();
+    m_enabledSnapshot = m_node->isEnabled();
 }
 
 void ModuleEditorDialog::restoreParams()
@@ -703,6 +779,12 @@ void ModuleEditorDialog::restoreParams()
         hn->setEditMask(m_maskSnapshot);
         if (m_view)
             m_view->setMaskImage(m_maskSnapshot);
+    }
+    if (m_node->isEnabled() != m_enabledSnapshot)
+        m_node->setEnabled(m_enabledSnapshot);
+    if (m_enabledCheck) {
+        const QSignalBlocker blocker(m_enabledCheck);
+        m_enabledCheck->setChecked(m_enabledSnapshot);
     }
     if (QWidget *panel = m_paramHost ? m_paramHost->widget() : nullptr)
         m_node->updateParamPanel(panel);
@@ -931,11 +1013,23 @@ void ModuleEditorDialog::rebuildVmTabs()
     // 但"禁用此模块"是执行语义，不能因为改布局而丢掉。
     {
         auto *enabledCheck = new QCheckBox(QStringLiteral("启用此模块（禁用后执行时跳过）"), basicPage);
+        enabledCheck->setObjectName(QStringLiteral("moduleEnabledCheck"));
         enabledCheck->setChecked(m_node->isEnabled());
+        m_enabledCheck = enabledCheck;
         connect(enabledCheck, &QCheckBox::toggled, this,
-                [this](bool on) {
-                    if (m_node)
-                        m_node->setEnabled(on);
+                [this, enabledCheck](bool on) {
+                    if (!m_node)
+                        return;
+                    if (!ensureWriteAllowed(QStringLiteral("启用/禁用模块"))) {
+                        const QSignalBlocker blocker(enabledCheck);
+                        enabledCheck->setChecked(m_node->isEnabled());
+                        return;
+                    }
+                    if (m_node->isEnabled() == on)
+                        return;
+                    m_node->setEnabled(on);
+                    m_paramsDirty = true;
+                    scheduleAutoRecompute();
                 });
         if (isTmpl) {
             // VM 模块窗没有这两项：禁用模块在画布上做，自动预览由底部「连续执行」承担。
@@ -1156,9 +1250,15 @@ void ModuleEditorDialog::rebuildVmTabs()
                     }
                 }
                 connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-                        [this, combo, slot](int index) {
+                        [this, combo, slot, previousIndex = combo->currentIndex()](int index) mutable {
                             if (!m_node)
                                 return;
+                            if (!ensureWriteAllowed(QStringLiteral("修改输入订阅"))) {
+                                const QSignalBlocker blocker(combo);
+                                combo->setCurrentIndex(previousIndex);
+                                return;
+                            }
+                            previousIndex = index;
                             if (index <= 0) {
                                 m_node->clearInputBinding(slot);
                             } else {
@@ -1315,7 +1415,7 @@ void ModuleEditorDialog::rebuildVmTabs()
         roiForm->setHorizontalSpacing(6);
         roiForm->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
         auto write = [this](const QString &key, const QVariant &value) {
-            if (!m_node)
+            if (!m_node || !ensureWriteAllowed(QStringLiteral("修改区域参数")))
                 return;
             m_node->setParam(key, value);
             m_paramsDirty = true;
@@ -1503,7 +1603,7 @@ void ModuleEditorDialog::rebuildVmTabs()
         maskBtnLay->addStretch();
         roiForm->addRow(QStringLiteral("屏蔽区"), maskBtnRow);
         connect(drawMaskBtn, &QPushButton::clicked, this, [this]() {
-            if (m_node)
+            if (m_node && ensureWriteAllowed(QStringLiteral("绘制屏蔽区")))
                 emit maskRegionPickRequested(m_node);
         });
         connect(clearMaskBtn, &QPushButton::clicked, this, [write]() {
@@ -1781,8 +1881,15 @@ void ModuleEditorDialog::buildParamSubscriptionGroup(QVBoxLayout *runLay)
         m_paramSubscriptionTable->setCellWidget(row, 3, exprEdit);
 
         connect(sourceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-                [this, spec, exprEdit, subPrefix](int index) {
+                [this, spec, exprEdit, subPrefix, sourceCombo,
+                 previousIndex = sourceCombo->currentIndex()](int index) mutable {
                     const bool subscribe = index == 1;
+                    if (!ensureWriteAllowed(QStringLiteral("修改参数订阅"))) {
+                        const QSignalBlocker blocker(sourceCombo);
+                        sourceCombo->setCurrentIndex(previousIndex);
+                        return;
+                    }
+                    previousIndex = index;
                     exprEdit->setEnabled(subscribe);
                     if (!subscribe) {
                         m_paramHookBusy = true;
@@ -1801,6 +1908,12 @@ void ModuleEditorDialog::buildParamSubscriptionGroup(QVBoxLayout *runLay)
                     m_paramsDirty = true;
                 });
         connect(exprEdit, &QLineEdit::editingFinished, this, [this, spec, exprEdit, subPrefix]() {
+            if (!ensureWriteAllowed(QStringLiteral("修改参数订阅"))) {
+                const QSignalBlocker blocker(exprEdit);
+                exprEdit->setText(m_node ? m_node->getParam(subPrefix + spec.name).toString()
+                                         : QString());
+                return;
+            }
             m_paramHookBusy = true;
             m_node->setParam(subPrefix + spec.name, exprEdit->text().trimmed());
             m_paramHookBusy = false;
@@ -1920,7 +2033,7 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
                 writeParam(QStringLiteral("resJudgeMode"), index);
             });
     connect(addCondBtn, &QPushButton::clicked, this, [this]() {
-        if (!m_judgeTable)
+        if (!m_judgeTable || !ensureWriteAllowed(QStringLiteral("修改结果判断条件")))
             return;
         const int r = m_judgeTable->rowCount();
         m_judgeTable->insertRow(r);
@@ -1963,7 +2076,7 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
         persistJudgeConditions();
     });
     connect(delCondBtn, &QPushButton::clicked, this, [this]() {
-        if (!m_judgeTable)
+        if (!m_judgeTable || !ensureWriteAllowed(QStringLiteral("修改结果判断条件")))
             return;
         const int row = m_judgeTable->currentRow();
         if (row >= 0)
@@ -2264,6 +2377,8 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
 void ModuleEditorDialog::persistJudgeConditions()
 {
     if (!m_node || !m_judgeTable)
+        return;
+    if (!ensureWriteAllowed(QStringLiteral("修改结果判断条件")))
         return;
     QJsonArray conditions;
     for (int r = 0; r < m_judgeTable->rowCount(); ++r) {
@@ -2754,6 +2869,8 @@ void ModuleEditorDialog::setResultOverlay(const QVector<OverlayShape> &shapes)
 
 void ModuleEditorDialog::onDrawGeometry()
 {
+    if (!ensureWriteAllowed(QStringLiteral("绘制几何")))
+        return;
     HalconNode *hn = halconNode();
     if (!hn || hn->geometryRoiType() == RoiType::None) {
         m_hintLabel->setText(QStringLiteral("当前算子没有可绘制的几何 ROI。"));
@@ -2766,6 +2883,8 @@ void ModuleEditorDialog::onDrawGeometry()
 
 void ModuleEditorDialog::onDrawTemplateRoi()
 {
+    if (!ensureWriteAllowed(QStringLiteral("绘制模板框")))
+        return;
     if (!qobject_cast<OpencvTemplateMatchNode *>(m_node)) {
         m_hintLabel->setText(QStringLiteral("当前算子不支持 ROI 区域。"));
         return;
@@ -2781,6 +2900,8 @@ void ModuleEditorDialog::onDrawTemplateRoi()
 
 void ModuleEditorDialog::onDrawSearchRegion()
 {
+    if (!ensureWriteAllowed(QStringLiteral("绘制搜索区域")))
+        return;
     // P0-3：搜索区域仅模板匹配算子有（非模板节点直接拒绝，避免写不存在参数）
     if (!qobject_cast<OpencvTemplateMatchNode *>(m_node)) {
         m_hintLabel->setText(QStringLiteral("当前算子不支持搜索区域。"));
@@ -2880,6 +3001,8 @@ void ModuleEditorDialog::refreshSearchOverlay()
 
 void ModuleEditorDialog::onDrawSearchPolygon()
 {
+    if (!ensureWriteAllowed(QStringLiteral("绘制多边形搜索区域")))
+        return;
     if (!qobject_cast<OpencvTemplateMatchNode *>(m_node)) {
         m_hintLabel->setText(QStringLiteral("当前算子不支持搜索区域。"));
         return;
@@ -2911,6 +3034,8 @@ void ModuleEditorDialog::onClearGeometry()
 
 void ModuleEditorDialog::onEditMask()
 {
+    if (!ensureWriteAllowed(QStringLiteral("编辑掩膜")))
+        return;
     if (!halconNode() || !halconNode()->supportsMaskEdit()) {
         m_hintLabel->setText(QStringLiteral("当前算子不支持掩膜编辑。"));
         return;
@@ -2980,6 +3105,8 @@ void ModuleEditorDialog::onMaskEdited()
 
 void ModuleEditorDialog::onWizardGuide()
 {
+    if (!ensureWriteAllowed(QStringLiteral("训练向导")))
+        return;
     if (!qobject_cast<OpencvTemplateMatchNode *>(m_node)) {
         m_hintLabel->setText(QStringLiteral("训练向导仅适用于模板匹配算子。"));
         return;
@@ -3013,6 +3140,8 @@ void ModuleEditorDialog::onCheckBudget()
 
 void ModuleEditorDialog::onEvaluateTemplate()
 {
+    if (!ensureWriteAllowed(QStringLiteral("评估模板")))
+        return;
     if (!qobject_cast<OpencvTemplateMatchNode *>(m_node)) {
         m_hintLabel->setText(QStringLiteral("模板评估仅适用于模板匹配算子。"));
         return;

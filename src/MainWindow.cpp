@@ -8575,6 +8575,15 @@ bool MainWindow::prepareCanvasPick(NodeBase *node)
 {
     if (!m_imageDisplay || !node)
         return false;
+    SessionManager *session = SessionManager::instance();
+    if (session->writesBlocked()) {
+        ui->statusBar->showMessage(tr("写操作已被禁止：%1").arg(session->writeGateRefusal()), 5000);
+        return false;
+    }
+    if (session->isLoggedIn() && !session->canEditScheme()) {
+        ui->statusBar->showMessage(tr("当前角色无权在画布上绘制区域"), 5000);
+        return false;
+    }
     // 模板匹配模块窗是纯参数窗（对齐 VM 4.4）：绘制落在主画布的图像显示上。
     // 先把图像显示拉回可见/停靠状态，否则「绘制」点下去只改了一个看不见的隐藏画布。
     if (ui->imageDock) {

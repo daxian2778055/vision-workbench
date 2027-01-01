@@ -116,6 +116,12 @@ private slots:
     void testAcceptRefusedByGateAndRole();
     // OP-083：写闸/角色拒绝模块窗直接写槽（ROI/掩膜/清几何/训练/模板操作）
     void testDirectMutationSlotsRefusedByGateAndRole();
+    // OP-083：模块窗只读态与参数面板/区域/绘制/模板载入等直接入口闸
+    void testModuleEditorReadOnlyStateTracksSession();
+    // OP-062/OP-083：启用开关受写闸并纳入取消/析构回滚
+    void testEnabledToggleIsGatedAndRolledBack();
+    // OP-083：画布拾取写回受写闸/角色保护
+    void testCanvasWriteBackRefusedByGateAndRole();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -2371,6 +2377,231 @@ void ModuleEditorTest::testDirectMutationSlotsRefusedByGateAndRole()
                                           Q_ARG(int, 1)));
         QCOMPARE(tmplNode.activeTemplateIndex(), 0);
     }
+    session->logout();
+}
+
+void ModuleEditorTest::testModuleEditorReadOnlyStateTracksSession()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setParam(QStringLiteral("contrastThreshold"), 30);
+    node.setParam(QStringLiteral("outputMask"), false);
+
+    ModuleEditorDialog dlg(&node);
+    auto *hint = dlg.findChild<QLabel *>(QStringLiteral("moduleEditorReadOnlyHint"));
+    auto *host = dlg.findChild<QScrollArea *>(QStringLiteral("moduleEditorParamHost"));
+    auto *ok = dlg.findChild<QPushButton *>(QStringLiteral("moduleEditorOkButton"));
+    auto *restore = dlg.findChild<QPushButton *>(QStringLiteral("moduleEditorRestoreDefaultsButton"));
+    auto *varRef = dlg.findChild<QToolButton *>(QStringLiteral("varRefButton"));
+    auto *loadBtn = dlg.findChild<QPushButton *>(QStringLiteral("templateLoadButton"));
+    auto *tmplList = dlg.findChild<QListWidget *>(QStringLiteral("templateList"));
+    auto *maskSwitch = dlg.findChild<QCheckBox *>(QStringLiteral("outputMaskSwitch"));
+    auto *enabled = dlg.findChild<QCheckBox *>(QStringLiteral("moduleEnabledCheck"));
+    auto *spin = dlg.findChild<QSpinBox *>(QStringLiteral("contrastThreshold"));
+    QVERIFY2(hint && host && ok && restore && varRef && loadBtn && tmplList && maskSwitch
+             && enabled && spin, "模块窗只读态控件缺少 objectName 或参数控件缺失");
+    QVERIFY(hint->isHidden());
+    QVERIFY(host->isEnabled());
+    QVERIFY(ok->isEnabled());
+    QVERIFY(restore->isEnabled());
+    QVERIFY(varRef->isEnabled());
+    QVERIFY(loadBtn->isEnabled());
+    QVERIFY(tmplList->isEnabled());
+    QVERIFY(maskSwitch->isEnabled());
+    QVERIFY(enabled->isEnabled());
+    QVERIFY(spin->isEnabled());
+    const int initialThreshold = node.getParam(QStringLiteral("contrastThreshold")).toInt();
+
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("只读")));
+    QVERIFY(hint->text().contains(QStringLiteral("出厂默认口令")));
+    QVERIFY(!host->isEnabled());
+    QVERIFY(!ok->isEnabled());
+    QVERIFY(!restore->isEnabled());
+    QVERIFY(!varRef->isEnabled());
+    QVERIFY(!loadBtn->isEnabled());
+    QVERIFY(!tmplList->isEnabled());
+    QVERIFY(!maskSwitch->isEnabled());
+    QVERIFY(!enabled->isEnabled());
+    QVERIFY(!spin->isEnabled());
+    // 参数面板控件信号在只读态被阻断：程序化改值也不能绕过写闸直接改节点。
+    spin->setValue(initialThreshold + 111);
+    QCOMPARE(node.getParam(QStringLiteral("contrastThreshold")).toInt(), initialThreshold);
+
+    // 直接槽入口：绘制请求不发出，清几何不改节点。
+    QSignalSpy geomSpy(&dlg, &ModuleEditorDialog::geometryPickRequested);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onDrawGeometry", Qt::DirectConnection));
+    QCOMPARE(geomSpy.count(), 0);
+    node.setParam(QStringLiteral("roiWidth"), 90);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "onClearGeometry", Qt::DirectConnection));
+    QCOMPARE(node.getParam(QStringLiteral("roiWidth")).toInt(), 90);
+
+    // Operator：无需重建窗口即进入只读态并给出角色原因。
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-editor-ro"), QStringLiteral("Operator"));
+    QVERIFY(!hint->isHidden());
+    QVERIFY(hint->text().contains(QStringLiteral("当前角色无权修改模块配置")));
+    QVERIFY(!host->isEnabled());
+    QVERIFY(!ok->isEnabled());
+    QVERIFY(!spin->isEnabled());
+    spin->setValue(initialThreshold + 222);
+    QCOMPARE(node.getParam(QStringLiteral("contrastThreshold")).toInt(), initialThreshold);
+    // 绕过禁用控件直接触发 toggled：区域写槽与启用开关仍须拒绝。
+    maskSwitch->blockSignals(false);
+    maskSwitch->setChecked(true);
+    QVERIFY2(!node.getParam(QStringLiteral("outputMask")).toBool(),
+             "只读态下输出掩膜开关不得改节点参数");
+    maskSwitch->setChecked(false);
+    enabled->blockSignals(false);
+    enabled->setChecked(false);
+    QVERIFY2(enabled->isChecked(), "只读态下启用开关拒绝后应回弹");
+    QVERIFY(node.isEnabled());
+
+    // Engineer：恢复可写，参数面板改值正常落节点。
+    session->login(QStringLiteral("eng-editor-ro"), QStringLiteral("Engineer"));
+    QVERIFY(hint->isHidden());
+    QVERIFY(host->isEnabled());
+    QVERIFY(ok->isEnabled());
+    QVERIFY(restore->isEnabled());
+    QVERIFY(varRef->isEnabled());
+    QVERIFY(loadBtn->isEnabled());
+    QVERIFY(tmplList->isEnabled());
+    QVERIFY(maskSwitch->isEnabled());
+    QVERIFY(enabled->isEnabled());
+    QVERIFY(spin->isEnabled());
+    spin->setValue(initialThreshold + 77);
+    QCOMPARE(node.getParam(QStringLiteral("contrastThreshold")).toInt(), initialThreshold + 77);
+
+    // 写闸再次实时禁用；解除后恢复。
+    session->setWritesBlocked(true);
+    QVERIFY(!hint->isHidden());
+    QVERIFY(!host->isEnabled());
+    QVERIFY(!spin->isEnabled());
+    session->setWritesBlocked(false);
+    QVERIFY(hint->isHidden());
+    QVERIFY(host->isEnabled());
+    QVERIFY(spin->isEnabled());
+    dlg.reject();
+}
+
+void ModuleEditorTest::testEnabledToggleIsGatedAndRolledBack()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    FlowScene scene;
+    NodeBase *node = scene.createNode(NodeBase::IMAGE_PROCESSING, QPointF(100, 100),
+                                      QStringLiteral("Blob分析"));
+    QVERIFY(node);
+    QVERIFY(node->isEnabled());
+
+    {
+        ModuleEditorDialog dlg(node);
+        auto *chk = dlg.findChild<QCheckBox *>(QStringLiteral("moduleEnabledCheck"));
+        QVERIFY2(chk, "模块窗缺少启用开关");
+        QVERIFY(chk->isChecked());
+        session->setWritesBlocked(true);
+        QVERIFY(!chk->isEnabled());
+        chk->blockSignals(false);
+        chk->setChecked(false);
+        QVERIFY2(chk->isChecked(), "写闸拒绝启用开关后必须回弹");
+        QVERIFY(node->isEnabled());
+        session->setWritesBlocked(false);
+        QVERIFY(chk->isEnabled());
+        chk->setChecked(false);
+        QVERIFY(!node->isEnabled());
+    }
+    QVERIFY2(node->isEnabled(), "析构必须回滚未提交的启用状态");
+
+    {
+        ModuleEditorDialog dlg(node);
+        auto *chk = dlg.findChild<QCheckBox *>(QStringLiteral("moduleEnabledCheck"));
+        QVERIFY(chk);
+        chk->setChecked(false);
+        QVERIFY(!node->isEnabled());
+        session->login(QStringLiteral("eng-enabled"), QStringLiteral("Engineer"));
+        dlg.accept();
+        QCOMPARE(dlg.result(), int(QDialog::Accepted));
+    }
+    QVERIFY2(!node->isEnabled(), "确定提交后禁用状态应保留");
+    node->setEnabled(true);
+    session->logout();
+}
+
+void ModuleEditorTest::testCanvasWriteBackRefusedByGateAndRole()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    node.setParam(QStringLiteral("roiWidth"), 50);
+    node.setParam(QStringLiteral("roiHeight"), 40);
+    QImage initialMask(20, 20, QImage::Format_Grayscale8);
+    initialMask.fill(100);
+    node.setEditMask(initialMask);
+
+    HalconWindow view;
+    ImageDisplayController controller(&view, nullptr);
+    QVERIFY(controller.startTemplateRoiPick(&node, true));
+    RoiShape roi;
+    roi.type = RoiType::RotatedRect;
+    roi.p1 = QPointF(200.0, 160.0);
+    roi.width = 120.0;
+    roi.height = 90.0;
+    roi.angleDeg = 0.0;
+
+    session->setWritesBlocked(true);
+    QCOMPARE(controller.writeRoiToNode(roi), nullptr);
+    QCOMPARE(node.getParam(QStringLiteral("roiWidth")).toInt(), 50);
+    QCOMPARE(node.getParam(QStringLiteral("roiHeight")).toInt(), 40);
+
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("op-canvas"), QStringLiteral("Operator"));
+    QCOMPARE(controller.writeRoiToNode(roi), nullptr);
+    QCOMPARE(node.getParam(QStringLiteral("roiWidth")).toInt(), 50);
+
+    session->login(QStringLiteral("eng-canvas"), QStringLiteral("Engineer"));
+    QVERIFY(controller.startTemplateRoiPick(&node, true));
+    QVERIFY(controller.writeRoiToNode(roi) != nullptr);
+    QCOMPARE(node.getParam(QStringLiteral("roiWidth")).toInt(), 120);
+    QCOMPARE(node.getParam(QStringLiteral("roiHeight")).toInt(), 90);
+
+    OpencvBlobNode blob;
+    blob.init();
+    blob.setEditMask(initialMask);
+    HalconWindow maskView;
+    ImageDisplayController maskCtrl(&maskView, nullptr);
+    QVERIFY(maskCtrl.startMaskEdit(&blob));
+    QImage newMask(20, 20, QImage::Format_Grayscale8);
+    newMask.fill(180);
+    maskView.setMaskImage(newMask);
+    session->setWritesBlocked(true);
+    QVERIFY(!maskCtrl.writeMaskBack());
+    QCOMPARE(qGray(blob.editMask().pixel(0, 0)), 100);
+    session->setWritesBlocked(false);
+    session->login(QStringLiteral("eng-canvas"), QStringLiteral("Engineer"));
+    QVERIFY(maskCtrl.writeMaskBack());
+    QCOMPARE(qGray(blob.editMask().pixel(0, 0)), 180);
     session->logout();
 }
 

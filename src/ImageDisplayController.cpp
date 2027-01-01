@@ -9,12 +9,20 @@
 #include "DataObject.h"
 #include "NodeResultFields.h"
 #include "GlobalVariableManager.h"
+#include "SessionManager.h"
 
 #include <QLabel>
 #include <QImage>
 #include <QRegularExpression>
 #include <cmath>
 
+namespace {
+bool canvasWriteRefused()
+{
+    SessionManager *session = SessionManager::instance();
+    return session && session->canvasEditShouldBeLocked(false);
+}
+}
 
 ImageDisplayController::ImageDisplayController(HalconWindow *view, QLabel *sourceLabel,
                                                QObject *parent)
@@ -462,6 +470,8 @@ bool ImageDisplayController::writeMaskBack()
 {
     if (!m_maskEditNode || !m_imageView)
         return false;
+    if (canvasWriteRefused())
+        return false;
     HalconNode *hn = qobject_cast<HalconNode *>(m_maskEditNode);
     if (!hn)
         return false;
@@ -471,6 +481,11 @@ bool ImageDisplayController::writeMaskBack()
 
 NodeBase *ImageDisplayController::writeRoiToNode(const RoiShape &shape)
 {
+    if (canvasWriteRefused()) {
+        if (m_imageView)
+            m_imageView->setRoiEditable(false);
+        return nullptr;
+    }
     // 检测区域单字段取点（VM 每个输入框右侧的取点按钮）：单击图像 → 按字段写回。
     if (m_coordinatePickNode && shape.type == RoiType::Point) {
         NodeBase *node = m_coordinatePickNode;
