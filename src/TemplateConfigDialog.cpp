@@ -12,6 +12,7 @@
 #include "ProjectPaths.h"
 #include "SessionManager.h"
 #include "VisionWorkbenchStyle.h"
+#include "WindowGeometryPolicy.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -33,6 +34,9 @@
 #include <QMenu>
 #include <QPushButton>
 #include <QSlider>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QShowEvent>
 #include <QSpinBox>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -838,6 +842,27 @@ TemplateConfigDialog::TemplateConfigDialog(OpencvTemplateMatchNode *node, int ed
     connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
     connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
     refreshWriteAccess();
+}
+
+void TemplateConfigDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampToAvailableScreen();
+}
+
+void TemplateConfigDialog::clampToAvailableScreen()
+{
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const WindowClampResult clamp = clampWindowToAvailable(
+        scr->availableGeometry(), frameGeometry(), size());
+    if (clamp.sizeChanged)
+        resize(clamp.size);
+    if (clamp.positionChanged)
+        move(clamp.position);
 }
 
 QString TemplateConfigDialog::writeRefusalReason()

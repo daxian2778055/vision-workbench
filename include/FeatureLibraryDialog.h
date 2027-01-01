@@ -4,6 +4,7 @@
 
 class QComboBox;
 class QLabel;
+class QShowEvent;
 class QTableWidget;
 class QPushButton;
 
@@ -17,6 +18,10 @@ public:
 
     /// 特征库删除/清空的拒绝理由（写闸优先，其次已登录非 Engineer）；空串表示允许
     static QString writeRefusalReason();
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void reload();

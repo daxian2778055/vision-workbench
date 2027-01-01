@@ -1,5 +1,8 @@
 #include "WindowGeometryPolicy.h"
 #include <QtGlobal>
+#include <QDialog>
+#include <QGuiApplication>
+#include <QScreen>
 
 QSize windowMaxContentSize(const QRect &available, const QRect &frame, const QSize &contentSize)
 {
@@ -48,4 +51,21 @@ WindowClampResult clampWindowToAvailable(const QRect &available, const QRect &fr
     result.sizeChanged = (result.size != contentSize);
     result.positionChanged = (result.position != frame.topLeft());
     return result;
+}
+
+void clampDialogToAvailableScreen(QDialog *dialog)
+{
+    if (!dialog)
+        return;
+    QScreen *scr = dialog->screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const WindowClampResult clamp = clampWindowToAvailable(
+        scr->availableGeometry(), dialog->frameGeometry(), dialog->size());
+    if (clamp.sizeChanged)
+        dialog->resize(clamp.size);
+    if (clamp.positionChanged)
+        dialog->move(clamp.position);
 }

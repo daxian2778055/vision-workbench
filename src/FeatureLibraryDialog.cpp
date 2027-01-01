@@ -4,6 +4,8 @@
 #include "AppLog.h"
 #include "FeatureIndex.h"
 #include "SessionManager.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 
 #include <QComboBox>
 #include <QHBoxLayout>
@@ -29,6 +31,12 @@ bool FeatureLibraryDialog::ensureWriteAllowed(const QString &action)
     QMessageBox::warning(this, QStringLiteral("权限不足"),
                          QStringLiteral("特征库操作未执行：%1（%2）").arg(action, refusal));
     return false;
+}
+
+void FeatureLibraryDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void FeatureLibraryDialog::refreshWriteAccess()

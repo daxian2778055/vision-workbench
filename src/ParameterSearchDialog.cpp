@@ -5,6 +5,8 @@
 #include "HelpViewer.h"
 #include "ParamSpec.h"
 #include "Port.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -51,6 +53,12 @@ ParameterSearchDialog::ParameterSearchDialog(const QList<FlowScene *> &flows, QW
 }
 
 ParameterSearchDialog::~ParameterSearchDialog() = default;
+
+void ParameterSearchDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
+}
 
 void ParameterSearchDialog::setupUI()
 {

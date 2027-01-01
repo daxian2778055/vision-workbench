@@ -1,4 +1,6 @@
 #include "CalibrationWizardDialog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 
 #include <QButtonGroup>
 #include <QDialogButtonBox>
@@ -88,6 +90,12 @@ CalibrationWizardType CalibrationWizardDialog::selectedType() const
             return static_cast<CalibrationWizardType>(i);
     }
     return CalibrationWizardType::Static;
+}
+
+void CalibrationWizardDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void CalibrationWizardDialog::onCreate()

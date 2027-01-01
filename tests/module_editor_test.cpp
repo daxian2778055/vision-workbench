@@ -32,6 +32,7 @@
 #include <QMessageBox>
 #include <QScopeGuard>
 #include <QScreen>
+#include <QGuiApplication>
 #include <QSettings>
 #include <QTimer>
 
@@ -122,6 +123,8 @@ private slots:
     void testEnabledToggleIsGatedAndRolledBack();
     // OP-083：画布拾取写回受写闸/角色保护
     void testCanvasWriteBackRefusedByGateAndRole();
+    // OP-061：模板配置窗显示时收进屏幕可用区
+    void testTemplateConfigClampsToAvailableScreen();
 };
 
 void ModuleEditorTest::testParamEditTriggersDebouncedRecompute()
@@ -2603,6 +2606,25 @@ void ModuleEditorTest::testCanvasWriteBackRefusedByGateAndRole()
     QVERIFY(maskCtrl.writeMaskBack());
     QCOMPARE(qGray(blob.editMask().pixel(0, 0)), 180);
     session->logout();
+}
+
+void ModuleEditorTest::testTemplateConfigClampsToAvailableScreen()
+{
+    OpencvTemplateMatchNode node;
+    node.init();
+    TemplateConfigDialog dlg(&node, -1);
+    QScreen *scr = dlg.screen() ? dlg.screen() : QGuiApplication::primaryScreen();
+    QVERIFY2(scr, "无法获取屏幕");
+    const QRect avail = scr->availableGeometry();
+    dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+    dlg.show();
+    QTest::qWait(80);
+    const QRect frame = dlg.frameGeometry();
+    QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+             qPrintable(QStringLiteral("模板配置窗必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                            .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                            .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+    dlg.reject();
 }
 
 QTEST_MAIN(ModuleEditorTest)

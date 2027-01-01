@@ -23,6 +23,7 @@ class QSpinBox;
 class QListWidget;
 class QLabel;
 class QPushButton;
+class QShowEvent;
 
 /// 「模板配置」窗（对齐 VisionMaster 4.4 的 创建/编辑模板 流程）：
 ///   左侧图像区直接框形状（矩形/多边形）→ 右侧配置参数（对比度阈值/阈值模式/特征尺度/速度尺度）
@@ -54,6 +55,10 @@ public:
     static QVector<RoiShape> applyWand(const QVector<RoiShape> &current, const cv::Mat &gray,
                                        const QPoint &seed, int tolerance, bool append);
 
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
+
 private slots:
     void onPickRect();
     void onPickPolygon();
@@ -77,6 +82,7 @@ private slots:
     void onConfirm();
 
 private:
+    void clampToAvailableScreen();
     void refreshWriteAccess();
     void refreshShapeList();
     void refreshFeaturePreview();

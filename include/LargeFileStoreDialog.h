@@ -3,6 +3,7 @@
 #include <QDialog>
 
 class QCheckBox;
+class QShowEvent;
 class QLineEdit;
 class QSpinBox;
 class QLabel;
@@ -19,6 +20,10 @@ public:
 
     /// OP-083：与 LargeFileImageStore::settingsWriteRefusalReason 同口径。
     static QString writeRefusalReason();
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void applySettings();

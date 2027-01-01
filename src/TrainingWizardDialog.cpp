@@ -28,6 +28,10 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 #include "SessionManager.h"
+#include "WindowGeometryPolicy.h"
+#include <QGuiApplication>
+#include <QScreen>
+#include <QShowEvent>
 
 TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datasetDir)
     : QDialog(parent)
@@ -179,6 +183,27 @@ TrainingWizardDialog::TrainingWizardDialog(QWidget *parent, const QString &datas
     SessionManager *session = SessionManager::instance();
     connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
     connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
+}
+
+void TrainingWizardDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampToAvailableScreen();
+}
+
+void TrainingWizardDialog::clampToAvailableScreen()
+{
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const WindowClampResult clamp = clampWindowToAvailable(
+        scr->availableGeometry(), frameGeometry(), size());
+    if (clamp.sizeChanged)
+        resize(clamp.size);
+    if (clamp.positionChanged)
+        move(clamp.position);
 }
 
 QString TrainingWizardDialog::writeRefusalReason()

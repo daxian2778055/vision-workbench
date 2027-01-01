@@ -1,6 +1,8 @@
 #include "LargeFileStoreDialog.h"
 #include "LargeFileImageStore.h"
 #include "SessionManager.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
@@ -155,6 +157,12 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
 QString LargeFileStoreDialog::writeRefusalReason()
 {
     return LargeFileImageStore::settingsWriteRefusalReason();
+}
+
+void LargeFileStoreDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void LargeFileStoreDialog::refreshWriteAccess()

@@ -1,4 +1,5 @@
 #include "ReportDialog.h"
+#include "WindowGeometryPolicy.h"
 #include "CsvEscape.h"
 #include "VmSharedText.h"
 #include "AppDatabase.h"
@@ -183,6 +184,7 @@ void ReportDialog::setupUI()
 void ReportDialog::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
     if (!m_initialLoadDone) {
         m_initialLoadDone = true;
         setBusy(true);

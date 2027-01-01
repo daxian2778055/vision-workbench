@@ -6,6 +6,7 @@
 #include "CalibrationWizard.h"
 
 class QLabel;
+class QShowEvent;
 class QListWidget;
 class QPushButton;
 class QRadioButton;
@@ -20,6 +21,10 @@ class CalibrationWizardDialog : public QDialog
 public:
     explicit CalibrationWizardDialog(QWidget *parent = nullptr);
     CalibrationWizardType selectedType() const;
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onCreate();

@@ -15,6 +15,7 @@ class QSpinBox;
 class QDoubleSpinBox;
 class QTableWidget;
 class QLabel;
+class QShowEvent;
 
 /// 训练向导（2026-10-27）：数据集装配 → 训练 → 评估 → 发布，一条链走完。
 /// 对标 VM 的"训练工具"；此前只有 OpencvTrainClassifierNode 的参数面板，
@@ -33,6 +34,10 @@ public:
     /// 对话框不直接依赖 FlowScene/MainWindow（保持可单测、低耦合）。
     std::function<bool(const QString &nodeType, const QJsonObject &params)> insertNode;
 
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
+
 private slots:
     void refreshDataset();
     void onTrain();
@@ -40,6 +45,7 @@ private slots:
     void onPublish();
 
 private:
+    void clampToAvailableScreen();
     void refreshWriteAccess();
     QString datasetDir() const;
     QString modelPath() const;

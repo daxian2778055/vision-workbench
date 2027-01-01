@@ -91,6 +91,8 @@
 #include <QThread>
 #include <QMainWindow>
 #include <QApplication>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QJsonObject>
 #include <QScopeGuard>
 
@@ -252,6 +254,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void innerTabDialogChineseButtonsAssignsControlsAndKeepsLabelsVisible();
     void designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverlap();
     void runtimeDesignerReadOnlyStateTracksSession();
+    void dialogsClampToAvailableScreen();
     void halconWindowConvertsLargeImageInBackground();
     void halconWindowZoomUsesOriginalPixels();
 };
@@ -6711,12 +6714,30 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
              "通信管理对话框必须走 WindowGeometryPolicy 夹持");
     const QString annotSrc = readSrc("src/BoxAnnotatorDialog.cpp");
     QVERIFY2(annotSrc.contains(QStringLiteral("clampWindowToAvailable("))
+             && annotSrc.contains(QStringLiteral("hostCappedAvailableRect("))
              && !annotSrc.contains(QStringLiteral("avail.right() - frame.width() + 1")),
-             "标注对话框必须走 WindowGeometryPolicy 夹持");
+             "标注对话框必须走 WindowGeometryPolicy 父窗口受限夹持");
     const QString trainSrc = readSrc("src/TrainingRunnerDialog.cpp");
     QVERIFY2(trainSrc.contains(QStringLiteral("clampWindowToAvailable("))
+             && trainSrc.contains(QStringLiteral("hostCappedAvailableRect("))
              && !trainSrc.contains(QStringLiteral("avail.right() - frame.width() + 1")),
-             "训练运行对话框必须走 WindowGeometryPolicy 夹持");
+             "训练运行对话框必须走 WindowGeometryPolicy 父窗口受限夹持");
+    for (const char *rel : { "src/TemplateConfigDialog.cpp", "src/AnnotationDialog.cpp",
+                             "src/TrainingWizardDialog.cpp" }) {
+        const QString src = readSrc(rel);
+        QVERIFY2(src.contains(QStringLiteral("clampToAvailableScreen()"))
+                 && src.contains(QStringLiteral("clampWindowToAvailable("))
+                 && src.contains(QStringLiteral("availableGeometry()")),
+                 qPrintable(QStringLiteral("%1 必须走 WindowGeometryPolicy 收进屏幕可用区").arg(QString::fromLatin1(rel))));
+    }
+    for (const char *rel : { "src/HelpDialog.cpp", "src/ReportDialog.cpp",
+                             "src/FeatureLibraryDialog.cpp", "src/FlowVariableDialog.cpp",
+                             "src/LargeFileStoreDialog.cpp", "src/CalibrationWizardDialog.cpp",
+                             "src/ParameterSearchDialog.cpp" }) {
+        const QString src = readSrc(rel);
+        QVERIFY2(src.contains(QStringLiteral("clampDialogToAvailableScreen(this)")),
+                 qPrintable(QStringLiteral("%1 必须调用共享对话框夹持 helper").arg(QString::fromLatin1(rel))));
+    }
     const QString statsSrc = readSrc("src/StatisticsReportDialog.cpp");
     QVERIFY2(statsSrc.contains(QStringLiteral("clampWindowToAvailable("))
              && !statsSrc.contains(QStringLiteral("avail.width() - 24"))
@@ -8509,6 +8530,53 @@ void UiGuardsTest::designerPropertyPanelHidesUnrelatedRowsAndPlacesWithoutOverla
             QVERIFY2(!controls.at(i).geometry.intersects(controls.at(j).geometry),
                      "按钮添加的控件不得互相重叠");
         }
+    }
+}
+
+void UiGuardsTest::dialogsClampToAvailableScreen()
+{
+    QScreen *scr = QGuiApplication::primaryScreen();
+    QVERIFY2(scr, "无法获取主屏幕");
+    const QRect avail = scr->availableGeometry();
+    {
+        HelpDialog dlg(QStringLiteral("# 帮助\n正文"));
+        dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("使用手册必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.accept();
+    }
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        AnnotationDialog dlg(nullptr, tmp.filePath(QStringLiteral("ann")));
+        dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("标注对话框必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.reject();
+    }
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        TrainingWizardDialog dlg(nullptr, tmp.filePath(QStringLiteral("wizard")));
+        dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("训练向导必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        static_cast<QDialog &>(dlg).reject();
     }
 }
 

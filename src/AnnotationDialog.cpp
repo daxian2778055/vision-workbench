@@ -15,6 +15,10 @@
 #include <opencv2/imgcodecs.hpp>
 #include "ImageFileIO.h"
 #include "SessionManager.h"
+#include "WindowGeometryPolicy.h"
+#include <QGuiApplication>
+#include <QScreen>
+#include <QShowEvent>
 
 QString AnnotationDialog::writeRefusalReason()
 {
@@ -83,6 +87,27 @@ AnnotationDialog::AnnotationDialog(NodeBase *node, const QString &annotationDir,
     connect(session, &SessionManager::sessionChanged, this, [this]() { refreshWriteAccess(); });
     connect(session, &SessionManager::writesLockChanged, this, [this]() { refreshWriteAccess(); });
     refreshWriteAccess();
+}
+
+void AnnotationDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampToAvailableScreen();
+}
+
+void AnnotationDialog::clampToAvailableScreen()
+{
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const WindowClampResult clamp = clampWindowToAvailable(
+        scr->availableGeometry(), frameGeometry(), size());
+    if (clamp.sizeChanged)
+        resize(clamp.size);
+    if (clamp.positionChanged)
+        move(clamp.position);
 }
 
 void AnnotationDialog::refreshWriteAccess()

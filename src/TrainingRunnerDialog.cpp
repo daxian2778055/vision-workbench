@@ -325,17 +325,14 @@ void TrainingRunnerDialog::showEvent(QShowEvent *e)
 
 void TrainingRunnerDialog::clampToHostOrScreen()
 {
-    QRect avail;
-    if (QWidget *host = parentWidget(); host && host->isVisible()) {
-        avail = host->frameGeometry();
-    } else {
-        QScreen *scr = screen();
-        if (!scr)
-            scr = QGuiApplication::primaryScreen();
-        if (!scr)
-            return;
-        avail = scr->availableGeometry();
-    }
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (!scr)
+        return;
+    const QWidget *host = parentWidget();
+    const QRect hostFrame = (host && host->isVisible()) ? host->frameGeometry() : QRect();
+    const QRect avail = hostCappedAvailableRect(scr->availableGeometry(), hostFrame);
     const WindowClampResult fit = clampWindowToAvailable(avail, frameGeometry(), size());
     if (fit.sizeChanged)
         resize(fit.size);

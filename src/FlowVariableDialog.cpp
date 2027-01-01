@@ -1,6 +1,8 @@
 #include "FlowVariableDialog.h"
 #include "SessionManager.h"
 #include "AppLog.h"
+#include "WindowGeometryPolicy.h"
+#include <QShowEvent>
 #include <QMessageBox>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -32,6 +34,12 @@ bool FlowVariableDialog::ensureWriteAllowed(const QString &action)
     QMessageBox::warning(this, QStringLiteral("权限不足"),
                          QStringLiteral("流程变量操作未执行：%1（%2）").arg(action, refusal));
     return false;
+}
+
+void FlowVariableDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void FlowVariableDialog::refreshWriteAccess()

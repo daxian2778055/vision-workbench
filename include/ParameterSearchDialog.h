@@ -7,6 +7,7 @@
 #include <QList>
 
 class QTreeWidget;
+class QShowEvent;
 class QTreeWidgetItem;
 class FlowScene;
 class NodeBase;
@@ -22,6 +23,10 @@ public:
     explicit ParameterSearchDialog(const QList<FlowScene *> &flows,
                                    QWidget *parent = nullptr);
     ~ParameterSearchDialog() override;
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onSearch();

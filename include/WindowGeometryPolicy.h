@@ -4,6 +4,8 @@
 #include <QRect>
 #include <QSize>
 
+class QDialog;
+
 /// 窗口收进屏幕可用区的纯几何计算（OP-061）：把 clampToAvailableScreen 的
 /// 夹持逻辑从 QWidget 抽出来，按可用区/窗口边框/内容尺寸即可单测。
 struct WindowClampResult {
@@ -25,3 +27,6 @@ QSize windowMaxContentSize(const QRect &available, const QRect &frame, const QSi
 /// 可用区或内容尺寸为空时原样返回。
 WindowClampResult clampWindowToAvailable(const QRect &available, const QRect &frame,
                                          const QSize &contentSize);
+
+/// OP-061：把顶层对话框按当前屏幕可用区收拢（各配置/工具窗共用一个口径）。
+void clampDialogToAvailableScreen(QDialog *dialog);

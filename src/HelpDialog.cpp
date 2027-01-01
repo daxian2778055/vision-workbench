@@ -1,4 +1,5 @@
 #include "HelpDialog.h"
+#include "WindowGeometryPolicy.h"
 
 #include <QTextBrowser>
 #include <QTextCursor>
@@ -48,6 +49,7 @@ HelpDialog::HelpDialog(const QString &markdownText, QWidget *parent)
 void HelpDialog::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
     wrapDocumentToViewport();
     resetViewToStart();
     QTimer::singleShot(0, this, [this]() {

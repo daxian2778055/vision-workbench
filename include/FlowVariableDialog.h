@@ -9,6 +9,7 @@ class QLineEdit;
 class QComboBox;
 class QPushButton;
 class QLabel;
+class QShowEvent;
 
 /// 当前流程的变量表 + Fixture 列表
 class FlowVariableDialog : public QDialog
@@ -20,6 +21,10 @@ public:
     /// 流程变量写操作拒绝原因（OP-083）：写闸优先，其次已登录非 Engineer；
     /// 空串 = 放行。
     static QString writeRefusalReason();
+
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void addVariable();

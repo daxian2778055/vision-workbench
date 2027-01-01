@@ -7,6 +7,7 @@ class NodeBase;
 class QComboBox;
 class QLabel;
 class QPushButton;
+class QShowEvent;
 
 /// 在图上框选并按类别保存裁块到 annotations/<类名>/
 class AnnotationDialog : public QDialog
@@ -20,12 +21,17 @@ public:
     /// 对话框自身与调用方（分类器训练节点回写 trainDir）共用同一判据。
     static QString writeRefusalReason();
 
+protected:
+    /// OP-061：显示时把窗口收进当前屏幕可用区
+    void showEvent(QShowEvent *event) override;
+
 private slots:
     void onDrawBox();
     void onRoiEdited(const RoiShape &shape);
     void refreshClassList();
 
 private:
+    void clampToAvailableScreen();
     void loadImage();
     void refreshWriteAccess();
     bool ensureWriteAllowed(const QString &action);
