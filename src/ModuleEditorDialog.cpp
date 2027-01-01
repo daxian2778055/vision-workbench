@@ -2054,6 +2054,7 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
     judgeLay->addLayout(modeRow);
 
     m_judgeTable = new QTableWidget(0, 3);
+    m_judgeTable->setObjectName(QStringLiteral("resultJudgeTable"));
     m_judgeTable->setHorizontalHeaderLabels(
         {QStringLiteral("参数"), QStringLiteral("运算符"), QStringLiteral("值")});
     m_judgeTable->verticalHeader()->setVisible(false);
@@ -2064,7 +2065,9 @@ void ModuleEditorDialog::buildResultDisplayPage(QVBoxLayout *resLay)
 
     auto *judgeBtnRow = new QHBoxLayout();
     auto *addCondBtn = new QPushButton(QStringLiteral("添加条件"));
+    addCondBtn->setObjectName(QStringLiteral("judgeAddConditionButton"));
     auto *delCondBtn = new QPushButton(QStringLiteral("删除条件"));
+    delCondBtn->setObjectName(QStringLiteral("judgeDeleteConditionButton"));
     judgeBtnRow->addWidget(addCondBtn);
     judgeBtnRow->addWidget(delCondBtn);
     judgeBtnRow->addStretch();
@@ -2423,8 +2426,10 @@ void ModuleEditorDialog::persistJudgeConditions()
 {
     if (!m_node || !m_judgeTable)
         return;
-    if (!ensureWriteAllowed(QStringLiteral("修改结果判断条件")))
+    if (!ensureWriteAllowed(QStringLiteral("修改结果判断条件"))) {
+        QTimer::singleShot(0, this, [this]() { loadJudgeConditions(); });
         return;
+    }
     QJsonArray conditions;
     for (int r = 0; r < m_judgeTable->rowCount(); ++r) {
         QJsonObject condition;

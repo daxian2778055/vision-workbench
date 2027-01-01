@@ -127,6 +127,8 @@ private slots:
     void testRoiControlsRefusalRollBack();
     // OP-062/OP-083：结果显示/判断控件拒绝时回滚界面状态
     void testResultControlsRefusalRollBack();
+    // OP-062/OP-083：结果判断条件表只读态与拒绝回滚
+    void testJudgeConditionsReadOnlyAndRefusalRollBack();
     // OP-083：画布拾取写回受写闸/角色保护
     void testCanvasWriteBackRefusedByGateAndRole();
     // OP-061：模板配置窗显示时收进屏幕可用区
@@ -2721,6 +2723,49 @@ void ModuleEditorTest::testResultControlsRefusalRollBack()
     session->setWritesBlocked(false);
     showImage->setChecked(true);
     QVERIFY(node.getParam(QStringLiteral("resShowImage")).toBool());
+    dlg.reject();
+}
+
+void ModuleEditorTest::testJudgeConditionsReadOnlyAndRefusalRollBack()
+{
+    SessionManager *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    OpencvTemplateMatchNode node;
+    node.init();
+    const QString initial =
+        QStringLiteral("[{\"param\":\"Num\",\"op\":\">=\",\"value\":\"1\"}]");
+    node.setParam(QStringLiteral("resJudgeConditions"), initial);
+
+    ModuleEditorDialog dlg(&node);
+    auto *table = dlg.findChild<QTableWidget *>(QStringLiteral("resultJudgeTable"));
+    auto *addBtn = dlg.findChild<QPushButton *>(QStringLiteral("judgeAddConditionButton"));
+    auto *delBtn = dlg.findChild<QPushButton *>(QStringLiteral("judgeDeleteConditionButton"));
+    QVERIFY2(table && addBtn && delBtn, "模块窗结果判断条件表缺少定位");
+    QVERIFY(table->isEnabled() && addBtn->isEnabled() && delBtn->isEnabled());
+    QCOMPARE(table->rowCount(), 1);
+    QCOMPARE(table->item(0, 2)->text(), QStringLiteral("1"));
+
+    session->setWritesBlocked(true);
+    QVERIFY2(!table->isEnabled() && !addBtn->isEnabled() && !delBtn->isEnabled(),
+             "只读态下结果判断条件表与增删按钮必须禁用");
+    table->blockSignals(false);
+    table->item(0, 2)->setText(QStringLiteral("99"));
+    QCoreApplication::processEvents();
+    QCOMPARE(node.getParam(QStringLiteral("resJudgeConditions")).toString(), initial);
+    QCOMPARE(table->rowCount(), 1);
+    QCOMPARE(table->item(0, 2)->text(), QStringLiteral("1"));
+
+    session->setWritesBlocked(false);
+    QVERIFY(table->isEnabled() && addBtn->isEnabled() && delBtn->isEnabled());
+    table->item(0, 2)->setText(QStringLiteral("5"));
+    QVERIFY(node.getParam(QStringLiteral("resJudgeConditions")).toString().contains(
+        QStringLiteral("\"5\"")));
     dlg.reject();
 }
 
