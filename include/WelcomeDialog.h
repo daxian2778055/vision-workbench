@@ -6,6 +6,7 @@
 
 class QCheckBox;
 class QListWidget;
+class QShowEvent;
 
 /// P2-1：启动欢迎页（对标 VM「界面介绍」的欢迎页）。
 /// 只负责“选什么”，不执行任何方案操作——打开/新建由 MainWindow 决定，
@@ -30,6 +31,9 @@ public:
     Action chosenAction() const { return m_action; }
     QString selectedProjectPath() const { return m_selectedPath; }
     bool dontShowAgain() const;
+
+protected:
+    void showEvent(QShowEvent *event) override;
 
 private:
     void choose(Action action);

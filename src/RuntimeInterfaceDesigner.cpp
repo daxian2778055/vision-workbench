@@ -2331,6 +2331,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         view->setInterface(m_layout);
         view->setKnownNodeNames(m_nodeNames);
         layout->addWidget(view);
+        clampDialogToAvailableScreen(&previewDialog);
         previewDialog.exec();
     });
     connect(loadBtn, &QPushButton::clicked, this, &RuntimeInterfaceDesigner::loadLayout);
@@ -2617,6 +2618,7 @@ void RuntimeInterfaceDesigner::enableInnerTabs()
     dlg.setTextValue(current);
     dlg.setOkButtonText(tr("确定"));
     dlg.setCancelButtonText(tr("取消"));
+    clampDialogToAvailableScreen(&dlg);
     if (dlg.exec() != QDialog::Accepted) return;
     const QString text = dlg.textValue();
 
@@ -3727,6 +3729,7 @@ void RuntimeInterfaceDesigner::configureButtonActions()
     lay->addWidget(box);
     connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    clampDialogToAvailableScreen(&dlg);
 
     if (dlg.exec() != QDialog::Accepted) return;
 

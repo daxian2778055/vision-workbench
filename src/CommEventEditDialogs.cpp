@@ -1,4 +1,5 @@
 #include "CommEventEditDialogs.h"
+#include "WindowGeometryPolicy.h"
 #include "ReceiveEvent.h"
 #include "SendEvent.h"
 #include "BytePackLayout.h"
@@ -18,6 +19,7 @@
 #include <QHeaderView>
 #include <QDialogButtonBox>
 #include <QMessageBox>
+#include <QShowEvent>
 #include <QRegularExpression>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -143,6 +145,12 @@ ReceiveEventEditDialog::ReceiveEventEditDialog(ReceiveEvent *event, QWidget *par
     root->addWidget(box);
 
     loadFromEvent();
+}
+
+void ReceiveEventEditDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void ReceiveEventEditDialog::loadFromEvent()
@@ -374,6 +382,12 @@ SendEventEditDialog::SendEventEditDialog(SendEvent *event, QWidget *parent)
     root->addWidget(box);
 
     loadFromEvent();
+}
+
+void SendEventEditDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void SendEventEditDialog::loadFromEvent()

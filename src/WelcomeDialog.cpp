@@ -1,4 +1,5 @@
 #include "WelcomeDialog.h"
+#include "WindowGeometryPolicy.h"
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
@@ -8,6 +9,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QVBoxLayout>
 
 namespace {
@@ -25,6 +27,12 @@ QPushButton *makeActionButton(const QString &text, const QString &subtitle, QWid
         "QPushButton:pressed { background-color:#26344a; }"));
     return button;
 }
+}
+
+void WelcomeDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 WelcomeDialog::WelcomeDialog(const QStringList &recentFiles, QWidget *parent,

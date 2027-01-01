@@ -1,4 +1,5 @@
 #include "UserLoginDialog.h"
+#include "WindowGeometryPolicy.h"
 #include "AppDatabase.h"
 #include "AppLog.h"
 #include <QVBoxLayout>
@@ -21,6 +22,7 @@ UserLoginDialog::~UserLoginDialog()
 void UserLoginDialog::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
     // 模态 ≠ 一定在最前面：刚启动时主窗口还没显示、也没有前台窗口，登录框可能被压在别的窗口下面，
     // 用户就会以为"软件没打开"。这里主动抬到前台并抢焦点（应用刚启动时拥有前台权限，能生效）。
     raise();

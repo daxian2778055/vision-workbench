@@ -12,6 +12,7 @@ class QSpinBox;
 class QPushButton;
 class QAbstractButton;
 class QMouseEvent;
+class QShowEvent;
 
 /// VM4.4「设备管理 → 新建设备」单窗口形态（2026-11-13，依用户截图 2 / 5）。
 ///
@@ -39,6 +40,7 @@ public:
     QWidget *paramGroupForTest() const;
 
 protected:
+    void showEvent(QShowEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;

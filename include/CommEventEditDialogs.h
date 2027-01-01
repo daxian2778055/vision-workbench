@@ -6,6 +6,7 @@ class QCheckBox;
 class QComboBox;
 class QLineEdit;
 class QTableWidget;
+class QShowEvent;
 class ReceiveEvent;
 class SendEvent;
 struct BytePackField;
@@ -18,6 +19,9 @@ class ReceiveEventEditDialog : public QDialog
     Q_OBJECT
 public:
     explicit ReceiveEventEditDialog(ReceiveEvent *event, QWidget *parent = nullptr);
+
+protected:
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onAccept();
@@ -47,6 +51,9 @@ class SendEventEditDialog : public QDialog
     Q_OBJECT
 public:
     explicit SendEventEditDialog(SendEvent *event, QWidget *parent = nullptr);
+
+protected:
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onAccept();

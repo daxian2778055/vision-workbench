@@ -1,4 +1,5 @@
 #include "VmDeviceCreateDialog.h"
+#include "WindowGeometryPolicy.h"
 #include "VmWidgets.h"
 
 #include <QComboBox>
@@ -14,6 +15,7 @@
 #include <QMouseEvent>
 #include <QJsonArray>
 #include <QStringList>
+#include <QShowEvent>
 
 namespace {
 
@@ -58,6 +60,12 @@ VmDeviceCreateDialog::VmDeviceCreateDialog(QWidget *parent)
     : QDialog(parent)
 {
     buildUi();
+}
+
+void VmDeviceCreateDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    clampDialogToAvailableScreen(this);
 }
 
 void VmDeviceCreateDialog::buildUi()

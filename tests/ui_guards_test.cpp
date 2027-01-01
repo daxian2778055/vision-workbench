@@ -40,6 +40,10 @@
 #include "SessionManager.h"
 #include "HelpDialog.h"
 #include "HelpViewer.h"
+#include "WelcomeDialog.h"
+#include "VmDeviceCreateDialog.h"
+#include "CommEventEditDialogs.h"
+#include "UserLoginDialog.h"
 #include <QPointer>
 #include <QPainter>
 #include <QElapsedTimer>
@@ -6741,7 +6745,9 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
                              "src/GlobalVariableDialog.cpp", "src/GlobalTriggerDialog.cpp",
                              "src/CommMonitorDialog.cpp", "src/CommDeviceConfigDialog.cpp",
                              "src/ModbusConfigDialog.cpp", "src/PlcConfigDialog.cpp",
-                             "src/FinsConfigDialog.cpp", "src/GlobalCameraDialog.cpp" }) {
+                             "src/FinsConfigDialog.cpp", "src/GlobalCameraDialog.cpp",
+                             "src/VmDeviceCreateDialog.cpp", "src/CommEventEditDialogs.cpp",
+                             "src/WelcomeDialog.cpp", "src/UserLoginDialog.cpp" }) {
         const QString src = readSrc(rel);
         QVERIFY2(src.contains(QStringLiteral("clampDialogToAvailableScreen(this)")),
                  qPrintable(QStringLiteral("%1 必须调用共享对话框夹持 helper").arg(QString::fromLatin1(rel))));
@@ -6762,6 +6768,12 @@ void UiGuardsTest::windowPolicyHostCappedAvailableAndMaxSize()
     const int softwareExec = mainSrc.indexOf(QStringLiteral("dialog->exec()"), softwareBegin);
     QVERIFY2(softwareBegin >= 0 && softwareClamp > softwareBegin && softwareExec > softwareClamp,
              "软件设置对话框必须在 exec 前收屏");
+    const QString globalVarSrc = readSrc("src/GlobalVariableDialog.cpp");
+    QVERIFY2(globalVarSrc.count(QStringLiteral("clampDialogToAvailableScreen(&dialog)")) >= 2,
+             "全局变量添加/编辑对话框必须在 exec 前收屏");
+    QVERIFY2(designerSrc.count(QStringLiteral("clampDialogToAvailableScreen(&dlg)")) >= 2
+                 && designerSrc.contains(QStringLiteral("clampDialogToAvailableScreen(&previewDialog)")),
+             "运行界面设计器预览/输入/动作对话框必须在 exec 前收屏");
     const int schemeBegin = mainSrc.indexOf(QStringLiteral("void MainWindow::openSchemeSettings()"));
     const int schemeClamp =
         mainSrc.indexOf(QStringLiteral("clampDialogToAvailableScreen(dialog)"), schemeBegin);
@@ -8619,6 +8631,66 @@ void UiGuardsTest::dialogsClampToAvailableScreen()
                                 .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
                                 .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
         static_cast<QDialog &>(dlg).reject();
+    }
+    {
+        WelcomeDialog dlg(QStringList(), nullptr, false);
+        dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("欢迎页必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.reject();
+    }
+    {
+        VmDeviceCreateDialog dlg;
+        dlg.setGeometry(avail.right() - 100, avail.bottom() - 100, 430, 470);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("新建设备对话框必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.reject();
+    }
+    {
+        ReceiveEventEditDialog dlg(nullptr);
+        dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("接收事件编辑框必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.reject();
+    }
+    {
+        SendEventEditDialog dlg(nullptr);
+        dlg.setGeometry(avail.right() - 120, avail.bottom() - 120, 1000, 650);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("发送事件编辑框必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.reject();
+    }
+    {
+        UserLoginDialog dlg;
+        dlg.setGeometry(avail.right() - 50, avail.bottom() - 50, 350, 260);
+        dlg.show();
+        QTest::qWait(80);
+        const QRect frame = dlg.frameGeometry();
+        QVERIFY2(avail.adjusted(-2, -2, 2, 2).contains(frame),
+                 qPrintable(QStringLiteral("登录框必须收进屏幕可用区 avail=%1,%2 %3x%4 frame=%5,%6 %7x%8")
+                                .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
+                                .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())));
+        dlg.reject();
     }
 }
 

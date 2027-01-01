@@ -260,6 +260,7 @@ void GlobalVariableDialog::addVariable()
     });
 
     connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    clampDialogToAvailableScreen(&dialog);
 
     dialog.exec();
 }
@@ -406,6 +407,7 @@ void GlobalVariableDialog::editVariable()
     });
 
     connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    clampDialogToAvailableScreen(&dialog);
 
     dialog.exec();
 }
