@@ -506,12 +506,19 @@ QWidget *ScriptNode::createParamPanel()
     sandboxChk->setChecked(ScriptSecurityPolicy::instance().isSandboxEnabled());
     sandboxChk->setEnabled(policyEditable);
     connect(sandboxChk, &QCheckBox::toggled, this, [sandboxChk](bool on) {
+        ScriptSecurityPolicy &policy = ScriptSecurityPolicy::instance();
         if (!ScriptSecurityPolicy::configWriteRefusalReason().isEmpty()) {
             const QSignalBlocker blocker(sandboxChk);
-            sandboxChk->setChecked(ScriptSecurityPolicy::instance().isSandboxEnabled());
+            sandboxChk->setChecked(policy.isSandboxEnabled());
             return;
         }
-        ScriptSecurityPolicy::instance().setSandboxEnabled(on);
+        const bool previous = policy.isSandboxEnabled();
+        policy.setSandboxEnabled(on);
+        if (!policy.save()) {
+            policy.setSandboxEnabled(previous);
+            const QSignalBlocker blocker(sandboxChk);
+            sandboxChk->setChecked(previous);
+        }
     });
     layout->addWidget(sandboxChk);
 

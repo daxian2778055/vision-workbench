@@ -68,6 +68,7 @@ private slots:
     void maxExecutionMsClamped();           // 非法超时值不得让两条执行路径语义相反
     void policyPanelRefusedUnderWritesBlockedAndOperator();  // OP-083：全局安全策略面板过写闸/角色闸
     void configWriteRefusalAndSaveRequireEditRole();  // OP-083：策略保存 API 与菜单开关共用判据
+    void sandboxTogglePersistsAcrossLoad();  // OP-083：进程隔离开关切换后落 QSettings 并可重载
 };
 
 void ScriptSecurityPolicyTest::initTestCase()
@@ -652,6 +653,46 @@ void ScriptSecurityPolicyTest::configWriteRefusalAndSaveRequireEditRole()
     QCOMPARE(persistedTimeout(), target);
     p.setMaxExecutionMs(timeoutBefore);
     QVERIFY(p.save());
+}
+
+void ScriptSecurityPolicyTest::sandboxTogglePersistsAcrossLoad()
+{
+    SessionManager *sm = SessionManager::instance();
+    sm->logout();
+    sm->setWritesBlocked(false);
+    ScriptSecurityPolicy &p = ScriptSecurityPolicy::instance();
+    const bool original = p.isSandboxEnabled();
+    const auto cleanup = qScopeGuard([&]() {
+        sm->logout();
+        sm->setWritesBlocked(false);
+        p.setSandboxEnabled(original);
+        p.save();
+    });
+
+    ScriptNode node;
+    QScopedPointer<QWidget> panel(node.createParamPanel());
+    QVERIFY2(!panel.isNull(), "脚本节点未创建参数面板");
+    QCheckBox *sandboxChk = nullptr;
+    for (QCheckBox *c : panel->findChildren<QCheckBox *>()) {
+        if (c->text().contains(QStringLiteral("进程隔离"))) {
+            sandboxChk = c;
+            break;
+        }
+    }
+    QVERIFY2(sandboxChk, "未找到进程隔离开关");
+    QVERIFY2(sandboxChk->isEnabled(), "无会话且未开写闸时进程隔离开关应可编辑");
+
+    const bool target = !original;
+    sandboxChk->setChecked(target);
+    QCOMPARE(p.isSandboxEnabled(), target);
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("scriptSecurity"));
+    QCOMPARE(settings.value(QStringLiteral("sandboxEnabled"), original).toBool(), target);
+    settings.endGroup();
+
+    p.setSandboxEnabled(original);   // 模拟重启前的内存旧值
+    p.load();
+    QCOMPARE(p.isSandboxEnabled(), target);
 }
 
 QTEST_MAIN(ScriptSecurityPolicyTest)
