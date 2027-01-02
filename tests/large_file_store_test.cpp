@@ -916,10 +916,19 @@ void LargeFileStoreTest::dialogReadOnlyStateTracksSession()
     QVERIFY2(seen.size() == 1 && seen.first().contains(QStringLiteral("大文件存图设置未写回")),
              qPrintable(seen.join(QStringLiteral("|"))));
     QCOMPARE(store->settings().batchSize, snapshot.batchSize);
+    QCOMPARE(batchSpin->value(), snapshot.batchSize);
+    QCOMPARE(enabledCheck->isChecked(), snapshot.enabled);
+    QCOMPARE(dirEdit->text(), snapshot.directory);
+    enabledCheck->blockSignals(false);
+    enabledCheck->setChecked(!snapshot.enabled);
+    QCOMPARE(enabledCheck->isChecked(), snapshot.enabled);
+    QVERIFY(!dirEdit->isEnabled() && !batchSpin->isEnabled());
 
     session->login(QStringLiteral("admin"), QStringLiteral("Admin"));
     QVERIFY(LargeFileStoreDialog::writeRefusalReason().isEmpty());
     QVERIFY(enabledCheck->isEnabled() && applyBtn->isEnabled());
+    QVERIFY(!dirEdit->isEnabled() && !browseBtn->isEnabled() && !batchSpin->isEnabled());
+    enabledCheck->setChecked(true);
     QVERIFY(dirEdit->isEnabled() && browseBtn->isEnabled() && batchSpin->isEnabled());
     QVERIFY(hint->isHidden());
 }

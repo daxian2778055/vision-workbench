@@ -18,6 +18,7 @@
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QThread>
@@ -105,6 +106,12 @@ LargeFileStoreDialog::LargeFileStoreDialog(QWidget *parent) : QDialog(parent)
     layout->addLayout(bottom);
 
     connect(m_enabledCheck, &QCheckBox::toggled, this, [this](bool on) {
+        if (!writeRefusalReason().isEmpty()) {
+            const QSignalBlocker blocker(m_enabledCheck);
+            m_enabledCheck->setChecked(!on);
+            refreshWriteAccess();
+            return;
+        }
         const bool writable = writeRefusalReason().isEmpty();
         m_dirEdit->setEnabled(on && writable);
         m_browseBtn->setEnabled(on && writable);
@@ -184,6 +191,7 @@ void LargeFileStoreDialog::refreshWriteAccess()
 void LargeFileStoreDialog::loadSettingsToUi()
 {
     const LargeFileImageStore::Settings s = LargeFileImageStore::instance()->settings();
+    const QSignalBlocker blocker(m_enabledCheck);
     m_enabledCheck->setChecked(s.enabled);
     m_dirEdit->setText(s.directory);
     m_batchSpin->setValue(s.batchSize);
@@ -196,6 +204,8 @@ void LargeFileStoreDialog::applySettings()
 {
     const QString refusal = writeRefusalReason();
     if (!refusal.isEmpty()) {
+        loadSettingsToUi();
+        refreshWriteAccess();
         QMessageBox::warning(this, QStringLiteral("采集策略"),
                              QStringLiteral("大文件存图设置未写回：%1").arg(refusal));
         return;
