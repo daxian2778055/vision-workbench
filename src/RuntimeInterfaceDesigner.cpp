@@ -127,6 +127,11 @@ void RuntimeDesignerCanvas::setEditInnerTab(int idx)
     rebuild();
 }
 
+void RuntimeDesignerCanvas::setGeometryWritable(bool writable)
+{
+    m_geometryWritable = writable;
+}
+
 void RuntimeDesignerCanvas::setCanvasSize(const QSize &size)
 {
     if (!size.isValid() || size.isEmpty()) return;
@@ -993,6 +998,10 @@ void DesignerControlFrame::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
         m_canvas->selectIndex(m_index, event->modifiers() & Qt::ControlModifier);
+        if (!m_canvas->m_geometryWritable) {
+            event->accept();
+            return;
+        }
         // 改前快照必须在几何被改动之前记下（点选也算手势开始，结束时比对无变化则不建撤销点）
         emit m_canvas->geometryEditStarted();
         const QPoint local = event->pos();
@@ -1011,6 +1020,11 @@ void DesignerControlFrame::mousePressEvent(QMouseEvent *event)
 
 void DesignerControlFrame::mouseMoveEvent(QMouseEvent *event)
 {
+    if (!m_canvas->m_geometryWritable) {
+        m_dragging = false;
+        m_resizing = false;
+        return;
+    }
     if (!m_dragging && !m_resizing) {
         const QPoint local = event->pos();
         setCursor((local.x() >= width() - 14 && local.y() >= height() - 14)
@@ -1082,6 +1096,10 @@ void DesignerControlFrame::contextMenuEvent(QContextMenuEvent *event)
 
 void DesignerControlFrame::keyPressEvent(QKeyEvent *event)
 {
+    if (!m_canvas->m_geometryWritable) {
+        QWidget::keyPressEvent(event);
+        return;
+    }
     // 方向键微调 1px，Shift+方向键 10px
     const int step = (event->modifiers() & Qt::ShiftModifier) ? 10 : 1;
     int dx = 0, dy = 0;
@@ -2481,6 +2499,7 @@ void RuntimeInterfaceDesigner::refreshWriteAccess()
         m_readOnlyHint->setVisible(!writable);
         m_readOnlyHint->setText(writable ? QString() : QStringLiteral("只读：%1").arg(refusal));
     }
+    if (m_canvas) m_canvas->setGeometryWritable(writable);
     if (!writable) {
         if (QWidget *propGroup = findChild<QWidget *>(QStringLiteral("designerPropGroup"))) {
             for (QWidget *w : propGroup->findChildren<QWidget *>()) {
@@ -3409,7 +3428,13 @@ void RuntimeInterfaceDesigner::onGeometryEditStarted()
 void RuntimeInterfaceDesigner::onGeometryEditFinished()
 {
     if (!ensureWriteAllowed(QStringLiteral("编辑控件几何"))) {
-        m_geometryEditActive = false;
+        if (m_geometryEditActive) {
+            m_geometryEditActive = false;
+            m_layout = m_geometryUndoBefore;
+            rebuildCanvas();
+            if (m_selected >= 0) m_canvas->selectIndex(m_selected);
+            refreshPropertyPanel();
+        }
         return;
     }
     if (!m_geometryEditActive) return;

@@ -54,6 +54,7 @@
 #include <QTextEdit>
 
 #include <QCoreApplication>
+#include <QKeyEvent>
 #include <QDir>
 #include <QFile>
 #include <QImage>
@@ -261,6 +262,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void runtimeDesignerWriteSlotsRefusedByGateAndRole();
     void runtimeDesignerConditionTableRefusalRollsBack();
     void runtimeDesignerPropertyAndCanvasRefusalRollsBack();
+    void runtimeDesignerGeometryRefusalRollsBack();
     void scriptConfirmationMenuUsesSharedPolicyGate();
     void dialogsClampToAvailableScreen();
     void halconWindowConvertsLargeImageInBackground();
@@ -9525,6 +9527,53 @@ void UiGuardsTest::runtimeDesignerPropertyAndCanvasRefusalRollsBack()
              "markPropertyEdit 必须返回写闸结果");
     QVERIFY2(!code.contains(QStringLiteral("markPropertyEdit();")),
              "不得存在忽略写闸结果的 markPropertyEdit 调用");
+}
+
+void UiGuardsTest::runtimeDesignerGeometryRefusalRollsBack()
+{
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    QListWidget *palette = nullptr;
+    for (QListWidget *lw : dlg.findChildren<QListWidget *>()) {
+        if (lw->dragEnabled() && lw->count() >= 7) {
+            palette = lw;
+            break;
+        }
+    }
+    QVERIFY2(palette, "没找到控件库");
+    int row = -1;
+    for (int i = 0; i < palette->count(); ++i) {
+        if (palette->item(i)->data(Qt::UserRole).isValid()
+            && palette->item(i)->text() == QStringLiteral("按钮")) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY(row >= 0);
+    palette->setCurrentRow(row);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addCurrentPaletteControl", Qt::DirectConnection));
+    auto *frame = dlg.findChild<DesignerControlFrame *>();
+    auto *canvasGroup = dlg.findChild<QWidget *>(QStringLiteral("designerCanvasGroup"));
+    QVERIFY2(frame && canvasGroup, "画布控件框缺失");
+    const QRect original = dlg.controlsForTest().at(0).geometry;
+
+    session->setWritesBlocked(true);
+    canvasGroup->setEnabled(true);
+    QKeyEvent blockedKey(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
+    QCoreApplication::sendEvent(frame, &blockedKey);
+    QCOMPARE(dlg.controlsForTest().at(0).geometry, original);
+
+    session->setWritesBlocked(false);
+    QKeyEvent allowedKey(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
+    QCoreApplication::sendEvent(frame, &allowedKey);
+    QCOMPARE(dlg.controlsForTest().at(0).geometry, original.translated(1, 0));
 }
 
 void UiGuardsTest::scriptConfirmationMenuUsesSharedPolicyGate()

@@ -316,6 +316,8 @@ public:
     void setPage(RuntimeInterfacePage *page);
     /// 画布逻辑尺寸（官方 9.3.1 画布可配置；默认 1200×760）
     void setCanvasSize(const QSize &size);
+    /// 写闸/角色拒绝时禁止画布几何拖动、缩放与方向键微调
+    void setGeometryWritable(bool writable);
     /// 聚焦编辑某个内层 Tab（-1 = 全部画布；越界钳制，变更后重建画布）
     void setEditInnerTab(int idx);
     int editInnerTab() const { return m_editInnerTab; }
@@ -357,6 +359,7 @@ private:
     QList<QWidget *> m_frames;
     int m_editInnerTab = -1;      /// 正在编辑的内层 Tab（-1 = 显示全部控件）
     bool m_innerTabChromeExternal = false;
+    bool m_geometryWritable = true;   /// 写闸/角色拒绝时画布几何编辑只读
     int m_selected = -1;          /// 最后选中（属性面板目标）
     QList<int> m_selectedSet;     /// 选中集合（多选）
 
