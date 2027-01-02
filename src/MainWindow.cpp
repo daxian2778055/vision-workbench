@@ -10165,7 +10165,13 @@ void MainWindow::reorganizeMenuBar()
     };
     applyPlanDrivenToExecutors(m_planDrivenAction->isChecked());
     connect(m_planDrivenAction, &QAction::toggled, this,
-            [applyPlanDrivenToExecutors](bool on) {
+            [applyPlanDrivenToExecutors, this](bool on) {
+        if (!SessionManager::instance()->canEditScheme()) {
+            const QSignalBlocker blocker(m_planDrivenAction);
+            m_planDrivenAction->setChecked(
+                QSettings().value(QStringLiteral("flow/planDriven"), false).toBool());
+            return;
+        }
         QSettings().setValue(QStringLiteral("flow/planDriven"), on);
         applyPlanDrivenToExecutors(on);
     });
@@ -10721,6 +10727,8 @@ void MainWindow::applyPermissionRestrictions()
             ui->actionReplayInspectionJsonl->setEnabled(false);
         if (QAction *diagAct = findChild<QAction *>(QStringLiteral("actionResourceDiagnosticMode")))
             diagAct->setEnabled(false);
+        if (m_planDrivenAction)
+            m_planDrivenAction->setEnabled(false);
         // OP-083：未登录时其余写入入口同样 fail-closed（保存/载入/新建、配方、用户管理、
         // 通信配置、计算后端、通讯监视），与已登录分支的判据保持同一覆盖面，避免退登后
         // （放弃修改出厂口令等路径）菜单仍可点、只能靠底层写闸兜底。
@@ -10804,6 +10812,8 @@ void MainWindow::applyPermissionRestrictions()
         ui->actionCodeExport->setEnabled(canEdit);
     if (QAction *diagAct = findChild<QAction *>(QStringLiteral("actionResourceDiagnosticMode")))
         diagAct->setEnabled(canEdit);
+    if (m_planDrivenAction)
+        m_planDrivenAction->setEnabled(canEdit);
     // OP-083：计算后端切换会改变整机处理路径并写 QSettings，随角色/写闸一并灰化；
     // setMode 内部同判据再拦一次，防止绕过菜单直接调用。
     if (ui->menuSystem) {

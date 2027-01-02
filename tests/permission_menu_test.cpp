@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 
 #include "MainWindow.h"
+#include "FlowExecutor.h"
 #include "SessionManager.h"
 
 namespace {
@@ -41,6 +42,7 @@ private slots:
     void loggedOutDisablesWriteEntries();
     void readOnlyViewsStayEnabledForOperator();
     void softwareSettingsOperationalWritesFollowRoleAndGate();
+    void planDrivenMenuToggleFollowsRoleAndGate();
 
 private:
     void ensureWindow();
@@ -93,7 +95,7 @@ void PermissionMenuTest::checkWriteEntriesDisabled(const char *context)
         "actionExportEncrypted", "actionImportFlow", "actionOpenExample", "actionCodeExport",
         "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
         "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
-        "actionResourceDiagnosticMode",
+        "actionResourceDiagnosticMode", "actionPlanDrivenExecution",
         "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat"
     };
     for (const char *name : writeActions) {
@@ -120,7 +122,7 @@ void PermissionMenuTest::checkWriteEntriesEnabled(const char *context)
         "actionExportEncrypted", "actionImportFlow", "actionCodeExport",
         "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
         "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
-        "actionResourceDiagnosticMode",
+        "actionResourceDiagnosticMode", "actionPlanDrivenExecution",
         "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat"
     };
     for (const char *name : writeActions) {
@@ -181,7 +183,7 @@ void PermissionMenuTest::loggedOutDisablesWriteEntries()
         "actionExportEncrypted", "actionImportFlow", "actionOpenExample", "actionCodeExport",
         "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
         "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
-        "actionResourceDiagnosticMode",
+        "actionResourceDiagnosticMode", "actionPlanDrivenExecution",
         "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat",
         "actionCommMonitor"
     };
@@ -313,6 +315,53 @@ void PermissionMenuTest::softwareSettingsOperationalWritesFollowRoleAndGate()
     autoSave->setValue(0);
     promptStart->setChecked(false);
     promptClose->setChecked(false);
+    QSettings().sync();
+}
+
+void PermissionMenuTest::planDrivenMenuToggleFollowsRoleAndGate()
+{
+    ensureWindow();
+    QSettings().setValue(QStringLiteral("flow/planDriven"), false);
+    QSettings().sync();
+    QAction *act = actionByName(m_window, "actionPlanDrivenExecution");
+    QVERIFY(act);
+
+    auto verifyRefused = [&](const char *role) {
+        QVERIFY2(!act->isEnabled(), role);
+        QVERIFY2(!m_window->planDrivenActionCheckedForDiagnostics(), role);
+        act->setChecked(true);
+        QVERIFY2(!act->isChecked(), role);
+        QVERIFY2(!m_window->planDrivenActionCheckedForDiagnostics(), role);
+        QCOMPARE(QSettings().value(QStringLiteral("flow/planDriven")).toBool(), false);
+        for (FlowExecutor *ex : m_window->registeredExecutorsForDiagnostics())
+            QVERIFY2(!ex->planDrivenEnabled(), role);
+    };
+
+    SessionManager::instance()->login(QStringLiteral("operator-ui"), QStringLiteral("Operator"));
+    SessionManager::instance()->setWritesBlocked(false);
+    m_window->applyPermissionRestrictions();
+    verifyRefused("Operator");
+
+    SessionManager::instance()->login(QStringLiteral("admin-ui"), QStringLiteral("Admin"));
+    SessionManager::instance()->setWritesBlocked(true);
+    m_window->applyPermissionRestrictions();
+    verifyRefused("Admin+写闸");
+
+    SessionManager::instance()->login(QStringLiteral("admin-ui"), QStringLiteral("Admin"));
+    SessionManager::instance()->setWritesBlocked(false);
+    m_window->applyPermissionRestrictions();
+    QVERIFY(act->isEnabled());
+    act->setChecked(true);
+    QVERIFY(act->isChecked());
+    QVERIFY(m_window->planDrivenActionCheckedForDiagnostics());
+    QCOMPARE(QSettings().value(QStringLiteral("flow/planDriven")).toBool(), true);
+    for (FlowExecutor *ex : m_window->registeredExecutorsForDiagnostics())
+        QVERIFY(ex->planDrivenEnabled());
+    act->setChecked(false);
+    QVERIFY(!act->isChecked());
+    QCOMPARE(QSettings().value(QStringLiteral("flow/planDriven")).toBool(), false);
+    for (FlowExecutor *ex : m_window->registeredExecutorsForDiagnostics())
+        QVERIFY(!ex->planDrivenEnabled());
     QSettings().sync();
 }
 
