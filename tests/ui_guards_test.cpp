@@ -260,6 +260,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void runtimeDesignerReadOnlyStateTracksSession();
     void runtimeDesignerWriteSlotsRefusedByGateAndRole();
     void runtimeDesignerConditionTableRefusalRollsBack();
+    void runtimeDesignerPropertyAndCanvasRefusalRollsBack();
     void scriptConfirmationMenuUsesSharedPolicyGate();
     void dialogsClampToAvailableScreen();
     void halconWindowConvertsLargeImageInBackground();
@@ -1319,7 +1320,7 @@ void UiGuardsTest::p6RuntimeDesignerGuards()
              "页改名必须进撤销栈");
 
     // ④ 多图像名称/绑定编辑进撤销
-    QVERIFY2(src.count(QStringLiteral("markPropertyEdit();   // P6")) >= 2,
+    QVERIFY2(src.count(QStringLiteral("if (!markPropertyEdit()) return;   // P6")) >= 2,
              "多图像画面名与绑定编辑都要进属性撤销栈");
 
     // ⑤ fromJson 失败不改状态（RuntimeInterface.cpp）
@@ -9375,6 +9376,155 @@ void UiGuardsTest::runtimeDesignerConditionTableRefusalRollsBack()
     table->item(0, 3)->setText(QStringLiteral("解闸写入"));
     QCOMPARE(dlg.resultInterface().pages.first().controls.first().lightConditions.at(0).text,
              QStringLiteral("解闸写入"));
+}
+
+void UiGuardsTest::runtimeDesignerPropertyAndCanvasRefusalRollsBack()
+{
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    QListWidget *palette = nullptr;
+    for (QListWidget *lw : dlg.findChildren<QListWidget *>()) {
+        if (lw->dragEnabled() && lw->count() >= 7) {
+            palette = lw;
+            break;
+        }
+    }
+    QVERIFY2(palette, "没找到控件库");
+    auto addPalette = [&](const QString &name) {
+        int row = -1;
+        for (int i = 0; i < palette->count(); ++i) {
+            if (palette->item(i)->data(Qt::UserRole).isValid()
+                && palette->item(i)->text() == name) {
+                row = i;
+                break;
+            }
+        }
+        if (row < 0) return false;
+        palette->setCurrentRow(row);
+        return QMetaObject::invokeMethod(&dlg, "addCurrentPaletteControl", Qt::DirectConnection);
+    };
+
+    auto *widthSpin = dlg.findChild<QSpinBox *>(QStringLiteral("designerCanvasWidthSpin"));
+    auto *barTopSpin = dlg.findChild<QSpinBox *>(QStringLiteral("designerBarTopSpin"));
+    auto *applyCanvasBtn = dlg.findChild<QPushButton *>(QStringLiteral("designerCanvasApplyBtn"));
+    auto *canvasGroup = dlg.findChild<QWidget *>(QStringLiteral("designerCanvasGroup"));
+    auto *propGroup = dlg.findChild<QWidget *>(QStringLiteral("designerPropGroup"));
+    QVERIFY(widthSpin && barTopSpin && applyCanvasBtn && canvasGroup && propGroup);
+    const int originalW = dlg.resultInterface().canvas.width;
+    const int originalTop = dlg.resultInterface().pages.first().topBarHeight;
+
+    session->setWritesBlocked(true);
+    canvasGroup->setEnabled(true);
+    widthSpin->blockSignals(false);
+    widthSpin->setValue(originalW + 100);
+    applyCanvasBtn->click();
+    QCOMPARE(dlg.resultInterface().canvas.width, originalW);
+    QCOMPARE(widthSpin->value(), originalW);
+    barTopSpin->blockSignals(false);
+    barTopSpin->setValue(originalTop + 24);
+    QCOMPARE(dlg.resultInterface().pages.first().topBarHeight, originalTop);
+    QCOMPARE(barTopSpin->value(), originalTop);
+    session->setWritesBlocked(false);
+    widthSpin->setValue(originalW + 100);
+    applyCanvasBtn->click();
+    QCOMPARE(dlg.resultInterface().canvas.width, originalW + 100);
+    barTopSpin->setValue(originalTop + 24);
+    QCOMPARE(dlg.resultInterface().pages.first().topBarHeight, originalTop + 24);
+
+    QVERIFY(addPalette(QStringLiteral("多图像")));
+    auto *multiLayout = dlg.findChild<QComboBox *>(QStringLiteral("designerMultiImageLayout"));
+    QVERIFY(multiLayout);
+    QCOMPARE(multiLayout->currentIndex(), 0);
+    session->setWritesBlocked(true);
+    propGroup->setEnabled(true);
+    multiLayout->blockSignals(false);
+    multiLayout->setCurrentIndex(2);
+    QCoreApplication::processEvents();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(0).multiImageLayout, 0);
+    QCOMPARE(multiLayout->currentIndex(), 0);
+    session->setWritesBlocked(false);
+    multiLayout->setCurrentIndex(2);
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(0).multiImageLayout, 2);
+
+    QVERIFY(addPalette(QStringLiteral("文本框组合")));
+    QCOMPARE(dlg.resultInterface().pages.first().controls.size(), 2);
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).type,
+             RuntimeControlType::TextEntryCombo);
+    auto *orient = dlg.findChild<QComboBox *>(QStringLiteral("designerTextEntryOrientation"));
+    auto *addRowBtn = dlg.findChild<QPushButton *>(QStringLiteral("designerTextEntryAdd"));
+    auto *addCondBtn = dlg.findChild<QPushButton *>(QStringLiteral("designerTextEntryCondAdd"));
+    auto *rowTable = dlg.findChild<QTableWidget *>(QStringLiteral("designerTextEntryTable"));
+    auto *condTable = dlg.findChild<QTableWidget *>(QStringLiteral("designerTextEntryCondTable"));
+    QVERIFY(orient && addRowBtn && addCondBtn && rowTable && condTable);
+    QVERIFY(rowTable->rowCount() >= 2);
+
+    session->setWritesBlocked(true);
+    propGroup->setEnabled(true);
+    orient->blockSignals(false);
+    orient->setCurrentIndex(1);
+    QCoreApplication::processEvents();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntryOrientation, 0);
+    QCOMPARE(orient->currentIndex(), 0);
+    addRowBtn->blockSignals(false);
+    addRowBtn->click();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntries.size(), 2);
+    rowTable->blockSignals(false);
+    QVERIFY(rowTable->item(0, 0));
+    rowTable->item(0, 0)->setText(QStringLiteral("拒绝行文本"));
+    QCoreApplication::processEvents();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntries.at(0).text,
+             QStringLiteral("文本1"));
+    QVERIFY(rowTable->item(0, 0));
+    QCOMPARE(rowTable->item(0, 0)->text(), QStringLiteral("文本1"));
+    addCondBtn->blockSignals(false);
+    addCondBtn->click();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntries.at(0)
+                 .colorConditions.size(),
+             0);
+
+    session->setWritesBlocked(false);
+    orient->setCurrentIndex(1);
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntryOrientation, 1);
+    addRowBtn->click();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntries.size(), 3);
+    addCondBtn->click();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntries.at(0)
+                 .colorConditions.size(),
+             1);
+    QVERIFY(condTable->rowCount() >= 1);
+    QVERIFY(condTable->item(0, 1));
+
+    session->setWritesBlocked(true);
+    propGroup->setEnabled(true);
+    condTable->blockSignals(false);
+    condTable->item(0, 1)->setText(QStringLiteral("拒绝条件值"));
+    QCoreApplication::processEvents();
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntries.at(0)
+                 .colorConditions.at(0).text,
+             QString());
+    QVERIFY(condTable->item(0, 1));
+    QCOMPARE(condTable->item(0, 1)->text(), QString());
+
+    session->setWritesBlocked(false);
+    condTable->item(0, 1)->setText(QStringLiteral("解闸条件值"));
+    QCOMPARE(dlg.resultInterface().pages.first().controls.at(1).textEntries.at(0)
+                 .colorConditions.at(0).text,
+             QStringLiteral("解闸条件值"));
+
+    QFile src(QStringLiteral(SRC_DIR "/src/RuntimeInterfaceDesigner.cpp"));
+    QVERIFY2(src.open(QIODevice::ReadOnly | QIODevice::Text), "打不开 RuntimeInterfaceDesigner.cpp");
+    const QString code = QString::fromUtf8(src.readAll());
+    QVERIFY2(code.contains(QStringLiteral("bool RuntimeInterfaceDesigner::markPropertyEdit()")),
+             "markPropertyEdit 必须返回写闸结果");
+    QVERIFY2(!code.contains(QStringLiteral("markPropertyEdit();")),
+             "不得存在忽略写闸结果的 markPropertyEdit 调用");
 }
 
 void UiGuardsTest::scriptConfirmationMenuUsesSharedPolicyGate()

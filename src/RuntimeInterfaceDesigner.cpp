@@ -236,8 +236,10 @@ void RuntimeInterfaceDesigner::refreshCanvasConfigControls()
 
 void RuntimeInterfaceDesigner::applyCanvasSize()
 {
-    if (!ensureWriteAllowed(QStringLiteral("调整画布尺寸")))
+    if (!ensureWriteAllowed(QStringLiteral("调整画布尺寸"))) {
+        refreshCanvasConfigControls();
         return;
+    }
     if (!m_canvasWidthSpin || !m_canvasHeightSpin) return;
     const int newW = m_canvasWidthSpin->value();
     const int newH = m_canvasHeightSpin->value();
@@ -259,8 +261,10 @@ void RuntimeInterfaceDesigner::applyCanvasSize()
 void RuntimeInterfaceDesigner::onBarThicknessChanged()
 {
     if (m_updatingCanvasConfig) return;
-    if (!ensureWriteAllowed(QStringLiteral("修改固定栏厚度")))
+    if (!ensureWriteAllowed(QStringLiteral("修改固定栏厚度"))) {
+        refreshCanvasConfigControls();
         return;
+    }
     RuntimeInterfacePage *pg = effectivePage();
     if (!pg) return;
     const int top = m_barTopSpin ? m_barTopSpin->value() : pg->topBarHeight;
@@ -1609,6 +1613,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     // P10 校验批：双击列改表头（原来双击=删除，与"- 删除"按钮重复，而 header 字段
     // 有序列化却没有任何编辑入口——只能手改文件）
     connect(m_columnList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+        if (!ensureWriteAllowed(QStringLiteral("修改结果表格列"))) return;
         RuntimeControl *ctrl = selectedControl();
         if (!ctrl || ctrl->type != RuntimeControlType::ResultTable || !item) return;
         const int row = m_columnList->row(item);
@@ -1809,6 +1814,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
     m_chartSeriesList->setMaximumHeight(90);
     // P10 校验批：双击系列改名称（此前 name 固定为绑定键，有序列化无编辑入口）
     connect(m_chartSeriesList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+        if (!ensureWriteAllowed(QStringLiteral("修改图表数据系列"))) return;
         RuntimeControl *ctrl = selectedControl();
         if (!ctrl || !item) return;
         const int row = m_chartSeriesList->row(item);
@@ -1908,7 +1914,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         propOuter->addWidget(m_multiGroup);
         connect(m_multiCount, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int n) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::MultiImage) return;
             while (c->imagePanels.size() > n) c->imagePanels.removeLast();
@@ -1922,7 +1928,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_multiLayout, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::MultiImage) return;
             c->multiImageLayout = m_multiLayout->currentData().toInt();
@@ -1935,7 +1941,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
             if (row < 0 || row >= c->imagePanels.size()) return;
             if (auto *it = m_multiTable->item(row, 0)) {
                 if (c->imagePanels[row].name == it->text()) return;
-                markPropertyEdit();   // P6：多图像画面名编辑纳入属性撤销栈
+                if (!markPropertyEdit()) return;   // P6：多图像画面名编辑纳入属性撤销栈
                 c->imagePanels[row].name = it->text();
             }
             rebuildCanvas();
@@ -1956,7 +1962,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         propOuter->addWidget(m_statusGroup);
         connect(m_statusSource, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::RunStatus) return;
             const QString data = m_statusSource->currentData().toString();
@@ -1971,7 +1977,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_statusRadius, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::RunStatus) return;
             c->cornerRadius = v;
@@ -1996,7 +2002,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         propOuter->addWidget(m_statsGroup);
         connect(m_statsFlowCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
             if (m_updatingProps) return;
-            markPropertyEdit();
+            if (!markPropertyEdit()) return;
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::StatsBoard) return;
             c->statsFlow = m_statsFlowCombo->currentData().toString();
@@ -2004,7 +2010,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_statsPeriodCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
             if (m_updatingProps) return;
-            markPropertyEdit();
+            if (!markPropertyEdit()) return;
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::StatsBoard) return;
             c->statsPeriod = m_statsPeriodCombo->currentData().toInt();
@@ -2026,7 +2032,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         propOuter->addWidget(m_logGroup);
         connect(m_logShowTitle, &QCheckBox::toggled, this, [this](bool on) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::UiLog) return;
             c->logShowTitle = on;
@@ -2034,7 +2040,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_logMaxLines, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::UiLog) return;
             c->logMaxLines = v;
@@ -2096,7 +2102,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         connect(m_textEntryOrientation, QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this, [this](int) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             c->textEntryOrientation = m_textEntryOrientation->currentData().toInt();
@@ -2104,7 +2110,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_textEntrySpacing, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             c->textEntrySpacing = v;
@@ -2112,13 +2118,14 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_textEntryShowTitle, &QCheckBox::toggled, this, [this](bool on) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             c->showTextEntryTitle = on;
             rebuildCanvas();
         });
         connect(m_textEntryAddBtn, &QPushButton::clicked, this, [this] {
+            if (!ensureWriteAllowed(QStringLiteral("修改文本框组合"))) return;
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             pushUndo();
@@ -2129,6 +2136,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
             rebuildCanvas();
         });
         connect(m_textEntryDelBtn, &QPushButton::clicked, this, [this] {
+            if (!ensureWriteAllowed(QStringLiteral("修改文本框组合"))) return;
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             const int row = m_textEntryTable->currentRow();
@@ -2146,7 +2154,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_textEntryTable, &QTableWidget::cellChanged, this, [this](int row, int col) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             if (row < 0 || row >= c->textEntries.size()) return;
@@ -2161,6 +2169,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
             rebuildCanvas();
         });
         connect(m_textEntryCondAddBtn, &QPushButton::clicked, this, [this] {
+            if (!ensureWriteAllowed(QStringLiteral("修改文本框组合"))) return;
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             const int row = m_textEntryCondRow;
@@ -2174,6 +2183,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
             rebuildCanvas();
         });
         connect(m_textEntryCondDelBtn, &QPushButton::clicked, this, [this] {
+            if (!ensureWriteAllowed(QStringLiteral("修改文本框组合"))) return;
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             const int row = m_textEntryCondRow;
@@ -2247,7 +2257,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         // 一个字符时就哈希一次，密码会变成「最后一个字符的摘要」。
         connect(m_subPasswordEdit, &QLineEdit::editingFinished, this, [this]() {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::SubInterface) return;
             const QString text = m_subPasswordEdit->text();
@@ -2258,6 +2268,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
                 QStringLiteral("已设置（输入新密码可替换）"));
         });
         connect(subPwdClear, &QPushButton::clicked, this, [this]() {
+            if (!ensureWriteAllowed(QStringLiteral("修改控件属性"))) return;
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::SubInterface) return;
             if (c->subPassword.isEmpty()) return;
@@ -2268,7 +2279,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_subIconCheck, &QCheckBox::toggled, this, [this](bool on) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::SubInterface) return;
             c->subIconVisible = on;
@@ -2276,7 +2287,7 @@ RuntimeInterfaceDesigner::RuntimeInterfaceDesigner(const QStringList &nodeFullNa
         });
         connect(m_subRadius, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::SubInterface) return;
             c->cornerRadius = v;
@@ -3201,7 +3212,7 @@ void RuntimeInterfaceDesigner::refreshTextEntryRows()
         connect(bind, QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this, [this, i, bind](int) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             if (i >= c->textEntries.size()) return;
@@ -3220,7 +3231,7 @@ void RuntimeInterfaceDesigner::refreshTextEntryRows()
         connect(type, QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this, [this, i, type](int) {
             if (m_updatingProps) return;
-            markPropertyEdit();   // 面板编辑统一压撤销点（600ms 合并）
+            if (!markPropertyEdit()) return;   // 面板编辑统一压撤销点（600ms 合并）
             RuntimeControl *c = selectedControl();
             if (!c || c->type != RuntimeControlType::TextEntryCombo) return;
             if (i >= c->textEntries.size()) return;
@@ -3275,8 +3286,10 @@ void RuntimeInterfaceDesigner::refreshTextEntryCondTable()
 void RuntimeInterfaceDesigner::onTextEntryCondChanged(int row, int column)
 {
     if (m_updatingProps) return;
-    if (!ensureWriteAllowed(QStringLiteral("修改文本条件")))
+    if (!ensureWriteAllowed(QStringLiteral("修改文本条件"))) {
+        QTimer::singleShot(0, this, [this]() { refreshTextEntryCondTable(); });
         return;
+    }
     RuntimeControl *ctrl = selectedControl();
     if (!ctrl || ctrl->type != RuntimeControlType::TextEntryCombo || !m_textEntryCondTable)
         return;
@@ -3421,16 +3434,19 @@ QList<RuntimeControl> RuntimeInterfaceDesigner::controlsForTest() const
                                     : m_layout.pages.first().controls;
 }
 
-void RuntimeInterfaceDesigner::markPropertyEdit()
+bool RuntimeInterfaceDesigner::markPropertyEdit()
 {
-    if (!ensureWriteAllowed(QStringLiteral("修改控件属性")))
-        return;
+    if (!ensureWriteAllowed(QStringLiteral("修改控件属性"))) {
+        QTimer::singleShot(0, this, [this]() { refreshPropertyPanel(); });
+        return false;
+    }
     // 与 onPropertyEdited 同款 600ms 合并：拖数字框/连点下拉只留一个撤销点。
     // 注意必须在**字段被改写之前**调用，否则快照里已是新值，撤销等于没撤。
     if (m_propUndoTimer && !m_propUndoTimer->isActive()) {
         pushUndo();
         m_propUndoTimer->start();
     }
+    return true;
 }
 
 void RuntimeInterfaceDesigner::afterRestore()
@@ -4120,7 +4136,7 @@ void RuntimeInterfaceDesigner::refreshPropertyPanel()
                     if (i >= c2->imagePanels.size()) return;
                     const QString newKey = combo->currentData().toString();
                     if (c2->imagePanels[i].bindKey == newKey) return;
-                    markPropertyEdit();   // P6：多图像画面绑定编辑纳入属性撤销栈
+                    if (!markPropertyEdit()) return;   // P6：多图像画面绑定编辑纳入属性撤销栈
                     c2->imagePanels[i].bindKey = newKey;
                     rebuildCanvas();
                 });
