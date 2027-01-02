@@ -1,9 +1,13 @@
 // OP-083：角色/写闸对菜单写入入口的收口回归（Operator 与写闸开启时配置写入入口全部置灰，只读视图保留）。
 #include <QtTest>
 #include <QAction>
+#include <QCheckBox>
+#include <QDialog>
 #include <QMenu>
 #include <QScopeGuard>
+#include <QScopedPointer>
 #include <QSettings>
+#include <QSpinBox>
 #include <QTemporaryDir>
 
 #include "MainWindow.h"
@@ -36,6 +40,7 @@ private slots:
     void adminWithoutGateEnablesWriteEntries();
     void loggedOutDisablesWriteEntries();
     void readOnlyViewsStayEnabledForOperator();
+    void softwareSettingsOperationalWritesFollowRoleAndGate();
 
 private:
     void ensureWindow();
@@ -58,6 +63,7 @@ void PermissionMenuTest::initTestCase()
     QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), false);
     QSettings().setValue(QStringLiteral("recovery/autoSaveIntervalSec"), 0);
     QSettings().setValue(QStringLiteral("welcome/dontShow"), true);
+    QSettings().setValue(QStringLiteral("flow/resourceDiagnosticMode"), false);
     QSettings().sync();
 }
 
@@ -87,6 +93,7 @@ void PermissionMenuTest::checkWriteEntriesDisabled(const char *context)
         "actionExportEncrypted", "actionImportFlow", "actionOpenExample", "actionCodeExport",
         "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
         "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
+        "actionResourceDiagnosticMode",
         "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat"
     };
     for (const char *name : writeActions) {
@@ -113,6 +120,7 @@ void PermissionMenuTest::checkWriteEntriesEnabled(const char *context)
         "actionExportEncrypted", "actionImportFlow", "actionCodeExport",
         "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
         "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
+        "actionResourceDiagnosticMode",
         "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat"
     };
     for (const char *name : writeActions) {
@@ -173,6 +181,7 @@ void PermissionMenuTest::loggedOutDisablesWriteEntries()
         "actionExportEncrypted", "actionImportFlow", "actionOpenExample", "actionCodeExport",
         "actionReplayInspectionJsonl", "actionRecipeManager", "actionUserManagement",
         "actionAcquisitionStrategy", "confirmScriptAct", "packModelsAct",
+        "actionResourceDiagnosticMode",
         "actionCommDevice", "actionCommReceiveEvent", "actionCommSendEvent", "actionCommHeartbeat",
         "actionCommMonitor"
     };
@@ -207,6 +216,104 @@ void PermissionMenuTest::readOnlyViewsStayEnabledForOperator()
                  qPrintable(QStringLiteral("Operator: 只读入口 %1 应保持可用")
                                 .arg(QString::fromLatin1(name))));
     }
+}
+
+void PermissionMenuTest::softwareSettingsOperationalWritesFollowRoleAndGate()
+{
+    ensureWindow();
+    QSettings().setValue(QStringLiteral("recovery/autoSaveIntervalSec"), 0);
+    QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), false);
+    QSettings().setValue(QStringLiteral("recovery/promptOnClose"), false);
+    QSettings().setValue(QStringLiteral("flow/resourceDiagnosticMode"), false);
+    QSettings().sync();
+
+    auto verifyReadOnly = [&](const char *role) {
+        QScopedPointer<QDialog> dlg(m_window->createSoftwareSettingsDialog());
+        QVERIFY2(dlg, role);
+        auto *autoSave = dlg->findChild<QSpinBox *>(QStringLiteral("softwareAutoSaveSpin"));
+        auto *promptStart =
+            dlg->findChild<QCheckBox *>(QStringLiteral("softwareRecoveryPromptStartupCheck"));
+        auto *promptClose =
+            dlg->findChild<QCheckBox *>(QStringLiteral("softwareRecoveryPromptCloseCheck"));
+        auto *diag =
+            dlg->findChild<QCheckBox *>(QStringLiteral("softwareResourceDiagnosticCheck"));
+        QVERIFY2(autoSave && promptStart && promptClose && diag, role);
+        QVERIFY2(!autoSave->isEnabled(), role);
+        QVERIFY2(!promptStart->isEnabled(), role);
+        QVERIFY2(!promptClose->isEnabled(), role);
+        QVERIFY2(!diag->isEnabled(), role);
+
+        autoSave->blockSignals(false);
+        autoSave->setValue(77);
+        QCOMPARE(QSettings().value(QStringLiteral("recovery/autoSaveIntervalSec")).toInt(), 0);
+        QCOMPARE(autoSave->value(), 0);
+        promptStart->blockSignals(false);
+        promptStart->setChecked(true);
+        QCOMPARE(QSettings().value(QStringLiteral("recovery/promptOnStartup")).toBool(), false);
+        QVERIFY(!promptStart->isChecked());
+        promptClose->blockSignals(false);
+        promptClose->setChecked(true);
+        QCOMPARE(QSettings().value(QStringLiteral("recovery/promptOnClose")).toBool(), false);
+        QVERIFY(!promptClose->isChecked());
+        diag->blockSignals(false);
+        diag->setChecked(true);
+        QCOMPARE(QSettings().value(QStringLiteral("flow/resourceDiagnosticMode")).toBool(), false);
+        QVERIFY(!diag->isChecked());
+
+        QAction *diagAct = actionByName(m_window, "actionResourceDiagnosticMode");
+        QVERIFY(diagAct);
+        QVERIFY2(!diagAct->isEnabled(), role);
+        diagAct->setChecked(true);
+        QVERIFY(!diagAct->isChecked());
+        QCOMPARE(QSettings().value(QStringLiteral("flow/resourceDiagnosticMode")).toBool(), false);
+    };
+
+    SessionManager::instance()->login(QStringLiteral("operator-ui"), QStringLiteral("Operator"));
+    SessionManager::instance()->setWritesBlocked(false);
+    m_window->applyPermissionRestrictions();
+    verifyReadOnly("Operator");
+
+    SessionManager::instance()->login(QStringLiteral("admin-ui"), QStringLiteral("Admin"));
+    SessionManager::instance()->setWritesBlocked(true);
+    m_window->applyPermissionRestrictions();
+    verifyReadOnly("Admin+写闸");
+
+    SessionManager::instance()->login(QStringLiteral("admin-ui"), QStringLiteral("Admin"));
+    SessionManager::instance()->setWritesBlocked(false);
+    m_window->applyPermissionRestrictions();
+    QScopedPointer<QDialog> dlg(m_window->createSoftwareSettingsDialog());
+    QVERIFY(dlg);
+    auto *autoSave = dlg->findChild<QSpinBox *>(QStringLiteral("softwareAutoSaveSpin"));
+    auto *promptStart =
+        dlg->findChild<QCheckBox *>(QStringLiteral("softwareRecoveryPromptStartupCheck"));
+    auto *promptClose =
+        dlg->findChild<QCheckBox *>(QStringLiteral("softwareRecoveryPromptCloseCheck"));
+    auto *diag = dlg->findChild<QCheckBox *>(QStringLiteral("softwareResourceDiagnosticCheck"));
+    QVERIFY(autoSave && promptStart && promptClose && diag);
+    QVERIFY(autoSave->isEnabled());
+    QVERIFY(promptStart->isEnabled());
+    QVERIFY(promptClose->isEnabled());
+    QVERIFY(diag->isEnabled());
+    autoSave->setValue(45);
+    QCOMPARE(QSettings().value(QStringLiteral("recovery/autoSaveIntervalSec")).toInt(), 45);
+    promptStart->setChecked(true);
+    QCOMPARE(QSettings().value(QStringLiteral("recovery/promptOnStartup")).toBool(), true);
+    promptClose->setChecked(true);
+    QCOMPARE(QSettings().value(QStringLiteral("recovery/promptOnClose")).toBool(), true);
+    diag->setChecked(true);
+    QCOMPARE(QSettings().value(QStringLiteral("flow/resourceDiagnosticMode")).toBool(), true);
+    QAction *diagAct = actionByName(m_window, "actionResourceDiagnosticMode");
+    QVERIFY(diagAct && diagAct->isEnabled());
+    QVERIFY(!diagAct->isChecked());
+    diagAct->setChecked(true);
+    QCOMPARE(QSettings().value(QStringLiteral("flow/resourceDiagnosticMode")).toBool(), true);
+    diagAct->setChecked(false);
+    QCOMPARE(QSettings().value(QStringLiteral("flow/resourceDiagnosticMode")).toBool(), false);
+    diag->setChecked(false);
+    autoSave->setValue(0);
+    promptStart->setChecked(false);
+    promptClose->setChecked(false);
+    QSettings().sync();
 }
 
 QTEST_MAIN(PermissionMenuTest)

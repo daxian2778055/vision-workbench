@@ -7280,9 +7280,17 @@ QDialog *MainWindow::createSoftwareSettingsDialog()
     autoSaveSpin->setSpecialValueText(tr("关闭"));
     autoSaveSpin->setValue(
         QSettings().value(QStringLiteral("recovery/autoSaveIntervalSec"), 60).toInt());
+    autoSaveSpin->setObjectName(QStringLiteral("softwareAutoSaveSpin"));
     autoSaveSpin->setToolTip(tr("0 = 关闭自动保存；关闭后仍保留关窗时的未保存确认"));
+    autoSaveSpin->setEnabled(canEditStartup);
     connect(autoSaveSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
-            [this](int seconds) {
+            [this, autoSaveSpin](int seconds) {
+        if (!SessionManager::instance()->canEditScheme()) {
+            const QSignalBlocker blocker(autoSaveSpin);
+            autoSaveSpin->setValue(
+                QSettings().value(QStringLiteral("recovery/autoSaveIntervalSec"), 60).toInt());
+            return;
+        }
         QSettings().setValue(QStringLiteral("recovery/autoSaveIntervalSec"), seconds);
         if (seconds <= 0) {
             if (m_autoSaveTimer)
@@ -7299,15 +7307,31 @@ QDialog *MainWindow::createSoftwareSettingsDialog()
 
     // 崩溃恢复提示
     auto *promptStartCheck = new QCheckBox(tr("启动时提示可恢复的未保存改动"), dialog);
+    promptStartCheck->setObjectName(QStringLiteral("softwareRecoveryPromptStartupCheck"));
     promptStartCheck->setChecked(
         QSettings().value(QStringLiteral("recovery/promptOnStartup"), true).toBool());
-    connect(promptStartCheck, &QCheckBox::toggled, dialog, [](bool on) {
+    promptStartCheck->setEnabled(canEditStartup);
+    connect(promptStartCheck, &QCheckBox::toggled, dialog, [promptStartCheck](bool on) {
+        if (!SessionManager::instance()->canEditScheme()) {
+            const QSignalBlocker blocker(promptStartCheck);
+            promptStartCheck->setChecked(
+                QSettings().value(QStringLiteral("recovery/promptOnStartup"), true).toBool());
+            return;
+        }
         QSettings().setValue(QStringLiteral("recovery/promptOnStartup"), on);
     });
     auto *promptCloseCheck = new QCheckBox(tr("关闭时提示未保存改动"), dialog);
+    promptCloseCheck->setObjectName(QStringLiteral("softwareRecoveryPromptCloseCheck"));
     promptCloseCheck->setChecked(
         QSettings().value(QStringLiteral("recovery/promptOnClose"), true).toBool());
-    connect(promptCloseCheck, &QCheckBox::toggled, dialog, [](bool on) {
+    promptCloseCheck->setEnabled(canEditStartup);
+    connect(promptCloseCheck, &QCheckBox::toggled, dialog, [promptCloseCheck](bool on) {
+        if (!SessionManager::instance()->canEditScheme()) {
+            const QSignalBlocker blocker(promptCloseCheck);
+            promptCloseCheck->setChecked(
+                QSettings().value(QStringLiteral("recovery/promptOnClose"), true).toBool());
+            return;
+        }
         QSettings().setValue(QStringLiteral("recovery/promptOnClose"), on);
     });
     form->addRow(tr("崩溃恢复"), promptStartCheck);
@@ -7315,8 +7339,16 @@ QDialog *MainWindow::createSoftwareSettingsDialog()
 
     // 资源诊断（超限告警）
     auto *diagCheck = new QCheckBox(tr("资源诊断模式（CPU/内存/硬盘超限告警）"), dialog);
+    diagCheck->setObjectName(QStringLiteral("softwareResourceDiagnosticCheck"));
     diagCheck->setChecked(m_resourceDiagnosticMode);
-    connect(diagCheck, &QCheckBox::toggled, this, [this](bool on) {
+    diagCheck->setEnabled(canEditStartup);
+    connect(diagCheck, &QCheckBox::toggled, this, [this, diagCheck](bool on) {
+        if (!SessionManager::instance()->canEditScheme()) {
+            const QSignalBlocker blocker(diagCheck);
+            diagCheck->setChecked(
+                QSettings().value(QStringLiteral("flow/resourceDiagnosticMode"), false).toBool());
+            return;
+        }
         m_resourceDiagnosticMode = on;
         QSettings().setValue(QStringLiteral("flow/resourceDiagnosticMode"), on);
         refreshResourceUsage();
@@ -10100,7 +10132,13 @@ void MainWindow::reorganizeMenuBar()
     diagAct->setObjectName(QStringLiteral("actionResourceDiagnosticMode"));
     diagAct->setCheckable(true);
     diagAct->setChecked(m_resourceDiagnosticMode);
-    connect(diagAct, &QAction::toggled, this, [this](bool on) {
+    connect(diagAct, &QAction::toggled, this, [this, diagAct](bool on) {
+        if (!SessionManager::instance()->canEditScheme()) {
+            const QSignalBlocker blocker(diagAct);
+            diagAct->setChecked(
+                QSettings().value(QStringLiteral("flow/resourceDiagnosticMode"), false).toBool());
+            return;
+        }
         m_resourceDiagnosticMode = on;
         QSettings().setValue(QStringLiteral("flow/resourceDiagnosticMode"), on);
         logMessage(on ? tr("已切换诊断模式：CPU/内存/硬盘占用过高时告警")
@@ -10681,6 +10719,8 @@ void MainWindow::applyPermissionRestrictions()
             ui->actionCodeExport->setEnabled(false);
         if (ui->actionReplayInspectionJsonl)
             ui->actionReplayInspectionJsonl->setEnabled(false);
+        if (QAction *diagAct = findChild<QAction *>(QStringLiteral("actionResourceDiagnosticMode")))
+            diagAct->setEnabled(false);
         // OP-083：未登录时其余写入入口同样 fail-closed（保存/载入/新建、配方、用户管理、
         // 通信配置、计算后端、通讯监视），与已登录分支的判据保持同一覆盖面，避免退登后
         // （放弃修改出厂口令等路径）菜单仍可点、只能靠底层写闸兜底。
@@ -10762,6 +10802,8 @@ void MainWindow::applyPermissionRestrictions()
         m_recentFiles->menu()->setEnabled(canEdit);
     if (ui->actionCodeExport)
         ui->actionCodeExport->setEnabled(canEdit);
+    if (QAction *diagAct = findChild<QAction *>(QStringLiteral("actionResourceDiagnosticMode")))
+        diagAct->setEnabled(canEdit);
     // OP-083：计算后端切换会改变整机处理路径并写 QSettings，随角色/写闸一并灰化；
     // setMode 内部同判据再拦一次，防止绕过菜单直接调用。
     if (ui->menuSystem) {
