@@ -263,6 +263,7 @@ void recipeDialogWritesAreWriteAndRoleGated();
     void runtimeDesignerConditionTableRefusalRollsBack();
     void runtimeDesignerPropertyAndCanvasRefusalRollsBack();
     void runtimeDesignerGeometryRefusalRollsBack();
+    void runtimeDesignerPageSelectionRefusalRollsBack();
     void scriptConfirmationMenuUsesSharedPolicyGate();
     void dialogsClampToAvailableScreen();
     void halconWindowConvertsLargeImageInBackground();
@@ -9574,6 +9575,38 @@ void UiGuardsTest::runtimeDesignerGeometryRefusalRollsBack()
     QKeyEvent allowedKey(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
     QCoreApplication::sendEvent(frame, &allowedKey);
     QCOMPARE(dlg.controlsForTest().at(0).geometry, original.translated(1, 0));
+}
+
+void UiGuardsTest::runtimeDesignerPageSelectionRefusalRollsBack()
+{
+    auto *session = SessionManager::instance();
+    session->logout();
+    session->setWritesBlocked(false);
+    const auto cleanup = qScopeGuard([session]() {
+        session->logout();
+        session->setWritesBlocked(false);
+    });
+
+    RuntimeInterfaceDesigner dlg(QStringList{QStringLiteral("模块1")});
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "addPage", Qt::DirectConnection));
+    QCOMPARE(dlg.resultInterface().pages.size(), 2);
+    QCOMPARE(dlg.resultInterface().currentPageIndex, 1);
+    auto *pageGroup = dlg.findChild<QWidget *>(QStringLiteral("designerPageGroup"));
+    QVERIFY(pageGroup);
+    auto *pageList = pageGroup->findChild<QListWidget *>();
+    QVERIFY(pageList);
+    QCOMPARE(pageList->currentRow(), 1);
+
+    session->setWritesBlocked(true);
+    pageList->blockSignals(false);
+    pageList->setCurrentRow(0);
+    QCoreApplication::processEvents();
+    QCOMPARE(dlg.resultInterface().currentPageIndex, 1);
+    QCOMPARE(pageList->currentRow(), 1);
+
+    session->setWritesBlocked(false);
+    pageList->setCurrentRow(0);
+    QCOMPARE(dlg.resultInterface().currentPageIndex, 0);
 }
 
 void UiGuardsTest::scriptConfirmationMenuUsesSharedPolicyGate()

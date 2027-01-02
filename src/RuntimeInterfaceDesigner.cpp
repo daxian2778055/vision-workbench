@@ -2614,9 +2614,12 @@ void RuntimeInterfaceDesigner::renamePage()
 
 void RuntimeInterfaceDesigner::onPageSelected(int index)
 {
-    if (!ensureWriteAllowed(QStringLiteral("切换页面")))
-        return;
     if (m_updatingPages) return;
+    if (!ensureWriteAllowed(QStringLiteral("切换页面"))) {
+        QSignalBlocker blocker(m_pageList);
+        m_pageList->setCurrentRow(m_layout.currentPageIndex);
+        return;
+    }
     if (index < 0 || index >= m_layout.pages.size()) return;
     if (index != m_layout.currentPageIndex && m_propUndoTimer)
         m_propUndoTimer->stop();   // 切页后属性编辑另起撤销点，不合并到上一页的编辑
